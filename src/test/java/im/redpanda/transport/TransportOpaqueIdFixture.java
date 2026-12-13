@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.PublicIdConstantsFixture;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.LinkSuite;
@@ -52,6 +53,24 @@ public final class TransportOpaqueIdFixture {
 
   public static void suiteIdOntoTheWire(SuiteId suiteId, ByteBuffer buffer) {
     suiteId.writeTo(buffer);
+  }
+
+  /** No number and no call: a constant somebody published in the crypto core. */
+  public static AlgId algIdConstantOfTheCore() {
+    return PublicIdConstantsFixture.X25519;
+  }
+
+  public static SuiteId suiteIdConstantOfTheCore() {
+    return PublicIdConstantsFixture.L_C1;
+  }
+
+  /** The raw type of the field is {@code List}; only its generic signature mentions the id. */
+  public static List<AlgId> idsInACollection() {
+    return PublicIdConstantsFixture.ALL;
+  }
+
+  public static AlgId idFromAMethod() {
+    return PublicIdConstantsFixture.privateIdHandedOut();
   }
 
   public static SuiteRegistry registryOfItsOwn() {

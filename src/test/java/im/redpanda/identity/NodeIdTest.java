@@ -177,6 +177,43 @@ class NodeIdTest {
     assertTrue(foundValid && foundInvalid);
   }
 
+  /**
+   * Known values, independent of the function itself: {@link
+   * #checkValidEnforcesLeadingZeroBitsOfDoubleSha256()} computes its expectation with {@code
+   * countLeadingZeroBits} and so cannot notice a wrong count.
+   */
+  @Test
+  void countLeadingZeroBitsCountsUpToTheFirstSetBit() {
+    assertEquals(0, NodeId.countLeadingZeroBits(new byte[] {}));
+    assertEquals(0, NodeId.countLeadingZeroBits(new byte[] {(byte) 0x80}));
+    assertEquals(0, NodeId.countLeadingZeroBits(new byte[] {(byte) 0xFF}));
+    assertEquals(1, NodeId.countLeadingZeroBits(new byte[] {0x40}));
+    assertEquals(7, NodeId.countLeadingZeroBits(new byte[] {0x01}));
+    assertEquals(8, NodeId.countLeadingZeroBits(new byte[] {0x00}));
+    assertEquals(8, NodeId.countLeadingZeroBits(new byte[] {0x00, (byte) 0x80}));
+    assertEquals(16, NodeId.countLeadingZeroBits(new byte[] {0x00, 0x00}));
+    assertEquals(11, NodeId.countLeadingZeroBits(new byte[] {0x00, 0x1F, (byte) 0xFF}));
+    // counting stops at the first set bit: zero bytes after it do not count
+    assertEquals(7, NodeId.countLeadingZeroBits(new byte[] {0x01, 0x00, 0x00}));
+    // the threshold of the proof of work, from both sides
+    assertEquals(
+        NodeId.POW_MIN_LEADING_ZERO_BITS - 1,
+        NodeId.countLeadingZeroBits(powHash(NodeId.POW_MIN_LEADING_ZERO_BITS - 1)));
+    assertEquals(
+        NodeId.POW_MIN_LEADING_ZERO_BITS,
+        NodeId.countLeadingZeroBits(powHash(NodeId.POW_MIN_LEADING_ZERO_BITS)));
+  }
+
+  /** 32 bytes with exactly {@code zeroBits} leading zero bits, built without the function. */
+  private static byte[] powHash(int zeroBits) {
+    byte[] hash = new byte[32];
+    java.util.Arrays.fill(hash, (byte) 0xFF);
+    for (int bit = 0; bit < zeroBits; bit++) {
+      hash[bit / 8] &= (byte) ~(0x80 >>> (bit % 8));
+    }
+    return hash;
+  }
+
   @Test
   void importPublicRejectsLegacyLength() {
     try {
