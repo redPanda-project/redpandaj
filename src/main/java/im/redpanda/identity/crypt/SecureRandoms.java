@@ -13,9 +13,7 @@ import java.util.Random;
  * {@code new SecureRandom()} (the platform default), deliberately not {@code getInstanceStrong()}
  * or a named algorithm.
  *
- * <p>Callers that need a {@link Random} object (a field other classes read, an argument such as the
- * one of {@code Collections.shuffle}) use {@link #asRandom()}; its static type is {@code Random},
- * so their class files do not mention {@code SecureRandom}.
+ * <p>The generator itself is never handed out: nobody outside can reseed it or keep a reference.
  */
 public final class SecureRandoms {
 
@@ -53,13 +51,5 @@ public final class SecureRandoms {
   /** Like {@link Random#nextLong(long)}: uniform in {@code [0, bound)}. */
   public static long nextLong(long bound) {
     return RANDOM.nextLong(bound);
-  }
-
-  /**
-   * The shared generator behind the {@link Random} API, for callers that must pass a {@code Random}
-   * on or keep one in a field. It is the same generator the static methods draw from.
-   */
-  public static Random asRandom() {
-    return RANDOM;
   }
 }
