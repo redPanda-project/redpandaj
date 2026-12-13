@@ -62,11 +62,14 @@ public class Utils {
    * occur (so the result may be shorter than half the string). What remains must be an even number
    * of hex digits.
    *
-   * @throws IllegalArgumentException if the string is not hex in that sense (BouncyCastle threw its
-   *     own unchecked {@code DecoderException} for the same inputs)
-   * @throws NullPointerException if the string is {@code null}
+   * @throws IllegalStateException if the string is not hex in that sense or is {@code null} — the
+   *     type callers saw before: BouncyCastle threw its unchecked {@code DecoderException}, an
+   *     {@code IllegalStateException}, for exactly these inputs
    */
   static byte[] decodeHex(String data) {
+    if (data == null) {
+      throw new IllegalStateException("exception decoding Hex string: the string is null");
+    }
     StringBuilder digits = new StringBuilder(data.length());
     for (int i = 0; i < data.length(); i++) {
       char c = data.charAt(i);
@@ -74,7 +77,11 @@ public class Utils {
         digits.append(c);
       }
     }
-    return HexFormat.of().parseHex(digits);
+    try {
+      return HexFormat.of().parseHex(digits);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalStateException("exception decoding Hex string: " + e.getMessage(), e);
+    }
   }
 
   /**

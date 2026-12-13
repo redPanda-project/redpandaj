@@ -767,7 +767,8 @@ class BoundedContextArchitectureTest {
   /**
    * The root may name the adapter package (that is its job) but gets no randomness of its own; any
    * other package may not name an adapter. {@code CompositionRootCryptoFixture} does both things in
-   * the root package, {@code RoutingCryptoFixture} names an adapter from a context.
+   * the root package; {@code RoutingCryptoFixture} and {@code TransportCryptoLibraryFixture} each
+   * name an adapter from a context.
    */
   @Test
   void adapterRule_letsTheRootRegisterTheProviderAndNobodyElse() {
@@ -778,7 +779,11 @@ class BoundedContextArchitectureTest {
                 CompositionRootCryptoFixture.class, BcProviderRegistration.class, Peer.class);
     JavaClasses context =
         new ClassFileImporter()
-            .importClasses(RoutingCryptoFixture.class, BcAlgorithmProvider.class, NodeId.class);
+            .importClasses(
+                RoutingCryptoFixture.class,
+                TransportCryptoLibraryFixture.class,
+                BcAlgorithmProvider.class,
+                NodeId.class);
 
     onlyTheCompositionRootKnowsTheAdapters().check(root);
     assertThatThrownBy(() -> javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly().check(root))
@@ -791,6 +796,7 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> onlyTheCompositionRootKnowsTheAdapters().check(context))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("RoutingCryptoFixture.adapter")
+        .hasMessageContaining("TransportCryptoLibraryFixture.adapter")
         .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider");
   }
 

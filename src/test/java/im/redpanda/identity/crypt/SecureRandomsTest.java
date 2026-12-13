@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.golden.GoldenRandom;
 import java.security.SecureRandom;
-import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -45,10 +44,10 @@ class SecureRandomsTest {
       ints[0] = SecureRandoms.nextInt();
       ints[1] = SecureRandoms.nextInt(4000);
       ints[2] = SecureRandoms.nextInt(7);
-      ints[3] = SecureRandoms.asRandom().nextInt(60_000);
+      ints[3] = SecureRandoms.nextInt(60_000);
       longs[0] = SecureRandoms.nextLong();
       longs[1] = SecureRandoms.nextLong(120_001L);
-      longs[2] = SecureRandoms.asRandom().nextLong(3L);
+      longs[2] = SecureRandoms.nextLong(3L);
       drawnByHelper = session.bytesDrawn();
     }
     try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
@@ -74,13 +73,6 @@ class SecureRandomsTest {
     assertThatThrownBy(() -> SecureRandoms.nextLong(0L))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(SecureRandoms.randomBytes(0)).isEmpty();
-  }
-
-  @Test
-  void asRandom_isTheSharedCryptographicGenerator() {
-    Random view = SecureRandoms.asRandom();
-
-    assertThat(view).isInstanceOf(SecureRandom.class).isSameAs(SecureRandoms.asRandom());
   }
 
   @Test
