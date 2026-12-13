@@ -250,7 +250,7 @@ class BoundedContextArchitectureTest {
   //            (the constants live in StandardSuites; AlgId and SuiteId have none)
   //  §8.2 "switch over them is forbidden (no $SwitchMap synthetic for these types)"
   //         -> protocolCodeDoesNotAskASuiteWhatItIs(),
-  // nothingOutsideTheCryptoCoreBranchesOnTheLayer()
+  //            nothingOutsideTheCryptoCoreBranchesOnTheLayer()
   //  §8 "protocol code depends on ports only", PLAN §2.9 "only the outer entry points call
   //       Protocol23Suites; codecs get their suite as a parameter"
   //         -> classesThatPickTheirSuiteThemselves() against PROTOCOL_23_ENTRY_POINTS
