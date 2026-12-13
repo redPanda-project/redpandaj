@@ -485,6 +485,13 @@ class FlaschenpostGoldenTest {
             forward,
             Fixtures.counting(0x92, 12),
             Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-6")));
+    // (ivan's key does open it when the associated data is judy's id)
+    assertThat(
+            Reference.Flaschenpost.parse(
+                    Reference.flaschenpostPacket(
+                        4, Fixtures.kademliaId("judy"), boundToJudy, new byte[2048]))
+                .decrypt(Fixtures.x25519Private("ivan")))
+        .isEqualTo(forward);
     GarlicRouter.handle(
         ivan,
         Reference.flaschenpostPacket(
