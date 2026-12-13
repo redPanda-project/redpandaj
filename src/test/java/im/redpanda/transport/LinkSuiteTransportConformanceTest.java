@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
+import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
@@ -242,7 +243,9 @@ class LinkSuiteTransportConformanceTest {
 
   /**
    * A peer key the key agreement cannot use — all zero (degenerate for X25519), of the wrong
-   * length, or empty — ends in {@link PeerProtocolException}; nothing unchecked escapes.
+   * length, or empty — ends in {@link PeerProtocolException}; nothing unchecked escapes. The exact
+   * message is pinned for the shipped suites only (the protocol-23 log line must not change); for
+   * the fake suite, whose key agreement is not X25519, only the type is the contract.
    */
   private static void unusablePeerKey(LinkSuite suite) {
     DiffieHellman dh = suite.keyAgreement();
@@ -255,15 +258,19 @@ class LinkSuiteTransportConformanceTest {
       new byte[dh.publicKeyLength() + 1],
       new byte[0]
     };
+    boolean fake = suite.id().equals(TestSuites.FAKE_SUITE_ID);
     for (byte[] theirs : unusable) {
       for (boolean initiatedByUs : new boolean[] {true, false}) {
-        assertThatThrownBy(
-                () ->
-                    LinkKeySchedule.derive(
-                        suite, ours.privateKey(), theirs, verifyA, verifyB, initiatedByUs))
-            .as("peer key of %d zero bytes", theirs.length)
-            .isInstanceOf(PeerProtocolException.class)
-            .hasMessageStartingWith("degenerate ephemeral X25519 key from peer: ");
+        AbstractThrowableAssert<?, ?> refusal =
+            assertThatThrownBy(
+                    () ->
+                        LinkKeySchedule.derive(
+                            suite, ours.privateKey(), theirs, verifyA, verifyB, initiatedByUs))
+                .as("peer key of %d zero bytes", theirs.length)
+                .isInstanceOf(PeerProtocolException.class);
+        if (!fake) {
+          refusal.hasMessageStartingWith("degenerate ephemeral X25519 key from peer: ");
+        }
       }
     }
   }
