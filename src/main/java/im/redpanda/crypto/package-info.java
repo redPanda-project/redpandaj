@@ -9,7 +9,7 @@
  * adapters in {@code im.redpanda.crypto.provider.bc}, which are found through the {@link
  * im.redpanda.crypto.AlgorithmProvider} SPI; protocol code depends on the ports and never on an
  * adapter or an algorithm constant. These dependency rules (§8.1, §8.2) are enforced by {@code
- * BoundedContextArchitectureTest} from step 07 of T189 on; until then they are conventions.
+ * BoundedContextArchitectureTest}.
  *
  * <p><b>Failure signalling, the same for every port.</b>
  *
