@@ -274,7 +274,8 @@ class BoundedContextArchitectureTest {
             .resideInAPackage(packageIdentifier)
             .should()
             .dependOnClassesThat(
-                resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
+                resideInAnyPackage(
+                        "org.bouncycastle..", "javax.crypto..", "im.redpanda.crypto.provider.bc..")
                     .or(HasName.Predicates.name("java.security.SecureRandom"))
                     .or(HasName.Predicates.name("java.security.MessageDigest"))
                     .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
@@ -316,6 +317,7 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("TransportCryptoLibraryFixture.javaxCrypto")
         .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastle")
         .hasMessageContaining("TransportCryptoLibraryFixture.cryptoUtils")
+        .hasMessageContaining("TransportCryptoLibraryFixture.adapter")
         .hasMessageContaining("TransportNodeIdViewFixture.publicView")
         .hasMessageContaining("TransportNodeIdViewFixture.privateView");
   }
