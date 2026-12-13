@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.Arrays;
+import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -266,5 +267,109 @@ class HandshakeGoldenTest {
     assertThat(ByteBuffer.wrap(wire).getInt()).isEqualTo(12 + 32 * 1024 + 16);
     GOLDEN.bytes("alice-dials-bob.large-write.sha256", Reference.sha256(wire));
     assertThat(decrypt(connection.server(), wire)).isEqualTo(plaintext);
+  }
+
+  /**
+   * A peer that sends a degenerate ephemeral X25519 key (see {@link
+   * Fixtures#degenerateX25519Keys()}) could dictate the session keys. The key schedule must refuse
+   * it with exactly the checked {@link PeerProtocolException} — the reader thread turns that into a
+   * quiet disconnect, anything unchecked would unwind it — and must leave the handshake without
+   * session keys. Both roles.
+   */
+  @Test
+  @Order(6)
+  void aDegenerateEphemeralKeyOfThePeerIsRejectedAsAProtocolViolation() throws Exception {
+    ServerContext alice = Fixtures.context("alice");
+    for (Map.Entry<String, byte[]> key : Fixtures.degenerateX25519Keys().entrySet()) {
+      for (boolean weDialled : new boolean[] {true, false}) {
+        String label = key.getKey() + (weDialled ? ", we dialled" : ", we accepted");
+        try (SocketChannel channel = SocketChannel.open()) {
+          PeerInHandshake handshake =
+              weDialled
+                  ? new PeerInHandshake(
+                      "127.0.0.1",
+                      new Peer("127.0.0.1", 59558, Fixtures.publicIdentity("bob")),
+                      channel)
+                  : new PeerInHandshake("127.0.0.1", channel);
+          handshake.setNodeId(Fixtures.publicIdentity("bob"));
+          try (GoldenRandom.Session session = GoldenRandom.activate("handshake/degenerate")) {
+            handshake.getEphemeralPublicFromUs();
+          }
+          handshake.setEphemeralPublicFromThem(key.getValue());
+
+          assertThatThrownBy(() -> handshake.calculateSharedSecret(alice))
+              .as(label)
+              .isExactlyInstanceOf(PeerProtocolException.class);
+          // no session keys were derived: the cipher streams cannot be switched on
+          assertThatThrownBy(handshake::activateEncryption)
+              .as(label)
+              .isInstanceOf(IllegalStateException.class);
+          assertThat(handshake.getPeerChiperStreams()).as(label).isNull();
+        }
+      }
+    }
+
+    // control: the same sequence with an honest key derives keys
+    try (SocketChannel channel = SocketChannel.open()) {
+      PeerInHandshake handshake = new PeerInHandshake("127.0.0.1", channel);
+      handshake.setNodeId(Fixtures.publicIdentity("bob"));
+      try (GoldenRandom.Session session = GoldenRandom.activate("handshake/degenerate")) {
+        handshake.getEphemeralPublicFromUs();
+      }
+      handshake.setEphemeralPublicFromThem(Fixtures.x25519Public("bob"));
+      handshake.calculateSharedSecret(alice);
+      handshake.activateEncryption();
+      assertThat(handshake.getPeerChiperStreams()).isNotNull();
+    }
+  }
+
+  /**
+   * Length floor and ceiling of a received frame: the payload length (nonce + ciphertext + tag)
+   * must be within {@code [12 + 16, 12 + 32 KiB + 16]}. A length outside is refused with {@link
+   * PeerProtocolException} as soon as the 4-byte length field has arrived — before a single payload
+   * byte is buffered — and equally when the whole bogus frame arrives at once.
+   */
+  @Test
+  @Order(7)
+  void framesBelowTheMinimumOrAboveTheMaximumLengthAreRejected() throws Exception {
+    int minimum = 12 + 16;
+    int maximum = 12 + 32 * 1024 + 16;
+    int[] invalid = {
+      minimum - 1, 16, 12, 11, 1, 0, -1, Integer.MIN_VALUE, maximum + 1, Integer.MAX_VALUE
+    };
+    for (int length : invalid) {
+      // the length field alone
+      Connection lengthOnly = connect("handshake/alice-dials-bob", "alice", "bob");
+      byte[] header = ByteBuffer.allocate(4).putInt(length).array();
+      assertThatThrownBy(() -> decrypt(lengthOnly.server(), header))
+          .as("length field %s alone", length)
+          .isExactlyInstanceOf(PeerProtocolException.class);
+
+      // the length field followed by as many bytes as it announces (nonce = expected counter 0)
+      if (length >= 0 && length <= maximum + 1) {
+        Connection complete = connect("handshake/alice-dials-bob", "alice", "bob");
+        byte[] frame = ByteBuffer.allocate(4 + length).putInt(length).array();
+        assertThatThrownBy(() -> decrypt(complete.server(), frame))
+            .as("complete frame with length %s", length)
+            .isExactlyInstanceOf(PeerProtocolException.class);
+      }
+    }
+
+    // control, the floor itself: a frame around the empty plaintext is the shortest valid frame
+    byte[] clientToServerKey = GOLDEN.input("alice-dials-bob.key.client-to-server");
+    byte[] empty = referenceFrame(clientToServerKey, 0, new byte[0]);
+    assertThat(ByteBuffer.wrap(empty).getInt()).isEqualTo(minimum);
+    Connection floor = connect("handshake/alice-dials-bob", "alice", "bob");
+    assertThat(decrypt(floor.server(), empty)).isEmpty();
+    // ... and it counts as frame 0: the next one must carry counter 1
+    byte[] next = referenceFrame(clientToServerKey, 1, FIRST_FROM_CLIENT);
+    assertThat(decrypt(floor.server(), next)).isEqualTo(FIRST_FROM_CLIENT);
+
+    // control, the ceiling itself: a full 32 KiB frame is accepted
+    byte[] full = Fixtures.counting(3, 32 * 1024);
+    byte[] largest = referenceFrame(clientToServerKey, 0, full);
+    assertThat(ByteBuffer.wrap(largest).getInt()).isEqualTo(maximum);
+    Connection ceiling = connect("handshake/alice-dials-bob", "alice", "bob");
+    assertThat(decrypt(ceiling.server(), largest)).isEqualTo(full);
   }
 }

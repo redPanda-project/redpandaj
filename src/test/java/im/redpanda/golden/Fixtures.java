@@ -10,6 +10,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Fixed inputs of the golden tests: node identities with fixed private keys, contexts and peers
@@ -90,6 +92,25 @@ final class Fixtures {
 
   static NodeId publicIdentity(String name) {
     return NodeId.importPublic(publicExport(name));
+  }
+
+  /**
+   * X25519 public keys for which the agreement yields the all-zero secret whatever the private key
+   * is (RFC 7748 section 6.1): the neutral element, the points of order 2, 4 and 8, and the
+   * non-canonical encodings of 0 and 1. A peer that sends one of them as its ephemeral key would
+   * know the "shared" secret in advance.
+   */
+  static Map<String, byte[]> degenerateX25519Keys() {
+    Map<String, byte[]> keys = new LinkedHashMap<>();
+    keys.put("zero", new byte[32]);
+    keys.put("one", hex("0100000000000000000000000000000000000000000000000000000000000000"));
+    keys.put("order-8", hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"));
+    keys.put(
+        "order-8-other", hex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"));
+    keys.put("p-minus-1", hex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"));
+    keys.put("p", hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"));
+    keys.put("p-plus-1", hex("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"));
+    return keys;
   }
 
   // ---------------------------------------------------------------------------------------------
