@@ -12,7 +12,7 @@ import java.util.ServiceLoader;
  * <p>Protocol 23 negotiates nothing: each layer has exactly one suite and there is one signature
  * scheme. So the answer to "which suite?" is a constant per layer, and this class is that answer —
  * callers ask for {@link #link()}, {@link #onion()}, {@link #e2e()} or {@link #signature()} and
- * read every algorithm and every length from what they get. They never need {@link StandardSuites},
+ * read every algorithm and every length from what they get. They never need {@code StandardSuites},
  * a suite id or an algorithm id.
  *
  * <p><b>Phase-1 stand-in.</b> Phase 2 of MS-CA (protocol 24) replaces this class with the {@code
@@ -105,7 +105,13 @@ public final class Protocol23Suites {
   /**
    * Initialisation-on-demand holder. A failure is kept instead of thrown from the static
    * initialiser: otherwise only the first caller would see the cause and every later one a bare
-   * {@link NoClassDefFoundError}.
+   * {@link NoClassDefFoundError}. That covers configuration errors ({@link RuntimeException},
+   * {@link ServiceConfigurationError}) and a class path that lacks what an adapter needs ({@link
+   * LinkageError}); other errors (out of memory, stack overflow) are not ours to keep.
+   *
+   * <p>While the initialiser runs, the thread that runs it sees both fields unset. That only
+   * happens if building the registry itself asks for a suite — a provider or an adapter calling
+   * back into this class — and is reported as such instead of handing out {@code null}.
    */
   private static final class Holder {
 
@@ -117,7 +123,7 @@ public final class Protocol23Suites {
       Throwable failure = null;
       try {
         resolved = Resolved.load();
-      } catch (RuntimeException | ServiceConfigurationError e) {
+      } catch (RuntimeException | ServiceConfigurationError | LinkageError e) {
         failure = e;
       }
       RESOLVED = resolved;
@@ -128,6 +134,12 @@ public final class Protocol23Suites {
       if (FAILURE != null) {
         throw new IllegalStateException(
             "crypto registry could not be built: " + FAILURE.getMessage(), FAILURE);
+      }
+      if (RESOLVED == null) {
+        throw new IllegalStateException(
+            "crypto registry: re-entrant use of Protocol23Suites while it builds the registry;"
+                + " an AlgorithmProvider and its adapters must not ask Protocol23Suites for a"
+                + " suite");
       }
       return RESOLVED;
     }

@@ -2,3 +2,7 @@
 # WireRegistryTest. Pin it so a checkout with core.autocrlf=true cannot turn it into CRLF
 # and fail the build for reasons that have nothing to do with the protocol.
 src/main/resources/wire-registry.md text eol=lf
+# Same for the crypto registry: both files are compared byte-for-byte by CryptoRegistryTest,
+# and the JSON is vendored into the light client.
+src/main/resources/crypto-registry.md text eol=lf
+src/main/resources/crypto-registry.json text eol=lf
