@@ -7,4 +7,4 @@ Summary
 Verification
 - Unit tests ensure:
   - A correctly formatted payload decrypts.
-  - Tampered payloads fail with AEADBadTagException / PeerProtocolException and yield no plaintext.
+  - Tampered payloads fail with AeadAuthenticationException / PeerProtocolException and yield no plaintext.

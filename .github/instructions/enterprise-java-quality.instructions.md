@@ -12,7 +12,7 @@ When this skill is invoked, you act as our Lead Enterprise Java Architect. Whene
 - **Logging:** Use SLF4J via Lombok's `@Slf4j` annotation for all new classes. Never use `System.out.println`, `System.err.println`, or `java.util.logging`. Log at appropriate levels (`log.error` for exceptions with stack traces, `log.warn` for recoverable issues, `log.info` for significant events, `log.debug` for tracing).
 - **Testing:** Use **JUnit 4** (`org.junit.Test`, `@Before`, `@After`) for test lifecycles and **AssertJ** (`assertThat(...)`) for fluent assertions. Do not use standard JUnit `assertEquals`/`assertTrue` — prefer `assertThat(actual).isEqualTo(expected)`. Use real instances or simple test doubles over heavy mocking frameworks where possible.
 - **Serialization:** Use **Protocol Buffers** (protobuf) for all wire-format messages and serialization. Never edit generated protobuf sources in `target/generated-sources/`. Define messages in `.proto` files under `src/main/proto/`.
-- **Cryptography:** Use **Bouncy Castle** for all cryptographic operations. Use `SecureRandom` (never `java.util.Random`) for generating random bytes, keys, or nonces — including in tests.
+- **Cryptography:** Production code uses cryptography only through the ports of `im.redpanda.crypto` and the typed suites of `im.redpanda.crypto.suite`. **Bouncy Castle** and `javax.crypto` are used in the adapter package `im.redpanda.crypto.provider.bc` and nowhere else (ArchUnit-enforced; tests may use the libraries as an independent reference). Random bytes, keys and nonces come from `identity.crypt.SecureRandoms` in production code and from `SecureRandom` in tests — never from `java.util.Random`.
 - **Lombok:** Use `@Slf4j` for logging, `@Getter`/`@Setter` for accessors, and `@Data`/`@Builder` where appropriate. Keep classes clean by letting Lombok generate boilerplate.
 - **Formatting:** Code must pass **Spotless** with **Google Java Format** style. Run `mvn spotless:apply` before committing. The build will fail on style violations.
 
@@ -30,7 +30,10 @@ together with the map, never around it.
 | `im.redpanda.routing` (`.graph`) | N-ROUTING | garlic relay, hop selection, return paths; the node graph and scores as an internal module |
 | `im.redpanda.mailbox` | N-MAILBOX | `OutboundService`, the outbound stores, `OhId`/`OhDht`, deposit/forward/R-ACK policy |
 | `im.redpanda.dht` (`.nodeinfo`) | N-DHT | blind custodian: `KadContent`, `KadStoreManager`, record schemas, Kademlia sagas |
-| `im.redpanda.identity` (`.crypt`) | N-IDENTITY | `NodeId`, `KademliaId`, crypto library. **Leaf: must not depend on any other context** |
+| `im.redpanda.identity` (`.crypt`) | N-IDENTITY | `NodeId`, `KademliaId`; `.crypt`: `Sha256Hash`, `SecureRandoms`, `Base58`. **Leaf: must not depend on any other context**, only on `crypto` and `crypto.suite` |
+| `im.redpanda.crypto` | crypto core (MS-CA) | ports (`Kem`, `DiffieHellman`, `Signer`, `Verifier`, `Aead`, `Kdf`), opaque `AlgId`/`SuiteId`, key handles. JDK only |
+| `im.redpanda.crypto.suite` | crypto core (MS-CA) | suite types, `SuiteRegistry`, `Protocol23Suites` (entry points only), registry generator. Depends on `crypto` only |
+| `im.redpanda.crypto.provider.bc` | crypto core (MS-CA) | one adapter per algorithm, provider registration. The only home of Bouncy Castle and `javax.crypto`; only `App` may reference it |
 | `im.redpanda.ops` | N-OPS | `Log`, `Settings`, `Job`/`JobScheduler`, operational sagas — may only depend on `core` and `identity` (TD173) |
 | `im.redpanda.ops.driver` | N-OPS | drivers that reach into other contexts: `ListenConsole`, `SaveJobs`; only `App` may depend on them |
 | `im.redpanda.updater` | N-UPDATER | `Updater`, `HTTPServer`, commands 9–16. Only `Server` and the wire dispatcher may reference it |
@@ -74,7 +77,7 @@ together with the map, never around it.
 
 ## 5. Security & Cryptography
 
-- **Random Number Generation:** Always use `java.security.SecureRandom` for any random byte generation. Never use `java.util.Random` for security-sensitive or test data generation.
+- **Random Number Generation:** Production code draws random bytes through `im.redpanda.identity.crypt.SecureRandoms` (the one `java.security.SecureRandom` outside the crypto adapters); tests use `java.security.SecureRandom`. Never use `java.util.Random` for security-sensitive or test data generation.
 - **Input Validation:** Validate all externally-supplied data (wire messages, peer input) before processing. Check byte array lengths, protobuf field sizes, and message bounds to prevent DoS vectors.
 - **Key Material:** Never log cryptographic keys, secrets, or raw key material. Use hex-encoded identifiers (`Utils.bytesToHexString`) for logging references only.
 - **Dependency Security:** Run OWASP Dependency Check (`mvn -Psecurity verify`) periodically. Address critical and high-severity CVEs promptly.
