@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
 import java.security.Security;
 import org.junit.jupiter.api.Test;
 
@@ -25,7 +24,7 @@ class PeerInHandshakeDegenerateKeyTest {
   @Test
   void calculateSharedSecret_rejectsADegenerateEphemeralKey() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    PeerInHandshake handshake = newHandshakeWith(new byte[CryptoUtils.X25519_KEY_LEN]);
+    PeerInHandshake handshake = newHandshakeWith(new byte[32]);
 
     assertThatThrownBy(() -> handshake.calculateSharedSecret(serverContext))
         .isInstanceOf(PeerProtocolException.class)

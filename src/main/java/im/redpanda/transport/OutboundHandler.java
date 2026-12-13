@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
 import im.redpanda.routing.graph.Node;
@@ -10,14 +11,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.channels.SocketChannel;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 
 public class OutboundHandler extends Thread {
 
   long lastAddedKnownNodes;
-  SecureRandom random = new SecureRandom();
   private final PeerList peerList;
   private final ServerContext serverContext;
 
@@ -516,7 +515,7 @@ public class OutboundHandler extends Thread {
       try {
         allowInterrupt = true;
 
-        sleep(1000 + random.nextInt(3000));
+        sleep(1000 + SecureRandoms.nextInt(3000));
 
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();

@@ -21,6 +21,8 @@ import im.redpanda.identity.IdentityContextFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
+import im.redpanda.transport.TransportCryptoLibraryFixture;
+import im.redpanda.transport.TransportNodeIdViewFixture;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -240,6 +242,76 @@ class BoundedContextArchitectureTest {
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
                     + " the registry nor any context");
     return CompositeArchRule.of(ports).and(suites).and(adapters);
+  }
+
+  /**
+   * A context that has been moved onto the crypto ports (MS-CA phase 1, PLAN §3) reaches
+   * cryptography only through {@code im.redpanda.crypto} and {@code im.redpanda.crypto.suite}: no
+   * BouncyCastle, no {@code javax.crypto}, no {@code SecureRandom}/{@code MessageDigest} of its own
+   * (randomness comes from {@code identity.crypt.SecureRandoms}), no {@code CryptoUtils}, and not
+   * the deprecated BouncyCastle views of {@code NodeId}.
+   *
+   * <p>One call per migrated context; the last step of the phase replaces these calls by the global
+   * rules of SPEC-crypto-agility §8.1. {@code CryptoUtils} and the two {@code NodeId} accessors are
+   * named by string because that step deletes them.
+   *
+   * @param packageIdentifier ArchUnit package identifier of the context, e.g. {@code
+   *     "im.redpanda.transport.."}
+   */
+  static ArchRule contextUsesCryptoOnlyThroughPorts(String packageIdentifier) {
+    String why =
+        " (MS-CA §8.1: the libraries live in crypto.provider.bc, randomness and hashing in"
+            + " identity.crypt, everything else goes through the ports and the suite)";
+    ArchRule noLibraries =
+        noClasses()
+            .that()
+            .resideInAPackage(packageIdentifier)
+            .should()
+            .dependOnClassesThat(
+                resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
+                    .or(HasName.Predicates.name("java.security.SecureRandom"))
+                    .or(HasName.Predicates.name("java.security.MessageDigest"))
+                    .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
+            .because(packageIdentifier + " uses cryptography only through the crypto ports" + why);
+    ArchRule noLibraryViewsOfNodeId =
+        noClasses()
+            .that()
+            .resideInAPackage(packageIdentifier)
+            .should()
+            .callMethod("im.redpanda.identity.NodeId", "getEncryptionPubKey")
+            .orShould()
+            .callMethod("im.redpanda.identity.NodeId", "getEncryptionKey")
+            .because(
+                packageIdentifier
+                    + " uses the key handles of NodeId (encryptionPublicKey(),"
+                    + " encryptionPrivateKey(), getEncryptionPublicKeyBytes()), not its deprecated"
+                    + " BouncyCastle views"
+                    + why);
+    return CompositeArchRule.of(noLibraries).and(noLibraryViewsOfNodeId);
+  }
+
+  @Test
+  void transportUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.transport..").check(productionClasses);
+  }
+
+  @Test
+  void cryptoPortsRule_rejectsATransportClassThatUsesALibraryOrADeprecatedNodeIdView() {
+    JavaClasses offenders =
+        new ClassFileImporter()
+            .importClasses(
+                TransportCryptoLibraryFixture.class, TransportNodeIdViewFixture.class, Peer.class);
+
+    assertThatThrownBy(
+            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.transport..").check(offenders))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportCryptoLibraryFixture.secureRandom")
+        .hasMessageContaining("TransportCryptoLibraryFixture.messageDigest")
+        .hasMessageContaining("TransportCryptoLibraryFixture.javaxCrypto")
+        .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastle")
+        .hasMessageContaining("TransportCryptoLibraryFixture.cryptoUtils")
+        .hasMessageContaining("TransportNodeIdViewFixture.publicView")
+        .hasMessageContaining("TransportNodeIdViewFixture.privateView");
   }
 
   @Test

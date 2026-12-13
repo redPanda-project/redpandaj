@@ -1,8 +1,8 @@
 package im.redpanda.transport;
 
-import im.redpanda.core.Server;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
 import java.util.ArrayList;
@@ -735,7 +735,7 @@ public class PeerList {
       // lets get a random x percent peer
       int max = (int) Math.ceil(size * upperPercent);
 
-      int i = Server.secureRandom.nextInt(max);
+      int i = SecureRandoms.nextInt(max);
 
       return peerArrayList.get(i);
     } finally {

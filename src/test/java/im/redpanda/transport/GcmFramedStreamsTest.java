@@ -5,7 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.AeadAuthenticationException;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import org.junit.jupiter.api.Test;
 
@@ -25,7 +30,8 @@ class GcmFramedStreamsTest {
     byte[] keyAtoB = randomKey();
     byte[] keyBtoA = randomKey();
     return new GcmFramedStreams[] {
-      new GcmFramedStreams(keyAtoB, keyBtoA), new GcmFramedStreams(keyBtoA, keyAtoB)
+      new GcmFramedStreams(Protocol23Suites.link().aead(), keyAtoB, keyBtoA),
+      new GcmFramedStreams(Protocol23Suites.link().aead(), keyBtoA, keyAtoB)
     };
   }
 
@@ -37,7 +43,9 @@ class GcmFramedStreamsTest {
     ByteBuffer wire = ByteBuffer.allocate(1024);
     streams[0].encrypt(ByteBuffer.wrap(message), wire);
 
-    assertEquals(message.length + GcmFramedStreams.FRAME_OVERHEAD, wire.position());
+    assertEquals(
+        message.length + GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()),
+        wire.position());
 
     wire.flip();
     ByteBuffer plain = ByteBuffer.allocate(1024);
@@ -56,7 +64,9 @@ class GcmFramedStreamsTest {
     byte[] message = new byte[100_000]; // forces multiple frames (> MAX_PLAINTEXT_PER_FRAME)
     RANDOM.nextBytes(message);
 
-    ByteBuffer wire = ByteBuffer.allocate(message.length + 10 * GcmFramedStreams.FRAME_OVERHEAD);
+    ByteBuffer wire =
+        ByteBuffer.allocate(
+            message.length + 10 * GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()));
     streams[0].encrypt(ByteBuffer.wrap(message), wire);
     wire.flip();
 
@@ -143,7 +153,8 @@ class GcmFramedStreamsTest {
 
   @Test
   void invalidFrameLengthIsRejected() {
-    GcmFramedStreams streams = new GcmFramedStreams(randomKey(), randomKey());
+    GcmFramedStreams streams =
+        new GcmFramedStreams(Protocol23Suites.link().aead(), randomKey(), randomKey());
 
     ByteBuffer bogus = ByteBuffer.allocate(8);
     bogus.putInt(Integer.MAX_VALUE);
@@ -156,7 +167,8 @@ class GcmFramedStreamsTest {
 
   @Test
   void encryptStopsWhenOutputBufferIsFull() {
-    GcmFramedStreams streams = new GcmFramedStreams(randomKey(), randomKey());
+    GcmFramedStreams streams =
+        new GcmFramedStreams(Protocol23Suites.link().aead(), randomKey(), randomKey());
 
     byte[] message = new byte[1000];
     ByteBuffer input = ByteBuffer.wrap(message);
@@ -172,8 +184,124 @@ class GcmFramedStreamsTest {
   @Test
   void nonceIsBigEndianCounter() {
     assertArrayEquals(
-        new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, GcmFramedStreams.nonceFromCounter(0));
+        new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, GcmFramedStreams.nonceFromCounter(12, 0));
     assertArrayEquals(
-        new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2}, GcmFramedStreams.nonceFromCounter(258));
+        new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2},
+        GcmFramedStreams.nonceFromCounter(12, 258));
+  }
+
+  /**
+   * MS-CA review (Sentry flooding): a frame that does not authenticate is an everyday event on a
+   * public port and must take the quiet "authentication failed" path. The port signals it with
+   * {@link AeadAuthenticationException}, which is not an {@code AEADBadTagException} — a stale
+   * catch would compile and send every tampered frame down the generic "decryption failed" path.
+   */
+  @Test
+  void tamperedFrameTakesTheAuthenticationFailedPathNotTheGenericOne() {
+    int nonceLen = Protocol23Suites.link().aead().nonceLength();
+    int tagLen = Protocol23Suites.link().aead().tagLength();
+    byte[] message = "attack at dawn".getBytes();
+    int[] offsets = {
+      4 + nonceLen, 4 + nonceLen + message.length, 4 + nonceLen + message.length + tagLen - 1
+    };
+
+    for (int offset : offsets) {
+      GcmFramedStreams[] streams = pair();
+      ByteBuffer wire = ByteBuffer.allocate(1024);
+      streams[0].encrypt(ByteBuffer.wrap(message), wire);
+      wire.put(offset, (byte) (wire.get(offset) ^ 0x80));
+      wire.flip();
+
+      ByteBuffer plain = ByteBuffer.allocate(1024);
+      PeerProtocolException e =
+          assertThrows(PeerProtocolException.class, () -> streams[1].decrypt(wire, plain));
+      assertEquals("GCM frame authentication failed", e.getMessage(), "offset " + offset);
+      assertEquals(0, plain.position(), "no plaintext may be produced");
+    }
+  }
+
+  /** A frame under the wrong key is an authentication failure too, not a generic one. */
+  @Test
+  void frameUnderAnotherKeyTakesTheAuthenticationFailedPath() {
+    GcmFramedStreams sender =
+        new GcmFramedStreams(Protocol23Suites.link().aead(), randomKey(), randomKey());
+    GcmFramedStreams receiver =
+        new GcmFramedStreams(Protocol23Suites.link().aead(), randomKey(), randomKey());
+    ByteBuffer wire = ByteBuffer.allocate(1024);
+    sender.encrypt(ByteBuffer.wrap("attack at dawn".getBytes()), wire);
+    wire.flip();
+
+    PeerProtocolException e =
+        assertThrows(
+            PeerProtocolException.class, () -> receiver.decrypt(wire, ByteBuffer.allocate(1024)));
+    assertEquals("GCM frame authentication failed", e.getMessage());
+  }
+
+  /**
+   * The other half of the mapping: any failure of the AEAD that is not an authentication failure
+   * keeps the generic message with the cause in it.
+   */
+  @Test
+  void otherAeadFailureKeepsTheGenericDecryptionFailedMessage() {
+    Aead real = Protocol23Suites.link().aead();
+    Aead failingOpen =
+        new Aead() {
+          @Override
+          public AlgId algId() {
+            return real.algId();
+          }
+
+          @Override
+          public int keyLength() {
+            return real.keyLength();
+          }
+
+          @Override
+          public int nonceLength() {
+            return real.nonceLength();
+          }
+
+          @Override
+          public int tagLength() {
+            return real.tagLength();
+          }
+
+          @Override
+          public byte[] seal(byte[] key, byte[] nonce, byte[] plaintext, byte[] aad)
+              throws GeneralSecurityException {
+            return real.seal(key, nonce, plaintext, aad);
+          }
+
+          @Override
+          public byte[] open(byte[] key, byte[] nonce, byte[] ciphertextAndTag, byte[] aad)
+              throws GeneralSecurityException {
+            throw new GeneralSecurityException("cipher unavailable");
+          }
+        };
+    byte[] key = randomKey();
+    GcmFramedStreams streams = new GcmFramedStreams(failingOpen, key, key);
+    ByteBuffer wire = ByteBuffer.allocate(1024);
+    streams.encrypt(ByteBuffer.wrap("attack at dawn".getBytes()), wire);
+    wire.flip();
+
+    PeerProtocolException e =
+        assertThrows(
+            PeerProtocolException.class, () -> streams.decrypt(wire, ByteBuffer.allocate(1024)));
+    assertEquals(
+        "GCM frame decryption failed: java.security.GeneralSecurityException: cipher unavailable",
+        e.getMessage());
+  }
+
+  @Test
+  void keysOfTheWrongLengthAreRejectedWithTheAeadsKeyLength() {
+    Aead aead = Protocol23Suites.link().aead();
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new GcmFramedStreams(aead, new byte[16], randomKey()));
+    assertEquals("GCM stream keys must be 32 bytes", e.getMessage());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new GcmFramedStreams(aead, randomKey(), new byte[33]));
   }
 }
