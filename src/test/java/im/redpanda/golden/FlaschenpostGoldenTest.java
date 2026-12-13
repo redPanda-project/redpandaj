@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -420,25 +421,27 @@ class FlaschenpostGoldenTest {
   }
 
   /**
-   * A flipped bit in the nonce, the ephemeral key, the ciphertext or the tag: the relay forwards
-   * nothing. (Each variant gets its own packet id — the id is not authenticated and the relay drops
-   * ids it has seen.)
+   * A flipped bit in the nonce, the ephemeral key, the ciphertext or the tag, or a layer bound to
+   * another next hop than the one on the wire: the relay forwards nothing. (Each variant gets its
+   * own packet id — the id is not authenticated and the relay drops ids it has seen.)
    */
   @Test
   @Order(7)
   void tamperedPacketsAreDropped() {
+    byte[] forward =
+        forwardPlaintext(
+            "judy",
+            Reference.flaschenpostLayer(
+                Fixtures.x25519Public("judy"),
+                Fixtures.kademliaId("judy"),
+                taggedDeliverPlaintext(OH_ID, SESSION_TAG, PAYLOAD),
+                Fixtures.counting(0x81, 12),
+                Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-4"))));
     byte[] body =
         Reference.flaschenpostLayer(
             Fixtures.x25519Public("ivan"),
             Fixtures.kademliaId("ivan"),
-            forwardPlaintext(
-                "judy",
-                Reference.flaschenpostLayer(
-                    Fixtures.x25519Public("judy"),
-                    Fixtures.kademliaId("judy"),
-                    taggedDeliverPlaintext(OH_ID, SESSION_TAG, PAYLOAD),
-                    Fixtures.counting(0x81, 12),
-                    Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-4")))),
+            forward,
             Fixtures.counting(0x91, 12),
             Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-5")));
     ServerContext ivan = Fixtures.context("ivan");
@@ -462,14 +465,31 @@ class FlaschenpostGoldenTest {
       assertThat(Fixtures.takeWritten(judyPeer)).as("bit flip at %s", position).isEmpty();
     }
 
-    // encrypted for ivan's key but bound (AAD) to another next hop: judy's relay cannot open it,
-    // and ivan never tries because it is not addressed to him
+    // encrypted for ivan's key but addressed (and bound, AAD) to judy: judy's relay cannot open
+    // it — because she derives another key (her private key is not the one the sender encrypted
+    // for), not because of the AAD, which is consistent here; ivan never tries, it is not
+    // addressed to him. The AAD binding proper is the next case.
     ServerContext judy = Fixtures.context("judy");
     Peer ivanPeerOfJudy = Fixtures.connect(judy, "ivan", 9608);
     byte[] misaddressed =
         Reference.flaschenpostPacket(packetId++, Fixtures.kademliaId("judy"), body, new byte[2048]);
     GarlicRouter.handle(judy, misaddressed);
     assertThat(Fixtures.takeWritten(ivanPeerOfJudy)).isEmpty();
+
+    // the AAD binding proper: encrypted for ivan's key and addressed to ivan on the wire, but the
+    // ciphertext was bound (AAD) to judy's id — only the associated data is wrong
+    byte[] boundToJudy =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("ivan"),
+            Fixtures.kademliaId("judy"),
+            forward,
+            Fixtures.counting(0x92, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-6")));
+    GarlicRouter.handle(
+        ivan,
+        Reference.flaschenpostPacket(
+            packetId++, Fixtures.kademliaId("ivan"), boundToJudy, new byte[2048]));
+    assertThat(Fixtures.takeWritten(judyPeer)).as("layer bound to another next hop").isEmpty();
 
     // control: untouched, it is forwarded; a second time it is a duplicate
     byte[] valid =
@@ -478,5 +498,166 @@ class FlaschenpostGoldenTest {
     assertThat(Fixtures.takeFrame(judyPeer, Command.FLASCHENPOST_V2)).hasSize(2048);
     GarlicRouter.handle(ivan, valid);
     assertThat(Fixtures.takeWritten(judyPeer)).as("duplicate packet id").isEmpty();
+  }
+
+  /** A layer that delivers {@code payload} untagged into the mailbox {@code ohId}. */
+  private static byte[] deliverPlaintext(byte[] ohId, byte[] payload) {
+    return ByteBuffer.allocate(1 + 20 + 4 + payload.length)
+        .put(CMD_DELIVER)
+        .put(ohId)
+        .putInt(payload.length)
+        .put(payload)
+        .array();
+  }
+
+  /**
+   * Degenerate ephemeral X25519 keys (see {@link Fixtures#degenerateX25519Keys()}) in the layer the
+   * relay is asked to peel: {@code GarlicRouter.handle} must not throw and must neither forward nor
+   * deposit anything.
+   *
+   * <p>Two packets per key: an honest layer whose ephemeral key was replaced, and the layer an
+   * attacker would actually send — a deliver into a mailbox this node hosts, encrypted under the
+   * key that follows from the all-zero secret. A relay that let the degenerate agreement through
+   * would deposit the second one.
+   */
+  @Test
+  @Order(8)
+  void packetsWithADegenerateEphemeralKeyAreDropped() {
+    byte[] ohId = Fixtures.counting(0x71, 20);
+    byte[] deliver = deliverPlaintext(ohId, Fixtures.ascii("must never arrive"));
+    Host oscar = host("oscar", ohId);
+    Peer bystander = Fixtures.connect(oscar.context(), "bob", 9609);
+    byte[] honestBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("oscar"),
+            Fixtures.kademliaId("oscar"),
+            deliver,
+            Fixtures.counting(0xA1, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-7")));
+
+    int packetId = 0x0E030000;
+    int index = 0;
+    for (Map.Entry<String, byte[]> key : Fixtures.degenerateX25519Keys().entrySet()) {
+      byte[] ephemeral = key.getValue();
+
+      // the honest layer with nothing but the ephemeral key replaced: [12 nonce][32 eph]...
+      byte[] replacedBody = honestBody.clone();
+      System.arraycopy(ephemeral, 0, replacedBody, 12, 32);
+      byte[] forgedBody =
+          Reference.flaschenpostLayerForSharedSecret(
+              new byte[32],
+              ephemeral,
+              Fixtures.kademliaId("oscar"),
+              deliver,
+              Fixtures.counting(0xB1 + index++, 12));
+
+      for (byte[] body : List.of(replacedBody, forgedBody)) {
+        GarlicRouter.handle(
+            oscar.context(),
+            Reference.flaschenpostPacket(
+                packetId++, Fixtures.kademliaId("oscar"), body, new byte[2048]));
+        assertThat(oscar.mailbox().fetchMessages(OhId.fromBytes(ohId), 10))
+            .as(key.getKey())
+            .isEmpty();
+        assertThat(Fixtures.takeWritten(bystander)).as(key.getKey()).isEmpty();
+      }
+    }
+
+    // control: the honest layer is deposited
+    GarlicRouter.handle(
+        oscar.context(),
+        Reference.flaschenpostPacket(
+            packetId, Fixtures.kademliaId("oscar"), honestBody, new byte[2048]));
+    assertThat(oscar.mailbox().fetchMessages(OhId.fromBytes(ohId), 10)).hasSize(1);
+  }
+
+  /**
+   * Length floor and ceiling of the layer ciphertext: {@code [tag + 1, 2048 - 73]}. A layer must
+   * carry at least its command byte, so a packet whose ciphertext is exactly one GCM tag — here a
+   * <i>valid</i> encryption of the empty plaintext under the relay's key — is malformed and dropped
+   * silently, as is every other length outside the bounds. Nothing is thrown, nothing is forwarded
+   * or deposited.
+   */
+  @Test
+  @Order(9)
+  void layersBelowTheMinimumOrAboveTheMaximumCiphertextLengthAreDropped() {
+    byte[] ohId = Fixtures.counting(0x81, 20);
+    Host peggy = host("peggy", ohId);
+    Peer bystander = Fixtures.connect(peggy.context(), "bob", 9610);
+    int packetId = 0x0E040000;
+
+    // exactly the tag: the empty plaintext, correctly encrypted for peggy
+    byte[] emptyBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("peggy"),
+            Fixtures.kademliaId("peggy"),
+            new byte[0],
+            Fixtures.counting(0xC1, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-8")));
+    byte[] emptyPacket =
+        Reference.flaschenpostPacket(
+            packetId++, Fixtures.kademliaId("peggy"), emptyBody, new byte[2048]);
+    Reference.Flaschenpost parsedEmpty = Reference.Flaschenpost.parse(emptyPacket);
+    assertThat(parsedEmpty.ciphertext()).hasSize(16);
+    assertThat(parsedEmpty.decrypt(Fixtures.x25519Private("peggy"))).isEmpty();
+    GarlicRouter.handle(peggy.context(), emptyPacket);
+    assertThat(Fixtures.takeWritten(bystander)).as("ciphertext of exactly the tag").isEmpty();
+
+    // any other length outside the bounds, whatever follows the length field
+    byte[] deliver = deliverPlaintext(ohId, Fixtures.ascii("must never arrive either"));
+    byte[] validBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("peggy"),
+            Fixtures.kademliaId("peggy"),
+            deliver,
+            Fixtures.counting(0xC2, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-9")));
+    int maximum = 2048 - PACKET_PREFIX - 12 - 32 - 4;
+    for (int length : new int[] {15, 1, 0, -1, Integer.MIN_VALUE, maximum + 1, Integer.MAX_VALUE}) {
+      byte[] packet =
+          Reference.flaschenpostPacket(
+              packetId++, Fixtures.kademliaId("peggy"), validBody, new byte[2048]);
+      ByteBuffer.wrap(packet).putInt(PACKET_PREFIX + 12 + 32, length);
+      GarlicRouter.handle(peggy.context(), packet);
+      assertThat(Fixtures.takeWritten(bystander)).as("ciphertext length %s", length).isEmpty();
+      assertThat(peggy.mailbox().fetchMessages(OhId.fromBytes(ohId), 10))
+          .as("ciphertext length %s", length)
+          .isEmpty();
+    }
+
+    // control, the floor itself: tag + 1 byte is a layer — an unknown command is dropped quietly,
+    // a known one is acted upon (the 1-byte "forward" is too short and dropped as well)
+    for (byte command : new byte[] {0x7F, CMD_FORWARD, CMD_DELIVER}) {
+      byte[] oneByteBody =
+          Reference.flaschenpostLayer(
+              Fixtures.x25519Public("peggy"),
+              Fixtures.kademliaId("peggy"),
+              new byte[] {command},
+              Fixtures.counting(0xC3 + command, 12),
+              Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-10")));
+      GarlicRouter.handle(
+          peggy.context(),
+          Reference.flaschenpostPacket(
+              packetId++, Fixtures.kademliaId("peggy"), oneByteBody, new byte[2048]));
+      assertThat(Fixtures.takeWritten(bystander)).as("one-byte layer %s", command).isEmpty();
+    }
+
+    // control, the ceiling itself: the largest ciphertext that fits is peeled and deposited
+    byte[] largestPayload = Fixtures.counting(9, maximum - 16 - 1 - 20 - 4);
+    byte[] largestBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("peggy"),
+            Fixtures.kademliaId("peggy"),
+            deliverPlaintext(ohId, largestPayload),
+            Fixtures.counting(0xC4, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-11")));
+    assertThat(largestBody).hasSize(2048 - PACKET_PREFIX);
+    GarlicRouter.handle(
+        peggy.context(),
+        Reference.flaschenpostPacket(
+            packetId, Fixtures.kademliaId("peggy"), largestBody, new byte[0]));
+    List<MailItem> items = peggy.mailbox().fetchMessages(OhId.fromBytes(ohId), 10);
+    assertThat(items).hasSize(1);
+    assertThat(items.get(0).getPayload().toByteArray()).isEqualTo(largestPayload);
   }
 }

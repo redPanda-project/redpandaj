@@ -75,6 +75,8 @@ class IdentityGoldenTest {
     assertThat(publicOnly.hasKey()).isTrue();
     assertThat(publicOnly.exportPublic()).isEqualTo(imported.exportPublic());
     assertThat(publicOnly.getKademliaId().getBytes()).isEqualTo(Fixtures.kademliaId("alice"));
+    // exportWithPrivate() of a public-only identity throws IllegalStateException —
+    // pinned as today's behaviour, not as desired — see TD
     assertThatThrownBy(publicOnly::exportWithPrivate).isInstanceOf(IllegalStateException.class);
   }
 
