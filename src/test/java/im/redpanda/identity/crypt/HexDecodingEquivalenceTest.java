@@ -14,10 +14,9 @@ import org.junit.jupiter.api.Test;
  * on the test classpath): the same strings are accepted, with the same result, and the same strings
  * are rejected.
  *
- * <p>The one difference is the type of the rejection: BouncyCastle threw its {@code
- * DecoderException} (an {@code IllegalStateException}), the replacement throws {@code
- * IllegalArgumentException}. No caller can tell: {@code parseAsHexOrBase58} catches {@code
- * Exception}, and nothing catches around {@code new Sha256Hash(String)}.
+ * <p>The type of the rejection is the same at the public API: BouncyCastle threw its {@code
+ * DecoderException}, an {@code IllegalStateException}; the replacement throws a plain {@code
+ * IllegalStateException} for exactly the inputs BouncyCastle rejected, {@code null} included.
  */
 class HexDecodingEquivalenceTest {
 
@@ -108,8 +107,9 @@ class HexDecodingEquivalenceTest {
 
   @Test
   void nullInput_failsOnBothSides() {
-    assertThatThrownBy(() -> Hex.decode((String) null)).isInstanceOf(RuntimeException.class);
-    assertThatThrownBy(() -> Utils.decodeHex(null)).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> Hex.decode((String) null)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> Utils.decodeHex(null)).isInstanceOf(IllegalStateException.class);
+    assertThat(Utils.parseAsHexOrBase58("0g")).isNull();
   }
 
   /** The decoder's output re-encodes to the lower-case form {@code bytesToHexString} writes. */
@@ -166,8 +166,11 @@ class HexDecodingEquivalenceTest {
     assertThatThrownBy(() -> new Sha256Hash(lower + "00"))
         .isExactlyInstanceOf(IllegalArgumentException.class);
     String notHex = lower.substring(0, 63) + "g";
-    assertThatThrownBy(() -> Hex.decode(notHex)).isInstanceOf(DecoderException.class);
-    assertThatThrownBy(() -> new Sha256Hash(notHex)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> Hex.decode(notHex)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> new Sha256Hash(notHex)).isInstanceOf(IllegalStateException.class);
+    String oddDigits = lower.substring(0, 63) + " ";
+    assertThatThrownBy(() -> Hex.decode(oddDigits)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> new Sha256Hash(oddDigits)).isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> new Sha256Hash((String) null))
         .isExactlyInstanceOf(NullPointerException.class);
   }
@@ -182,9 +185,10 @@ class HexDecodingEquivalenceTest {
     try {
       expected = Hex.decode(input);
     } catch (DecoderException e) {
+      assertThat(e).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> Utils.decodeHex(input))
           .as("rejected by BouncyCastle: %s", printable(input))
-          .isInstanceOf(IllegalArgumentException.class);
+          .isInstanceOf(IllegalStateException.class);
       return false;
     }
     assertThat(Utils.decodeHex(input)).as(printable(input)).isEqualTo(expected);
