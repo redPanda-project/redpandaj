@@ -48,6 +48,8 @@ class BoundedContextArchitectureTest {
     "im.redpanda.dht.nodeinfo", // N-DHT record schema
     "im.redpanda.identity", // N-IDENTITY
     "im.redpanda.identity.crypt", // N-IDENTITY supporting library
+    "im.redpanda.crypto", // MS-CA crypto core: ports, AlgId/SuiteId, key handles (JDK only)
+    "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
