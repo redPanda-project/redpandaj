@@ -22,7 +22,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -62,6 +64,36 @@ class DhtRecordGoldenTest {
 
   private static final byte[] CHANNEL_SECRET = Fixtures.counting(0xC0, 32);
   private static final byte[] OH_ID = Fixtures.counting(0xD0, 20);
+
+  private static Locale localeBefore;
+  private static Locale formatLocaleBefore;
+  private static Locale displayLocaleBefore;
+
+  /**
+   * The DHT key contains the UTC day as text, and production formats it with {@code new
+   * SimpleDateFormat("dd.MM.yy")}, i.e. with the JVM's default <i>format</i> locale. That locale
+   * decides the calendar and the digits: under {@code th-TH-u-ca-buddhist} the year of 2026 is
+   * "69", under {@code ja-JP-u-ca-japanese} "08", under {@code ar-u-nu-arab} the digits are
+   * Arabic-Indic — each a different key (see {@link #theDhtKeyTextDependsOnTheDefaultLocale()}).
+   * The golden values are those of the Gregorian calendar with ASCII digits, which is what every
+   * deployed node runs with. So that they do not depend on the machine that runs the tests, the
+   * whole class runs under {@link Locale#ROOT} and restores the defaults afterwards (Surefire runs
+   * the classes of one fork one after the other, nothing else sees the change).
+   */
+  @BeforeAll
+  static void pinTheDefaultLocale() {
+    localeBefore = Locale.getDefault();
+    formatLocaleBefore = Locale.getDefault(Locale.Category.FORMAT);
+    displayLocaleBefore = Locale.getDefault(Locale.Category.DISPLAY);
+    Locale.setDefault(Locale.ROOT);
+  }
+
+  @AfterAll
+  static void restoreTheDefaultLocale() {
+    Locale.setDefault(localeBefore);
+    Locale.setDefault(Locale.Category.FORMAT, formatLocaleBefore);
+    Locale.setDefault(Locale.Category.DISPLAY, displayLocaleBefore);
+  }
 
   @AfterAll
   static void save() throws IOException {
@@ -122,6 +154,30 @@ class DhtRecordGoldenTest {
         KadContent.createKademliaId(lastMillisecondOfTheDay + 1, publicExport).getBytes());
   }
 
+  /**
+   * Why {@link #pinTheDefaultLocale()} exists: the same instant and key give another DHT key under
+   * a default locale with another calendar. Pinned as today's behaviour, not as desired — see TD.
+   */
+  @Test
+  @Order(2)
+  void theDhtKeyTextDependsOnTheDefaultLocale() {
+    byte[] publicExport = Fixtures.publicExport("alice");
+    Locale before = Locale.getDefault(Locale.Category.FORMAT);
+    try {
+      Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("th-TH-u-ca-buddhist"));
+      assertThat(KadContent.createKademliaId(TIMESTAMP, publicExport).getBytes())
+          .isEqualTo(dhtKey("15.07.69", publicExport));
+      for (String tag : new String[] {"en-US", "de-DE", "fr-FR", "ja-JP", "zh-CN", "ru-RU"}) {
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(tag));
+        assertThat(KadContent.createKademliaId(TIMESTAMP, publicExport).getBytes())
+            .as(tag)
+            .isEqualTo(dhtKey("15.07.26", publicExport));
+      }
+    } finally {
+      Locale.setDefault(Locale.Category.FORMAT, before);
+    }
+  }
+
   @Test
   @Order(3)
   void aCheckedInNodeInfoSignatureVerifiesAndTamperedRecordsDoNot() {
@@ -152,11 +208,14 @@ class DhtRecordGoldenTest {
             new KadContent(TIMESTAMP, publicExport, NODE_INFO_JSON, Arrays.copyOf(signature, 63))
                 .verify())
         .isFalse();
-    // only the Ed25519 half of the public export is covered by the signature check
+    // only the Ed25519 half of the public export is covered by the signature check —
+    // pinned as today's behaviour, not as desired — see TD
     byte[] otherEncryptionKey =
         Reference.concat(Fixtures.verifyKey("alice"), Fixtures.x25519Public("bob"));
     assertThat(new KadContent(TIMESTAMP, otherEncryptionKey, NODE_INFO_JSON, signature).verify())
         .isTrue();
+    // verify() on unsigned content throws instead of answering false —
+    // pinned as today's behaviour, not as desired — see TD
     assertThatThrownBy(() -> new KadContent(TIMESTAMP, publicExport, NODE_INFO_JSON).verify())
         .isInstanceOf(RuntimeException.class);
   }
