@@ -147,6 +147,49 @@ final class Reference {
   }
 
   /**
+   * Client-side garlic-v2 message for the recipient with the given X25519 public key and
+   * KademliaId, with a fixed nonce and ephemeral key.
+   */
+  static byte[] garlicPacket(
+      byte[] recipientX25519Public,
+      byte[] recipientKademliaId,
+      byte[] plaintext,
+      byte[] nonce,
+      byte[] ephemeralPrivate) {
+    byte[] ephemeralPublic = x25519Public(ephemeralPrivate);
+    byte[] key = layerKey(ephemeralPrivate, recipientX25519Public, ephemeralPublic, "garlic-v2");
+    byte[] ciphertext = gcmEncrypt(key, nonce, plaintext, recipientKademliaId);
+    int length = 20 + 12 + 32 + 4 + ciphertext.length;
+    return ByteBuffer.allocate(1 + 4 + length)
+        .put((byte) 0x02)
+        .putInt(length)
+        .put(recipientKademliaId)
+        .put(nonce)
+        .put(ephemeralPublic)
+        .putInt(ciphertext.length)
+        .put(ciphertext)
+        .array();
+  }
+
+  /** The plaintext of a garlic-v2 message: {@code [4 count]} then {@code [4 len][content]} each. */
+  static byte[] garlicPlaintext(byte[]... contents) {
+    int length = 4;
+    for (byte[] content : contents) {
+      length += 4 + content.length;
+    }
+    ByteBuffer buffer = ByteBuffer.allocate(length).putInt(contents.length);
+    for (byte[] content : contents) {
+      buffer.putInt(content.length).put(content);
+    }
+    return buffer.array();
+  }
+
+  /** A garlic ACK content: {@code [1 0x04][4 length = 4][4 ack id]}. */
+  static byte[] garlicAck(int ackId) {
+    return ByteBuffer.allocate(9).put((byte) 0x04).putInt(4).putInt(ackId).array();
+  }
+
+  /**
    * A parsed flaschenpost-v2 packet: {@code [1 0x02][4 packet_id][20 next_hop][12 nonce][32 eph][4
    * ctLen][ct][padding]}, always 2048 bytes.
    */

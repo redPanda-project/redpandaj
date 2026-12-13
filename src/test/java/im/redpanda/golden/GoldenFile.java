@@ -11,12 +11,12 @@ import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
  * The checked-in golden values of one test class: {@code src/test/resources/golden/<name>.golden},
- * one {@code key = value} per line (byte values as lower-case hex), in the order the test checks
- * them.
+ * one {@code key = value} per line (byte values as lower-case hex), sorted by key.
  *
  * <p><b>Normal mode</b> (default): {@link #bytes}/{@link #text}/{@link #number} assert that the
  * value the unchanged test computed equals the checked-in one; {@link #input} hands out a
@@ -138,7 +138,7 @@ final class GoldenFile {
     StringBuilder out = new StringBuilder();
     out.append("# Golden values of im.redpanda.golden — do not edit by hand.\n");
     out.append("# How to regenerate, and when that is legitimate: see GoldenFile.java.\n");
-    for (Map.Entry<String, String> entry : values.entrySet()) {
+    for (Map.Entry<String, String> entry : new TreeMap<>(values).entrySet()) {
       out.append(entry.getKey()).append(" = ").append(entry.getValue()).append('\n');
     }
     Path directory = Path.of(System.getProperty(DIRECTORY_PROPERTY, "src/test/resources/golden"));

@@ -1,0 +1,270 @@
+package im.redpanda.golden;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import im.redpanda.core.ServerContext;
+import im.redpanda.transport.Peer;
+import im.redpanda.transport.PeerInHandshake;
+import im.redpanda.transport.PeerProtocolException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
+import java.util.Arrays;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
+
+/**
+ * Golden bytes of the protocol-23 transport handshake between two fixed identities under fixed
+ * randomness: the ephemeral X25519 public keys both sides put into ACTIVATE_ENCRYPTION, the two
+ * per-direction AES-256-GCM keys, and the first encrypted frames of both directions.
+ *
+ * <p>The session keys are not observable through byte-level API; they are pinned through {@link
+ * Reference}: the test derives them independently ({@code HKDF-SHA-256(X25519(eph, eph), salt =
+ * smaller/larger verify key, info = "tcp-client"/"tcp-server")}), pins them, and proves that the
+ * frames the node produces are byte-identical to frames encrypted with exactly those keys.
+ *
+ * <p>Production API used: {@code new PeerInHandshake(String, Peer, SocketChannel)} (we dialled),
+ * {@code new PeerInHandshake(String, SocketChannel)} (we accepted), {@code setNodeId(NodeId)},
+ * {@code getEphemeralPublicFromUs()}, {@code setEphemeralPublicFromThem(byte[])}, {@code
+ * calculateSharedSecret(ServerContext)}, {@code activateEncryption()}, {@code
+ * getPeerChiperStreams()} and on the result {@code PeerChiperStreams.encrypt(ByteBuffer,
+ * ByteBuffer) / decrypt(ByteBuffer, ByteBuffer)}; {@code new Peer(String, int, NodeId)}, {@code
+ * ServerContext.setNodeId}.
+ */
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class HandshakeGoldenTest {
+
+  private static final GoldenFile GOLDEN = GoldenFile.open("handshake");
+
+  private static final byte[] FIRST_FROM_CLIENT = Fixtures.ascii("first frame, client to server");
+  private static final byte[] SECOND_FROM_CLIENT = Fixtures.counting(0, 300);
+  private static final byte[] FIRST_FROM_SERVER = Fixtures.ascii("first frame, server to client");
+  private static final byte[] SECOND_FROM_SERVER = new byte[] {0x05};
+
+  @AfterAll
+  static void save() throws IOException {
+    GOLDEN.save();
+  }
+
+  /** Both ends of one connection after the key exchange. */
+  private record Connection(
+      PeerInHandshake client,
+      PeerInHandshake server,
+      byte[] clientEphemeralPublic,
+      byte[] serverEphemeralPublic,
+      long randomBytesDrawn) {}
+
+  /**
+   * Runs the key exchange the way the selector thread does: {@code clientName} dialled {@code
+   * serverName}; both sides know the other's public NodeId. The client's ephemeral key is drawn
+   * first.
+   */
+  private static Connection connect(String seed, String clientName, String serverName)
+      throws Exception {
+    ServerContext clientContext = Fixtures.context(clientName);
+    ServerContext serverContext = Fixtures.context(serverName);
+    try (SocketChannel clientChannel = SocketChannel.open();
+        SocketChannel serverChannel = SocketChannel.open()) {
+      Peer dialled = new Peer("127.0.0.1", 59558, Fixtures.publicIdentity(serverName));
+      PeerInHandshake client = new PeerInHandshake("127.0.0.1", dialled, clientChannel);
+      client.setNodeId(Fixtures.publicIdentity(serverName));
+      PeerInHandshake server = new PeerInHandshake("127.0.0.1", serverChannel);
+      server.setNodeId(Fixtures.publicIdentity(clientName));
+
+      byte[] clientEphemeralPublic;
+      byte[] serverEphemeralPublic;
+      long drawn;
+      try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+        clientEphemeralPublic = client.getEphemeralPublicFromUs();
+        serverEphemeralPublic = server.getEphemeralPublicFromUs();
+        // asking again must not generate another key
+        assertThat(client.getEphemeralPublicFromUs()).isEqualTo(clientEphemeralPublic);
+        drawn = session.bytesDrawn();
+      }
+
+      client.setEphemeralPublicFromThem(serverEphemeralPublic);
+      server.setEphemeralPublicFromThem(clientEphemeralPublic);
+      client.calculateSharedSecret(clientContext);
+      server.calculateSharedSecret(serverContext);
+      client.activateEncryption();
+      server.activateEncryption();
+      return new Connection(client, server, clientEphemeralPublic, serverEphemeralPublic, drawn);
+    }
+  }
+
+  private static byte[] encrypt(PeerInHandshake side, byte[] plaintext) {
+    ByteBuffer out = ByteBuffer.allocate(plaintext.length + 4096);
+    ByteBuffer in = ByteBuffer.wrap(plaintext);
+    side.getPeerChiperStreams().encrypt(in, out);
+    assertThat(in.hasRemaining()).isFalse();
+    return Arrays.copyOf(out.array(), out.position());
+  }
+
+  private static byte[] decrypt(PeerInHandshake side, byte[] wire) throws PeerProtocolException {
+    ByteBuffer out = ByteBuffer.allocate(wire.length);
+    side.getPeerChiperStreams().decrypt(ByteBuffer.wrap(wire), out);
+    return Arrays.copyOf(out.array(), out.position());
+  }
+
+  /** {@code [4 length][12 nonce = counter][ciphertext + tag]} with the given key, no AAD. */
+  private static byte[] referenceFrame(byte[] key, long counter, byte[] plaintext) {
+    byte[] nonce = ByteBuffer.allocate(12).putInt(0).putLong(counter).array();
+    byte[] ciphertext = Reference.gcmEncrypt(key, nonce, plaintext, null);
+    return ByteBuffer.allocate(4 + 12 + ciphertext.length)
+        .putInt(12 + ciphertext.length)
+        .put(nonce)
+        .put(ciphertext)
+        .array();
+  }
+
+  private static void pinHandshake(String prefix, String seed, String clientName, String serverName)
+      throws Exception {
+    Connection connection = connect(seed, clientName, serverName);
+
+    // --- ephemeral keys: 32 random bytes each, client first ---
+    byte[] clientEphemeralPrivate = GoldenRandom.streamBytes(seed, 0, 32);
+    byte[] serverEphemeralPrivate = GoldenRandom.streamBytes(seed, 32, 32);
+    assertThat(connection.randomBytesDrawn()).isEqualTo(64);
+    assertThat(connection.clientEphemeralPublic())
+        .isEqualTo(Reference.x25519Public(clientEphemeralPrivate));
+    assertThat(connection.serverEphemeralPublic())
+        .isEqualTo(Reference.x25519Public(serverEphemeralPrivate));
+    GOLDEN.bytes(prefix + ".client.ephemeral-public", connection.clientEphemeralPublic());
+    GOLDEN.bytes(prefix + ".server.ephemeral-public", connection.serverEphemeralPublic());
+
+    // --- key schedule, derived independently ---
+    byte[] shared = Reference.x25519(clientEphemeralPrivate, connection.serverEphemeralPublic());
+    assertThat(shared)
+        .isEqualTo(Reference.x25519(serverEphemeralPrivate, connection.clientEphemeralPublic()));
+    byte[] clientVerifyKey = Fixtures.verifyKey(clientName);
+    byte[] serverVerifyKey = Fixtures.verifyKey(serverName);
+    boolean clientIsSmaller = Arrays.compareUnsigned(clientVerifyKey, serverVerifyKey) <= 0;
+    byte[] smaller = clientIsSmaller ? clientVerifyKey : serverVerifyKey;
+    byte[] larger = clientIsSmaller ? serverVerifyKey : clientVerifyKey;
+    byte[] clientToServerKey =
+        Reference.hkdfSha256(shared, smaller, Fixtures.ascii("tcp-client"), 32);
+    byte[] serverToClientKey =
+        Reference.hkdfSha256(shared, larger, Fixtures.ascii("tcp-server"), 32);
+    GOLDEN.text(
+        prefix + ".client-verify-key-is-the-smaller-one", Boolean.toString(clientIsSmaller));
+    GOLDEN.bytes(prefix + ".key.client-to-server", clientToServerKey);
+    GOLDEN.bytes(prefix + ".key.server-to-client", serverToClientKey);
+
+    // --- first frames of both directions ---
+    byte[] c0 = encrypt(connection.client(), FIRST_FROM_CLIENT);
+    byte[] c1 = encrypt(connection.client(), SECOND_FROM_CLIENT);
+    byte[] s0 = encrypt(connection.server(), FIRST_FROM_SERVER);
+    byte[] s1 = encrypt(connection.server(), SECOND_FROM_SERVER);
+    GOLDEN.bytes(prefix + ".frame.client-to-server.0", c0);
+    GOLDEN.bytes(prefix + ".frame.client-to-server.1", c1);
+    GOLDEN.bytes(prefix + ".frame.server-to-client.0", s0);
+    GOLDEN.bytes(prefix + ".frame.server-to-client.1", s1);
+
+    // the node's frames are exactly what the independently derived keys produce
+    assertThat(c0).isEqualTo(referenceFrame(clientToServerKey, 0, FIRST_FROM_CLIENT));
+    assertThat(c1).isEqualTo(referenceFrame(clientToServerKey, 1, SECOND_FROM_CLIENT));
+    assertThat(s0).isEqualTo(referenceFrame(serverToClientKey, 0, FIRST_FROM_SERVER));
+    assertThat(s1).isEqualTo(referenceFrame(serverToClientKey, 1, SECOND_FROM_SERVER));
+
+    // ... and the other side decrypts them
+    assertThat(decrypt(connection.server(), Reference.concat(c0, c1)))
+        .isEqualTo(Reference.concat(FIRST_FROM_CLIENT, SECOND_FROM_CLIENT));
+    assertThat(decrypt(connection.client(), s0)).isEqualTo(FIRST_FROM_SERVER);
+    assertThat(decrypt(connection.client(), s1)).isEqualTo(SECOND_FROM_SERVER);
+  }
+
+  @Test
+  @Order(1)
+  void aliceDialsBob() throws Exception {
+    pinHandshake("alice-dials-bob", "handshake/alice-dials-bob", "alice", "bob");
+  }
+
+  /** The same pair with swapped roles: the salt/role assignment of the key schedule flips. */
+  @Test
+  @Order(2)
+  void bobDialsAlice() throws Exception {
+    pinHandshake("bob-dials-alice", "handshake/bob-dials-alice", "bob", "alice");
+  }
+
+  /**
+   * Receive direction against checked-in bytes: a node that runs the same key exchange decrypts the
+   * checked-in frames of its peer, whoever produced them.
+   */
+  @Test
+  @Order(3)
+  void checkedInFramesDecryptOnAFreshConnectionWithTheSameKeys() throws Exception {
+    Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+
+    byte[] fromClient =
+        Reference.concat(
+            GOLDEN.input("alice-dials-bob.frame.client-to-server.0"),
+            GOLDEN.input("alice-dials-bob.frame.client-to-server.1"));
+    byte[] fromServer =
+        Reference.concat(
+            GOLDEN.input("alice-dials-bob.frame.server-to-client.0"),
+            GOLDEN.input("alice-dials-bob.frame.server-to-client.1"));
+
+    assertThat(decrypt(connection.server(), fromClient))
+        .isEqualTo(Reference.concat(FIRST_FROM_CLIENT, SECOND_FROM_CLIENT));
+    assertThat(decrypt(connection.client(), fromServer))
+        .isEqualTo(Reference.concat(FIRST_FROM_SERVER, SECOND_FROM_SERVER));
+  }
+
+  @Test
+  @Order(4)
+  void tamperedReplayedAndMisdirectedFramesAreRejected() throws Exception {
+    byte[] frame0 = GOLDEN.input("alice-dials-bob.frame.client-to-server.0");
+    byte[] frame1 = GOLDEN.input("alice-dials-bob.frame.client-to-server.1");
+
+    for (int position : new int[] {4 + 12, frame0.length - 1}) {
+      Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+      byte[] tampered = frame0.clone();
+      tampered[position] ^= 0x01;
+      assertThatThrownBy(() -> decrypt(connection.server(), tampered))
+          .as("bit flip at %s", position)
+          .isInstanceOf(PeerProtocolException.class);
+    }
+
+    // out of order: frame 1 where frame 0 is expected
+    Connection reordered = connect("handshake/alice-dials-bob", "alice", "bob");
+    assertThatThrownBy(() -> decrypt(reordered.server(), frame1))
+        .isInstanceOf(PeerProtocolException.class);
+
+    // replay: frame 0 twice
+    Connection replayed = connect("handshake/alice-dials-bob", "alice", "bob");
+    assertThat(decrypt(replayed.server(), frame0)).isEqualTo(FIRST_FROM_CLIENT);
+    assertThatThrownBy(() -> decrypt(replayed.server(), frame0))
+        .isInstanceOf(PeerProtocolException.class);
+
+    // wrong direction: the client cannot decrypt its own frame (per-direction keys)
+    Connection reflected = connect("handshake/alice-dials-bob", "alice", "bob");
+    assertThatThrownBy(() -> decrypt(reflected.client(), frame0))
+        .isInstanceOf(PeerProtocolException.class);
+
+    // other session: the same identities with other ephemeral keys
+    Connection otherSession = connect("handshake/another-session", "alice", "bob");
+    assertThatThrownBy(() -> decrypt(otherSession.server(), frame0))
+        .isInstanceOf(PeerProtocolException.class);
+  }
+
+  /**
+   * A write larger than one frame is split at 32 KiB; pinned as a digest to keep the file small.
+   */
+  @Test
+  @Order(5)
+  void aLargeWriteIsSplitIntoFramesOf32KiB() throws Exception {
+    Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+    byte[] plaintext = Fixtures.counting(7, 40_000);
+
+    byte[] wire = encrypt(connection.client(), plaintext);
+
+    assertThat(wire).hasSize(40_000 + 2 * (4 + 12 + 16));
+    assertThat(ByteBuffer.wrap(wire).getInt()).isEqualTo(12 + 32 * 1024 + 16);
+    GOLDEN.bytes("alice-dials-bob.large-write.sha256", Reference.sha256(wire));
+    assertThat(decrypt(connection.server(), wire)).isEqualTo(plaintext);
+  }
+}
