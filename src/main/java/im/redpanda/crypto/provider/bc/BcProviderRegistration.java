@@ -12,12 +12,16 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
  */
 public final class BcProviderRegistration {
 
+  private static final Object LOCK = new Object();
+
   private BcProviderRegistration() {}
 
   /** Idempotent and thread-safe: registers the provider unless one named "BC" is installed. */
-  public static synchronized void ensureRegistered() {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-      Security.addProvider(new BouncyCastleProvider());
+  public static void ensureRegistered() {
+    synchronized (LOCK) {
+      if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+        Security.addProvider(new BouncyCastleProvider());
+      }
     }
   }
 }
