@@ -39,7 +39,8 @@ public class Saver {
   /**
    * System property overriding the directory of the peers file (default {@link #SAVE_DIR}, relative
    * to the working directory); used by tests so that Surefire forks sharing the working directory
-   * don't collide on {@code data/peers.json}. Read on every use, so a test can set it per test.
+   * don't collide on {@code data/peers.json}. Read once per {@link #savePeers(List)} and {@link
+   * #loadPeers()}, so a test can set it per test; a blank value means the default.
    */
   public static final String PEERS_DIR_PROPERTY = "redpanda.peers.dir";
 
@@ -111,14 +112,15 @@ public class Saver {
     JsonObject document = StateFormat.document(FORMAT, VERSION);
     document.add("peers", peersJson);
 
-    File mkdirs = new File(saveDir());
+    String saveDir = saveDir();
+    File mkdirs = new File(saveDir);
     mkdirs.mkdir();
 
     synchronized (SAVE_LOCK) {
       try {
         StateFormat.writeAtomically(
-            peersFile(),
-            tmpPeersFile(),
+            peersFile(saveDir),
+            tmpPeersFile(saveDir),
             new Gson().toJson(document).getBytes(StandardCharsets.UTF_8));
       } catch (IOException | RuntimeException ex) {
         log.error("Could not save peers", ex);
@@ -131,10 +133,11 @@ public class Saver {
    * pre-T117 {@code peers.dat} exists (never migrated, never deleted — see the class javadoc).
    */
   public static Map<KademliaId, Peer> loadPeers() {
-    File file = peersFile();
+    String saveDir = saveDir();
+    File file = peersFile(saveDir);
 
     if (!file.exists()) {
-      File legacy = legacyPeersFile();
+      File legacy = legacyPeersFile(saveDir);
       if (legacy.exists()) {
         log.info(
             "ignoring the pre-T117 Java-serialized peer list {}: it is no longer read and can be"
@@ -202,20 +205,22 @@ public class Saver {
     return new HashMap<>();
   }
 
+  /** {@value #PEERS_DIR_PROPERTY}, or {@link #SAVE_DIR} if it is unset or blank. */
   private static String saveDir() {
-    return System.getProperty(PEERS_DIR_PROPERTY, SAVE_DIR);
+    String configured = System.getProperty(PEERS_DIR_PROPERTY);
+    return configured == null || configured.isBlank() ? SAVE_DIR : configured;
   }
 
-  static File peersFile() {
-    return new File(saveDir() + "/peers.json");
+  static File peersFile(String saveDir) {
+    return new File(saveDir + "/peers.json");
   }
 
-  static File tmpPeersFile() {
-    return new File(saveDir() + "/peers.json.tmp");
+  static File tmpPeersFile(String saveDir) {
+    return new File(saveDir + "/peers.json.tmp");
   }
 
   /** The pre-T117 Java-serialized peer list. Never read, never deleted — only reported. */
-  static File legacyPeersFile() {
-    return new File(saveDir() + "/peers.dat");
+  static File legacyPeersFile(String saveDir) {
+    return new File(saveDir + "/peers.dat");
   }
 }

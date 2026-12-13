@@ -29,14 +29,21 @@ class SaverTest {
    */
   @TempDir Path saveDir;
 
+  /** The value of {@link Saver#PEERS_DIR_PROPERTY} before this test, {@code null} if unset. */
+  private String previousPeersDir;
+
   @BeforeEach
   void usePrivatePeersDir() {
-    System.setProperty(Saver.PEERS_DIR_PROPERTY, saveDir.toString());
+    previousPeersDir = System.setProperty(Saver.PEERS_DIR_PROPERTY, saveDir.toString());
   }
 
   @AfterEach
-  void restoreDefaultPeersDir() {
-    System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+  void restorePreviousPeersDir() {
+    if (previousPeersDir == null) {
+      System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+    } else {
+      System.setProperty(Saver.PEERS_DIR_PROPERTY, previousPeersDir);
+    }
   }
 
   private Path peersFile() {

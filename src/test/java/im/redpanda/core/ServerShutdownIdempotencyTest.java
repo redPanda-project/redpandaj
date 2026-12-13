@@ -37,6 +37,9 @@ class ServerShutdownIdempotencyTest {
 
   @TempDir static Path peersDir;
 
+  /** The value of {@link Saver#PEERS_DIR_PROPERTY} before this class, {@code null} if unset. */
+  private static String previousPeersDir;
+
   static {
     Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
@@ -74,12 +77,16 @@ class ServerShutdownIdempotencyTest {
 
   @BeforeAll
   static void usePrivatePeersDir() {
-    System.setProperty(Saver.PEERS_DIR_PROPERTY, peersDir.toString());
+    previousPeersDir = System.setProperty(Saver.PEERS_DIR_PROPERTY, peersDir.toString());
   }
 
   @AfterAll
-  static void restoreDefaultPeersDir() {
-    System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+  static void restorePreviousPeersDir() {
+    if (previousPeersDir == null) {
+      System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+    } else {
+      System.setProperty(Saver.PEERS_DIR_PROPERTY, previousPeersDir);
+    }
   }
 
   /**
