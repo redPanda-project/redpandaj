@@ -1,14 +1,21 @@
 package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noFields;
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noMethods;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaAccess;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
+import com.tngtech.archunit.core.domain.JavaConstructor;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
@@ -16,24 +23,37 @@ import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.CompositionRootCryptoFixture;
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
+import im.redpanda.crypto.suite.CryptoRegistry;
+import im.redpanda.crypto.suite.E2eSuite;
 import im.redpanda.crypto.suite.LinkSuite;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
+import im.redpanda.crypto.suite.SignatureScheme;
+import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
-import im.redpanda.transport.TransportNodeIdViewFixture;
+import im.redpanda.transport.TransportOpaqueIdFixture;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -71,6 +91,8 @@ class BoundedContextArchitectureTest {
     "im.redpanda.crypto", // MS-CA crypto core: ports, AlgId/SuiteId, key handles (JDK only)
     "im.redpanda.crypto.suite", // MS-CA registry: suite types, SuiteRegistry, StandardSuites
     "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
+    // MS-CA phase 2 adds im.redpanda.crypto.policy and im.redpanda.crypto.proto (spec §8.1 lists
+    // five packages); they do not exist yet and get their entry together with their first class.
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
@@ -205,6 +227,52 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("OpsCycleFixture");
   }
 
+  // ===============================================================================================
+  // MS-CA phase 1 (T189) — the crypto core, SPEC-crypto-agility §8.1 and §8.2.
+  //
+  // Which rule enforces which sentence of the spec:
+  //
+  //  §8.1 "org.bouncycastle.. and javax.crypto.. only in crypto.provider.bc"
+  //         -> cryptoLibrariesAreUsedInTheAdapterPackageOnly()
+  //  §8.1 "java.security.MessageDigest/SecureRandom only there and in identity.crypt";
+  //       "the Security.addProvider calls move to the composition root"
+  //         -> javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly() (all of java.security but its
+  //            exception types, so Security, Signature, KeyFactory, Provider, spec.. as well)
+  //  §8.1 package table, column "May depend on"
+  //         -> cryptoPackagesFollowTheirDependencyTable(), onlyTheCompositionRootKnowsTheAdapters()
+  //  §8.1 "identityIsALeafContext: allow identity -> crypto"
+  //         -> identityDependsOnlyOnTheCryptoCore() (further up, next to the other context rules)
+  //  §8.2 "SuiteId and AlgId are opaque types that offer only writeTo/readFrom to codecs"
+  //         -> idsAreNamedByNumberInTheCryptoCoreOnly(), idsAreNotOnTheWireInPhaseOne()
+  //  §8.2 "access to StandardSuites and to algorithm id constants is forbidden outside
+  //       crypto.suite and the composition root"
+  //         -> suitesAndRegistriesAreComposedInCryptoSuiteOnly(), isPackagePrivate(StandardSuites)
+  //            (the constants live in StandardSuites; AlgId and SuiteId have none)
+  //  §8.2 "switch over them is forbidden (no $SwitchMap synthetic for these types)"
+  //         -> protocolCodeDoesNotAskASuiteWhatItIs(),
+  // nothingOutsideTheCryptoCoreBranchesOnTheLayer()
+  //  §8 "protocol code depends on ports only", PLAN §2.9 "only the outer entry points call
+  //       Protocol23Suites; codecs get their suite as a parameter"
+  //         -> classesThatPickTheirSuiteThemselves() against PROTOCOL_23_ENTRY_POINTS
+  //  §8.1 "CryptoUtils is dissolved"
+  //         -> doesNotExist(CryptoUtils), hasNoMethodNamed(NodeId, the two BouncyCastle views)
+  //
+  // The spec lists five crypto packages; crypto.policy and crypto.proto arrive in phase 2 and are
+  // deliberately not in CONTEXT_PACKAGES yet (an entry without classes would only hide a typo).
+  //
+  // All rules run on the production classes. Tests are not imported: the golden test helpers and
+  // the adapter tests use BouncyCastle on purpose, as the independent side of a comparison.
+  //
+  // What no rule here can see, because ArchUnit reads bytecode references and nothing else:
+  // comments and javadoc; reflection and lookups by name (Class.forName,
+  // Security.getProvider("BC"),
+  // Cipher.getInstance behind a facade); branching that leaves no reference — an if/else chain over
+  // equals(), a comparison of toString() values, a Map keyed by id.
+  // ===============================================================================================
+
+  private static final String CRYPTO_CORE = "im.redpanda.crypto..";
+  private static final String ADAPTERS = "im.redpanda.crypto.provider.bc..";
+
   /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
    * exist: the ports know only the JDK, the registry only the ports, the adapters only the ports
@@ -214,7 +282,9 @@ class BoundedContextArchitectureTest {
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
    * without anybody having to think of it first. {@code java..} is the JDK as far as these packages
-   * may use it; {@code javax.crypto..} is named for the adapters only.
+   * may use it; {@code javax.crypto..} is named for the adapters only. Of {@code java.security} the
+   * ports and the registry use exception types only — that is not repeated here, {@link
+   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} holds for them as for everybody else.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
@@ -256,72 +326,44 @@ class BoundedContextArchitectureTest {
   }
 
   /**
-   * A context that has been moved onto the crypto ports (MS-CA phase 1, PLAN §3) reaches
-   * cryptography only through {@code im.redpanda.crypto} and {@code im.redpanda.crypto.suite}: no
-   * BouncyCastle, no {@code javax.crypto}, no {@code SecureRandom}/{@code MessageDigest} of its own
-   * (randomness comes from {@code identity.crypt.SecureRandoms}), no {@code CryptoUtils}, not the
-   * deprecated BouncyCastle views of {@code NodeId} — and no adapter.
-   *
-   * <p>One call per migrated context; the last step of the phase replaces these calls by the global
-   * rules of SPEC-crypto-agility §8.1.
-   *
-   * @param packageIdentifier ArchUnit package identifier of the context, e.g. {@code
-   *     "im.redpanda.transport.."}
+   * SPEC-crypto-agility §8.1 and acceptance criterion 2: no class outside {@code
+   * crypto.provider.bc} refers to BouncyCastle or {@code javax.crypto}.
    */
-  static ArchRule contextUsesCryptoOnlyThroughPorts(String packageIdentifier) {
-    ArchRule noAdapters =
-        noClasses()
-            .that()
-            .resideInAPackage(packageIdentifier)
-            .should()
-            .dependOnClassesThat()
-            .resideInAPackage("im.redpanda.crypto.provider.bc..")
-            .because(
-                packageIdentifier
-                    + " reaches the adapters through the crypto ports only"
-                    + WHY_PORTS);
-    return CompositeArchRule.of(usesNoCryptoLibraryOfItsOwn(packageIdentifier)).and(noAdapters);
+  static ArchRule cryptoLibrariesAreUsedInTheAdapterPackageOnly() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(ADAPTERS)
+        .should()
+        .dependOnClassesThat()
+        .resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
+        .because(
+            "BouncyCastle and javax.crypto live in im.redpanda.crypto.provider.bc only (MS-CA"
+                + " §8.1); everything else uses the ports of im.redpanda.crypto. ArchUnit reads"
+                + " bytecode, so an import, a fully qualified name in code, a type in a signature"
+                + " and a method reference are all the same to it");
   }
 
-  private static final String WHY_PORTS =
-      " (MS-CA §8.1: the libraries live in crypto.provider.bc, randomness and hashing in"
-          + " identity.crypt, everything else goes through the ports and the suite)";
-
   /**
-   * The part of {@link #contextUsesCryptoOnlyThroughPorts} that also holds for the composition
-   * root: everything but the ban on the adapter package, which the root has to name once to install
-   * the provider (see {@link #onlyTheCompositionRootKnowsTheAdapters()}). {@code CryptoUtils} and
-   * the two {@code NodeId} accessors are named by string because the last step of the phase deletes
-   * them.
+   * SPEC-crypto-agility §8.1 names {@code MessageDigest} and {@code SecureRandom}; this forbids the
+   * whole of {@code java.security} except its exception types, which also keeps {@code
+   * Security.addProvider}, {@code Signature}, {@code KeyFactory}, {@code KeyPairGenerator}, {@code
+   * Provider} and {@code java.security.spec} out of protocol code. The exception types ({@code
+   * GeneralSecurityException}, {@code InvalidKeyException}, ...) are the failure signalling of the
+   * ports and therefore allowed everywhere. The rule also covers the ports package, the registry
+   * and the composition root: none of them is exempt.
    */
-  static ArchRule usesNoCryptoLibraryOfItsOwn(String packageIdentifier) {
-    ArchRule noLibraries =
-        noClasses()
-            .that()
-            .resideInAPackage(packageIdentifier)
-            .should()
-            .dependOnClassesThat(
-                resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
-                    .or(HasName.Predicates.name("java.security.SecureRandom"))
-                    .or(HasName.Predicates.name("java.security.MessageDigest"))
-                    .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
-            .because(
-                packageIdentifier + " uses cryptography only through the crypto ports" + WHY_PORTS);
-    ArchRule noLibraryViewsOfNodeId =
-        noClasses()
-            .that()
-            .resideInAPackage(packageIdentifier)
-            .should()
-            .callMethod("im.redpanda.identity.NodeId", "getEncryptionPubKey")
-            .orShould()
-            .callMethod("im.redpanda.identity.NodeId", "getEncryptionKey")
-            .because(
-                packageIdentifier
-                    + " uses the key handles of NodeId (encryptionPublicKey(),"
-                    + " encryptionPrivateKey(), getEncryptionPublicKeyBytes()), not its deprecated"
-                    + " BouncyCastle views"
-                    + WHY_PORTS);
-    return CompositeArchRule.of(noLibraries).and(noLibraryViewsOfNodeId);
+  static ArchRule javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackages(ADAPTERS, "im.redpanda.identity.crypt..")
+        .should()
+        .dependOnClassesThat(
+            resideInAPackage("java.security..").and(not(assignableTo(Throwable.class))))
+        .because(
+            "randomness and hashing have two homes, the adapters and identity.crypt"
+                + " (SecureRandoms, Sha256Hash), and the JCA provider is installed by the adapter"
+                + " package (MS-CA §8.1, TD320); outside them java.security is its exception"
+                + " types and nothing else");
   }
 
   /**
@@ -333,37 +375,336 @@ class BoundedContextArchitectureTest {
   static ArchRule onlyTheCompositionRootKnowsTheAdapters() {
     return noClasses()
         .that()
-        .resideOutsideOfPackages("im.redpanda", "im.redpanda.crypto.provider.bc..")
+        .resideOutsideOfPackages("im.redpanda", ADAPTERS)
         .should()
         .dependOnClassesThat()
-        .resideInAPackage("im.redpanda.crypto.provider.bc..")
+        .resideInAPackage(ADAPTERS)
         .because(
             "the adapters are wired in the composition root and nowhere else (MS-CA §8.1, TD320);"
                 + " a context that names an adapter has bypassed the ports");
   }
 
+  /**
+   * An access to one of the named members of {@code type} or of a subtype of it. "Access" is
+   * ArchUnit's {@link JavaAccess}: a method or constructor call, a method or constructor reference
+   * ({@code AlgId::of} compiles to {@code invokedynamic}, which a rule on calls alone would miss)
+   * or a field access. Subtypes matter because a call through a record ({@code linkSuite.name()})
+   * targets the record, not the interface that declares the method.
+   */
+  private static DescribedPredicate<JavaAccess<?>> member(Class<?> type, String... names) {
+    Set<String> wanted = Set.of(names);
+    return DescribedPredicate.describe(
+        type.getSimpleName() + "." + String.join("/", names),
+        access ->
+            wanted.contains(access.getName()) && access.getTargetOwner().isAssignableTo(type));
+  }
+
+  private static DescribedPredicate<JavaAccess<?>> constructorOf(Class<?> type) {
+    return DescribedPredicate.describe(
+        "new " + type.getSimpleName() + "(..)",
+        access ->
+            access.getName().equals(JavaConstructor.CONSTRUCTOR_NAME)
+                && access.getTargetOwner().isEquivalentTo(type));
+  }
+
+  /** {@code algId()} of anything the crypto core declares: ports, key handles, the scheme. */
+  private static final DescribedPredicate<JavaAccess<?>> ALG_ID_OF_A_CRYPTO_TYPE =
+      DescribedPredicate.describe(
+          "algId() of a port, a key handle or the signature scheme",
+          access ->
+              access.getName().equals("algId")
+                  && Stream.of(
+                          Stream.of(access.getTargetOwner()),
+                          access.getTargetOwner().getAllRawSuperclasses().stream(),
+                          access.getTargetOwner().getAllRawInterfaces().stream())
+                      .flatMap(types -> types)
+                      .anyMatch(resideInAPackage(CRYPTO_CORE)));
+
+  /**
+   * §8.2: an id is a token. Only the registry, the adapters and the ports package itself turn a
+   * number into an {@code AlgId} or a {@code SuiteId}.
+   */
+  static ArchRule idsAreNamedByNumberInTheCryptoCoreOnly() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(member(AlgId.class, "of").or(member(SuiteId.class, "of")))
+        .because(
+            "AlgId and SuiteId are opaque (MS-CA §8.2): protocol code gets a typed suite and never"
+                + " names an algorithm or a suite by number — a new algorithm is one adapter and"
+                + " one registry row. Calls and method references are both covered");
+  }
+
+  /**
+   * §8.2 gives codecs {@code writeTo}/{@code readFrom}. Phase 1 has no codec that may use them:
+   * protocol 23 carries no algorithm or suite id anywhere, and one appearing on the wire would
+   * break "byte-identical". Phase 2 (protocol 24, suite-tagged formats) opens this rule for the
+   * codecs that then carry an id — as a list of classes, like {@link #PROTOCOL_23_ENTRY_POINTS}.
+   */
+  static ArchRule idsAreNotOnTheWireInPhaseOne() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(
+            member(AlgId.class, "readFrom", "writeTo")
+                .or(member(SuiteId.class, "readFrom", "writeTo")))
+        .because(
+            "no wire format of protocol 23 carries an AlgId or a SuiteId (MS-CA phase 1 is"
+                + " byte-identical); phase 2 opens this for the codecs of the suite-tagged"
+                + " formats");
+  }
+
+  /**
+   * §8.2: the registry is the one place that composes algorithms into suites. A context that builds
+   * a {@code LinkSuite} or a {@code SuiteRegistry} of its own has made its own registry row. (Tests
+   * do exactly that for the fake suite {@code 0xFF01}; tests are not imported here.)
+   */
+  static ArchRule suitesAndRegistriesAreComposedInCryptoSuiteOnly() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage("im.redpanda.crypto.suite")
+        .should()
+        .accessTargetWhere(
+            member(SuiteRegistry.class, "builder")
+                .or(constructorOf(LinkSuite.class))
+                .or(constructorOf(OnionSuite.class))
+                .or(constructorOf(E2eSuite.class))
+                .or(constructorOf(SignatureScheme.class)))
+        .orShould()
+        .dependOnClassesThat()
+        .areAssignableTo(SuiteRegistry.Builder.class)
+        .because(
+            "suites and the registry are composed in im.redpanda.crypto.suite and nowhere else"
+                + " (MS-CA §8.2); constructor calls and constructor references are both covered");
+  }
+
+  /**
+   * §8.2 "access to {@code StandardSuites} is forbidden outside {@code crypto.suite}": the compiler
+   * enforces it as long as the class is package-private, so that is what is pinned. (The spec also
+   * lets the composition root in; with the {@code AlgorithmProvider} SPI of PLAN §2.3 it has no
+   * need.) Reflection is not covered.
+   */
+  static ArchRule isPackagePrivate(String className) {
+    return classes()
+        .that()
+        .haveFullyQualifiedName(className)
+        .should()
+        .bePackagePrivate()
+        .because(
+            "the registry rows and their id constants are closed by visibility (MS-CA §8.2):"
+                + " protocol code asks Protocol23Suites for a typed suite");
+  }
+
+  /**
+   * §8.2 "ArchUnit cannot see branching, so the rule is enforced structurally": what cannot be seen
+   * is an {@code if} over what a suite is, so the questions themselves are closed. Protocol code
+   * receives a typed suite and reads ports and lengths from it; it has no reason to ask for the
+   * suite's id, name or layer, for the algorithm of a port or key, or for the list of shipped
+   * suites (that is the selector's question in phase 2, inside {@code im.redpanda.crypto..}).
+   */
+  static ArchRule protocolCodeDoesNotAskASuiteWhatItIs() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(
+            member(SuiteId.class, "layer", "isTestOnly")
+                .or(member(Suite.class, "layer", "name", "id"))
+                .or(member(SignatureScheme.class, "name"))
+                .or(member(SuiteRegistry.class, "algorithmName", "shipped"))
+                .or(ALG_ID_OF_A_CRYPTO_TYPE))
+        .because(
+            "protocol code gets a typed suite and must not branch on what it is (MS-CA §8.2); the"
+                + " accessors that would let it are closed outside im.redpanda.crypto.. — which"
+                + " also covers the branches ArchUnit cannot see (if chains, name comparisons)");
+  }
+
+  /**
+   * §8.2 "no {@code $SwitchMap} synthetic for these types". {@code AlgId} and {@code SuiteId} are
+   * final classes without constants, so {@code Layer} is the only crypto type a classic {@code
+   * switch} can run over; javac compiles that to a synthetic class with a static field {@code
+   * $SwitchMap$im$redpanda$crypto$Layer}.
+   *
+   * <p>That field alone would miss a Java 21 pattern switch ({@code case null}, guards, {@code case
+   * Layer l}), which compiles to {@code invokedynamic} without a switch map. So the second half
+   * forbids naming {@code Layer} at all: together with {@link
+   * #protocolCodeDoesNotAskASuiteWhatItIs()}, which closes {@code Suite.layer()} and {@code
+   * SuiteId.layer()}, protocol code has no way to get hold of a {@code Layer} value to branch on.
+   */
+  static ArchRule nothingOutsideTheCryptoCoreBranchesOnTheLayer() {
+    String why =
+        "the layer of a suite is given by its type (LinkSuite, OnionSuite, E2eSuite), never by a"
+            + " switch (MS-CA §8.2). Not visible to ArchUnit: if/else chains, toString()"
+            + " comparisons, and Java 21 pattern switches (invokedynamic, no $SwitchMap) — the"
+            + " ban on the Layer type itself is what covers the latter";
+    ArchRule noSwitchMap =
+        noFields()
+            .that()
+            .areDeclaredInClassesThat()
+            .resideOutsideOfPackage(CRYPTO_CORE)
+            .should()
+            .haveNameMatching("\\$SwitchMap\\$im\\$redpanda\\$crypto\\$.*")
+            .because(why);
+    ArchRule noLayer =
+        noClasses()
+            .that()
+            .resideOutsideOfPackage(CRYPTO_CORE)
+            .should()
+            .dependOnClassesThat()
+            .areAssignableTo(Layer.class)
+            .because(why);
+    return CompositeArchRule.of(noSwitchMap).and(noLayer);
+  }
+
+  /**
+   * The classes that answer "which suite?" themselves while the node speaks protocol 23 (PLAN §2.4,
+   * §2.9): the outer entry points of each context. Everything below them — the codecs and the key
+   * schedule — receives its suite as a parameter, which is what lets the fake suite {@code 0xFF01}
+   * run through the real codecs and what phase 2 needs when the suite depends on the peer.
+   *
+   * <p>Adding a class here is a decision, not a formality: prefer passing the suite down.
+   */
+  private static final List<String> PROTOCOL_23_ENTRY_POINTS =
+      List.of(
+          "im.redpanda.identity.NodeId", // the identity's signature scheme and onion key agreement
+          "im.redpanda.mailbox.OutboundAuth", // default constructor: the verifier of the scheme
+          "im.redpanda.mailbox.ReturnPath", // key length of a hop descriptor
+          "im.redpanda.routing.GarlicMessage", // constructors that build or parse for protocol 23
+          "im.redpanda.routing.GarlicRouter", // peels flaschenpost layers
+          "im.redpanda.routing.ReverseGarlic", // builds the reply onion
+          "im.redpanda.transport.PeerInHandshake"); // the link suite of a handshake
+
+  /** Codecs that take their suite as a parameter (PLAN §2.9) and so must never be entry points. */
+  private static final List<String> SUITE_PARAMETERISED_CODECS =
+      List.of(
+          "im.redpanda.transport.GcmFramedStreams",
+          "im.redpanda.transport.LinkKeySchedule",
+          "im.redpanda.routing.FlaschenpostV2");
+
+  /**
+   * Top-level classes outside {@code crypto.suite} that refer to {@code Protocol23Suites} in any
+   * way (call, method reference, class literal), nested classes counted under their top-level
+   * class.
+   */
+  static SortedSet<String> classesThatPickTheirSuiteThemselves(JavaClasses classes) {
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      if (javaClass.getPackageName().equals("im.redpanda.crypto.suite")) {
+        continue;
+      }
+      boolean namesTheAccessor =
+          javaClass.getDirectDependenciesFromSelf().stream()
+              .anyMatch(
+                  dependency -> dependency.getTargetClass().isEquivalentTo(Protocol23Suites.class));
+      if (namesTheAccessor) {
+        JavaClass topLevel = javaClass;
+        while (topLevel.getEnclosingClass().isPresent()) {
+          topLevel = topLevel.getEnclosingClass().get();
+        }
+        result.add(topLevel.getName());
+      }
+    }
+    return result;
+  }
+
+  /** §8.1 "CryptoUtils is dissolved": what step 07 of T189 deleted stays deleted. */
+  static ArchRule doesNotExist(String className) {
+    return noClasses()
+        .should()
+        .haveFullyQualifiedName(className)
+        .because(
+            "it was dissolved into the crypto ports and their adapters (MS-CA §8.1); a class of"
+                + " that name coming back means a second home for crypto primitives");
+  }
+
+  static ArchRule hasNoMethodNamed(Class<?> owner, String... names) {
+    return noMethods()
+        .that()
+        .areDeclaredIn(owner)
+        .should()
+        .haveNameMatching(String.join("|", names))
+        .because(
+            owner.getSimpleName()
+                + " hands out key handles of the crypto ports, not library key objects (MS-CA"
+                + " §8.1); the BouncyCastle views were bridges that ended with phase 1");
+  }
+
+  private static final String DISSOLVED_CRYPTO_UTILS = "im.redpanda.identity.crypt.CryptoUtils";
+  private static final String STANDARD_SUITES = "im.redpanda.crypto.suite.StandardSuites";
+
   @Test
-  void transportUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.transport..").check(productionClasses);
+  void theCryptoLibrariesAreUsedInTheAdapterPackageOnly() {
+    cryptoLibrariesAreUsedInTheAdapterPackageOnly().check(productionClasses);
   }
 
   @Test
-  void cryptoPortsRule_rejectsATransportClassThatUsesALibraryOrADeprecatedNodeIdView() {
+  void libraryRule_rejectsImportsAndFullyQualifiedNames_andLeavesTheAdaptersAlone() {
     JavaClasses offenders =
         new ClassFileImporter()
             .importClasses(
-                TransportCryptoLibraryFixture.class, TransportNodeIdViewFixture.class, Peer.class);
+                TransportCryptoLibraryFixture.class,
+                RoutingCryptoFixture.class,
+                BcProviderRegistration.class,
+                Peer.class);
 
-    assertThatThrownBy(
-            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.transport..").check(offenders))
+    assertThatThrownBy(() -> cryptoLibrariesAreUsedInTheAdapterPackageOnly().check(offenders))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportCryptoLibraryFixture.javaxCrypto")
+        .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastle()")
+        .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastleByFullName")
+        .hasMessageContaining("org.bouncycastle.util.Arrays")
+        .hasMessageContaining("RoutingCryptoFixture.ownCipher")
+        .hasMessageContaining("javax.crypto.Cipher")
+        .hasMessageContaining("RoutingCryptoFixture.libraryKey")
+        .hasMessageContaining("org.bouncycastle.crypto.params.X25519PublicKeyParameters")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the adapter package is where the libraries belong")
+                    .doesNotContain("BcProviderRegistration")
+                    .doesNotContain("TransportCryptoLibraryFixture.secureRandom")
+                    .doesNotContain("TransportCryptoLibraryFixture.exceptionsAreFine"));
+  }
+
+  @Test
+  void javaSecurityIsExceptionTypesOnlyOutsideTheAdaptersAndIdentityCrypt() {
+    javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly().check(productionClasses);
+  }
+
+  @Test
+  void javaSecurityRule_rejectsRandomnessHashingAndProviders_andAllowsExceptionTypes() {
+    JavaClasses offenders =
+        new ClassFileImporter()
+            .importClasses(
+                TransportCryptoLibraryFixture.class,
+                RoutingCryptoFixture.class,
+                CompositionRootCryptoFixture.class,
+                BcProviderRegistration.class,
+                SecureRandoms.class);
+
+    assertThatThrownBy(() -> javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly().check(offenders))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("TransportCryptoLibraryFixture.secureRandom")
+        .hasMessageContaining("java.security.SecureRandom")
         .hasMessageContaining("TransportCryptoLibraryFixture.messageDigest")
-        .hasMessageContaining("TransportCryptoLibraryFixture.javaxCrypto")
-        .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastle")
-        .hasMessageContaining("TransportCryptoLibraryFixture.cryptoUtils")
-        .hasMessageContaining("TransportNodeIdViewFixture.publicView")
-        .hasMessageContaining("TransportNodeIdViewFixture.privateView");
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("TransportCryptoLibraryFixture.jcaProviders")
+        .hasMessageContaining("java.security.Security")
+        .hasMessageContaining("RoutingCryptoFixture.ownRandom")
+        .hasMessageContaining("RoutingCryptoFixture.ownDigest")
+        .hasMessageContaining("CompositionRootCryptoFixture.ownRandom")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("exception types are allowed anywhere, everything in the two homes")
+                    .doesNotContain("exceptionsAreFine")
+                    .doesNotContain("NoSuchAlgorithmException")
+                    .doesNotContain("GeneralSecurityException")
+                    .doesNotContain("InvalidKeyException")
+                    .doesNotContain("BcProviderRegistration")
+                    .doesNotContain("<im.redpanda.identity.crypt.SecureRandoms."));
   }
 
   @Test
@@ -419,71 +760,17 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
-  void routingUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(productionClasses);
-  }
-
-  @Test
-  void cryptoPortsRule_rejectsARoutingClassThatReachesPastThePorts() {
-    JavaClasses offender =
-        new ClassFileImporter().importClasses(RoutingCryptoFixture.class, NodeId.class);
-
-    assertThatThrownBy(
-            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(offender))
-        .isInstanceOf(AssertionError.class)
-        .hasMessageContaining("java.security.SecureRandom")
-        .hasMessageContaining("java.security.MessageDigest")
-        .hasMessageContaining("javax.crypto.Cipher")
-        .hasMessageContaining("org.bouncycastle.crypto.params.X25519PublicKeyParameters")
-        .hasMessageContaining("im.redpanda.identity.crypt.CryptoUtils")
-        .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider")
-        .hasMessageContaining("getEncryptionPubKey()")
-        .hasMessageContaining("getEncryptionKey()");
-  }
-
-  @Test
-  void mailboxUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.mailbox..").check(productionClasses);
-  }
-
-  @Test
-  void dhtUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.dht..").check(productionClasses);
-  }
-
-  @Test
-  void updaterUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.updater..").check(productionClasses);
-  }
-
-  @Test
-  void opsUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.ops..").check(productionClasses);
-  }
-
-  @Test
-  void coreUsesCryptoOnlyThroughPorts() {
-    contextUsesCryptoOnlyThroughPorts("im.redpanda.core..").check(productionClasses);
-  }
-
-  /** The root package itself ({@code App}), not its sub-packages. */
-  @Test
-  void theCompositionRootUsesNoCryptoLibraryOfItsOwn() {
-    usesNoCryptoLibraryOfItsOwn("im.redpanda").check(productionClasses);
-  }
-
-  @Test
   void theAdaptersAreKnownToTheCompositionRootOnly() {
     onlyTheCompositionRootKnowsTheAdapters().check(productionClasses);
   }
 
   /**
-   * The root may name the adapter package (that is its job) but no library; any other package may
-   * not name an adapter. {@code CompositionRootCryptoFixture} does both things in the root package,
-   * {@code RoutingCryptoFixture} names an adapter from a context.
+   * The root may name the adapter package (that is its job) but gets no randomness of its own; any
+   * other package may not name an adapter. {@code CompositionRootCryptoFixture} does both things in
+   * the root package, {@code RoutingCryptoFixture} names an adapter from a context.
    */
   @Test
-  void adapterRules_letTheRootRegisterTheProviderAndNothingElse() {
+  void adapterRule_letsTheRootRegisterTheProviderAndNobodyElse() {
     // Peer: a class outside the root that names no adapter, so the adapter rule has a subject
     JavaClasses root =
         new ClassFileImporter()
@@ -494,21 +781,173 @@ class BoundedContextArchitectureTest {
             .importClasses(RoutingCryptoFixture.class, BcAlgorithmProvider.class, NodeId.class);
 
     onlyTheCompositionRootKnowsTheAdapters().check(root);
-    assertThatThrownBy(() -> usesNoCryptoLibraryOfItsOwn("im.redpanda").check(root))
+    assertThatThrownBy(() -> javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly().check(root))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("CompositionRootCryptoFixture.ownRandom")
         .hasMessageContaining("java.security.SecureRandom")
         .satisfies(
             e ->
                 assertThat(e.getMessage()).doesNotContain("CompositionRootCryptoFixture.register"));
-    assertThatThrownBy(() -> contextUsesCryptoOnlyThroughPorts("im.redpanda").check(root))
-        .as("the context rule would not let the root register the provider")
-        .isInstanceOf(AssertionError.class)
-        .hasMessageContaining("CompositionRootCryptoFixture.register");
     assertThatThrownBy(() -> onlyTheCompositionRootKnowsTheAdapters().check(context))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("RoutingCryptoFixture.adapter")
         .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider");
+  }
+
+  @Test
+  void idsAreOpaqueOutsideTheCryptoCore() {
+    idsAreNamedByNumberInTheCryptoCoreOnly().check(productionClasses);
+    idsAreNotOnTheWireInPhaseOne().check(productionClasses);
+  }
+
+  @Test
+  void suitesAndRegistriesAreComposedInCryptoSuiteOnly_andStandardSuitesIsClosed() {
+    suitesAndRegistriesAreComposedInCryptoSuiteOnly().check(productionClasses);
+    isPackagePrivate(STANDARD_SUITES).check(productionClasses);
+  }
+
+  @Test
+  void protocolCodeDoesNotAskASuiteWhatItIs_norBranchOnTheLayer() {
+    protocolCodeDoesNotAskASuiteWhatItIs().check(productionClasses);
+    nothingOutsideTheCryptoCoreBranchesOnTheLayer().check(productionClasses);
+  }
+
+  /**
+   * {@code TransportOpaqueIdFixture} with the synthetic class javac made for its {@code switch},
+   * and one real class of the crypto core and of the registry, which the rules must leave alone
+   * although they do all of this.
+   */
+  private static JavaClasses opaqueIdOffender() throws ClassNotFoundException {
+    return new ClassFileImporter()
+        .importClasses(
+            TransportOpaqueIdFixture.class,
+            Class.forName(TransportOpaqueIdFixture.class.getName() + "$1"),
+            SuiteId.class,
+            SuiteRegistry.class,
+            Protocol23Suites.class,
+            BcAlgorithmProvider.class);
+  }
+
+  @Test
+  void opaqueIdRules_rejectNamingAnIdByNumberOrPuttingItOnTheWire() throws Exception {
+    JavaClasses offender = opaqueIdOffender();
+
+    assertThatThrownBy(() -> idsAreNamedByNumberInTheCryptoCoreOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportOpaqueIdFixture.algIdByNumber")
+        .hasMessageContaining("TransportOpaqueIdFixture.suiteIdByNumber")
+        .as("a method reference is not a call, and still an access")
+        .hasMessageContaining("TransportOpaqueIdFixture.algIdByMethodReference")
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("BcAlgorithmProvider"));
+    assertThatThrownBy(() -> idsAreNotOnTheWireInPhaseOne().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportOpaqueIdFixture.algIdFromTheWire")
+        .hasMessageContaining("TransportOpaqueIdFixture.algIdOntoTheWire")
+        .hasMessageContaining("TransportOpaqueIdFixture.suiteIdFromTheWire")
+        .hasMessageContaining("TransportOpaqueIdFixture.suiteIdOntoTheWire");
+  }
+
+  @Test
+  void compositionRule_rejectsASuiteASchemeOrARegistryBuiltOutsideCryptoSuite() throws Exception {
+    JavaClasses offender = opaqueIdOffender();
+
+    assertThatThrownBy(() -> suitesAndRegistriesAreComposedInCryptoSuiteOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportOpaqueIdFixture.registryOfItsOwn")
+        .hasMessageContaining("TransportOpaqueIdFixture.suiteOfItsOwn")
+        .hasMessageContaining("TransportOpaqueIdFixture.schemeOfItsOwn")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("reading a suite and the registry's own code are fine")
+                    .doesNotContain("nameOfASuite")
+                    .doesNotContain("Method <im.redpanda.crypto.suite.")
+                    .doesNotContain("Constructor <im.redpanda.crypto.suite."));
+    // LinkSuite is public, as every suite type is: the rule does tell the difference
+    assertThatThrownBy(
+            () ->
+                isPackagePrivate(LinkSuite.class.getName())
+                    .check(new ClassFileImporter().importClasses(LinkSuite.class)))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(LinkSuite.class.getName());
+  }
+
+  @Test
+  void introspectionRules_rejectAskingASuiteWhatItIsAndBranchingOnTheLayer() throws Exception {
+    JavaClasses offender = opaqueIdOffender();
+
+    assertThatThrownBy(() -> protocolCodeDoesNotAskASuiteWhatItIs().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportOpaqueIdFixture.layerOfAnId")
+        .hasMessageContaining("TransportOpaqueIdFixture.testOnlyId")
+        .hasMessageContaining("TransportOpaqueIdFixture.nameOfASuite")
+        .hasMessageContaining("TransportOpaqueIdFixture.nameOfALinkSuite")
+        .hasMessageContaining("TransportOpaqueIdFixture.nameOfTheScheme")
+        .hasMessageContaining("TransportOpaqueIdFixture.algorithmOfAPort")
+        .hasMessageContaining("TransportOpaqueIdFixture.algorithmOfAKey")
+        .hasMessageContaining("TransportOpaqueIdFixture.algorithmName")
+        .hasMessageContaining("TransportOpaqueIdFixture.shippedSuites")
+        .hasMessageContaining("TransportOpaqueIdFixture.branchOnTheLayer")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("reading ports from a suite is what protocol code is meant to do")
+                    .doesNotContain("TransportOpaqueIdFixture.suiteOfItsOwn"));
+    assertThatThrownBy(() -> nothingOutsideTheCryptoCoreBranchesOnTheLayer().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportOpaqueIdFixture$1.$SwitchMap$im$redpanda$crypto$Layer")
+        .hasMessageContaining("TransportOpaqueIdFixture.shippedSuites")
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("Method <im.redpanda.crypto."));
+  }
+
+  @Test
+  void onlyThePinnedEntryPointsPickTheirSuiteThemselves() {
+    assertThat(classesThatPickTheirSuiteThemselves(productionClasses))
+        .as(
+            "classes outside crypto.suite that refer to Protocol23Suites. A new one is a decision"
+                + " (PLAN §2.9: codecs and key schedules get their suite as a parameter): pass"
+                + " the suite down, or add the class to PROTOCOL_23_ENTRY_POINTS on purpose; a"
+                + " missing one means the list is stale")
+        .containsExactlyElementsOf(PROTOCOL_23_ENTRY_POINTS);
+    assertThat(PROTOCOL_23_ENTRY_POINTS)
+        .as("codecs take their suite as a parameter and never become entry points")
+        .doesNotContainAnyElementsOf(SUITE_PARAMETERISED_CODECS);
+    assertThat(productionClasses.stream().map(JavaClass::getName))
+        .as("the codec list names real classes")
+        .containsAll(SUITE_PARAMETERISED_CODECS);
+  }
+
+  @Test
+  void entryPointList_noticesAClassThatPicksItsSuiteItself() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(RoutingCryptoFixture.class, FlaschenpostV2.class, CryptoRegistry.class);
+
+    assertThat(classesThatPickTheirSuiteThemselves(offender))
+        .as("the fixture is found; the codec and crypto.suite itself are not")
+        .containsExactly(RoutingCryptoFixture.class.getName());
+  }
+
+  @Test
+  void whatStepSevenDeletedStaysDeleted() {
+    doesNotExist(DISSOLVED_CRYPTO_UTILS).check(productionClasses);
+    hasNoMethodNamed(NodeId.class, "getEncryptionPubKey", "getEncryptionKey")
+        .check(productionClasses);
+  }
+
+  @Test
+  void deletionRules_noticeAClassOrAMethodOfTheGivenName() {
+    JavaClasses classes = new ClassFileImporter().importClasses(NodeId.class, Peer.class);
+
+    assertThatThrownBy(() -> doesNotExist(Peer.class.getName()).check(classes))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(Peer.class.getName());
+    assertThatThrownBy(
+            () ->
+                hasNoMethodNamed(NodeId.class, "encryptionPublicKey", "getEncryptionKey")
+                    .check(classes))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("NodeId.encryptionPublicKey()");
   }
 
   @Test

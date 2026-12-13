@@ -1,6 +1,7 @@
 package im.redpanda.transport;
 
-import im.redpanda.identity.crypt.CryptoUtils;
+import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
@@ -9,9 +10,9 @@ import org.bouncycastle.util.encoders.Hex;
 
 /**
  * Deliberate offender for {@code BoundedContextArchitectureTest}: a {@code transport} class that
- * reaches for the crypto libraries, its own randomness and hashing and {@code CryptoUtils} instead
- * of going through the crypto ports — one method per forbidden dependency. Test source only, so it
- * never reaches the production class set the real rule checks.
+ * reaches for the crypto libraries and for randomness and hashing of its own instead of going
+ * through the crypto ports — one method per forbidden dependency, plus one that only does what is
+ * allowed. Test source only, so it never reaches the production class set the real rules check.
  */
 public final class TransportCryptoLibraryFixture {
 
@@ -25,6 +26,11 @@ public final class TransportCryptoLibraryFixture {
     return MessageDigest.getInstance("SHA-256").getDigestLength();
   }
 
+  /** By fully qualified name only, as {@code Security.addProvider} was written before TD320. */
+  public static int jcaProviders() {
+    return java.security.Security.getProviders().length;
+  }
+
   public static String javaxCrypto() {
     return new SecretKeySpec(new byte[32], "AES").getAlgorithm();
   }
@@ -33,7 +39,19 @@ public final class TransportCryptoLibraryFixture {
     return Hex.toHexString(new byte[1]);
   }
 
-  public static int cryptoUtils() {
-    return CryptoUtils.countLeadingZeroBits(new byte[1]);
+  /** By fully qualified name only: no import gives this one away. */
+  public static int bouncyCastleByFullName() {
+    return org.bouncycastle.util.Arrays.hashCode(new byte[1]);
+  }
+
+  /** Allowed: the exception types of {@code java.security} are what the ports throw. */
+  public static void exceptionsAreFine(boolean fail) throws GeneralSecurityException {
+    try {
+      if (fail) {
+        throw new InvalidKeyException("test");
+      }
+    } catch (InvalidKeyException e) {
+      throw new GeneralSecurityException(e);
+    }
   }
 }

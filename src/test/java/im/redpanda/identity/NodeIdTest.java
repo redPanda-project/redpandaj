@@ -169,8 +169,7 @@ class NodeIdTest {
       byte[] doubleHash =
           im.redpanda.identity.crypt.Sha256Hash.createDouble(nodeId.getVerifyKeyBytes()).getBytes();
       boolean expected =
-          im.redpanda.identity.crypt.CryptoUtils.countLeadingZeroBits(doubleHash)
-              >= NodeId.POW_MIN_LEADING_ZERO_BITS;
+          NodeId.countLeadingZeroBits(doubleHash) >= NodeId.POW_MIN_LEADING_ZERO_BITS;
       assertEquals(nodeId.checkValid(), expected);
       foundValid |= expected;
       foundInvalid |= !expected;
