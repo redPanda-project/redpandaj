@@ -1,0 +1,250 @@
+package im.redpanda.mailbox;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import im.redpanda.identity.NodeId;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Pins every outcome class of the signature check in {@link OutboundAuth}: the result and the one
+ * log line each class of input produces (operators tell a client bug from an attack by these
+ * lines).
+ *
+ * <p>MS-CA phase 1 moved the check from BouncyCastle called by name to the {@code Verifier} port.
+ * The expectations were recorded by running this test against the code before the move (parent
+ * commit {@code 4490bfb}); they describe that behaviour, including the parts nobody designed:
+ *
+ * <ul>
+ *   <li>the public key is decoded <em>before</em> the signature length is looked at, so a key that
+ *       is no valid encoding wins over a signature of the wrong length;
+ *   <li>a key that does not decode is reported as "Signature verification error" with the decoding
+ *       exception attached, not as a failed verification;
+ *   <li>a {@code null} key or {@code null} signing bytes end in the same "error" line (a {@code
+ *       NullPointerException} caught by the catch-all), a {@code null} signature in the "length"
+ *       line.
+ * </ul>
+ */
+class OutboundAuthOutcomeTest {
+
+  private static final String LOGGER = OutboundAuth.class.getName();
+
+  private static final String LENGTH = "OutboundAuth: invalid Ed25519 signature length";
+  private static final String FAILED = "OutboundAuth: Ed25519 signature verification failed";
+  private static final String ERROR = "OutboundAuth: Signature verification error";
+  private static final String KEY_LENGTH = "OutboundAuth: unsupported public key length ";
+
+  private static final byte[] PAYLOAD = "outcome-payload".getBytes();
+
+  private final List<LogEvent> events = new CopyOnWriteArrayList<>();
+  private volatile long testThreadId;
+  private LoggerContext context;
+  private CapturingAppender appender;
+
+  private NodeId client;
+  private byte[] key;
+  private byte[] signature;
+  private OhId ohId;
+  private int nonceCounter;
+
+  private final class CapturingAppender extends AbstractAppender {
+    private CapturingAppender() {
+      super("OutboundAuthOutcomeTestAppender", null, null, true, Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      if (event.getThreadId() == testThreadId) {
+        events.add(event.toImmutable());
+      }
+    }
+  }
+
+  @BeforeEach
+  void setUp() {
+    client = NodeId.generateWithSimpleKey();
+    key = client.getVerifyKeyBytes();
+    byte[] versioned = new byte[PAYLOAD.length + 1];
+    versioned[0] = OutboundAuth.SIGNING_VERSION_ED25519;
+    System.arraycopy(PAYLOAD, 0, versioned, 1, PAYLOAD.length);
+    signature = client.sign(versioned);
+    ohId = OhId.fromBytes(client.getKademliaId().getBytes());
+
+    testThreadId = Thread.currentThread().threadId();
+    context = (LoggerContext) LogManager.getContext(false);
+    appender = new CapturingAppender();
+    appender.start();
+    LoggerConfig loggerConfig = new LoggerConfig(LOGGER, Level.ALL, false);
+    loggerConfig.addAppender(appender, Level.ALL, null);
+    context.getConfiguration().addLogger(LOGGER, loggerConfig);
+    context.updateLoggers();
+  }
+
+  @AfterEach
+  void tearDown() {
+    context.getConfiguration().removeLogger(LOGGER);
+    context.updateLoggers();
+    appender.stop();
+  }
+
+  /**
+   * One check with a fresh verifier and a fresh nonce; returns the result, fills {@link #events}.
+   */
+  private OutboundAuth.AuthResult check(byte[] publicKey, byte[] signingBytes, byte[] sig) {
+    events.clear();
+    byte[] nonce = ("nonce-" + nonceCounter++).getBytes();
+    return new OutboundAuth()
+        .verify(publicKey, signingBytes, sig, System.currentTimeMillis(), ohId, nonce);
+  }
+
+  private void assertRejectedWith(String message, boolean withThrowable) {
+    assertThat(events).hasSize(1);
+    LogEvent event = events.get(0);
+    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+    assertThat(event.getMessage().getFormattedMessage()).startsWith(message);
+    assertThat(event.getThrown() != null).as("throwable attached").isEqualTo(withThrowable);
+  }
+
+  private static byte[] hex(String hex) {
+    return HexFormat.of().parseHex(hex);
+  }
+
+  @Test
+  void validSignature_isAcceptedWithoutALogLine() {
+    assertThat(check(key, PAYLOAD, signature)).isEqualTo(OutboundAuth.AuthResult.OK);
+    assertThat(events).isEmpty();
+  }
+
+  @Test
+  void wrongSignatureOfTheRightLength_isAFailedVerification() {
+    byte[] flipped = signature.clone();
+    flipped[17] ^= 0x04;
+    assertThat(check(key, PAYLOAD, flipped)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+
+    assertThat(check(key, PAYLOAD, new byte[64]))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+
+    // right signature, other message
+    assertThat(check(key, "other".getBytes(), signature))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+
+    // right signature, other (valid) key
+    byte[] otherKey = NodeId.generateWithSimpleKey().getVerifyKeyBytes();
+    assertThat(check(otherKey, PAYLOAD, signature))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+  }
+
+  @Test
+  void signatureOfTheWrongLengthOrMissing_isReportedAsLength() {
+    for (int length : new int[] {0, 1, 63, 65, 128}) {
+      byte[] wrong = new byte[length];
+      System.arraycopy(signature, 0, wrong, 0, Math.min(length, signature.length));
+      assertThat(check(key, PAYLOAD, wrong))
+          .as("signature of %d bytes", length)
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(LENGTH, false);
+    }
+    assertThat(check(key, PAYLOAD, null)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(LENGTH, false);
+  }
+
+  @Test
+  void publicKeyOfTheWrongLength_isReportedWithItsLength() {
+    for (int length : new int[] {0, 1, 31, 33, 64, 65}) {
+      byte[] wrong = new byte[length];
+      System.arraycopy(key, 0, wrong, 0, Math.min(length, key.length));
+      assertThat(check(wrong, PAYLOAD, signature))
+          .as("key of %d bytes", length)
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(KEY_LENGTH + length + " bytes", false);
+    }
+  }
+
+  /**
+   * 32 bytes that are no valid Ed25519 public key encoding for BouncyCastle: a y coordinate that is
+   * not reduced (y = p, y = 2^255 - 1) and a y that is on no curve point (y = 2).
+   */
+  @Test
+  void publicKeyThatDoesNotDecode_isReportedAsErrorWithTheCause() {
+    String[] malformed = {
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "0200000000000000000000000000000000000000000000000000000000000000",
+    };
+    for (String encoded : malformed) {
+      assertThat(check(hex(encoded), PAYLOAD, signature))
+          .as(encoded)
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(ERROR, true);
+    }
+  }
+
+  /** The key is decoded first: with a key that does not decode, the signature length is moot. */
+  @Test
+  void publicKeyThatDoesNotDecode_winsOverASignatureOfTheWrongLength() {
+    byte[] malformed = hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    assertThat(check(malformed, PAYLOAD, new byte[63]))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+    assertThat(check(malformed, PAYLOAD, null))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+  }
+
+  /**
+   * Small-order points (the neutral element, the point of order 2, the two of order 4, one of order
+   * 8): how each is treated is recorded from the code before the move, see {@link
+   * #SMALL_ORDER_OUTCOMES}.
+   */
+  @Test
+  void smallOrderPublicKeys_areRejectedTheWayTheyAlwaysWere() {
+    for (String[] row : SMALL_ORDER_OUTCOMES) {
+      byte[] smallOrderKey = hex(row[0]);
+      assertThat(check(smallOrderKey, PAYLOAD, signature))
+          .as(row[0])
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(row[1], row[1].equals(ERROR));
+
+      // the classic forgery against a small-order key: R = neutral element, S = 0
+      byte[] forged = new byte[64];
+      forged[0] = 0x01;
+      assertThat(check(smallOrderKey, PAYLOAD, forged))
+          .as("forgery for " + row[0])
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(row[1], row[1].equals(ERROR));
+    }
+  }
+
+  private static final String[][] SMALL_ORDER_OUTCOMES = {
+    {"0100000000000000000000000000000000000000000000000000000000000000", ERROR},
+    {"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", ERROR},
+    {"0000000000000000000000000000000000000000000000000000000000000000", ERROR},
+    {"0000000000000000000000000000000000000000000000000000000000000080", ERROR},
+    {"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", ERROR},
+  };
+
+  @Test
+  void missingPublicKeyOrSigningBytes_endInTheErrorLine() {
+    assertThat(check(null, PAYLOAD, signature))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+    assertThat(check(key, null, signature)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+  }
+}
