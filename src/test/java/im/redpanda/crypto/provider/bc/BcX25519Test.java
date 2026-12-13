@@ -11,7 +11,10 @@ import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import java.security.InvalidKeyException;
 import java.util.HexFormat;
+import java.util.Random;
+import org.bouncycastle.crypto.agreement.X25519Agreement;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -117,9 +120,9 @@ class BcX25519Test extends DiffieHellmanContract {
   }
 
   /**
-   * The degenerate peer keys of {@code CryptoUtilsX25519ValidationTest} (RFC 7748 §6.1,
-   * contributory behaviour): they force an all-zero output whatever our private key is and must
-   * never reach a KDF.
+   * Degenerate peer keys (RFC 7748 §6.1, contributory behaviour): they force an all-zero output
+   * whatever our private key is and must never reach a KDF. The library signals them with an
+   * unchecked exception; the port turns that into the checked one packet parsers catch.
    */
   @Test
   void agree_rejectsDegeneratePeerKeys() throws Exception {
@@ -147,7 +150,8 @@ class BcX25519Test extends DiffieHellmanContract {
   }
 
   /**
-   * Interop guard, as in {@code CryptoUtilsX25519ValidationTest}: honest keys are never rejected.
+   * Interop guard: a conforming peer derives its public key from a random scalar, which is never a
+   * degenerate point (probability ~2^-125), so the check cannot reject a well-behaved client.
    */
   @Test
   void agree_acceptsEveryHonestlyGeneratedKeyPair() throws Exception {
@@ -205,5 +209,34 @@ class BcX25519Test extends DiffieHellmanContract {
   private byte[] agree(String scalarHex, String uHex) throws InvalidKeyException {
     return x25519.agree(
         new PrivateKey(X25519, HEX.parseHex(scalarHex)), x25519.publicKey(HEX.parseHex(uHex)));
+  }
+
+  /**
+   * Independent expectation: key handles hold exactly the library's encodings and {@code agree} is
+   * the library's {@code X25519Agreement} — the call protocol 23 made before the ports existed —
+   * for any 32 bytes as peer key, also with the top bit set (which X25519 ignores).
+   */
+  @Test
+  void agree_equalsTheAgreementOfTheLibrary_forArbitraryPeerKeys() throws Exception {
+    Random random = new Random(0x4D53_4341L); // fixed seed: test data, not key material
+    for (int i = 0; i < 400; i++) {
+      byte[] ourPrivate = new byte[32];
+      byte[] peer = new byte[32];
+      random.nextBytes(ourPrivate);
+      random.nextBytes(peer);
+      if (i % 2 == 0) {
+        peer[31] |= (byte) 0x80;
+      }
+      KeyPair ours = x25519.keyPairFromPrivate(ourPrivate);
+      X25519PrivateKeyParameters libraryOurs = new X25519PrivateKeyParameters(ourPrivate, 0);
+      X25519Agreement agreement = new X25519Agreement();
+      agreement.init(libraryOurs);
+      byte[] expected = new byte[agreement.getAgreementSize()];
+      agreement.calculateAgreement(new X25519PublicKeyParameters(peer, 0), expected, 0);
+
+      assertThat(ours.privateKey().bytes()).isEqualTo(libraryOurs.getEncoded());
+      assertThat(ours.publicKey().bytes()).isEqualTo(libraryOurs.generatePublicKey().getEncoded());
+      assertThat(x25519.agree(ours.privateKey(), x25519.publicKey(peer))).isEqualTo(expected);
+    }
   }
 }

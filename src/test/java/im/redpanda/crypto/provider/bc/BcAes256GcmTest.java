@@ -1,11 +1,18 @@
 package im.redpanda.crypto.provider.bc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.AeadAuthenticationException;
 import im.redpanda.crypto.AeadContract;
 import im.redpanda.crypto.AlgId;
 import java.util.HexFormat;
+import java.util.Random;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -103,5 +110,86 @@ class BcAes256GcmTest extends AeadContract {
 
     assertThat(gcm.seal(key, nonce, plaintext, aad)).isEqualTo(ciphertextAndTag);
     assertThat(gcm.open(key, nonce, ciphertextAndTag, aad)).isEqualTo(plaintext);
+  }
+
+  /**
+   * Independent expectation: the adapter is the plain JCA call {@code
+   * Cipher.getInstance("AES/GCM/NoPadding")} with a 128-bit tag — the call protocol 23 made before
+   * the ports existed — for plaintexts from empty to larger than a frame and every spelling of "no
+   * associated data"; each side opens what the other sealed.
+   */
+  @Test
+  void sealAndOpen_equalThePlainJcaCipher() throws Exception {
+    Random random = new Random(0x4D53_4341L); // fixed seed: test data, not key material
+    for (int length : new int[] {0, 1, 15, 16, 17, 100, 2048, 70_000}) {
+      for (byte[] aad :
+          new byte[][] {
+            null, new byte[0], bytes(random, 1), bytes(random, 20), bytes(random, 300)
+          }) {
+        byte[] key = bytes(random, 32);
+        byte[] nonce = bytes(random, 12);
+        byte[] plaintext = bytes(random, length);
+
+        byte[] sealed = gcm.seal(key, nonce, plaintext, aad);
+
+        assertThat(sealed)
+            .as("plaintext %d bytes, aad %s", length, aad == null ? "null" : aad.length + " bytes")
+            .isEqualTo(jca(Cipher.ENCRYPT_MODE, key, nonce, plaintext, aad));
+        assertThat(jca(Cipher.DECRYPT_MODE, key, nonce, sealed, aad)).isEqualTo(plaintext);
+        assertThat(gcm.open(key, nonce, jca(Cipher.ENCRYPT_MODE, key, nonce, plaintext, aad), aad))
+            .isEqualTo(plaintext);
+      }
+    }
+  }
+
+  /**
+   * Wherever the plain JCA cipher throws {@link AEADBadTagException}, the port throws its own
+   * {@link AeadAuthenticationException} and keeps the library's exception as the cause — also for
+   * inputs shorter than a tag, which the library reports the same way.
+   */
+  @Test
+  void open_failsWithThePortExceptionExactlyWhereTheJcaCipherFailsWithBadTag() throws Exception {
+    Random random = new Random(0x4D53_4341L);
+    byte[] key = bytes(random, 32);
+    byte[] nonce = bytes(random, 12);
+    byte[] aad = bytes(random, 20);
+    byte[] sealed = gcm.seal(key, nonce, bytes(random, 100), aad);
+    byte[] flipped = sealed.clone();
+    flipped[50] ^= 0x01;
+    byte[] flippedTag = sealed.clone();
+    flippedTag[sealed.length - 1] ^= 0x01;
+
+    byte[][] inputs = {
+      flipped, flippedTag, new byte[0], new byte[1], new byte[15], new byte[16], new byte[17]
+    };
+    for (byte[] input : inputs) {
+      assertThatThrownBy(() -> jca(Cipher.DECRYPT_MODE, key, nonce, input, aad))
+          .as("JCA, input %d bytes", input.length)
+          .isInstanceOf(AEADBadTagException.class);
+      assertThatThrownBy(() -> gcm.open(key, nonce, input, aad))
+          .as("port, input %d bytes", input.length)
+          .isInstanceOf(AeadAuthenticationException.class)
+          .hasCauseInstanceOf(AEADBadTagException.class);
+    }
+    assertThatThrownBy(() -> jca(Cipher.DECRYPT_MODE, key, nonce, sealed, null))
+        .isInstanceOf(AEADBadTagException.class);
+    assertThatThrownBy(() -> gcm.open(key, nonce, sealed, null))
+        .isInstanceOf(AeadAuthenticationException.class);
+  }
+
+  private static byte[] jca(int mode, byte[] key, byte[] nonce, byte[] input, byte[] aad)
+      throws Exception {
+    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+    cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+    if (aad != null) {
+      cipher.updateAAD(aad);
+    }
+    return cipher.doFinal(input);
+  }
+
+  private static byte[] bytes(Random random, int length) {
+    byte[] bytes = new byte[length];
+    random.nextBytes(bytes);
+    return bytes;
   }
 }
