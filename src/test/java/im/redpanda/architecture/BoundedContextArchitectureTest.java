@@ -22,8 +22,10 @@ import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
+import im.redpanda.identity.NodeId;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
 import im.redpanda.transport.TransportNodeIdViewFixture;
@@ -274,7 +276,8 @@ class BoundedContextArchitectureTest {
             .resideInAPackage(packageIdentifier)
             .should()
             .dependOnClassesThat(
-                resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
+                resideInAnyPackage(
+                        "org.bouncycastle..", "javax.crypto..", "im.redpanda.crypto.provider.bc..")
                     .or(HasName.Predicates.name("java.security.SecureRandom"))
                     .or(HasName.Predicates.name("java.security.MessageDigest"))
                     .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
@@ -370,6 +373,29 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
         .hasMessageContaining(Protocol23Suites.class.getName());
+  }
+
+  @Test
+  void routingUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(productionClasses);
+  }
+
+  @Test
+  void cryptoPortsRule_rejectsARoutingClassThatReachesPastThePorts() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(RoutingCryptoFixture.class, NodeId.class);
+
+    assertThatThrownBy(
+            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.security.SecureRandom")
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("javax.crypto.Cipher")
+        .hasMessageContaining("org.bouncycastle.crypto.params.X25519PublicKeyParameters")
+        .hasMessageContaining("im.redpanda.identity.crypt.CryptoUtils")
+        .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider")
+        .hasMessageContaining("getEncryptionPubKey()")
+        .hasMessageContaining("getEncryptionKey()");
   }
 
   @Test
