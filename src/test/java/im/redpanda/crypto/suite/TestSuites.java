@@ -1,0 +1,67 @@
+package im.redpanda.crypto.suite;
+
+import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.SuiteId;
+
+/**
+ * Test wiring for the fake suite {@code 0xFF01} (SPEC-crypto-agility §8.2, first acceptance
+ * criterion): one fake row per layer, built from fake algorithms, added to the standard rows by
+ * nothing but this class. No production code knows the fake suite.
+ *
+ * <p>Tests of later steps (handshake, onion codec) take their rows from {@link #registry()} too, so
+ * that every protocol-level conformance run covers the fake suite.
+ */
+public final class TestSuites {
+
+  /** The test-only suite id; the same number is registered once per layer. */
+  public static final SuiteId FAKE_SUITE_ID = SuiteId.of(0xFF01);
+
+  /** Deliberately not 2048: a codec that hard-codes today's cell size fails on the fake suite. */
+  public static final int FAKE_CELL_SIZE = 1024;
+
+  static final DiffieHellman FAKE_DH =
+      new FakeDiffieHellman(Protocol23Suites.link().keyAgreement());
+  static final Aead FAKE_AEAD = new FakeAead();
+  static final Kdf FAKE_KDF = new FakeKdf();
+
+  private static final String PURPOSE = "Test-only fake suite";
+
+  private static final SuiteRegistry REGISTRY =
+      SuiteRegistry.builder()
+          .from(Protocol23Suites.registry())
+          .allowTestOnlySuites()
+          .algorithm(FakeDiffieHellman.ALG_ID, "Fake DH (test-only)")
+          .algorithm(FakeAead.ALG_ID, "Fake AEAD (test-only)")
+          .algorithm(FakeKdf.ALG_ID, "Fake KDF (test-only)")
+          .link(fakeLink())
+          .onion(fakeOnion())
+          .e2e(fakeE2e())
+          .build();
+
+  private TestSuites() {}
+
+  /** The standard rows plus the fake suite {@code 0xFF01} in every layer. */
+  public static SuiteRegistry registry() {
+    return REGISTRY;
+  }
+
+  /** The standard registry, exactly as the node builds it. */
+  public static SuiteRegistry standardRegistry() {
+    return Protocol23Suites.registry();
+  }
+
+  public static LinkSuite fakeLink() {
+    return new LinkSuite(FAKE_SUITE_ID, "L-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, PURPOSE);
+  }
+
+  public static OnionSuite fakeOnion() {
+    return new OnionSuite(
+        FAKE_SUITE_ID, "O-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, FAKE_CELL_SIZE, PURPOSE);
+  }
+
+  public static E2eSuite fakeE2e() {
+    return new E2eSuite(FAKE_SUITE_ID, "E-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, PURPOSE);
+  }
+}

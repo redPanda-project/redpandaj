@@ -1,0 +1,135 @@
+package im.redpanda.crypto.suite;
+
+import im.redpanda.crypto.AlgorithmProvider;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.ServiceConfigurationError;
+import java.util.ServiceLoader;
+
+/**
+ * Where protocol code gets its suites from while the node speaks protocol 23.
+ *
+ * <p>Protocol 23 negotiates nothing: each layer has exactly one suite and there is one signature
+ * scheme. So the answer to "which suite?" is a constant per layer, and this class is that answer —
+ * callers ask for {@link #link()}, {@link #onion()}, {@link #e2e()} or {@link #signature()} and
+ * read every algorithm and every length from what they get. They never need {@link StandardSuites},
+ * a suite id or an algorithm id.
+ *
+ * <p><b>Phase-1 stand-in.</b> Phase 2 of MS-CA (protocol 24) replaces this class with the {@code
+ * SuiteSelector} and the policy: the suite then depends on the peer and on the policy epoch, and a
+ * static accessor can no longer answer the question. Do not build anything on it that would not
+ * survive receiving the suite as a parameter instead.
+ *
+ * <p><b>Wiring.</b> The registry is built on first use from the one {@link AlgorithmProvider}
+ * registered for {@link ServiceLoader} ({@code
+ * META-INF/services/im.redpanda.crypto.AlgorithmProvider}), so that no class outside the adapter
+ * package refers to an adapter. The lookup uses the class loader that loaded this class, not the
+ * thread's context class loader: first use can happen on any thread, and the registration file
+ * ships in the same jar as this class. Initialisation is lazy and thread-safe (holder idiom).
+ * Exactly one provider is expected; none, several, or a provider that lacks an algorithm is a
+ * configuration error that every accessor reports with the same message.
+ */
+public final class Protocol23Suites {
+
+  private Protocol23Suites() {}
+
+  /** The suite of the transport link. */
+  public static LinkSuite link() {
+    return Holder.get().link;
+  }
+
+  /** The suite of the garlic layers. */
+  public static OnionSuite onion() {
+    return Holder.get().onion;
+  }
+
+  /**
+   * The end-to-end suite. The node runs no end-to-end crypto itself; this exists because the
+   * registry is shared with the light client.
+   */
+  public static E2eSuite e2e() {
+    return Holder.get().e2e;
+  }
+
+  /** The signature scheme: today's raw Ed25519 signatures, see {@link SignatureScheme}. */
+  public static SignatureScheme signature() {
+    return Holder.get().registry.signature();
+  }
+
+  /** The standard registry itself, for the registry generator and tests of this package. */
+  static SuiteRegistry registry() {
+    return Holder.get().registry;
+  }
+
+  /**
+   * The provider to build from.
+   *
+   * @throws IllegalStateException unless exactly one provider was found; the message names what was
+   *     found
+   */
+  static AlgorithmProvider sole(List<AlgorithmProvider> found) {
+    if (found.size() == 1) {
+      return found.get(0);
+    }
+    String service = "META-INF/services/" + AlgorithmProvider.class.getName();
+    if (found.isEmpty()) {
+      throw new IllegalStateException(
+          "crypto registry: no AlgorithmProvider registered (" + service + " missing or empty)");
+    }
+    List<String> names = found.stream().map(provider -> provider.getClass().getName()).toList();
+    throw new IllegalStateException(
+        "crypto registry: exactly one AlgorithmProvider expected, found "
+            + found.size()
+            + " via "
+            + service
+            + ": "
+            + names);
+  }
+
+  /** The suites of protocol 23, resolved once. */
+  private record Resolved(SuiteRegistry registry, LinkSuite link, OnionSuite onion, E2eSuite e2e) {
+
+    static Resolved load() {
+      List<AlgorithmProvider> found = new ArrayList<>();
+      ServiceLoader.load(AlgorithmProvider.class, Protocol23Suites.class.getClassLoader())
+          .forEach(found::add);
+      SuiteRegistry registry = StandardSuites.registry(sole(found));
+      return new Resolved(
+          registry,
+          registry.link(StandardSuites.L_C1).orElseThrow(),
+          registry.onion(StandardSuites.O_C1).orElseThrow(),
+          registry.e2e(StandardSuites.E_C1).orElseThrow());
+    }
+  }
+
+  /**
+   * Initialisation-on-demand holder. A failure is kept instead of thrown from the static
+   * initialiser: otherwise only the first caller would see the cause and every later one a bare
+   * {@link NoClassDefFoundError}.
+   */
+  private static final class Holder {
+
+    private static final Resolved RESOLVED;
+    private static final Throwable FAILURE;
+
+    static {
+      Resolved resolved = null;
+      Throwable failure = null;
+      try {
+        resolved = Resolved.load();
+      } catch (RuntimeException | ServiceConfigurationError e) {
+        failure = e;
+      }
+      RESOLVED = resolved;
+      FAILURE = failure;
+    }
+
+    static Resolved get() {
+      if (FAILURE != null) {
+        throw new IllegalStateException(
+            "crypto registry could not be built: " + FAILURE.getMessage(), FAILURE);
+      }
+      return RESOLVED;
+    }
+  }
+}

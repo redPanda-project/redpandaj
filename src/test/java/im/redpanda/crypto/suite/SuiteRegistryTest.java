@@ -1,0 +1,218 @@
+package im.redpanda.crypto.suite;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.Verifier;
+import org.junit.jupiter.api.Test;
+
+/** {@link SuiteRegistry}: lookups, unknown ids, the test-only range, builder checks. */
+class SuiteRegistryTest {
+
+  private static final SuiteId L_C1 = SuiteId.of(0x0101);
+  private static final SuiteId O_C1 = SuiteId.of(0x0201);
+  private static final SuiteId E_C1 = SuiteId.of(0x0301);
+
+  private final SuiteRegistry standard = TestSuites.standardRegistry();
+
+  @Test
+  void aLookupFindsARowOnlyInItsOwnLayer() {
+    assertThat(standard.link(L_C1)).map(LinkSuite::name).contains("L-C1");
+    assertThat(standard.onion(O_C1)).map(OnionSuite::name).contains("O-C1");
+    assertThat(standard.e2e(E_C1)).map(E2eSuite::name).contains("E-C1");
+
+    assertThat(standard.link(O_C1)).isEmpty();
+    assertThat(standard.onion(E_C1)).isEmpty();
+    assertThat(standard.e2e(L_C1)).isEmpty();
+  }
+
+  @Test
+  void anUnknownIdIsEmptyNotAnException() {
+    for (int unknown : new int[] {0x0000, 0x0102, 0x0111, 0x0401, 0xFF01, 0xFFFF}) {
+      SuiteId id = SuiteId.of(unknown);
+      assertThat(standard.link(id)).as("link %s", id).isEmpty();
+      assertThat(standard.onion(id)).as("onion %s", id).isEmpty();
+      assertThat(standard.e2e(id)).as("e2e %s", id).isEmpty();
+    }
+  }
+
+  @Test
+  void shippedListsTheIdsOfALayerInRegistryOrder() {
+    assertThat(standard.shipped(Layer.LINK)).containsExactly(L_C1);
+    assertThat(standard.shipped(Layer.ONION)).containsExactly(O_C1);
+    assertThat(standard.shipped(Layer.E2E)).containsExactly(E_C1);
+
+    assertThat(TestSuites.registry().shipped(Layer.LINK))
+        .containsExactly(L_C1, TestSuites.FAKE_SUITE_ID);
+    assertThatThrownBy(() -> standard.shipped(Layer.LINK).add(O_C1))
+        .isInstanceOf(UnsupportedOperationException.class);
+    assertThatThrownBy(() -> standard.suites().clear())
+        .isInstanceOf(UnsupportedOperationException.class);
+  }
+
+  @Test
+  void aRegistryWithAdditionalRowsIsBuiltByTestWiringAlone() {
+    SuiteRegistry extended = TestSuites.registry();
+
+    assertThat(extended.link(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeLink());
+    assertThat(extended.onion(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeOnion());
+    assertThat(extended.e2e(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeE2e());
+    assertThat(extended.link(L_C1)).isEqualTo(standard.link(L_C1));
+    assertThat(extended.signature()).isEqualTo(standard.signature());
+    assertThat(extended.algorithmName(FakeAead.ALG_ID)).contains("Fake AEAD (test-only)");
+    assertThat(standard.link(TestSuites.FAKE_SUITE_ID))
+        .as("the registry it was built from is untouched")
+        .isEmpty();
+  }
+
+  @Test
+  void aTestOnlySuiteIdIsRejectedUnlessTheBuilderWasOpenedForIt() {
+    for (int testOnly : new int[] {0xFF00, 0xFF01, 0xFFFF}) {
+      LinkSuite suite = fake(testOnly);
+      assertThat(suite.id().isTestOnly()).isTrue();
+
+      assertThatThrownBy(() -> fakeAlgorithms().from(standard).link(suite).build())
+          .as("0x%04X", testOnly)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining(suite.id().toString())
+          .hasMessageContaining("test-only");
+      assertThat(
+              fakeAlgorithms()
+                  .from(standard)
+                  .link(suite)
+                  .allowTestOnlySuites()
+                  .build()
+                  .link(suite.id()))
+          .contains(suite);
+    }
+  }
+
+  @Test
+  void theSameTestOnlyIdMayExistOncePerLayerButNotTwiceInOne() {
+    SuiteRegistry.Builder builder =
+        fakeAlgorithms().from(standard).allowTestOnlySuites().link(TestSuites.fakeLink());
+    builder.onion(TestSuites.fakeOnion()).e2e(TestSuites.fakeE2e());
+
+    assertThatThrownBy(() -> builder.link(TestSuites.fakeLink()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("0xFF01")
+        .hasMessageContaining("LINK");
+  }
+
+  @Test
+  void aSuiteIdMustBelongToTheLayerOfItsType() {
+    LinkSuite link = TestSuites.fakeLink();
+
+    assertThatThrownBy(
+            () ->
+                new LinkSuite(
+                    O_C1, "L-X", link.keyAgreement(), link.aead(), link.kdf(), "wrong layer"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("0x0201")
+        .hasMessageContaining("LINK");
+    assertThatThrownBy(
+            () ->
+                new OnionSuite(
+                    L_C1, "O-X", link.keyAgreement(), link.aead(), link.kdf(), 512, "wrong layer"))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(
+            () ->
+                new E2eSuite(
+                    L_C1, "E-X", link.keyAgreement(), link.aead(), link.kdf(), "wrong layer"))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(
+            () ->
+                new OnionSuite(
+                    O_C1, "O-X", link.keyAgreement(), link.aead(), link.kdf(), 0, "no cell"))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void buildNeedsASignatureSchemeAndANameForEveryAlgorithm() {
+    assertThatThrownBy(() -> SuiteRegistry.builder().build())
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("signature");
+    assertThatThrownBy(
+            () ->
+                SuiteRegistry.builder()
+                    .from(standard)
+                    .allowTestOnlySuites()
+                    .link(TestSuites.fakeLink())
+                    .build())
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("has no name");
+    assertThatThrownBy(() -> fakeAlgorithms().algorithm(FakeAead.ALG_ID, "another name"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("0xFF31");
+  }
+
+  @Test
+  void algorithmNamesAreKnownForUsedAlgorithmsOnly() {
+    assertThat(standard.algorithmName(standard.signature().algId())).isPresent();
+    assertThat(standard.algorithmName(Protocol23Suites.link().aead().algId())).isPresent();
+    assertThat(standard.algorithmName(AlgId.of(0x0101))).isEmpty();
+  }
+
+  @Test
+  void theSignatureSchemeRefusesHalvesOfDifferentAlgorithms() {
+    SignatureScheme scheme = standard.signature();
+    assertThat(scheme.algId()).isEqualTo(scheme.verifier().algId());
+
+    Verifier otherAlgorithm =
+        new Verifier() {
+          @Override
+          public AlgId algId() {
+            return AlgId.of(0xFF21);
+          }
+
+          @Override
+          public int publicKeyLength() {
+            return scheme.verifier().publicKeyLength();
+          }
+
+          @Override
+          public int signatureLength() {
+            return scheme.verifier().signatureLength();
+          }
+
+          @Override
+          public PublicKey publicKey(byte[] encoded) {
+            return new PublicKey(algId(), encoded);
+          }
+
+          @Override
+          public boolean verify(PublicKey publicKey, byte[] message, byte[] signature) {
+            return false;
+          }
+        };
+    assertThatThrownBy(() -> new SignatureScheme("S-X", scheme.signer(), otherAlgorithm, "x"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("0x0201")
+        .hasMessageContaining("0xFF21");
+    assertThatThrownBy(() -> new SignatureScheme(" ", scheme.signer(), scheme.verifier(), "x"))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new SignatureScheme("S-X", null, scheme.verifier(), "x"))
+        .isInstanceOf(NullPointerException.class);
+  }
+
+  private static SuiteRegistry.Builder fakeAlgorithms() {
+    return SuiteRegistry.builder()
+        .algorithm(FakeDiffieHellman.ALG_ID, "Fake DH (test-only)")
+        .algorithm(FakeAead.ALG_ID, "Fake AEAD (test-only)")
+        .algorithm(FakeKdf.ALG_ID, "Fake KDF (test-only)");
+  }
+
+  private static LinkSuite fake(int id) {
+    return new LinkSuite(
+        SuiteId.of(id),
+        "L-FAKE",
+        TestSuites.FAKE_DH,
+        TestSuites.FAKE_AEAD,
+        TestSuites.FAKE_KDF,
+        "Test-only fake suite");
+  }
+}

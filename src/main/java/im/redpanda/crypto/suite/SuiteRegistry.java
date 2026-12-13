@@ -1,0 +1,221 @@
+package im.redpanda.crypto.suite;
+
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.SuiteId;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * The registry rows a build ships: suites per layer, the signature scheme, and the names of the
+ * algorithms they use. Immutable and safe for concurrent use.
+ *
+ * <p><b>Unknown ids.</b> The lookups return an empty {@link Optional} instead of throwing. A suite
+ * id that reaches a lookup comes from the wire — a peer's offer, a suite-tagged object — so "this
+ * build does not ship it" is an ordinary outcome, not a programming error: the suite selector of
+ * phase 2 skips such ids, a codec drops the object. An {@code Optional} makes every caller decide,
+ * and nothing unchecked can escape on a reader thread.
+ *
+ * <p><b>Test-only ids.</b> {@code 0xFF00}-{@code 0xFFFF} are rejected by {@link Builder#build()}
+ * unless the builder was explicitly opened for them with {@link Builder#allowTestOnlySuites()}.
+ * {@link StandardSuites}, the production path, never does that.
+ */
+public final class SuiteRegistry {
+
+  private final Map<SuiteId, LinkSuite> link;
+  private final Map<SuiteId, OnionSuite> onion;
+  private final Map<SuiteId, E2eSuite> e2e;
+  private final SignatureScheme signature;
+  private final Map<AlgId, String> algorithmNames;
+  private final List<Suite> suites;
+
+  private SuiteRegistry(Builder builder) {
+    this.link = Collections.unmodifiableMap(new LinkedHashMap<>(builder.link));
+    this.onion = Collections.unmodifiableMap(new LinkedHashMap<>(builder.onion));
+    this.e2e = Collections.unmodifiableMap(new LinkedHashMap<>(builder.e2e));
+    this.signature = builder.signature;
+    this.algorithmNames = Collections.unmodifiableMap(new LinkedHashMap<>(builder.algorithmNames));
+    List<Suite> all = new ArrayList<>();
+    all.addAll(link.values());
+    all.addAll(onion.values());
+    all.addAll(e2e.values());
+    this.suites = List.copyOf(all);
+  }
+
+  /** The LINK suite with this id, or empty if this registry does not ship it. */
+  public Optional<LinkSuite> link(SuiteId id) {
+    return Optional.ofNullable(link.get(id));
+  }
+
+  /** The ONION suite with this id, or empty if this registry does not ship it. */
+  public Optional<OnionSuite> onion(SuiteId id) {
+    return Optional.ofNullable(onion.get(id));
+  }
+
+  /** The E2E suite with this id, or empty if this registry does not ship it. */
+  public Optional<E2eSuite> e2e(SuiteId id) {
+    return Optional.ofNullable(e2e.get(id));
+  }
+
+  /** The ids of all suites of a layer, in registry order. */
+  public List<SuiteId> shipped(Layer layer) {
+    Objects.requireNonNull(layer, "layer");
+    return suites.stream().filter(suite -> suite.layer() == layer).map(Suite::id).toList();
+  }
+
+  /** Every row: LINK, then ONION, then E2E, each in registry order. */
+  public List<Suite> suites() {
+    return suites;
+  }
+
+  /** The signature scheme (phase 1: exactly one, see {@link SignatureScheme}). */
+  public SignatureScheme signature() {
+    return signature;
+  }
+
+  /**
+   * The registry name of an algorithm used by a row of this registry; empty for any other id. Meant
+   * for the generated registry files and for log and error texts, never for decisions.
+   */
+  public Optional<String> algorithmName(AlgId algId) {
+    return Optional.ofNullable(algorithmNames.get(algId));
+  }
+
+  /** Starts an empty registry. */
+  public static Builder builder() {
+    return new Builder();
+  }
+
+  /** Collects rows; not thread-safe, used once. */
+  public static final class Builder {
+
+    private final Map<SuiteId, LinkSuite> link = new LinkedHashMap<>();
+    private final Map<SuiteId, OnionSuite> onion = new LinkedHashMap<>();
+    private final Map<SuiteId, E2eSuite> e2e = new LinkedHashMap<>();
+    private final Map<AlgId, String> algorithmNames = new LinkedHashMap<>();
+    private SignatureScheme signature;
+    private boolean testOnlySuitesAllowed;
+
+    private Builder() {}
+
+    /** Takes over every row, the signature scheme and the algorithm names of another registry. */
+    public Builder from(SuiteRegistry registry) {
+      registry.link.values().forEach(this::link);
+      registry.onion.values().forEach(this::onion);
+      registry.e2e.values().forEach(this::e2e);
+      registry.algorithmNames.forEach(this::algorithm);
+      return signature(registry.signature);
+    }
+
+    /**
+     * Adds a LINK row.
+     *
+     * @throws IllegalArgumentException if the layer already has a row with this id
+     */
+    public Builder link(LinkSuite suite) {
+      return add(link, suite);
+    }
+
+    /**
+     * Adds an ONION row.
+     *
+     * @throws IllegalArgumentException if the layer already has a row with this id
+     */
+    public Builder onion(OnionSuite suite) {
+      return add(onion, suite);
+    }
+
+    /**
+     * Adds an E2E row.
+     *
+     * @throws IllegalArgumentException if the layer already has a row with this id
+     */
+    public Builder e2e(E2eSuite suite) {
+      return add(e2e, suite);
+    }
+
+    /** Sets the signature scheme; a registry has exactly one in phase 1. */
+    public Builder signature(SignatureScheme scheme) {
+      this.signature = Objects.requireNonNull(scheme, "scheme");
+      return this;
+    }
+
+    /**
+     * Names an algorithm. Every algorithm a row uses must be named, so that the generated registry
+     * never shows a bare number.
+     *
+     * @throws IllegalArgumentException if the id already has a different name
+     */
+    public Builder algorithm(AlgId algId, String name) {
+      Objects.requireNonNull(algId, "algId");
+      Objects.requireNonNull(name, "name");
+      String previous = algorithmNames.putIfAbsent(algId, name);
+      if (previous != null && !previous.equals(name)) {
+        throw new IllegalArgumentException(
+            "algorithm " + algId + " is already named '" + previous + "', not '" + name + "'");
+      }
+      return this;
+    }
+
+    /**
+     * Opens this builder for suite ids of the test-only range {@code 0xFF00}-{@code 0xFFFF}.
+     * <b>Tests only</b>: a registry built this way must never be the one a node runs with.
+     */
+    public Builder allowTestOnlySuites() {
+      this.testOnlySuitesAllowed = true;
+      return this;
+    }
+
+    /**
+     * Builds the immutable registry.
+     *
+     * @throws IllegalStateException if the signature scheme is missing, an algorithm has no name,
+     *     or a test-only suite id was added without {@link #allowTestOnlySuites()}
+     */
+    public SuiteRegistry build() {
+      if (signature == null) {
+        throw new IllegalStateException("crypto registry: no signature scheme registered");
+      }
+      SuiteRegistry registry = new SuiteRegistry(this);
+      for (Suite suite : registry.suites) {
+        if (suite.id().isTestOnly() && !testOnlySuitesAllowed) {
+          throw new IllegalStateException(
+              "crypto registry: suite id "
+                  + suite.id()
+                  + " ("
+                  + suite.name()
+                  + ") is in the test-only range 0xFF00-0xFFFF and is rejected by production"
+                  + " registries");
+        }
+      }
+      for (AlgId algId : RegistryAlgorithms.idsOf(registry)) {
+        if (!algorithmNames.containsKey(algId)) {
+          throw new IllegalStateException(
+              "crypto registry: algorithm " + algId + " is used by a row but has no name");
+        }
+      }
+      return registry;
+    }
+
+    private <S extends Suite> Builder add(Map<SuiteId, S> rows, S suite) {
+      Objects.requireNonNull(suite, "suite");
+      S previous = rows.putIfAbsent(suite.id(), suite);
+      if (previous != null) {
+        throw new IllegalArgumentException(
+            "crypto registry: layer "
+                + suite.layer()
+                + " already has a suite "
+                + suite.id()
+                + " ("
+                + previous.name()
+                + ")");
+      }
+      return this;
+    }
+  }
+}

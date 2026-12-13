@@ -1,0 +1,122 @@
+package im.redpanda.crypto.suite;
+
+import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.Signer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * The algorithm table of a registry, derived from its rows: which algorithms are in use, in which
+ * role, and with which lengths. Every length is read from the port, none is written down here.
+ */
+final class RegistryAlgorithms {
+
+  /** Role names of SPEC-crypto-agility §1. */
+  static final String ROLE_DH = "DH";
+
+  static final String ROLE_SIG = "SIG";
+  static final String ROLE_AEAD = "AEAD";
+  static final String ROLE_KDF = "KDF";
+
+  /**
+   * One algorithm in one role.
+   *
+   * @param id the algorithm
+   * @param role one of the {@code ROLE_} names
+   * @param lengths the lengths the port declares, in bytes, in a fixed order
+   */
+  record Row(AlgId id, String role, Map<String, Integer> lengths) {}
+
+  private RegistryAlgorithms() {}
+
+  static DiffieHellman keyAgreementOf(Suite suite) {
+    return switch (suite) {
+      case LinkSuite link -> link.keyAgreement();
+      case OnionSuite onion -> onion.keyAgreement();
+      case E2eSuite e2e -> e2e.keyAgreement();
+    };
+  }
+
+  static Aead aeadOf(Suite suite) {
+    return switch (suite) {
+      case LinkSuite link -> link.aead();
+      case OnionSuite onion -> onion.aead();
+      case E2eSuite e2e -> e2e.aead();
+    };
+  }
+
+  static Kdf kdfOf(Suite suite) {
+    return switch (suite) {
+      case LinkSuite link -> link.kdf();
+      case OnionSuite onion -> onion.kdf();
+      case E2eSuite e2e -> e2e.kdf();
+    };
+  }
+
+  /** Every algorithm the rows of the registry use, once per role, ordered by id and role. */
+  static List<Row> of(SuiteRegistry registry) {
+    Map<String, Row> rows = new LinkedHashMap<>();
+    for (Suite suite : registry.suites()) {
+      add(rows, row(keyAgreementOf(suite)));
+      add(rows, row(aeadOf(suite)));
+      add(rows, row(kdfOf(suite)));
+    }
+    add(rows, row(registry.signature().signer()));
+    List<Row> sorted = new ArrayList<>(rows.values());
+    // AlgId is opaque; its text form is fixed-width upper-case hex, so text order is numeric order.
+    sorted.sort(Comparator.comparing((Row row) -> row.id().toString()).thenComparing(Row::role));
+    return List.copyOf(sorted);
+  }
+
+  static Set<AlgId> idsOf(SuiteRegistry registry) {
+    Set<AlgId> ids = new LinkedHashSet<>();
+    of(registry).forEach(row -> ids.add(row.id()));
+    return ids;
+  }
+
+  private static void add(Map<String, Row> rows, Row row) {
+    rows.putIfAbsent(row.id() + "/" + row.role(), row);
+  }
+
+  private static Row row(DiffieHellman dh) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("publicKey", dh.publicKeyLength());
+    lengths.put("privateKey", dh.privateKeyLength());
+    lengths.put("seed", dh.seedLength());
+    lengths.put("sharedSecret", dh.sharedSecretLength());
+    return new Row(dh.algId(), ROLE_DH, Collections.unmodifiableMap(lengths));
+  }
+
+  private static Row row(Signer signer) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("publicKey", signer.publicKeyLength());
+    lengths.put("privateKey", signer.privateKeyLength());
+    lengths.put("seed", signer.seedLength());
+    lengths.put("signature", signer.signatureLength());
+    return new Row(signer.algId(), ROLE_SIG, Collections.unmodifiableMap(lengths));
+  }
+
+  private static Row row(Aead aead) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("key", aead.keyLength());
+    lengths.put("nonce", aead.nonceLength());
+    lengths.put("tag", aead.tagLength());
+    return new Row(aead.algId(), ROLE_AEAD, Collections.unmodifiableMap(lengths));
+  }
+
+  private static Row row(Kdf kdf) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("hash", kdf.hashLength());
+    lengths.put("maxExpand", kdf.maxExpandLength());
+    return new Row(kdf.algId(), ROLE_KDF, Collections.unmodifiableMap(lengths));
+  }
+}
