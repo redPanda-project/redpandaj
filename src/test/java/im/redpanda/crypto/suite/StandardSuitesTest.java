@@ -46,9 +46,11 @@ class StandardSuitesTest {
       assertThat(RegistryAlgorithms.aeadOf(suite).algId()).isEqualTo(AES_256_GCM);
       assertThat(RegistryAlgorithms.kdfOf(suite).algId()).isEqualTo(HKDF_SHA_256);
     }
-    assertThat(link.sizes()).isEmpty();
-    assertThat(e2e.sizes()).isEmpty();
-    assertThat(onion.sizes()).containsOnlyKeys("cellSize").containsValue(onion.cellSize());
+    assertThat(RegistryAlgorithms.sizesOf(link)).isEmpty();
+    assertThat(RegistryAlgorithms.sizesOf(e2e)).isEmpty();
+    assertThat(RegistryAlgorithms.sizesOf(onion))
+        .containsOnlyKeys("cellSize")
+        .containsValue(onion.cellSize());
 
     SignatureScheme signature = standard.signature();
     assertThat(signature.name()).isEqualTo("S-C");

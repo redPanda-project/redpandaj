@@ -2,7 +2,6 @@ package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
-import java.util.Map;
 
 /**
  * What every registry row has in common, whatever its layer: identity and documentation. The ports
@@ -25,13 +24,4 @@ public sealed interface Suite permits LinkSuite, OnionSuite, E2eSuite {
 
   /** One line saying what the row is for (the "Purpose" column of the registry). */
   String purpose();
-
-  /**
-   * The sizes in bytes that are registry values of this row rather than properties of one of its
-   * algorithms, by name. Empty for layers that have none. Protocol code uses the typed accessor of
-   * its suite type; this view exists for the generated registry files.
-   */
-  default Map<String, Integer> sizes() {
-    return Map.of();
-  }
 }

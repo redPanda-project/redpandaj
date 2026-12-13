@@ -14,7 +14,8 @@ import java.nio.ByteBuffer;
  *
  * <p>{@link #of(int)} is the only way to name an algorithm by number. It exists for the adapters
  * ({@code im.redpanda.crypto.provider.bc}), the registry ({@code im.redpanda.crypto.suite}) and
- * tests; an ArchUnit rule forbids calling it from anywhere else.
+ * tests. Calling it from anywhere else is enforced by {@code BoundedContextArchitectureTest} from
+ * step 07 of T189 on; until then it is a convention.
  */
 public final class AlgId {
 

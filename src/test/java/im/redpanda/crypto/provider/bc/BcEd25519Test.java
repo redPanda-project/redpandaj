@@ -9,8 +9,13 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SignatureContract;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.Verifier;
+import java.math.BigInteger;
 import java.security.InvalidKeyException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
 import org.junit.jupiter.api.Test;
 
@@ -111,7 +116,7 @@ class BcEd25519Test extends SignatureContract {
    */
   @Test
   void aMalformedPublicKeyIsRejectedOnImportAndFalseOnVerify() {
-    int rejected = 0;
+    List<Integer> rejected = new ArrayList<>();
     for (int y = 0; y < 64; y++) {
       byte[] encoding = new byte[32];
       encoding[0] = (byte) y;
@@ -121,7 +126,7 @@ class BcEd25519Test extends SignatureContract {
         valid = true;
       } catch (InvalidKeyException e) {
         valid = false;
-        rejected++;
+        rejected.add(y);
       }
       if (!valid) {
         PublicKey forced = new PublicKey(ED25519, encoding);
@@ -129,8 +134,97 @@ class BcEd25519Test extends SignatureContract {
       }
     }
 
-    // About half of all y values have no matching x.
-    assertThat(rejected).isBetween(10, 54);
+    // Exactly these: the y without a matching x on the curve (x^2 = (y^2 - 1) / (d y^2 + 1) is
+    // not a square; computed here with plain modular arithmetic), plus y = 0 (a point of order
+    // 4) and y = 1 (the neutral element), which Bouncy Castle refuses as public keys.
+    List<Integer> expected = new ArrayList<>(List.of(0, 1));
+    for (int y = 2; y < 64; y++) {
+      if (!isOnCurve(y)) {
+        expected.add(y);
+      }
+    }
+    assertThat(rejected)
+        .isEqualTo(expected)
+        .containsExactly(
+            0, 1, 2, 7, 8, 11, 12, 13, 17, 20, 22, 31, 34, 36, 38, 41, 45, 46, 47, 49, 50, 53, 59);
+  }
+
+  /** Whether {@code -x^2 + y^2 = 1 + d x^2 y^2} has a solution x modulo 2^255 - 19. */
+  private static boolean isOnCurve(int y) {
+    BigInteger p = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19));
+    BigInteger d =
+        BigInteger.valueOf(-121665).multiply(BigInteger.valueOf(121666).modInverse(p)).mod(p);
+    BigInteger ySquared = BigInteger.valueOf((long) y * y);
+    BigInteger numerator = ySquared.subtract(BigInteger.ONE).mod(p);
+    BigInteger denominator = d.multiply(ySquared).add(BigInteger.ONE).mod(p);
+    BigInteger xSquared = numerator.multiply(denominator.modInverse(p)).mod(p);
+    // Euler's criterion
+    return xSquared.signum() == 0
+        || xSquared.modPow(p.subtract(BigInteger.ONE).shiftRight(1), p).equals(BigInteger.ONE);
+  }
+
+  /**
+   * Edge-case encodings of RFC 8032 public keys: every small-order point (order 1, 2, 4, 8), the
+   * "negative zero" encodings (x = 0 with the sign bit set) and non-canonical y (y >= p) are
+   * refused on import with the checked exception; a handle forced around the port verifies nothing,
+   * not even the signature (R = neutral element, S = 0) that is algebraically valid for every
+   * small-order key under any message.
+   */
+  @Test
+  void smallOrderAndNonCanonicalPublicKeysAreRejectedOnImportAndFalseOnVerify() {
+    byte[] signatureOfTheNeutralElement = new byte[64];
+    signatureOfTheNeutralElement[0] = 1;
+    for (Map.Entry<String, String> edgeCase : Ed25519EdgeCases.PUBLIC_KEYS.entrySet()) {
+      byte[] encoding = HEX.parseHex(edgeCase.getValue());
+
+      assertThatThrownBy(() -> ed25519.publicKey(encoding))
+          .as(edgeCase.getKey())
+          .isInstanceOf(InvalidKeyException.class);
+      PublicKey forced = new PublicKey(ED25519, encoding);
+      for (byte[] signature : new byte[][] {signatureOfTheNeutralElement, new byte[64]}) {
+        assertThat(ed25519.verify(forced, new byte[] {1}, signature))
+            .as(edgeCase.getKey())
+            .isFalse();
+        assertThat(ed25519.verify(forced, new byte[0], signature)).as(edgeCase.getKey()).isFalse();
+      }
+    }
+  }
+
+  /**
+   * Signature malleability: S and S + L verify the same equation, RFC 8032 section 5.1.7 demands S
+   * < L. The non-canonical twin of a valid signature is refused.
+   */
+  @Test
+  void aSignatureWithNonCanonicalScalarIsRejected() throws Exception {
+    KeyPair keys =
+        ed25519.keyPairFromPrivate(
+            HEX.parseHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"));
+    for (byte[] message : new byte[][] {{}, {1}, HEX.parseHex("af82")}) {
+      byte[] signature = ed25519.sign(keys.privateKey(), message);
+      byte[] twin = Ed25519EdgeCases.withScalarPlusGroupOrder(signature);
+
+      assertThat(ed25519.verify(keys.publicKey(), message, signature)).isTrue();
+      assertThat(twin).isNotEqualTo(signature).hasSize(64);
+      assertThat(Arrays.copyOf(twin, 32)).isEqualTo(Arrays.copyOf(signature, 32));
+      assertThat(ed25519.verify(keys.publicKey(), message, twin)).isFalse();
+    }
+    // the fixed vector: message {1} under the key of RFC 8032 TEST 1
+    assertThat(
+            ed25519.verify(
+                keys.publicKey(),
+                new byte[] {1},
+                HEX.parseHex(
+                    "5a2c50c47f0d08230e754a324d9c011385098bc5ff6027948658905a014d9355"
+                        + "f373dbad1077a54748820569f11260651caad3fd2e272d939dbd8ee75ae8791f")))
+        .isFalse();
+    assertThat(
+            ed25519.verify(
+                keys.publicKey(),
+                new byte[] {1},
+                HEX.parseHex(
+                    "5a2c50c47f0d08230e754a324d9c011385098bc5ff6027948658905a014d9355"
+                        + "06a0e550f61393ef71e50dc6121981501caad3fd2e272d939dbd8ee75ae8790f")))
+        .isTrue();
   }
 
   /** Phase 1 defines no labelled derivation: a non-empty label is rejected, never ignored. */

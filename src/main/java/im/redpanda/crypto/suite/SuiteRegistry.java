@@ -22,8 +22,9 @@ import java.util.Optional;
  * and nothing unchecked can escape on a reader thread.
  *
  * <p><b>Test-only ids.</b> {@code 0xFF00}-{@code 0xFFFF} are rejected by {@link Builder#build()}
- * unless the builder was explicitly opened for them with {@link Builder#allowTestOnlySuites()}.
- * {@link StandardSuites}, the production path, never does that.
+ * unless the builder was explicitly opened for them with {@code Builder.allowTestOnlySuites()},
+ * which is package-private: only this package (and its test twin, {@code TestSuites}) can do that.
+ * {@code StandardSuites}, the production path, never does.
  */
 public final class SuiteRegistry {
 
@@ -79,8 +80,10 @@ public final class SuiteRegistry {
   }
 
   /**
-   * The registry name of an algorithm used by a row of this registry; empty for any other id. Meant
-   * for the generated registry files and for log and error texts, never for decisions.
+   * The name this registry was given for an algorithm; empty for an id nobody named. Every
+   * algorithm a row of this registry uses has a name ({@link Builder#build()} checks that); an
+   * algorithm that was named without being used by a row is answered as well. Meant for the
+   * generated registry files and for log and error texts, never for decisions.
    */
   public Optional<String> algorithmName(AlgId algId) {
     return Optional.ofNullable(algorithmNames.get(algId));
@@ -165,8 +168,10 @@ public final class SuiteRegistry {
     /**
      * Opens this builder for suite ids of the test-only range {@code 0xFF00}-{@code 0xFFFF}.
      * <b>Tests only</b>: a registry built this way must never be the one a node runs with.
+     * Package-private on purpose, so that no code outside this package can open a builder; tests of
+     * other packages get their registry from {@code TestSuites} in the test tree.
      */
-    public Builder allowTestOnlySuites() {
+    Builder allowTestOnlySuites() {
       this.testOnlySuitesAllowed = true;
       return this;
     }
@@ -175,7 +180,8 @@ public final class SuiteRegistry {
      * Builds the immutable registry.
      *
      * @throws IllegalStateException if the signature scheme is missing, an algorithm has no name,
-     *     or a test-only suite id was added without {@link #allowTestOnlySuites()}
+     *     or a test-only suite id was added to a builder that was not opened for the test-only
+     *     range
      */
     public SuiteRegistry build() {
       if (signature == null) {

@@ -14,7 +14,11 @@ import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
+import im.redpanda.crypto.suite.LinkSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
@@ -23,6 +27,8 @@ import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
 import im.redpanda.transport.TransportNodeIdViewFixture;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -199,45 +205,45 @@ class BoundedContextArchitectureTest {
    * exist: the ports know only the JDK, the registry only the ports, the adapters only the ports
    * (and their libraries). {@code crypto.suite} in particular must not see an adapter: port
    * implementations reach it through the {@code AlgorithmProvider} SPI.
+   *
+   * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
+   * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
+   * without anybody having to think of it first. {@code java..} is the JDK as far as these packages
+   * may use it; {@code javax.crypto..} is named for the adapters only.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
     ArchRule ports =
-        noClasses()
+        classes()
             .that()
             .resideInAPackage("im.redpanda.crypto")
             .should()
-            .dependOnClassesThat(
-                resideInAPackage("im.redpanda..")
-                    .and(not(resideInAPackage("im.redpanda.crypto")))
-                    .or(resideInAnyPackage("org.bouncycastle..", "javax.crypto..")))
+            .onlyDependOnClassesThat()
+            .resideInAnyPackage("im.redpanda.crypto", "java..")
             .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
     ArchRule suites =
-        noClasses()
+        classes()
             .that()
             .resideInAPackage("im.redpanda.crypto.suite")
             .should()
-            .dependOnClassesThat(
-                resideInAPackage("im.redpanda..")
-                    .and(not(resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite")))
-                    .or(
-                        resideInAnyPackage(
-                            "org.bouncycastle..", "javax.crypto..", "com.google.gson..")))
+            .onlyDependOnClassesThat()
+            .resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite", "java..")
             .because(
                 "the registry is pure composition over the ports (MS-CA §8.1): no adapter, no"
                     + " other context, no library; "
                     + libraries);
     ArchRule adapters =
-        noClasses()
+        classes()
             .that()
             .resideInAPackage("im.redpanda.crypto.provider.bc")
             .should()
-            .dependOnClassesThat(
-                resideInAPackage("im.redpanda..")
-                    .and(
-                        not(
-                            resideInAnyPackage(
-                                "im.redpanda.crypto", "im.redpanda.crypto.provider.bc"))))
+            .onlyDependOnClassesThat()
+            .resideInAnyPackage(
+                "im.redpanda.crypto",
+                "im.redpanda.crypto.provider.bc",
+                "java..",
+                "javax.crypto..",
+                "org.bouncycastle..")
             .because(
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
                     + " the registry nor any context");
@@ -319,20 +325,51 @@ class BoundedContextArchitectureTest {
     cryptoPackagesFollowTheirDependencyTable().check(productionClasses);
   }
 
+  /**
+   * One real class per crypto package, so that no part of the rule is vacuous, plus the offender
+   * and what it refers to.
+   */
+  private static JavaClasses cryptoClassesWith(Class<?>... offenderAndTargets) {
+    List<Class<?>> classes =
+        new ArrayList<>(List.of(AlgId.class, LinkSuite.class, BcAlgorithmProvider.class));
+    classes.addAll(List.of(offenderAndTargets));
+    return new ClassFileImporter().importClasses(classes);
+  }
+
   @Test
-  void cryptoRule_rejectsASuiteClassThatReachesIntoAContext() {
-    // One class per crypto package, so that no part of the rule is vacuous, plus the offender.
-    JavaClasses offender =
-        new ClassFileImporter()
-            .importClasses(
-                AlgId.class,
-                BcAlgorithmProvider.class,
-                SuiteDependencyFixture.class,
-                FlaschenpostV2.class);
+  void cryptoRule_theRealClassesAlonePassTheSelfTestSetup() {
+    cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatUsesALibrary() {
+    JavaClasses offender = cryptoClassesWith(PortsDependencyFixture.class);
 
     assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
         .isInstanceOf(AssertionError.class)
-        .hasMessageContaining("SuiteDependencyFixture");
+        .hasMessageContaining(PortsDependencyFixture.class.getName())
+        .hasMessageContaining("com.google.gson.Gson");
+  }
+
+  @Test
+  void cryptoRule_rejectsASuiteClassThatReachesIntoAContext() {
+    JavaClasses offender = cryptoClassesWith(SuiteDependencyFixture.class, FlaschenpostV2.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(SuiteDependencyFixture.class.getName())
+        .hasMessageContaining(FlaschenpostV2.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsTheRegistry() {
+    JavaClasses offender =
+        cryptoClassesWith(AdapterDependencyFixture.class, Protocol23Suites.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterDependencyFixture.class.getName())
+        .hasMessageContaining(Protocol23Suites.class.getName());
   }
 
   @Test

@@ -44,13 +44,15 @@ class LinkSuiteTransportConformanceTest {
 
   @Test
   void theRegistryUnderTestContainsTheFakeSuiteWithLengthsUnlikeProtocol23() {
-    LinkSuite fake = TestSuites.registry().link(TestSuites.FAKE_SUITE_ID).orElseThrow();
+    LinkSuite fake = TestSuites.fakeLink();
 
     assertThat(linkSuites()).hasSizeGreaterThanOrEqualTo(2).contains(fake);
     assertThat(fake.aead().keyLength()).isNotEqualTo(32);
     assertThat(fake.aead().nonceLength()).isNotEqualTo(12);
     assertThat(fake.aead().tagLength()).isNotEqualTo(16);
     assertThat(fake.keyAgreement().publicKeyLength()).isNotEqualTo(32);
+    assertThat(fake.keyAgreement().privateKeyLength()).isNotEqualTo(32);
+    assertThat(fake.keyAgreement().sharedSecretLength()).isNotEqualTo(32);
   }
 
   @TestFactory

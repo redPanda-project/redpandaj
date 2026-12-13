@@ -25,6 +25,15 @@ import org.bouncycastle.crypto.signers.Ed25519Signer;
  * #deriveKeyPair} with an empty label uses the 32-byte seed as the private key and equals {@link
  * #keyPairFromPrivate}. Phase 1 of MS-CA defines no labelled derivation for Ed25519: a non-empty
  * label is rejected.
+ *
+ * <p><b>Cost per call.</b> The adapter is stateless: {@link #sign} and {@link #verify} rebuild the
+ * Bouncy Castle key object from the handle's bytes on every call. For signing that is one extra
+ * base-point multiplication per signature compared with a caller that keeps an {@code
+ * Ed25519PrivateKeyParameters} (which caches its public key after the first signature); for
+ * verification the public key is decoded and validated again each time. Signing is not on a
+ * per-packet path today (DHT records, mailbox announcements, update signatures), so this is
+ * accepted. If that changes, a cache of the key objects belongs here, inside the adapter — not in
+ * the ports and not in the callers.
  */
 final class BcEd25519 implements Signer, Verifier {
 

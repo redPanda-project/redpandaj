@@ -3,10 +3,12 @@ package im.redpanda.identity;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import im.redpanda.crypto.provider.bc.Ed25519EdgeCases;
 import im.redpanda.golden.GoldenRandom;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.Map;
 import java.util.Random;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.junit.jupiter.api.Test;
@@ -76,6 +78,53 @@ class NodeIdApiContractTest {
       }
     }
     assertThat(rejected).isPositive().isLessThan(VERIFY_KEYS.length);
+  }
+
+  /**
+   * Explicit Ed25519 edge cases instead of a sample: every small-order, "negative zero" and
+   * non-canonical verify key is refused, so no such key can become an identity or verify anything.
+   * The same list pins the adapter in {@code BcEd25519Test}.
+   */
+  @Test
+  void importPublic_refusesEverySmallOrderAndNonCanonicalVerifyKey() {
+    assertThat(Ed25519EdgeCases.PUBLIC_KEYS).hasSizeGreaterThanOrEqualTo(11);
+    for (Map.Entry<String, String> edgeCase : Ed25519EdgeCases.PUBLIC_KEYS.entrySet()) {
+      byte[] verifyKey = HexFormat.of().parseHex(edgeCase.getValue());
+      for (byte[] encryptionKey : new byte[][] {filled(32, 9), new byte[32]}) {
+        byte[] export = ByteBuffer.allocate(64).put(verifyKey).put(encryptionKey).array();
+
+        assertThatThrownBy(() -> NodeId.importPublic(export))
+            .as(edgeCase.getKey())
+            .isExactlyInstanceOf(IllegalArgumentException.class)
+            .hasMessage("invalid public key");
+      }
+    }
+  }
+
+  /**
+   * The malleable twin of a valid signature (S + L instead of S, RFC 8032 section 5.1.7) satisfies
+   * the same verification equation and is refused all the same.
+   */
+  @Test
+  void verify_refusesTheNonCanonicalTwinOfAValidSignature() {
+    Random random = new Random(11);
+    for (int length : new int[] {0, 1, 32, 100}) {
+      byte[] seed = new byte[32];
+      byte[] message = new byte[length];
+      random.nextBytes(seed);
+      random.nextBytes(message);
+      NodeId nodeId = NodeId.fromSeed(seed);
+      NodeId publicOnly = NodeId.importPublic(nodeId.exportPublic());
+      byte[] signature = nodeId.sign(message);
+      byte[] twin = Ed25519EdgeCases.withScalarPlusGroupOrder(signature);
+
+      assertThat(twin).hasSize(64).isNotEqualTo(signature);
+      assertThat(Arrays.copyOf(twin, 32)).as("same R").isEqualTo(Arrays.copyOf(signature, 32));
+      assertThat(nodeId.verify(message, signature)).isTrue();
+      assertThat(publicOnly.verify(message, signature)).isTrue();
+      assertThat(nodeId.verify(message, twin)).isFalse();
+      assertThat(publicOnly.verify(message, twin)).isFalse();
+    }
   }
 
   /** Any 32 bytes are an X25519 public key encoding: the second half is never looked at. */

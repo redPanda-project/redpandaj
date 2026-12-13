@@ -4,7 +4,7 @@
   "phase": 1,
   "notes": [
     "MS-CA phase 1 (crypto core): this registry lists exactly what the node ships today under protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
-    "Key agreement of every suite is raw X25519 Diffie-Hellman (algorithm 0x0181), not the X25519 DHKEM (0x0101); the shared secret always goes through the suite's KDF.",
+    "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC 7748). No suite uses a KEM; in particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.",
     "The signature scheme S-C is one algorithm producing raw signatures over the message as given. The composite signature prefix \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is not applied in phase 1.",
     "The node does not run end-to-end crypto itself; E-C1 is listed because the registry is shared with the clients.",
     "Ids are unsigned 16-bit numbers written as 0xNNNN (four upper-case hex digits). The high byte of a suite id is the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.",
@@ -19,11 +19,11 @@
     {"id": "0x0401", "name": "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)", "role": "KDF", "lengths": {"hash": 32, "maxExpand": 8160}}
   ],
   "suites": [
-    {"id": "0x0101", "name": "L-C1", "layer": "LINK", "keyAgreement": {"role": "DH", "algorithms": ["0x0181"]}, "aead": "0x0301", "kdf": "0x0401", "sizes": {}, "purpose": "Today's algorithms in the new handshake"},
+    {"id": "0x0101", "name": "L-C1", "layer": "LINK", "keyAgreement": {"role": "DH", "algorithms": ["0x0181"]}, "aead": "0x0301", "kdf": "0x0401", "sizes": {}, "purpose": "Today's protocol-23 handshake"},
     {"id": "0x0201", "name": "O-C1", "layer": "ONION", "keyAgreement": {"role": "DH", "algorithms": ["0x0181"]}, "aead": "0x0301", "kdf": "0x0401", "sizes": {"cellSize": 2048}, "purpose": "Today's layers, cell 2048 B"},
     {"id": "0x0301", "name": "E-C1", "layer": "E2E", "keyAgreement": {"role": "DH", "algorithms": ["0x0181"]}, "aead": "0x0301", "kdf": "0x0401", "sizes": {}, "purpose": "Today's ratchet and group crypto"}
   ],
   "signatureSchemes": [
-    {"name": "S-C", "algorithms": ["0x0201"], "signatureEncoding": "raw", "usedFor": "Every signature of protocol 23: node identity, DHT records, mailbox auth, updates"}
+    {"name": "S-C", "algorithms": ["0x0201"], "signatureEncoding": "raw", "usedFor": "Node identity records, DHT record signers, mailbox auth, group members and channel auth keys (clients), update signature (interim; the root gets its own profile, spec section 7)"}
   ]
 }
