@@ -1,6 +1,7 @@
 package im.redpanda.crypto.provider.bc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
@@ -13,6 +14,8 @@ import im.redpanda.identity.NodeId;
 import java.nio.ByteBuffer;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.Random;
 import java.util.ServiceLoader;
 import org.junit.jupiter.api.Test;
@@ -144,6 +147,47 @@ class NodeIdPortEquivalenceTest {
 
     assertThat(accepted).as("both outcomes occur").isGreaterThan(50);
     assertThat(rejected).as("both outcomes occur").isGreaterThan(50);
+  }
+
+  /**
+   * Explicit edge cases instead of chance: for every small-order, "negative zero" and non-canonical
+   * verify key the port and {@code NodeId.importPublic} decide alike — and today both refuse all of
+   * them, so no such key can become an identity or verify anything.
+   */
+  @Test
+  void importPublic_andThePortRefuseTheSameEdgeCaseVerifyKeys() {
+    for (Map.Entry<String, String> edgeCase : Ed25519EdgeCases.PUBLIC_KEYS.entrySet()) {
+      byte[] verifyKey = HexFormat.of().parseHex(edgeCase.getValue());
+      byte[] export = ByteBuffer.allocate(64).put(verifyKey).put(bytes(32)).array();
+
+      assertThatThrownBy(() -> NodeId.importPublic(export))
+          .as("NodeId.importPublic, %s", edgeCase.getKey())
+          .isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> verifier.publicKey(verifyKey))
+          .as("Verifier.publicKey, %s", edgeCase.getKey())
+          .isInstanceOf(InvalidKeyException.class);
+    }
+  }
+
+  /**
+   * The malleable twin of a valid signature (S + L instead of S, RFC 8032 section 5.1.7) is refused
+   * by {@code NodeId.verify} and by the port alike.
+   */
+  @Test
+  void verify_refusesANonCanonicalScalarLikeNodeId() throws Exception {
+    for (int length : new int[] {0, 1, 32, 100}) {
+      byte[] seed = bytes(32);
+      byte[] message = bytes(length);
+      NodeId nodeId = NodeId.fromSeed(seed);
+      KeyPair signing = signer.deriveKeyPair(seed, NO_LABEL);
+      byte[] signature = signer.sign(signing.privateKey(), message);
+      byte[] twin = Ed25519EdgeCases.withScalarPlusGroupOrder(signature);
+
+      assertThat(nodeId.verify(message, signature)).isTrue();
+      assertThat(verifier.verify(signing.publicKey(), message, signature)).isTrue();
+      assertThat(nodeId.verify(message, twin)).isFalse();
+      assertThat(verifier.verify(signing.publicKey(), message, twin)).isFalse();
+    }
   }
 
   private static byte[] privateExport(KeyPair signing, KeyPair encryption) {
