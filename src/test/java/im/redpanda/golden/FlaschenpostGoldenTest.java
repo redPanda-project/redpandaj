@@ -1,0 +1,482 @@
+package im.redpanda.golden;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import im.redpanda.core.Command;
+import im.redpanda.core.ServerContext;
+import im.redpanda.identity.KademliaId;
+import im.redpanda.mailbox.OhId;
+import im.redpanda.mailbox.OutboundHandleStore;
+import im.redpanda.mailbox.OutboundMailboxStore;
+import im.redpanda.mailbox.OutboundService;
+import im.redpanda.mailbox.OutboundStore;
+import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.outbound.v1.MailItem;
+import im.redpanda.outbound.v1.RoutingAck;
+import im.redpanda.routing.GarlicRouter;
+import im.redpanda.routing.ReverseGarlic;
+import im.redpanda.transport.Peer;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
+
+/**
+ * Golden bytes of flaschenpost v2 — the fixed 2048-byte onion packet ({@code [0x02][4 packet_id][20
+ * next_hop][12 nonce][32 eph][4 ctLen][ct][random padding]}, X25519 + HKDF-SHA-256
+ * "flaschenpost-v2" + AES-256-GCM with the next hop as AAD) — and of the reverse garlic the node
+ * builds along a return path.
+ *
+ * <ul>
+ *   <li><b>Build:</b> {@code ReverseGarlic.sendTaggedPayload} over three return-path hops under
+ *       fixed randomness → the exact 2048 bytes; every layer is opened by the independent {@link
+ *       Reference} decryptor and rebuilt by the independent encryptor from the same random bytes.
+ *   <li><b>Peel:</b> each hop feeds a checked-in packet into the relay ({@code
+ *       GarlicRouter.handle}): hop 1 and 2 forward a rebuilt packet (pinned, fresh packet id and
+ *       padding under fixed randomness), hop 3 deposits payload and session tag into the mailbox.
+ *   <li>Packets of an independent sender (built by {@link Reference}) for {@code CMD_FORWARD},
+ *       {@code CMD_DELIVER} and {@code CMD_DELIVER_ACKED} (whose R-ACK onion is checked through the
+ *       reference decryptor), plus tampered packets.
+ * </ul>
+ *
+ * <p>The relay's dedup of packet ids is a JVM-wide static, so every packet in this class has its
+ * own id and is handled exactly once.
+ *
+ * <p>Production API used: {@code ReverseGarlic.sendTaggedPayload(ServerContext, ReturnPath,
+ * byte[])}, {@code GarlicRouter.handle(ServerContext, byte[])}, {@code new ReturnPath(OhId, byte[],
+ * List<Hop>)}, {@code new ReturnPath.Hop(KademliaId, byte[])}, {@code ReturnPath.serialize()},
+ * {@code OhId.fromBytes}, {@code new KademliaId(byte[])}, {@code new
+ * OutboundService(OutboundStore)}, {@code OutboundStore.inMemory / handles / mailbox}, {@code
+ * OutboundHandleStore.put}, {@code new HandleRecord(byte[], long, long)}, {@code
+ * OutboundMailboxStore.fetchMessages(OhId, int)}, {@code ServerContext.setOutboundService}, the
+ * protobuf messages {@code MailItem} and {@code RoutingAck}, plus the peer plumbing of {@link
+ * Fixtures}.
+ */
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class FlaschenpostGoldenTest {
+
+  private static final GoldenFile GOLDEN = GoldenFile.open("flaschenpost");
+
+  private static final byte CMD_FORWARD = 0x01;
+  private static final byte CMD_DELIVER = 0x02;
+  private static final byte CMD_DELIVER_TAGGED = 0x03;
+  private static final byte CMD_DELIVER_ACKED = 0x04;
+
+  private static final byte[] OH_ID = Fixtures.counting(0xA0, 20);
+  private static final byte[] SESSION_TAG = Fixtures.counting(0xB0, 16);
+  private static final byte[] PAYLOAD =
+      Fixtures.ascii("reverse garlic payload for the golden test");
+
+  /** Header bytes in front of a layer body: version + packet id + next hop. */
+  private static final int PACKET_PREFIX = 1 + 4 + 20;
+
+  @AfterAll
+  static void save() throws IOException {
+    GOLDEN.save();
+  }
+
+  /** A node that hosts the mailbox {@code ohId}. */
+  private record Host(ServerContext context, OutboundMailboxStore mailbox) {}
+
+  private static Host host(String name, byte[] ohId) {
+    ServerContext context = Fixtures.context(name);
+    OutboundStore store = OutboundStore.inMemory();
+    // the handle only has to be alive while the test runs; nothing pinned depends on these times
+    long now = System.currentTimeMillis();
+    store
+        .handles()
+        .put(
+            OhId.fromBytes(ohId),
+            new OutboundHandleStore.HandleRecord(new byte[32], now, now + 3_600_000));
+    context.setOutboundService(new OutboundService(store));
+    return new Host(context, store.mailbox());
+  }
+
+  private static ReturnPath.Hop hop(String name) {
+    return new ReturnPath.Hop(
+        new KademliaId(Fixtures.kademliaId(name)), Fixtures.x25519Public(name));
+  }
+
+  private static byte[] forwardPlaintext(String nextHop, byte[] body) {
+    return Reference.concat(new byte[] {CMD_FORWARD}, Fixtures.kademliaId(nextHop), body);
+  }
+
+  private static byte[] bodyOf(byte[] forwardPlaintext) {
+    return Arrays.copyOfRange(forwardPlaintext, 1 + 20, forwardPlaintext.length);
+  }
+
+  private static byte[] taggedDeliverPlaintext(byte[] ohId, byte[] tag, byte[] payload) {
+    return ByteBuffer.allocate(1 + 20 + 16 + 4 + payload.length)
+        .put(CMD_DELIVER_TAGGED)
+        .put(ohId)
+        .put(tag)
+        .putInt(payload.length)
+        .put(payload)
+        .array();
+  }
+
+  /**
+   * What a relay must emit for a peeled forward layer when its randomness is the stream of {@code
+   * seed} from {@code offset}: a fresh packet id (4 bytes) and the padding.
+   */
+  private static byte[] expectedRebuild(String seed, long offset, String nextHop, byte[] body) {
+    int packetId = ByteBuffer.wrap(GoldenRandom.streamBytes(seed, offset, 4)).getInt();
+    int paddingLength = Reference.Flaschenpost.PACKET_SIZE - PACKET_PREFIX - body.length;
+    return Reference.flaschenpostPacket(
+        packetId,
+        Fixtures.kademliaId(nextHop),
+        body,
+        GoldenRandom.streamBytes(seed, offset + 4, paddingLength));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // build: the node's reverse garlic over three return-path hops
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  @Order(1)
+  void theReverseGarlicOnionIsBuiltByteForByte() {
+    String seed = "flaschenpost/reverse-garlic";
+    ServerContext dora = Fixtures.context("dora");
+    Peer alicePeer = Fixtures.connect(dora, "alice", 9601);
+    ReturnPath returnPath =
+        new ReturnPath(
+            OhId.fromBytes(OH_ID), SESSION_TAG, List.of(hop("alice"), hop("bob"), hop("carol")));
+    GOLDEN.bytes("return-path.serialized", returnPath.serialize());
+
+    long drawn;
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      ReverseGarlic.sendTaggedPayload(dora, returnPath, PAYLOAD);
+      drawn = session.bytesDrawn();
+    }
+    byte[] packet = Fixtures.takeFrame(alicePeer, Command.FLASCHENPOST_V2);
+    GOLDEN.bytes("reverse-garlic.packet.for-alice", packet);
+    GOLDEN.number("reverse-garlic.random-bytes-drawn", drawn);
+
+    // --- every layer opened by the independent decryptor ---
+    Reference.Flaschenpost outer = Reference.Flaschenpost.parse(packet);
+    assertThat(outer.nextHop()).isEqualTo(Fixtures.kademliaId("alice"));
+    byte[] alicePlaintext = outer.decrypt(Fixtures.x25519Private("alice"));
+    GOLDEN.bytes("reverse-garlic.plaintext.alice", alicePlaintext);
+    assertThat(Arrays.copyOf(alicePlaintext, 21))
+        .isEqualTo(Reference.concat(new byte[] {CMD_FORWARD}, Fixtures.kademliaId("bob")));
+
+    Reference.Flaschenpost middle =
+        Reference.Flaschenpost.parse(
+            Reference.flaschenpostPacket(
+                1, Fixtures.kademliaId("bob"), bodyOf(alicePlaintext), new byte[2048]));
+    byte[] bobPlaintext = middle.decrypt(Fixtures.x25519Private("bob"));
+    GOLDEN.bytes("reverse-garlic.plaintext.bob", bobPlaintext);
+    assertThat(Arrays.copyOf(bobPlaintext, 21))
+        .isEqualTo(Reference.concat(new byte[] {CMD_FORWARD}, Fixtures.kademliaId("carol")));
+
+    Reference.Flaschenpost inner =
+        Reference.Flaschenpost.parse(
+            Reference.flaschenpostPacket(
+                2, Fixtures.kademliaId("carol"), bodyOf(bobPlaintext), new byte[2048]));
+    byte[] carolPlaintext = inner.decrypt(Fixtures.x25519Private("carol"));
+    GOLDEN.bytes("reverse-garlic.plaintext.carol", carolPlaintext);
+    assertThat(carolPlaintext).isEqualTo(taggedDeliverPlaintext(OH_ID, SESSION_TAG, PAYLOAD));
+
+    // --- and rebuilt by the independent encryptor from the same random bytes ---
+    // draw order: per layer, innermost first, 12 nonce + 32 ephemeral key; then 4 packet id; then
+    // the padding
+    byte[] carolBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("carol"),
+            Fixtures.kademliaId("carol"),
+            carolPlaintext,
+            GoldenRandom.streamBytes(seed, 0, 12),
+            GoldenRandom.streamBytes(seed, 12, 32));
+    byte[] bobBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("bob"),
+            Fixtures.kademliaId("bob"),
+            forwardPlaintext("carol", carolBody),
+            GoldenRandom.streamBytes(seed, 44, 12),
+            GoldenRandom.streamBytes(seed, 56, 32));
+    byte[] aliceBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("alice"),
+            Fixtures.kademliaId("alice"),
+            forwardPlaintext("bob", bobBody),
+            GoldenRandom.streamBytes(seed, 88, 12),
+            GoldenRandom.streamBytes(seed, 100, 32));
+    assertThat(packet).isEqualTo(expectedRebuild(seed, 132, "alice", aliceBody));
+    assertThat(drawn).isEqualTo(132 + 4 + (2048 - PACKET_PREFIX - aliceBody.length));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // peel: checked-in packets through the relay, hop by hop
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  @Order(2)
+  void theFirstHopPeelsTheCheckedInPacketAndForwardsARebuiltOne() {
+    String seed = "flaschenpost/hop-alice";
+    byte[] packet = GOLDEN.input("reverse-garlic.packet.for-alice");
+    byte[] plaintext = GOLDEN.input("reverse-garlic.plaintext.alice");
+    ServerContext alice = Fixtures.context("alice");
+    Peer bobPeer = Fixtures.connect(alice, "bob", 9602);
+
+    long drawn;
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      GarlicRouter.handle(alice, packet);
+      drawn = session.bytesDrawn();
+    }
+    byte[] forwarded = Fixtures.takeFrame(bobPeer, Command.FLASCHENPOST_V2);
+
+    GOLDEN.bytes("reverse-garlic.packet.for-bob", forwarded);
+    assertThat(forwarded).isEqualTo(expectedRebuild(seed, 0, "bob", bodyOf(plaintext)));
+    assertThat(drawn).isEqualTo(2048 - PACKET_PREFIX - bodyOf(plaintext).length + 4);
+  }
+
+  @Test
+  @Order(3)
+  void theSecondHopPeelsTheCheckedInPacketAndForwardsARebuiltOne() {
+    String seed = "flaschenpost/hop-bob";
+    byte[] packet = GOLDEN.input("reverse-garlic.packet.for-bob");
+    byte[] plaintext = GOLDEN.input("reverse-garlic.plaintext.bob");
+    ServerContext bob = Fixtures.context("bob");
+    Peer carolPeer = Fixtures.connect(bob, "carol", 9603);
+
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      GarlicRouter.handle(bob, packet);
+    }
+    byte[] forwarded = Fixtures.takeFrame(carolPeer, Command.FLASCHENPOST_V2);
+
+    GOLDEN.bytes("reverse-garlic.packet.for-carol", forwarded);
+    assertThat(forwarded).isEqualTo(expectedRebuild(seed, 0, "carol", bodyOf(plaintext)));
+  }
+
+  @Test
+  @Order(4)
+  void theLastHopPeelsTheCheckedInPacketAndDepositsPayloadAndSessionTag() {
+    String seed = "flaschenpost/hop-carol";
+    byte[] packet = GOLDEN.input("reverse-garlic.packet.for-carol");
+    Host carol = host("carol", OH_ID);
+
+    long drawn;
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      GarlicRouter.handle(carol.context(), packet);
+      drawn = session.bytesDrawn();
+    }
+
+    List<MailItem> items = carol.mailbox().fetchMessages(OhId.fromBytes(OH_ID), 10);
+    assertThat(items).hasSize(1);
+    assertThat(items.get(0).getPayload().toByteArray()).isEqualTo(PAYLOAD);
+    assertThat(items.get(0).getSessionTag().toByteArray()).isEqualTo(SESSION_TAG);
+    // the mail item id is a random UUIDv4: 16 random bytes with version and variant bits set
+    byte[] expectedId = GoldenRandom.streamBytes(seed, 0, 16);
+    expectedId[6] = (byte) ((expectedId[6] & 0x0F) | 0x40);
+    expectedId[8] = (byte) ((expectedId[8] & 0x3F) | 0x80);
+    assertThat(items.get(0).getMessageId().toByteArray()).isEqualTo(expectedId);
+    assertThat(drawn).isEqualTo(16);
+    GOLDEN.bytes("reverse-garlic.mail-item-id", items.get(0).getMessageId().toByteArray());
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // packets of an independent sender
+  // ---------------------------------------------------------------------------------------------
+
+  /** A two-layer client packet: erin forwards, frank delivers (untagged) into the mailbox. */
+  @Test
+  @Order(5)
+  void aClientBuiltPacketIsForwardedAndDelivered() {
+    byte[] ohId = Fixtures.counting(0x11, 20);
+    byte[] payload = Fixtures.ascii("client payload");
+    byte[] deliver =
+        ByteBuffer.allocate(1 + 20 + 4 + payload.length + 7)
+            .put(CMD_DELIVER)
+            .put(ohId)
+            .putInt(payload.length)
+            .put(payload)
+            .put(new byte[7]) // optional padding inside the layer, ignored by the node
+            .array();
+    byte[] frankBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("frank"),
+            Fixtures.kademliaId("frank"),
+            deliver,
+            Fixtures.counting(0x21, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-1")));
+    byte[] erinBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("erin"),
+            Fixtures.kademliaId("erin"),
+            forwardPlaintext("frank", frankBody),
+            Fixtures.counting(0x31, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-2")));
+    byte[] forErin =
+        GOLDEN.input(
+            "client.packet.for-erin",
+            () ->
+                Reference.flaschenpostPacket(
+                    0x0E010001, Fixtures.kademliaId("erin"), erinBody, Fixtures.counting(1, 2048)));
+
+    String seed = "flaschenpost/hop-erin";
+    ServerContext erin = Fixtures.context("erin");
+    Peer frankPeer = Fixtures.connect(erin, "frank", 9605);
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      GarlicRouter.handle(erin, forErin);
+    }
+    byte[] forFrank = Fixtures.takeFrame(frankPeer, Command.FLASCHENPOST_V2);
+    GOLDEN.bytes("client.packet.for-frank", forFrank);
+    assertThat(forFrank).isEqualTo(expectedRebuild(seed, 0, "frank", frankBody));
+
+    Host frank = host("frank", ohId);
+    GarlicRouter.handle(frank.context(), forFrank);
+    List<MailItem> items = frank.mailbox().fetchMessages(OhId.fromBytes(ohId), 10);
+    assertThat(items).hasSize(1);
+    assertThat(items.get(0).getPayload().toByteArray()).isEqualTo(payload);
+    assertThat(items.get(0).getSessionTag().isEmpty()).isTrue();
+  }
+
+  /**
+   * An acked deliver: the node deposits and answers with an R-ACK onion along the return path. The
+   * R-ACK carries the node's clock, so its bytes cannot be checked in; instead the reference
+   * decryptor opens it and the reference encryptor rebuilds the identical packet from the opened
+   * plaintext and the fixed random bytes.
+   */
+  @Test
+  @Order(6)
+  void anAckedDeliverIsAnsweredWithAReverseGarlicRoutingAck() throws Exception {
+    String seed = "flaschenpost/acked-deliver";
+    byte[] ohId = Fixtures.counting(0x41, 20);
+    byte[] ackOhId = Fixtures.counting(0x51, 20);
+    byte[] ackTag = Fixtures.counting(0x61, 16);
+    byte[] payload = Fixtures.ascii("acked payload");
+    ReturnPath returnPath =
+        new ReturnPath(OhId.fromBytes(ackOhId), ackTag, List.of(hop("grace"), hop("heidi")));
+    byte[] returnPathBytes = returnPath.serialize();
+    byte[] deliver =
+        ByteBuffer.allocate(1 + 20 + 1 + returnPathBytes.length + 4 + payload.length)
+            .put(CMD_DELIVER_ACKED)
+            .put(ohId)
+            .put((byte) 0) // no session tag
+            .put(returnPathBytes)
+            .putInt(payload.length)
+            .put(payload)
+            .array();
+    byte[] packet =
+        Reference.flaschenpostPacket(
+            0x0E010002,
+            Fixtures.kademliaId("frank"),
+            Reference.flaschenpostLayer(
+                Fixtures.x25519Public("frank"),
+                Fixtures.kademliaId("frank"),
+                deliver,
+                Fixtures.counting(0x71, 12),
+                Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-3"))),
+            new byte[2048]);
+    Host frank = host("frank", ohId);
+    Peer gracePeer = Fixtures.connect(frank.context(), "grace", 9606);
+
+    try (GoldenRandom.Session session = GoldenRandom.activate(seed)) {
+      GarlicRouter.handle(frank.context(), packet);
+    }
+
+    assertThat(frank.mailbox().fetchMessages(OhId.fromBytes(ohId), 10)).hasSize(1);
+    byte[] ackPacket = Fixtures.takeFrame(gracePeer, Command.FLASCHENPOST_V2);
+    Reference.Flaschenpost outer = Reference.Flaschenpost.parse(ackPacket);
+    assertThat(outer.nextHop()).isEqualTo(Fixtures.kademliaId("grace"));
+    byte[] gracePlaintext = outer.decrypt(Fixtures.x25519Private("grace"));
+    byte[] heidiPlaintext =
+        Reference.Flaschenpost.parse(
+                Reference.flaschenpostPacket(
+                    3, Fixtures.kademliaId("heidi"), bodyOf(gracePlaintext), new byte[2048]))
+            .decrypt(Fixtures.x25519Private("heidi"));
+    ByteBuffer ack = ByteBuffer.wrap(heidiPlaintext);
+    assertThat(ack.get()).isEqualTo(CMD_DELIVER_TAGGED);
+    assertThat(Reference.take(ack, 20)).isEqualTo(ackOhId);
+    assertThat(Reference.take(ack, 16)).isEqualTo(ackTag);
+    RoutingAck routingAck = RoutingAck.parseFrom(Reference.take(ack, ack.getInt()));
+    assertThat(ack.hasRemaining()).isFalse();
+    assertThat(routingAck.getStatus()).as("0 = stored").isZero();
+    assertThat(routingAck.getTimestampMs()).isPositive();
+
+    // draw order at the depositing node: 16 (mail item id), then the onion as in the build test
+    byte[] heidiBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("heidi"),
+            Fixtures.kademliaId("heidi"),
+            heidiPlaintext,
+            GoldenRandom.streamBytes(seed, 16, 12),
+            GoldenRandom.streamBytes(seed, 28, 32));
+    byte[] graceBody =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("grace"),
+            Fixtures.kademliaId("grace"),
+            forwardPlaintext("heidi", heidiBody),
+            GoldenRandom.streamBytes(seed, 60, 12),
+            GoldenRandom.streamBytes(seed, 72, 32));
+    assertThat(ackPacket).isEqualTo(expectedRebuild(seed, 104, "grace", graceBody));
+  }
+
+  /**
+   * A flipped bit in the nonce, the ephemeral key, the ciphertext or the tag: the relay forwards
+   * nothing. (Each variant gets its own packet id — the id is not authenticated and the relay drops
+   * ids it has seen.)
+   */
+  @Test
+  @Order(7)
+  void tamperedPacketsAreDropped() {
+    byte[] body =
+        Reference.flaschenpostLayer(
+            Fixtures.x25519Public("ivan"),
+            Fixtures.kademliaId("ivan"),
+            forwardPlaintext(
+                "judy",
+                Reference.flaschenpostLayer(
+                    Fixtures.x25519Public("judy"),
+                    Fixtures.kademliaId("judy"),
+                    taggedDeliverPlaintext(OH_ID, SESSION_TAG, PAYLOAD),
+                    Fixtures.counting(0x81, 12),
+                    Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-4")))),
+            Fixtures.counting(0x91, 12),
+            Reference.sha256(Fixtures.ascii("flaschenpost/reference/ephemeral-5")));
+    ServerContext ivan = Fixtures.context("ivan");
+    Peer judyPeer = Fixtures.connect(ivan, "judy", 9607);
+
+    // [1][4 id][20 next hop][12 nonce][32 eph][4 ctLen][ct + tag]
+    int ciphertextStart = PACKET_PREFIX + 12 + 32 + 4;
+    int ciphertextEnd = PACKET_PREFIX + body.length;
+    List<Integer> positions = new ArrayList<>();
+    positions.add(PACKET_PREFIX); // nonce
+    positions.add(PACKET_PREFIX + 12); // ephemeral key
+    positions.add(ciphertextStart); // command byte of the layer
+    positions.add(ciphertextEnd - 1); // tag
+    int packetId = 0x0E020000;
+    for (int position : positions) {
+      byte[] tampered =
+          Reference.flaschenpostPacket(
+              packetId++, Fixtures.kademliaId("ivan"), body, new byte[2048]);
+      tampered[position] ^= 0x01;
+      GarlicRouter.handle(ivan, tampered);
+      assertThat(Fixtures.takeWritten(judyPeer)).as("bit flip at %s", position).isEmpty();
+    }
+
+    // encrypted for ivan's key but bound (AAD) to another next hop: judy's relay cannot open it,
+    // and ivan never tries because it is not addressed to him
+    ServerContext judy = Fixtures.context("judy");
+    Peer ivanPeerOfJudy = Fixtures.connect(judy, "ivan", 9608);
+    byte[] misaddressed =
+        Reference.flaschenpostPacket(packetId++, Fixtures.kademliaId("judy"), body, new byte[2048]);
+    GarlicRouter.handle(judy, misaddressed);
+    assertThat(Fixtures.takeWritten(ivanPeerOfJudy)).isEmpty();
+
+    // control: untouched, it is forwarded; a second time it is a duplicate
+    byte[] valid =
+        Reference.flaschenpostPacket(packetId, Fixtures.kademliaId("ivan"), body, new byte[2048]);
+    GarlicRouter.handle(ivan, valid);
+    assertThat(Fixtures.takeFrame(judyPeer, Command.FLASCHENPOST_V2)).hasSize(2048);
+    GarlicRouter.handle(ivan, valid);
+    assertThat(Fixtures.takeWritten(judyPeer)).as("duplicate packet id").isEmpty();
+  }
+}
