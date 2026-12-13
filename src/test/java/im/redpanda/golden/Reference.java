@@ -110,11 +110,7 @@ final class Reference {
 
   static byte[] layerKey(
       byte[] ownPrivate, byte[] peerPublic, byte[] ephemeralPublic, String info) {
-    return hkdfSha256(
-        x25519(ownPrivate, peerPublic),
-        ephemeralPublic,
-        info.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
-        32);
+    return hkdfSha256(x25519(ownPrivate, peerPublic), ephemeralPublic, asciiBytes(info), 32);
   }
 
   /**
@@ -157,7 +153,27 @@ final class Reference {
       byte[] nonce,
       byte[] ephemeralPrivate) {
     byte[] ephemeralPublic = x25519Public(ephemeralPrivate);
-    byte[] key = layerKey(ephemeralPrivate, recipientX25519Public, ephemeralPublic, "garlic-v2");
+    return garlicPacketForSharedSecret(
+        x25519(ephemeralPrivate, recipientX25519Public),
+        ephemeralPublic,
+        recipientKademliaId,
+        plaintext,
+        nonce);
+  }
+
+  /**
+   * A garlic-v2 message encrypted under the key that follows from {@code sharedSecret} and the
+   * ephemeral public key on the wire — whatever that pair is. With a small-order ephemeral key and
+   * the all-zero secret this is the packet of an attacker who does not know the recipient's key: a
+   * node that accepted the degenerate X25519 result would open it.
+   */
+  static byte[] garlicPacketForSharedSecret(
+      byte[] sharedSecret,
+      byte[] ephemeralPublic,
+      byte[] recipientKademliaId,
+      byte[] plaintext,
+      byte[] nonce) {
+    byte[] key = hkdfSha256(sharedSecret, ephemeralPublic, asciiBytes("garlic-v2"), 32);
     byte[] ciphertext = gcmEncrypt(key, nonce, plaintext, recipientKademliaId);
     int length = 20 + 12 + 32 + 4 + ciphertext.length;
     return ByteBuffer.allocate(1 + 4 + length)
@@ -237,7 +253,25 @@ final class Reference {
       byte[] nonce,
       byte[] ephemeralPrivate) {
     byte[] ephemeralPublic = x25519Public(ephemeralPrivate);
-    byte[] key = layerKey(ephemeralPrivate, hopX25519Public, ephemeralPublic, "flaschenpost-v2");
+    return flaschenpostLayerForSharedSecret(
+        x25519(ephemeralPrivate, hopX25519Public),
+        ephemeralPublic,
+        hopKademliaId,
+        plaintext,
+        nonce);
+  }
+
+  /**
+   * A flaschenpost-v2 layer body encrypted under the key that follows from {@code sharedSecret} and
+   * the ephemeral public key on the wire (see {@link #garlicPacketForSharedSecret}).
+   */
+  static byte[] flaschenpostLayerForSharedSecret(
+      byte[] sharedSecret,
+      byte[] ephemeralPublic,
+      byte[] hopKademliaId,
+      byte[] plaintext,
+      byte[] nonce) {
+    byte[] key = hkdfSha256(sharedSecret, ephemeralPublic, asciiBytes("flaschenpost-v2"), 32);
     byte[] ciphertext = gcmEncrypt(key, nonce, plaintext, hopKademliaId);
     return ByteBuffer.allocate(12 + 32 + 4 + ciphertext.length)
         .put(nonce)
@@ -253,6 +287,10 @@ final class Reference {
     buffer.put((byte) 0x02).putInt(packetId).put(nextHop).put(body);
     buffer.put(padding, 0, buffer.remaining());
     return buffer.array();
+  }
+
+  private static byte[] asciiBytes(String text) {
+    return text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
   }
 
   static byte[] take(ByteBuffer buffer, int length) {

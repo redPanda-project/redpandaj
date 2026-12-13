@@ -9,6 +9,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.KeyPair;
+import im.redpanda.crypto.SuiteId;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -109,7 +111,7 @@ class CryptoRegistryTest {
     assertThat(root.get("phase").getAsInt()).isEqualTo(1);
     assertThat(root.get("generatedFrom").getAsString()).isEqualTo(StandardSuites.class.getName());
     assertThat(root.getAsJsonArray("notes").toString())
-        .contains("raw X25519", "0x0181", "rp-sig-v1");
+        .contains("algorithm 0x0181 X25519 Diffie-Hellman (raw", "rp-sig-v1");
     assertThat(root.getAsJsonObject("testOnlySuiteIds").get("first").getAsString())
         .isEqualTo("0xFF00");
     assertThat(root.getAsJsonObject("testOnlySuiteIds").get("last").getAsString())
@@ -188,6 +190,110 @@ class CryptoRegistryTest {
     assertThat(scheme.getAsJsonArray("algorithms").toString()).isEqualTo("[\"0x0201\"]");
     assertThat(scheme.get("signatureEncoding").getAsString()).isEqualTo("raw");
     assertThat(scheme.get("usedFor").getAsString()).isNotBlank();
+  }
+
+  /**
+   * What the notes say about the rows is read from the registry: other rows, other notes. The
+   * expectations are spelled out for the standard registry so that a reader sees the real text.
+   */
+  @Test
+  void theNotesFollowTheRegistry() {
+    List<String> notes = CryptoRegistry.notes(standard);
+    LinkSuite link = Protocol23Suites.link();
+    String keyAgreement = link.keyAgreement().algId().toString();
+
+    assertThat(notes.get(1))
+        .contains(
+            "algorithm "
+                + keyAgreement
+                + " "
+                + standard.algorithmName(link.keyAgreement().algId()).orElseThrow()
+                + ".")
+        .contains("0x0181 X25519");
+    assertThat(notes.get(2)).contains("The signature scheme S-C is one algorithm producing raw");
+    assertThat(notes.get(3)).contains("; E-C1 is listed");
+    assertThat(notes.get(4)).contains("the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.");
+    assertThat(notes.get(6)).startsWith("Suite ids 0xFF00-0xFFFF are test-only");
+
+    List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
+    assertThat(withFakeRows.get(1))
+        .contains("algorithm 0x0181 X25519", ", 0xFF81 Fake DH (test-only).");
+    assertThat(withFakeRows.get(3)).contains("; E-C1, E-FAKE is listed");
+  }
+
+  /**
+   * The statements of the notes that are not read from the registry: no suite uses a KEM, and the
+   * X25519 DHKEM {@code 0x0101} in particular is not among the shipped algorithms.
+   */
+  @Test
+  void noKemAndNoDhkemIsShippedAsTheNotesSay() {
+    JsonObject root = JsonParser.parseString(CryptoRegistry.renderJson(standard)).getAsJsonObject();
+
+    assertThat(CryptoRegistry.notes(standard).get(1))
+        .contains("No suite uses a KEM")
+        .contains("X25519 DHKEM (0x0101");
+    assertThat(ids(root.getAsJsonArray("algorithms"))).doesNotContain("0x0101");
+    for (JsonElement algorithm : root.getAsJsonArray("algorithms")) {
+      assertThat(algorithm.getAsJsonObject().get("role").getAsString()).isNotEqualTo("KEM");
+    }
+    for (JsonElement suite : root.getAsJsonArray("suites")) {
+      assertThat(suite.getAsJsonObject().getAsJsonObject("keyAgreement").get("role").getAsString())
+          .isEqualTo("DH");
+    }
+  }
+
+  /** The two bounds in the file are exactly the range {@code SuiteId.isTestOnly()} accepts. */
+  @Test
+  void theTestOnlyRangeInTheFileIsTheOneSuiteIdEnforces() {
+    int first = Integer.decode(CryptoRegistry.firstTestOnlySuiteId().toString());
+    int last = Integer.decode(CryptoRegistry.lastTestOnlySuiteId().toString());
+
+    assertThat(first).isLessThanOrEqualTo(last);
+    for (int value = 0; value <= 0xFFFF; value++) {
+      assertThat(SuiteId.of(value).isTestOnly())
+          .as("0x%04X", value)
+          .isEqualTo(first <= value && value <= last);
+    }
+    JsonObject range =
+        JsonParser.parseString(CryptoRegistry.renderJson(standard))
+            .getAsJsonObject()
+            .getAsJsonObject("testOnlySuiteIds");
+    assertThat(Integer.decode(range.get("first").getAsString())).isEqualTo(first);
+    assertThat(Integer.decode(range.get("last").getAsString())).isEqualTo(last);
+  }
+
+  /**
+   * {@code "signatureEncoding": "raw"} means: what travels is the signer's output as it is, of
+   * exactly the signature length the algorithm table gives, and the verifier takes it as it is.
+   */
+  @Test
+  void rawSignatureEncodingIsWhatTheSchemeProduces() throws Exception {
+    for (SuiteRegistry registry : List.of(standard, TestSuites.registry())) {
+      JsonObject root =
+          JsonParser.parseString(CryptoRegistry.renderJson(registry)).getAsJsonObject();
+      JsonObject entry = root.getAsJsonArray("signatureSchemes").get(0).getAsJsonObject();
+      SignatureScheme scheme = registry.signature();
+      String algId = scheme.algId().toString();
+      int signatureLength = -1;
+      for (JsonElement algorithm : root.getAsJsonArray("algorithms")) {
+        JsonObject row = algorithm.getAsJsonObject();
+        if (row.get("id").getAsString().equals(algId)
+            && row.get("role").getAsString().equals("SIG")) {
+          signatureLength = row.getAsJsonObject("lengths").get("signature").getAsInt();
+        }
+      }
+      byte[] message = "raw signature encoding".getBytes(StandardCharsets.UTF_8);
+      KeyPair keys = scheme.signer().generateKeyPair();
+
+      byte[] signature = scheme.signer().sign(keys.privateKey(), message);
+
+      assertThat(entry.get("signatureEncoding").getAsString())
+          .isEqualTo(CryptoRegistry.SIGNATURE_ENCODING_RAW)
+          .isEqualTo("raw");
+      assertThat(entry.getAsJsonArray("algorithms")).hasSize(1);
+      assertThat(signature).hasSize(signatureLength);
+      assertThat(scheme.verifier().verify(keys.publicKey(), message, signature)).isTrue();
+    }
   }
 
   /** Every id a suite or scheme refers to has a row in the algorithm table. */

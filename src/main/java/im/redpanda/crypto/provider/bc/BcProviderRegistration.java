@@ -12,16 +12,18 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
  */
 public final class BcProviderRegistration {
 
-  private static final Object LOCK = new Object();
-
   private BcProviderRegistration() {}
 
-  /** Idempotent and thread-safe: registers the provider unless one named "BC" is installed. */
+  /**
+   * Idempotent and thread-safe: registers the provider unless one named "BC" is installed.
+   *
+   * <p>No lock of our own: {@link Security#addProvider} is synchronized and refuses a second
+   * provider of the same name (it returns -1), so two racing callers still end up with exactly one
+   * "BC". The lookup in front only saves building a provider object that would be thrown away.
+   */
   public static void ensureRegistered() {
-    synchronized (LOCK) {
-      if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-        Security.addProvider(new BouncyCastleProvider());
-      }
+    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+      Security.addProvider(new BouncyCastleProvider());
     }
   }
 }

@@ -30,10 +30,10 @@ import java.util.function.Function;
  * shared with the light client. Reserved and post-quantum rows arrive with their phases.
  *
  * <p>Access is restricted (§8.2): protocol code never calls this class and never names an id — it
- * goes through {@link Protocol23Suites}. An ArchUnit rule enforces that once the callers are
- * migrated.
+ * goes through {@link Protocol23Suites}. The class is package-private, so the compiler enforces
+ * that nothing outside {@code crypto.suite} reaches it.
  */
-public final class StandardSuites {
+final class StandardSuites {
 
   static final SuiteId L_C1 = SuiteId.of(0x0101);
   static final SuiteId O_C1 = SuiteId.of(0x0201);
@@ -61,7 +61,7 @@ public final class StandardSuites {
    * @throws IllegalStateException if the provider lacks an algorithm a row needs, or hands out a
    *     port that reports another algorithm id — a startup error, the node cannot run
    */
-  public static SuiteRegistry registry(AlgorithmProvider provider) {
+  static SuiteRegistry registry(AlgorithmProvider provider) {
     Objects.requireNonNull(provider, "provider");
 
     DiffieHellman x25519 =
@@ -82,12 +82,7 @@ public final class StandardSuites {
         .algorithm(HKDF_SHA_256, "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)")
         .link(
             new LinkSuite(
-                L_C1,
-                "L-C1",
-                x25519,
-                aes256Gcm,
-                hkdfSha256,
-                "Today's algorithms in the new handshake"))
+                L_C1, "L-C1", x25519, aes256Gcm, hkdfSha256, "Today's protocol-23 handshake"))
         .onion(
             new OnionSuite(
                 O_C1,
@@ -105,8 +100,9 @@ public final class StandardSuites {
                 SIGNATURE_SET_S_C,
                 ed25519Signer,
                 ed25519Verifier,
-                "Every signature of protocol 23: node identity, DHT records, mailbox auth,"
-                    + " updates"))
+                "Node identity records, DHT record signers, mailbox auth, group members and"
+                    + " channel auth keys (clients), update signature (interim; the root gets its"
+                    + " own profile, spec section 7)"))
         .build();
   }
 

@@ -63,6 +63,11 @@ class SuiteConformanceTest {
     assertThat(fake.kdf().algId()).isNotEqualTo(standard.kdf().algId());
     assertThat(fake.keyAgreement().publicKeyLength())
         .isNotEqualTo(standard.keyAgreement().publicKeyLength());
+    assertThat(fake.keyAgreement().privateKeyLength())
+        .isNotEqualTo(standard.keyAgreement().privateKeyLength());
+    assertThat(fake.keyAgreement().seedLength()).isNotEqualTo(standard.keyAgreement().seedLength());
+    assertThat(fake.keyAgreement().sharedSecretLength())
+        .isNotEqualTo(standard.keyAgreement().sharedSecretLength());
     assertThat(fake.aead().keyLength()).isNotEqualTo(standard.aead().keyLength());
     assertThat(fake.aead().nonceLength()).isNotEqualTo(standard.aead().nonceLength());
     assertThat(fake.aead().tagLength()).isNotEqualTo(standard.aead().tagLength());

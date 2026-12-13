@@ -6,4 +6,27 @@
     <Match>
         <Package name="~im\.redpanda\.(proto|outbound\.v1)"/>
     </Match>
+    <!-- im.redpanda.crypto.AlgId is immutable (one final int, no setter). SpotBugs takes it for
+         mutable because of its codec method writeTo(ByteBuffer) (a "write..." name counts as a
+         mutator) and then reports every algId() getter that returns the field. Only that getter,
+         only that return type, only that pattern, only in the crypto packages. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="~im\.redpanda\.crypto\..*"/>
+        <Method name="algId" params="" returns="im.redpanda.crypto.AlgId"/>
+    </Match>
+    <!-- Same story for im.redpanda.crypto.SuiteId (immutable: one final int, no setter; its codec
+         method writeTo(ByteBuffer) makes SpotBugs take it for mutable): the three suite records
+         store the id they are given and hand it out again. Only the record component "id" of the
+         three suite types, only these two patterns. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Method name="id" params="" returns="im.redpanda.crypto.SuiteId"/>
+    </Match>
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Field name="id" type="im.redpanda.crypto.SuiteId"/>
+    </Match>
 </FindBugsFilter>
