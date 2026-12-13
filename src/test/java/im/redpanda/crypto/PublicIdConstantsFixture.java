@@ -1,6 +1,8 @@
 package im.redpanda.crypto;
 
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Deliberate offender for {@code BoundedContextArchitectureTest}: a class of the ports package that
@@ -25,5 +27,25 @@ public final class PublicIdConstantsFixture {
 
   public static AlgId privateIdHandedOut() {
     return PRIVATE;
+  }
+
+  /**
+   * Hands ids out as a parameter: the caller gets them without calling anything that yields one.
+   */
+  public static void eachId(Consumer<AlgId> visitor) {
+    visitor.accept(PRIVATE);
+  }
+
+  /**
+   * The anonymous class captures {@code id} in a field javac generates ({@code val$id}, synthetic
+   * and package-private) — not a declaration the visibility rule is about.
+   */
+  static Supplier<String> capturing(AlgId id) {
+    return new Supplier<>() {
+      @Override
+      public String get() {
+        return String.valueOf(id);
+      }
+    };
   }
 }

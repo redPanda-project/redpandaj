@@ -22,6 +22,7 @@ import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.JavaConstructor;
 import com.tngtech.archunit.core.domain.JavaField;
+import com.tngtech.archunit.core.domain.JavaModifier;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.lang.ArchRule;
@@ -57,10 +58,12 @@ import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
+import im.redpanda.transport.TransportIdParameterFixture;
 import im.redpanda.transport.TransportOpaqueIdFixture;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -129,10 +132,18 @@ class BoundedContextArchitectureTest {
     "im.redpanda.ops..",
   };
 
-  /** Imported once for the whole class; {@code JavaClasses} is immutable. */
-  private static final JavaClasses PRODUCTION_CLASSES = allClassesUnder(productionClassesRoot());
+  /**
+   * Imported once for the whole class, on first use; {@code JavaClasses} is immutable. A holder
+   * rather than a static field of the test class: if the import fails, the tests on fixtures still
+   * run and the others fail with the one message of {@link #productionClassesRoot()}.
+   */
+  private static final class ProductionClasses {
+    static final JavaClasses IMPORTED = allClassesUnder(productionClassesRoot());
+  }
 
-  private final JavaClasses productionClasses = PRODUCTION_CLASSES;
+  private static JavaClasses productionClasses() {
+    return ProductionClasses.IMPORTED;
+  }
 
   /**
    * The directory the production classes were compiled to ({@code target/classes} under Maven),
@@ -140,15 +151,25 @@ class BoundedContextArchitectureTest {
    * as well. The test output directory is a different one, so no import option has to filter tests.
    */
   static Path productionClassesRoot() {
+    URL location = App.class.getProtectionDomain().getCodeSource().getLocation();
+    Path root;
     try {
-      Path root = Path.of(App.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-      assertThat(root)
-          .as("the production classes are scanned as a directory tree, not from a jar")
-          .isDirectory();
-      return root;
-    } catch (URISyntaxException e) {
-      throw new IllegalStateException(e);
+      root = Path.of(location.toURI());
+    } catch (URISyntaxException | IllegalArgumentException e) {
+      throw new IllegalStateException(
+          "the production classes must be a directory on the file system, but App comes from "
+              + location,
+          e);
     }
+    if (!Files.isDirectory(root)) {
+      throw new IllegalStateException(
+          "the production classes are scanned as a directory tree (target/classes under Maven),"
+              + " but App comes from "
+              + root
+              + ", which is not a directory (a jar?): run the architecture tests against the"
+              + " compiled classes");
+    }
+    return root;
   }
 
   /**
@@ -171,7 +192,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void everyProductionClassLivesInAContextPackage() {
-    everyClassLivesInAContextPackage().check(productionClasses);
+    everyClassLivesInAContextPackage().check(productionClasses());
   }
 
   /**
@@ -204,7 +225,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void theProductionImportIsTheWholeOutputDirectory() {
-    assertThat(productionClasses.stream().map(JavaClass::getName))
+    assertThat(productionClasses().stream().map(JavaClass::getName))
         .as("the composition root, a context class and a generated class are all in the set")
         .contains(App.class.getName(), Peer.class.getName())
         .anyMatch(name -> name.startsWith("im.redpanda.proto."))
@@ -225,7 +246,7 @@ class BoundedContextArchitectureTest {
                 "jobs are protocol sagas and belong to their domain; the package existing again"
                     + " would bring back the core <-> jobs cycle the DDD review found");
 
-    rule.check(productionClasses);
+    rule.check(productionClasses());
   }
 
   /**
@@ -258,7 +279,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void identityIsALeafContext() {
-    identityDependsOnlyOnTheCryptoCore().check(productionClasses);
+    identityDependsOnlyOnTheCryptoCore().check(productionClasses());
   }
 
   @Test
@@ -302,7 +323,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void opsUtilitiesDoNotReachIntoOtherContexts() {
-    opsUtilitiesDependOnlyOnCoreAndIdentity().check(productionClasses);
+    opsUtilitiesDependOnlyOnCoreAndIdentity().check(productionClasses());
   }
 
   @Test
@@ -338,8 +359,10 @@ class BoundedContextArchitectureTest {
   //         -> suitesAndRegistriesAreComposedInCryptoSuiteOnly(), isPackagePrivate(StandardSuites)
   //            (the constants live in StandardSuites; AlgId and SuiteId have none),
   //            idsDoNotLeaveTheCryptoCore() (no field or method of crypto.. that yields an id is
-  //            used from outside), idFieldsOfTheCryptoCoreAreClosedByVisibility() (and none is
-  //            offered: never public, private in the ports package)
+  //            used from outside), idTypesAreUnknownOutsideTheCryptoCore() (nor is an id handed
+  //            out as a parameter: no class outside crypto.. references AlgId or SuiteId at all),
+  //            idFieldsOfTheCryptoCoreAreClosedByVisibility() (and none is offered: never public,
+  //            private in the ports package)
   //  §8.2 "switch over them is forbidden (no $SwitchMap synthetic for these types)"
   //         -> protocolCodeDoesNotAskASuiteWhatItIs(),
   //            nothingOutsideTheCryptoCoreBranchesOnTheLayer()
@@ -367,6 +390,12 @@ class BoundedContextArchitectureTest {
   //    comparisons of toString() values. AlgId, SuiteId and the suite records have a toString()
   //    like every object, and a call to Object.toString() or String.valueOf(Object) does not name
   //    its receiver's type, so `suite.toString().contains("X25519")` passes every rule.
+  //  - ids encoded as other types: a public enum, int or String constant in im.redpanda.crypto
+  //    that stands for an algorithm or a suite. javac inlines int and String constants, so their
+  //    use leaves no reference at all; an enum constant is a reference, but to a type no rule
+  //    knows as an id. The one exception is a switch over such an enum outside the crypto core: its
+  //    $SwitchMap$im$redpanda$crypto$... synthetic is caught by
+  //    nothingOutsideTheCryptoCoreBranchesOnTheLayer().
   //  - instanceof and pattern matching on the suite record types (`suite instanceof LinkSuite`).
   //    Tolerated on purpose: the record types are the public vocabulary of protocol code, the
   //    layer of a suite is its type (see nothingOutsideTheCryptoCoreBranchesOnTheLayer()), and a
@@ -665,13 +694,67 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * A call of or reference to a method of {@code im.redpanda.crypto..} that takes an {@code AlgId}
+   * or a {@code SuiteId} in a parameter — directly, as an array or as a type argument ({@code
+   * Consumer<AlgId>}). ArchUnit folds a lambda body into its enclosing method and does not report
+   * the lambda's parameter types, so {@code each(id -> out.append(String.valueOf(id)))} names the
+   * id type nowhere in the caller; the method it hands the lambda to does.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> AN_ID_HANDED_OUT_BY_THE_CRYPTO_CORE =
+      DescribedPredicate.describe(
+          "a method of im.redpanda.crypto.. that takes an AlgId or a SuiteId in a parameter",
+          access -> {
+            if (!(access.getTarget() instanceof CodeUnitAccessTarget target)) {
+              return false;
+            }
+            JavaClass declaringClass =
+                target.resolveMember().map(member -> member.getOwner()).orElse(target.getOwner());
+            if (!resideInAPackage(CRYPTO_CORE).test(declaringClass)) {
+              return false;
+            }
+            return Stream.concat(
+                    target.getRawParameterTypes().stream()
+                        .flatMap(type -> type.getAllInvolvedRawTypes().stream()),
+                    target.resolveMember().stream()
+                        .flatMap(codeUnit -> codeUnit.getParameterTypes().stream())
+                        .flatMap(type -> type.getAllInvolvedRawTypes().stream()))
+                .anyMatch(AN_ID_TYPE);
+          });
+
+  /**
+   * The rule above sees an id that a class takes out of the crypto core as a result. An id handed
+   * out as a parameter — a visitor {@code IdVisitor.each(Consumer<AlgId>)} in the ports package
+   * that transport uses to fill a {@code Map<AlgId, String>} — yields nothing and passes it. So
+   * this one asks the plain question: outside {@code im.redpanda.crypto..} no class depends on
+   * {@code AlgId} or {@code SuiteId} at all (field, parameter, return or local type, type argument,
+   * access), and none calls a method of the crypto core that hands it one as a parameter (which
+   * catches the lambda whose parameter ArchUnit does not report, see {@link
+   * #AN_ID_HANDED_OUT_BY_THE_CRYPTO_CORE}). Phase 2 whitelists the codecs that write ids onto the
+   * wire, like {@link #idsAreNotOnTheWireInPhaseOne()}.
+   */
+  static ArchRule idTypesAreUnknownOutsideTheCryptoCore() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .dependOnClassesThat(AN_ID_TYPE)
+        .orShould()
+        .accessTargetWhere(AN_ID_HANDED_OUT_BY_THE_CRYPTO_CORE)
+        .because(
+            "outside im.redpanda.crypto.. nobody holds an algorithm or a suite id (MS-CA §8.2),"
+                + " however it got there; phase 2 opens this for the codecs that write ids");
+  }
+
+  /**
    * The same sentence from the side of the declaration, so that a published constant fails before
    * anybody uses it: no field of the crypto core that holds an id is public or protected, and in
    * the ports package {@code im.redpanda.crypto} such a field is private (today: the record
-   * components of the key handles). The registry and the adapters keep their package-private
-   * constants ({@code StandardSuites.L_C1}, {@code BcX25519.ALG_ID}); those packages are closed by
-   * {@link #suitesAndRegistriesAreComposedInCryptoSuiteOnly()}, {@link #isPackagePrivate(String)}
-   * and {@link #onlyTheCompositionRootKnowsTheAdapters()}.
+   * components of the key handles; fields javac generates, such as the {@code val$id} of an
+   * anonymous class that captures an id, are not declarations and are left out). The registry and
+   * the adapters keep their package-private constants ({@code StandardSuites.L_C1}, {@code
+   * BcX25519.ALG_ID}); those packages are closed by {@link
+   * #suitesAndRegistriesAreComposedInCryptoSuiteOnly()}, {@link #isPackagePrivate(String)} and
+   * {@link #onlyTheCompositionRootKnowsTheAdapters()}.
    */
   static ArchRule idFieldsOfTheCryptoCoreAreClosedByVisibility() {
     String why =
@@ -694,6 +777,8 @@ class BoundedContextArchitectureTest {
             .areDeclaredInClassesThat()
             .resideInAPackage("im.redpanda.crypto")
             .and(HOLD_AN_ID)
+            .and()
+            .doNotHaveModifier(JavaModifier.SYNTHETIC)
             .should()
             .bePrivate()
             .because(why);
@@ -880,7 +965,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void theCryptoLibrariesAreUsedInTheAdapterPackageOnly() {
-    cryptoLibrariesAreUsedInTheAdapterPackageOnly().check(productionClasses);
+    cryptoLibrariesAreUsedInTheAdapterPackageOnly().check(productionClasses());
   }
 
   @Test
@@ -914,7 +999,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void javaSecurityIsExceptionTypesOnlyOutsideTheAdaptersAndIdentityCrypt() {
-    javaSecurityIsConfinedToItsTwoHomes().check(productionClasses);
+    javaSecurityIsConfinedToItsTwoHomes().check(productionClasses());
   }
 
   /**
@@ -990,7 +1075,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void theCryptoPackagesFollowTheirDependencyTable() {
-    cryptoPackagesFollowTheirDependencyTable().check(productionClasses);
+    cryptoPackagesFollowTheirDependencyTable().check(productionClasses());
   }
 
   /**
@@ -1042,7 +1127,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void theAdaptersAreKnownToTheCompositionRootOnly() {
-    onlyTheCompositionRootKnowsTheAdapters().check(productionClasses);
+    onlyTheCompositionRootKnowsTheAdapters().check(productionClasses());
   }
 
   /**
@@ -1086,22 +1171,23 @@ class BoundedContextArchitectureTest {
     CompositeArchRule.of(idsAreNamedByNumberInTheCryptoCoreOnly())
         .and(idsAreNotOnTheWireInPhaseOne())
         .and(idsDoNotLeaveTheCryptoCore())
+        .and(idTypesAreUnknownOutsideTheCryptoCore())
         .and(idFieldsOfTheCryptoCoreAreClosedByVisibility())
-        .check(productionClasses);
+        .check(productionClasses());
   }
 
   @Test
   void suitesAndRegistriesAreComposedInCryptoSuiteOnly_andStandardSuitesIsClosed() {
     CompositeArchRule.of(suitesAndRegistriesAreComposedInCryptoSuiteOnly())
         .and(isPackagePrivate(STANDARD_SUITES))
-        .check(productionClasses);
+        .check(productionClasses());
   }
 
   @Test
   void protocolCodeDoesNotAskASuiteWhatItIs_norBranchOnTheLayer() {
     CompositeArchRule.of(protocolCodeDoesNotAskASuiteWhatItIs())
         .and(nothingOutsideTheCryptoCoreBranchesOnTheLayer())
-        .check(productionClasses);
+        .check(productionClasses());
   }
 
   /**
@@ -1191,6 +1277,56 @@ class BoundedContextArchitectureTest {
                     .doesNotContain("SuiteRegistry"));
   }
 
+  /**
+   * The transport fixture gets its ids as a lambda parameter from a visitor of the ports package
+   * and keeps them in a {@code Map<AlgId, String>}: nothing it reads or calls yields an id, so only
+   * the reference to the type itself shows it.
+   */
+  @Test
+  void idTypeRule_rejectsAnIdHandedOutAsAParameter() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(
+                TransportIdParameterFixture.class, PublicIdConstantsFixture.class, AlgId.class);
+
+    assertThatThrownBy(() -> idTypesAreUnknownOutsideTheCryptoCore().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .as("a Map<AlgId, String> names the id type by its generic signature only")
+        .hasMessageContaining("TransportIdParameterFixture.namesById")
+        .as("a lambda's parameter is not reported; handing the lambda to the visitor is")
+        .hasMessageContaining("TransportIdParameterFixture.collectNames()> calls method")
+        .hasMessageContaining("TransportIdParameterFixture.printIds(java.lang.StringBuilder)>")
+        .as("a parameter of its own")
+        .hasMessageContaining("TransportIdParameterFixture.nameOf(im.redpanda.crypto.AlgId)>")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the crypto core itself may know its ids")
+                    .doesNotContain("Method <im.redpanda.crypto.")
+                    .doesNotContain("Field <im.redpanda.crypto.")
+                    .doesNotContain("Class <im.redpanda.crypto."));
+  }
+
+  /**
+   * An anonymous class of the ports package that captures an id gets a synthetic, package-private
+   * {@code val$id} field from javac. It is no declaration anybody wrote or can read from outside,
+   * so the visibility rule leaves it alone. ({@code PublicKey} is imported so that the rule for the
+   * ports package has a field to check.)
+   */
+  @Test
+  void visibilityRule_leavesTheFieldsJavacGeneratesAlone() throws Exception {
+    Class<?> anonymous = Class.forName(PublicIdConstantsFixture.class.getName() + "$1");
+    JavaClasses captured = new ClassFileImporter().importClasses(anonymous, PublicKey.class);
+
+    assertThat(captured.get(anonymous).getFields())
+        .as("javac still generates the field this test is about")
+        .anyMatch(
+            field ->
+                field.getModifiers().contains(JavaModifier.SYNTHETIC)
+                    && field.getRawType().isEquivalentTo(AlgId.class));
+    idFieldsOfTheCryptoCoreAreClosedByVisibility().check(captured);
+  }
+
   @Test
   void compositionRule_rejectsASuiteASchemeOrARegistryBuiltOutsideCryptoSuite() throws Exception {
     JavaClasses offender = opaqueIdOffender();
@@ -1246,7 +1382,7 @@ class BoundedContextArchitectureTest {
 
   @Test
   void onlyThePinnedEntryPointsPickTheirSuiteThemselves() {
-    assertThat(classesThatPickTheirSuiteThemselves(productionClasses))
+    assertThat(classesThatPickTheirSuiteThemselves(productionClasses()))
         .as(
             "classes outside crypto.suite that refer to Protocol23Suites. A new one is a decision"
                 + " (PLAN §2.9: codecs and key schedules get their suite as a parameter): pass"
@@ -1256,7 +1392,7 @@ class BoundedContextArchitectureTest {
     assertThat(PROTOCOL_23_ENTRY_POINTS)
         .as("codecs take their suite as a parameter and never become entry points")
         .doesNotContainAnyElementsOf(SUITE_PARAMETERISED_CODECS);
-    assertThat(productionClasses.stream().map(JavaClass::getName))
+    assertThat(productionClasses().stream().map(JavaClass::getName))
         .as("the codec list names real classes")
         .containsAll(SUITE_PARAMETERISED_CODECS);
   }
@@ -1276,7 +1412,7 @@ class BoundedContextArchitectureTest {
   void whatStepSevenDeletedStaysDeleted() {
     CompositeArchRule.of(doesNotExist(DISSOLVED_CRYPTO_UTILS))
         .and(hasNoMethodNamed(NodeId.class, "getEncryptionPubKey", "getEncryptionKey"))
-        .check(productionClasses);
+        .check(productionClasses());
   }
 
   @Test
@@ -1307,7 +1443,7 @@ class BoundedContextArchitectureTest {
                 "the drivers reach into transport and routing; a context depending on them would"
                     + " turn ops.driver into the next cycle hub (TD173)");
 
-    rule.check(productionClasses);
+    rule.check(productionClasses());
   }
 
   /**
@@ -1336,7 +1472,7 @@ class BoundedContextArchitectureTest {
                     + " leaves they need - not the ServerContext hub, through which every context"
                     + " is reachable");
 
-    rule.check(productionClasses);
+    rule.check(productionClasses());
   }
 
   @Test
@@ -1353,7 +1489,7 @@ class BoundedContextArchitectureTest {
                     + " (review §3); it is wired in by Server and the wire dispatcher, nowhere"
                     + " else");
 
-    rule.check(productionClasses);
+    rule.check(productionClasses());
   }
 
   @Test
@@ -1367,6 +1503,6 @@ class BoundedContextArchitectureTest {
                 "LegacyNodeId only exists so a pre-T117 object stream can still be consumed; a"
                     + " reference from live code would mean the removed v22 identity is back");
 
-    rule.check(productionClasses);
+    rule.check(productionClasses());
   }
 }
