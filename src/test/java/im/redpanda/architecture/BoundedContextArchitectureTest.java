@@ -16,6 +16,8 @@ import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
+import im.redpanda.identity.IdentityAdapterFixture;
+import im.redpanda.identity.IdentityContextFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
@@ -104,21 +106,53 @@ class BoundedContextArchitectureTest {
     rule.check(productionClasses);
   }
 
+  /**
+   * Identity is used by every other context, so it depends on none of them. The one edge it has is
+   * the crypto core (SPEC-crypto-agility §8.1 "identity → crypto"): the key handles and ports of
+   * {@code im.redpanda.crypto}, and {@code im.redpanda.crypto.suite} for the protocol-23 suite
+   * accessor that names which ports those are. Never an adapter: {@code crypto.provider.bc} is
+   * reached through the ports only. The edge cannot close a cycle, because {@link
+   * #cryptoPackagesFollowTheirDependencyTable()} keeps all three crypto packages away from every
+   * context, identity included.
+   */
+  static ArchRule identityDependsOnlyOnTheCryptoCore() {
+    return noClasses()
+        .that()
+        .resideInAnyPackage("im.redpanda.identity..")
+        .should()
+        .dependOnClassesThat(
+            resideInAPackage("im.redpanda..")
+                .and(
+                    not(
+                        resideInAnyPackage(
+                            "im.redpanda.identity..",
+                            "im.redpanda.crypto",
+                            "im.redpanda.crypto.suite"))))
+        .because(
+            "NodeId/KademliaId/crypt are used by every other context, so identity must not"
+                + " depend on any of them; it may use the crypto ports and suites (MS-CA §8.1),"
+                + " but no adapter");
+  }
+
   @Test
   void identityIsALeafContext() {
-    ArchRule rule =
-        noClasses()
-            .that()
-            .resideInAnyPackage("im.redpanda.identity..")
-            .should()
-            .dependOnClassesThat(
-                resideInAPackage("im.redpanda..")
-                    .and(not(resideInAnyPackage("im.redpanda.identity.."))))
-            .because(
-                "NodeId/KademliaId/crypt are used by every other context, so identity must not"
-                    + " depend on any of them");
+    identityDependsOnlyOnTheCryptoCore().check(productionClasses);
+  }
 
-    rule.check(productionClasses);
+  @Test
+  void identityRule_rejectsAnIdentityClassThatReachesIntoAnAdapterOrAContext() {
+    JavaClasses adapterOffender =
+        new ClassFileImporter()
+            .importClasses(IdentityAdapterFixture.class, BcAlgorithmProvider.class);
+    JavaClasses contextOffender =
+        new ClassFileImporter().importClasses(IdentityContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> identityDependsOnlyOnTheCryptoCore().check(adapterOffender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("IdentityAdapterFixture");
+    assertThatThrownBy(() -> identityDependsOnlyOnTheCryptoCore().check(contextOffender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("IdentityContextFixture");
   }
 
   /**

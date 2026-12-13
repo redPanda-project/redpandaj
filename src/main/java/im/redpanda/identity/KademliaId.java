@@ -6,10 +6,10 @@
 package im.redpanda.identity;
 
 import im.redpanda.identity.crypt.Base58;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Utils;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
-import java.security.SecureRandom;
 import java.util.Arrays;
 
 public class KademliaId {
@@ -37,7 +37,7 @@ public class KademliaId {
   /** Generate a random key */
   public KademliaId() {
     keyBytes = new byte[ID_LENGTH / 8];
-    new SecureRandom().nextBytes(keyBytes);
+    SecureRandoms.nextBytes(keyBytes);
   }
 
   /**
