@@ -12,6 +12,11 @@ import im.redpanda.crypto.SuiteId;
  *
  * <p>Tests of later steps (handshake, onion codec) take their rows from {@link #registry()} too, so
  * that every protocol-level conformance run covers the fake suite.
+ *
+ * <p>This class is the only door: {@code SuiteRegistry.Builder.allowTestOnlySuites()} and {@code
+ * StandardSuites} are package-private, so a test of another package cannot build a registry with
+ * test-only rows on its own. That is why this class is public and lives in the package of the
+ * registry ({@code PublicSuiteApiTest} compiles against it from outside).
  */
 public final class TestSuites {
 
@@ -52,15 +57,24 @@ public final class TestSuites {
     return Protocol23Suites.registry();
   }
 
+  /**
+   * The fake LINK row {@code 0xFF01}, equal to {@code registry().link(FAKE_SUITE_ID)}. This is how
+   * tests of other packages (transport) get a suite whose every length differs from today's.
+   */
   public static LinkSuite fakeLink() {
     return new LinkSuite(FAKE_SUITE_ID, "L-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, PURPOSE);
   }
 
+  /**
+   * The fake ONION row {@code 0xFF01}, equal to {@code registry().onion(FAKE_SUITE_ID)}; its cell
+   * size is {@link #FAKE_CELL_SIZE}. For tests of other packages (routing).
+   */
   public static OnionSuite fakeOnion() {
     return new OnionSuite(
         FAKE_SUITE_ID, "O-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, FAKE_CELL_SIZE, PURPOSE);
   }
 
+  /** The fake E2E row {@code 0xFF01}, equal to {@code registry().e2e(FAKE_SUITE_ID)}. */
   public static E2eSuite fakeE2e() {
     return new E2eSuite(FAKE_SUITE_ID, "E-FAKE", FAKE_DH, FAKE_AEAD, FAKE_KDF, PURPOSE);
   }

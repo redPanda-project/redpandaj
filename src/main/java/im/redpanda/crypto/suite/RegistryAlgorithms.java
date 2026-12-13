@@ -13,6 +13,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * The algorithm table of a registry, derived from its rows: which algorithms are in use, in which
@@ -60,6 +62,22 @@ final class RegistryAlgorithms {
       case OnionSuite onion -> onion.kdf();
       case E2eSuite e2e -> e2e.kdf();
     };
+  }
+
+  /**
+   * The sizes in bytes that are registry values of a row rather than properties of one of its
+   * algorithms, by name and sorted by name; empty for layers that have none. Only the generated
+   * registry files need this string-keyed view; protocol code uses the typed accessor of its suite
+   * type ({@link OnionSuite#cellSize()}).
+   */
+  static SortedMap<String, Integer> sizesOf(Suite suite) {
+    SortedMap<String, Integer> sizes = new TreeMap<>();
+    switch (suite) {
+      case OnionSuite onion -> sizes.put("cellSize", onion.cellSize());
+      case LinkSuite link -> {}
+      case E2eSuite e2e -> {}
+    }
+    return Collections.unmodifiableSortedMap(sizes);
   }
 
   /** Every algorithm the rows of the registry use, once per role, ordered by id and role. */

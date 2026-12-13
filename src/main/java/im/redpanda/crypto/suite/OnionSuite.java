@@ -5,7 +5,6 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -47,10 +46,5 @@ public record OnionSuite(
   @Override
   public Layer layer() {
     return Layer.ONION;
-  }
-
-  @Override
-  public Map<String, Integer> sizes() {
-    return Map.of("cellSize", cellSize);
   }
 }

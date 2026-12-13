@@ -221,6 +221,18 @@ public final class SuiteConformance {
     assertThatThrownBy(() -> aead.open(key, otherNonce, sealed, aad))
         .as("other nonce")
         .isInstanceOf(AeadAuthenticationException.class);
+    byte[] otherAad = aad == null ? new byte[] {0x01} : aad.clone();
+    if (aad != null) {
+      otherAad[otherAad.length - 1] ^= 0x01;
+    }
+    assertThatThrownBy(() -> aead.open(key, nonce, sealed, otherAad))
+        .as("other associated data")
+        .isInstanceOf(AeadAuthenticationException.class);
+    if (aad != null) {
+      assertThatThrownBy(() -> aead.open(key, nonce, sealed, null))
+          .as("associated data left out")
+          .isInstanceOf(AeadAuthenticationException.class);
+    }
   }
 
   private static byte[] nonce(Aead aead, int counter) {

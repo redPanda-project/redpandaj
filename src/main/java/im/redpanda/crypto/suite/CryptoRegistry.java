@@ -1,14 +1,18 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.SuiteId;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
-import java.util.TreeMap;
+import java.util.stream.IntStream;
 
 /**
  * Renders the crypto registry (SPEC-crypto-agility §2.1) from {@link StandardSuites}: {@code
@@ -53,25 +57,93 @@ public final class CryptoRegistry {
   /** The MS-CA phase whose content the standard registry holds. */
   private static final int PHASE = 1;
 
-  private static final List<String> NOTES =
-      List.of(
-          "MS-CA phase 1 (crypto core): this registry lists exactly what the node ships today under"
-              + " protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
-          "Key agreement of every suite is raw X25519 Diffie-Hellman (algorithm 0x0181), not the"
-              + " X25519 DHKEM (0x0101); the shared secret always goes through the suite's KDF.",
-          "The signature scheme S-C is one algorithm producing raw signatures over the message as"
-              + " given. The composite signature prefix \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is"
-              + " not applied in phase 1.",
-          "The node does not run end-to-end crypto itself; E-C1 is listed because the registry is"
-              + " shared with the clients.",
-          "Ids are unsigned 16-bit numbers written as 0xNNNN (four upper-case hex digits). The"
-              + " high byte of a suite id is the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.",
-          "All lengths and sizes are in bytes. Algorithm lengths are read from the port"
-              + " implementations, not written down in the registry.",
-          "Suite ids 0xFF00-0xFFFF are test-only; production registries reject them and they never"
-              + " appear in this file.");
+  /**
+   * How a signature of a {@link SignatureScheme} is encoded: the signer's output as it is, no
+   * {@code SignatureBlock} around it. {@code CryptoRegistryTest} checks that against the scheme.
+   */
+  static final String SIGNATURE_ENCODING_RAW = "raw";
 
   private CryptoRegistry() {}
+
+  /**
+   * The notes at the top of both files. Whatever a note says about the rows is read from the
+   * registry (and from {@link SuiteId} for the id layout), so that a note cannot go stale when a
+   * row changes. {@code CryptoRegistryTest} asserts the remaining statements against the registry
+   * (no KEM and no algorithm {@code 0x0101} in use, signatures are the signer's raw output, the
+   * test-only range is contiguous).
+   */
+  static List<String> notes(SuiteRegistry registry) {
+    StringJoiner keyAgreements = new StringJoiner(", ");
+    Set<AlgId> seen = new LinkedHashSet<>();
+    for (Suite suite : registry.suites()) {
+      AlgId algId = RegistryAlgorithms.keyAgreementOf(suite).algId();
+      if (seen.add(algId)) {
+        keyAgreements.add(algId + " " + nameOf(registry, algId));
+      }
+    }
+    StringJoiner e2eRows = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (suite.layer() == Layer.E2E) {
+        e2eRows.add(suite.name());
+      }
+    }
+    StringJoiner layers = new StringJoiner(", ");
+    for (int highByte = 0; highByte <= 0xFF; highByte++) {
+      String prefix = String.format("0x%02X ", highByte);
+      SuiteId.of(highByte << 8).layer().ifPresent(layer -> layers.add(prefix + layer.name()));
+    }
+    return List.of(
+        "MS-CA phase "
+            + PHASE
+            + " (crypto core): this registry lists exactly what the node ships today under"
+            + " protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
+        "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
+            + " through the suite's KDF: algorithm "
+            + keyAgreements
+            + ". No suite uses a KEM; in particular the X25519 DHKEM (0x0101 in"
+            + " SPEC-crypto-agility 2.2) is not shipped.",
+        "The signature scheme "
+            + registry.signature().name()
+            + " is one algorithm producing "
+            + SIGNATURE_ENCODING_RAW
+            + " signatures over the message as given. The composite signature prefix"
+            + " \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is not applied in phase "
+            + PHASE
+            + ".",
+        "The node does not run end-to-end crypto itself; "
+            + e2eRows
+            + " is listed because the registry is shared with the clients.",
+        "Ids are unsigned 16-bit numbers written as 0xNNNN (four upper-case hex digits). The"
+            + " high byte of a suite id is the layer: "
+            + layers
+            + ".",
+        "All lengths and sizes are in bytes. Algorithm lengths are read from the port"
+            + " implementations, not written down in the registry.",
+        "Suite ids "
+            + firstTestOnlySuiteId()
+            + "-"
+            + lastTestOnlySuiteId()
+            + " are test-only; production registries reject them and they never appear in this"
+            + " file.");
+  }
+
+  /** The lowest suite id {@link SuiteId#isTestOnly()} accepts. */
+  static SuiteId firstTestOnlySuiteId() {
+    return IntStream.rangeClosed(0, 0xFFFF)
+        .mapToObj(SuiteId::of)
+        .filter(SuiteId::isTestOnly)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  /** The highest suite id {@link SuiteId#isTestOnly()} accepts. */
+  static SuiteId lastTestOnlySuiteId() {
+    return IntStream.iterate(0xFFFF, value -> value >= 0, value -> value - 1)
+        .mapToObj(SuiteId::of)
+        .filter(SuiteId::isTestOnly)
+        .findFirst()
+        .orElseThrow();
+  }
 
   /**
    * Regenerates both files from the standard registry.
@@ -102,7 +174,7 @@ public final class CryptoRegistry {
         .append(") -->\n\n");
 
     sb.append("## Notes\n\n");
-    for (String note : NOTES) {
+    for (String note : notes(registry)) {
       sb.append("- ").append(note).append("\n");
     }
 
@@ -129,7 +201,7 @@ public final class CryptoRegistry {
     sb.append("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for (Suite suite : registry.suites()) {
       StringJoiner sizes = new StringJoiner(", ");
-      sorted(suite.sizes()).forEach((name, value) -> sizes.add(name + " " + value));
+      RegistryAlgorithms.sizesOf(suite).forEach((name, value) -> sizes.add(name + " " + value));
       sb.append("| `")
           .append(suite.id())
           .append("` | ")
@@ -159,7 +231,9 @@ public final class CryptoRegistry {
         .append(cell(signature.name()))
         .append(" | `")
         .append(signature.algId())
-        .append("` | raw | ")
+        .append("` | ")
+        .append(SIGNATURE_ENCODING_RAW)
+        .append(" | ")
         .append(cell(signature.purpose()))
         .append(" |\n");
     return sb.toString();
@@ -176,13 +250,18 @@ public final class CryptoRegistry {
     sb.append("  \"generatedFrom\": ").append(quote(StandardSuites.class.getName())).append(",\n");
     sb.append("  \"phase\": ").append(PHASE).append(",\n");
 
+    List<String> notes = notes(registry);
     sb.append("  \"notes\": [\n");
-    for (int i = 0; i < NOTES.size(); i++) {
-      sb.append("    ").append(quote(NOTES.get(i))).append(separator(i, NOTES.size()));
+    for (int i = 0; i < notes.size(); i++) {
+      sb.append("    ").append(quote(notes.get(i))).append(separator(i, notes.size()));
     }
     sb.append("  ],\n");
 
-    sb.append("  \"testOnlySuiteIds\": {\"first\": \"0xFF00\", \"last\": \"0xFFFF\"},\n");
+    sb.append("  \"testOnlySuiteIds\": {\"first\": ")
+        .append(quote(firstTestOnlySuiteId().toString()))
+        .append(", \"last\": ")
+        .append(quote(lastTestOnlySuiteId().toString()))
+        .append("},\n");
 
     List<RegistryAlgorithms.Row> algorithms = RegistryAlgorithms.of(registry);
     sb.append("  \"algorithms\": [\n");
@@ -220,7 +299,7 @@ public final class CryptoRegistry {
           .append(", \"kdf\": ")
           .append(quote(RegistryAlgorithms.kdfOf(suite).algId().toString()))
           .append(", \"sizes\": ")
-          .append(object(sorted(suite.sizes())))
+          .append(object(RegistryAlgorithms.sizesOf(suite)))
           .append(", \"purpose\": ")
           .append(quote(suite.purpose()))
           .append("}")
@@ -234,7 +313,9 @@ public final class CryptoRegistry {
         .append(quote(signature.name()))
         .append(", \"algorithms\": [")
         .append(quote(signature.algId().toString()))
-        .append("], \"signatureEncoding\": \"raw\", \"usedFor\": ")
+        .append("], \"signatureEncoding\": ")
+        .append(quote(SIGNATURE_ENCODING_RAW))
+        .append(", \"usedFor\": ")
         .append(quote(signature.purpose()))
         .append("}\n");
     sb.append("  ]\n");
@@ -245,10 +326,6 @@ public final class CryptoRegistry {
   private static String nameOf(SuiteRegistry registry, AlgId algId) {
     // SuiteRegistry.Builder.build() guarantees a name for every algorithm a row uses.
     return registry.algorithmName(algId).orElseThrow();
-  }
-
-  private static Map<String, Integer> sorted(Map<String, Integer> sizes) {
-    return new TreeMap<>(sizes);
   }
 
   private static String separator(int index, int size) {

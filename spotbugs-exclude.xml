@@ -15,4 +15,18 @@
         <Class name="~im\.redpanda\.crypto\..*"/>
         <Method name="algId" params="" returns="im.redpanda.crypto.AlgId"/>
     </Match>
+    <!-- Same story for im.redpanda.crypto.SuiteId (immutable: one final int, no setter; its codec
+         method writeTo(ByteBuffer) makes SpotBugs take it for mutable): the three suite records
+         store the id they are given and hand it out again. Only the record component "id" of the
+         three suite types, only these two patterns. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Method name="id" params="" returns="im.redpanda.crypto.SuiteId"/>
+    </Match>
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Field name="id" type="im.redpanda.crypto.SuiteId"/>
+    </Match>
 </FindBugsFilter>
