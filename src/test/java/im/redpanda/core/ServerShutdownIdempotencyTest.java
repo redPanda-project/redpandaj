@@ -4,8 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.routing.graph.NodeStore;
-import java.io.IOException;
-import java.nio.file.Files;
+import im.redpanda.transport.Saver;
 import java.nio.file.Path;
 import java.security.Security;
 import java.util.concurrent.CountDownLatch;
@@ -16,6 +15,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * TD223: {@code Server.shutdown()} runs twice on a job-triggered restart. {@code
@@ -29,13 +29,13 @@ import org.junit.jupiter.api.Test;
  *
  * <p>These tests drive the real {@code Server.shutdown()}, which has two process-global effects
  * this class has to clean up after: it sets the static {@code shuttingDown} flag that every polling
- * loop in this fork reads ({@code @AfterEach} clears it again), and it writes the peers file of the
- * working directory (backed up and restored around the class).
+ * loop in this fork reads ({@code @AfterEach} clears it again), and it writes the peers file —
+ * redirected into a directory of this class, because the default {@code data/peers.json} of the
+ * working directory is shared with every other Surefire fork.
  */
 class ServerShutdownIdempotencyTest {
 
-  private static final Path PEERS_FILE = Path.of("data", "peers.json");
-  private static byte[] peersFileBackup;
+  @TempDir static Path peersDir;
 
   static {
     Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -73,17 +73,13 @@ class ServerShutdownIdempotencyTest {
   }
 
   @BeforeAll
-  static void backUpPeersFile() throws IOException {
-    if (Files.exists(PEERS_FILE)) {
-      peersFileBackup = Files.readAllBytes(PEERS_FILE);
-    }
+  static void usePrivatePeersDir() {
+    System.setProperty(Saver.PEERS_DIR_PROPERTY, peersDir.toString());
   }
 
   @AfterAll
-  static void restorePeersFile() throws IOException {
-    if (peersFileBackup != null) {
-      Files.write(PEERS_FILE, peersFileBackup);
-    }
+  static void restoreDefaultPeersDir() {
+    System.clearProperty(Saver.PEERS_DIR_PROPERTY);
   }
 
   /**

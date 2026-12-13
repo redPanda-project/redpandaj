@@ -36,6 +36,13 @@ public class Saver {
 
   public static final String SAVE_DIR = "data";
 
+  /**
+   * System property overriding the directory of the peers file (default {@link #SAVE_DIR}, relative
+   * to the working directory); used by tests so that Surefire forks sharing the working directory
+   * don't collide on {@code data/peers.json}. Read on every use, so a test can set it per test.
+   */
+  public static final String PEERS_DIR_PROPERTY = "redpanda.peers.dir";
+
   /** Header {@code format} of the peers file. */
   static final String FORMAT = "redpanda-peers";
 
@@ -104,7 +111,7 @@ public class Saver {
     JsonObject document = StateFormat.document(FORMAT, VERSION);
     document.add("peers", peersJson);
 
-    File mkdirs = new File(SAVE_DIR);
+    File mkdirs = new File(saveDir());
     mkdirs.mkdir();
 
     synchronized (SAVE_LOCK) {
@@ -195,16 +202,20 @@ public class Saver {
     return new HashMap<>();
   }
 
+  private static String saveDir() {
+    return System.getProperty(PEERS_DIR_PROPERTY, SAVE_DIR);
+  }
+
   static File peersFile() {
-    return new File(SAVE_DIR + "/peers.json");
+    return new File(saveDir() + "/peers.json");
   }
 
   static File tmpPeersFile() {
-    return new File(SAVE_DIR + "/peers.json.tmp");
+    return new File(saveDir() + "/peers.json.tmp");
   }
 
   /** The pre-T117 Java-serialized peer list. Never read, never deleted — only reported. */
   static File legacyPeersFile() {
-    return new File(SAVE_DIR + "/peers.dat");
+    return new File(saveDir() + "/peers.dat");
   }
 }
