@@ -3,13 +3,13 @@ package im.redpanda.routing.graph;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
 import im.redpanda.transport.Peer;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -73,7 +73,6 @@ public class NodeStore {
   private DefaultDirectedWeightedGraph<Node, NodeEdge> nodeGraph;
   private long lastTimeEdgeAdded = 0;
   private final ServerContext serverContext;
-  private final SecureRandom random = new SecureRandom();
 
   /**
    * Guards {@link #nodeGraph}. Not final: a store built to replace a broken one takes over the lock
@@ -646,7 +645,7 @@ public class NodeStore {
     if (nodeEdges.size() < 10) {
       return;
     }
-    NodeEdge randomEdge = nodeEdges.get(random.nextInt(nodeEdges.size()));
+    NodeEdge randomEdge = nodeEdges.get(SecureRandoms.nextInt(nodeEdges.size()));
     double edgeWeight = nodeGraph.getEdgeWeight(randomEdge);
     edgeWeight++;
     if (edgeWeight > PeerPerformanceTestGarlicMessageJob.MAX_WEIGHT) {

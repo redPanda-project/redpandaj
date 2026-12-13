@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.dht.ChannelDht;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.RecordLookupJob;
@@ -31,6 +33,8 @@ import org.junit.jupiter.api.Test;
  * router test. Also covers the not-found answer and that an invalid record is not stored.
  */
 class RecordDhtRouterTest {
+
+  private static final OnionSuite SUITE = Protocol23Suites.onion();
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -110,8 +114,8 @@ class RecordDhtRouterTest {
   private byte[] singleLayerPacket(byte[] plaintext, int packetId) throws Exception {
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            node.getNodeId().getEncryptionPubKey(), node.getOwnNodeId(), plaintext);
-    return FlaschenpostV2.buildPacket(packetId, node.getOwnNodeId(), body);
+            SUITE, node.getNodeId().encryptionPublicKey(), node.getOwnNodeId(), plaintext);
+    return FlaschenpostV2.buildPacket(SUITE, packetId, node.getOwnNodeId(), body);
   }
 
   @Test

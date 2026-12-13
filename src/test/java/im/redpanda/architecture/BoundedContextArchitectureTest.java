@@ -18,8 +18,10 @@ import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
+import im.redpanda.identity.NodeId;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
 import org.junit.jupiter.api.Test;
 
@@ -242,6 +244,45 @@ class BoundedContextArchitectureTest {
     return CompositeArchRule.of(ports).and(suites).and(adapters);
   }
 
+  /**
+   * MS-CA §8.1 for one context that has been moved onto the crypto ports: its classes reach
+   * algorithms through {@code im.redpanda.crypto} and {@code crypto.suite} only and randomness
+   * through {@code identity.crypt.SecureRandoms}. Neither a library, nor an adapter, nor the legacy
+   * helper {@code CryptoUtils}, nor the BouncyCastle bridges of {@code NodeId} (deleted in T189
+   * step 07; named by string so that this rule survives their deletion).
+   *
+   * @param packageIdentifier ArchUnit package identifier of the context, e.g. {@code
+   *     "im.redpanda.routing.."}
+   */
+  static ArchRule contextUsesCryptoOnlyThroughPorts(String packageIdentifier) {
+    ArchRule libraries =
+        noClasses()
+            .that()
+            .resideInAPackage(packageIdentifier)
+            .should()
+            .dependOnClassesThat(
+                resideInAnyPackage(
+                        "org.bouncycastle..", "javax.crypto..", "im.redpanda.crypto.provider.bc..")
+                    .or(HasName.Predicates.name("java.security.SecureRandom"))
+                    .or(HasName.Predicates.name("java.security.MessageDigest"))
+                    .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
+            .because(
+                "protocol code depends on the crypto ports only (MS-CA §8): no library, no adapter,"
+                    + " no CryptoUtils; randomness comes from identity.crypt.SecureRandoms");
+    ArchRule bridges =
+        noClasses()
+            .that()
+            .resideInAPackage(packageIdentifier)
+            .should()
+            .callMethod(NodeId.class, "getEncryptionPubKey")
+            .orShould()
+            .callMethod(NodeId.class, "getEncryptionKey")
+            .because(
+                "the BouncyCastle views of NodeId are a bridge until T189 step 07; use"
+                    + " encryptionPublicKey()/encryptionPrivateKey()");
+    return CompositeArchRule.of(libraries).and(bridges);
+  }
+
   @Test
   void theCryptoPackagesFollowTheirDependencyTable() {
     cryptoPackagesFollowTheirDependencyTable().check(productionClasses);
@@ -261,6 +302,29 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("SuiteDependencyFixture");
+  }
+
+  @Test
+  void routingUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(productionClasses);
+  }
+
+  @Test
+  void cryptoPortsRule_rejectsARoutingClassThatReachesPastThePorts() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(RoutingCryptoFixture.class, NodeId.class);
+
+    assertThatThrownBy(
+            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.security.SecureRandom")
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("javax.crypto.Cipher")
+        .hasMessageContaining("org.bouncycastle.crypto.params.X25519PublicKeyParameters")
+        .hasMessageContaining("im.redpanda.identity.crypt.CryptoUtils")
+        .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider")
+        .hasMessageContaining("getEncryptionPubKey()")
+        .hasMessageContaining("getEncryptionKey()");
   }
 
   @Test

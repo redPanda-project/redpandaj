@@ -3,11 +3,14 @@ package im.redpanda.routing;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.dht.ChannelDht;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
 import im.redpanda.dht.RecordLookupJob;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
@@ -16,7 +19,6 @@ import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.Peer;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,8 +46,6 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public final class GarlicRouter {
-
-  private static final SecureRandom RANDOM = new SecureRandom();
 
   /**
    * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
@@ -97,7 +97,8 @@ public final class GarlicRouter {
 
   /** Entry point for a received FLASCHENPOST_V2 payload (the raw 2048-byte packet). */
   public static void handle(ServerContext serverContext, byte[] packet) {
-    FlaschenpostV2 fp = FlaschenpostV2.parse(packet);
+    OnionSuite suite = Protocol23Suites.onion();
+    FlaschenpostV2 fp = FlaschenpostV2.parse(suite, packet);
     if (fp == null) {
       log.debug("dropping malformed flaschenpost v2 packet");
       return;
@@ -113,16 +114,16 @@ public final class GarlicRouter {
 
     byte[] plaintext;
     try {
-      plaintext = fp.decryptLayer(serverContext.getNodeId().getEncryptionKey());
+      plaintext = fp.decryptLayer(serverContext.getNodeId().encryptionPrivateKey());
     } catch (GeneralSecurityException e) {
       // not encrypted to us or tampered with — drop silently, never flood-forward
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
       return;
     }
 
-    byte cmd = plaintext[0]; // MIN_CIPHERTEXT_LEN guarantees at least one plaintext byte
+    byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
-      case FlaschenpostV2.CMD_FORWARD -> handleForward(serverContext, plaintext);
+      case FlaschenpostV2.CMD_FORWARD -> handleForward(suite, serverContext, plaintext);
       case FlaschenpostV2.CMD_DELIVER -> handleDeliver(serverContext, plaintext, false);
       case FlaschenpostV2.CMD_DELIVER_TAGGED -> handleDeliver(serverContext, plaintext, true);
       case FlaschenpostV2.CMD_DELIVER_ACKED -> handleDeliverAcked(serverContext, plaintext);
@@ -133,12 +134,13 @@ public final class GarlicRouter {
   }
 
   /** CMD_FORWARD: [1 cmd][20 next_hop][body = nonce|ephemeral_pub|ct_len|ct]. */
-  private static void handleForward(ServerContext serverContext, byte[] plaintext) {
+  private static void handleForward(
+      OnionSuite suite, ServerContext serverContext, byte[] plaintext) {
     int minLen =
         1
             + KademliaId.ID_LENGTH_BYTES
-            + FlaschenpostV2.BODY_HEADER_LEN
-            + FlaschenpostV2.MIN_CIPHERTEXT_LEN;
+            + FlaschenpostV2.bodyHeaderLength(suite)
+            + FlaschenpostV2.minCiphertextLength(suite);
     if (plaintext.length < minLen) {
       log.debug("flaschenpost v2 forward layer too short, dropping");
       return;
@@ -150,12 +152,12 @@ public final class GarlicRouter {
     byte[] rebuilt;
     try {
       // fresh random packet_id so the dedup caches on the next hops never collide
-      rebuilt = FlaschenpostV2.buildPacket(RANDOM.nextInt(), innerNextHop, body);
+      rebuilt = FlaschenpostV2.buildPacket(suite, SecureRandoms.nextInt(), innerNextHop, body);
     } catch (IllegalArgumentException e) {
       log.debug("flaschenpost v2 inner packet invalid, dropping: {}", e.getMessage());
       return;
     }
-    if (FlaschenpostV2.parse(rebuilt) == null) {
+    if (FlaschenpostV2.parse(suite, rebuilt) == null) {
       log.debug("rebuilt flaschenpost v2 packet invalid, dropping");
       return;
     }

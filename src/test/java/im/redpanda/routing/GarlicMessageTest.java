@@ -137,7 +137,8 @@ class GarlicMessageTest {
     GarlicMessage tampered = new GarlicMessage(serverContext, content);
     assertTrue(tampered.isTargetedToUs());
 
-    assertThrows(javax.crypto.AEADBadTagException.class, () -> tampered.decryptPayload());
+    assertThrows(
+        im.redpanda.crypto.AeadAuthenticationException.class, () -> tampered.decryptPayload());
 
     // the high-level parse path must drop the payload without content and without throwing
     tampered.parseContent();

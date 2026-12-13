@@ -1,17 +1,18 @@
 package im.redpanda.routing;
 
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.mailbox.RoutingAckSender;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
 import java.util.List;
 import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 
 /**
  * Shared reverse-garlic dispatch: sends an arbitrary payload back to a sender through the
@@ -27,8 +28,6 @@ import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
  */
 @Slf4j
 public final class ReverseGarlic {
-
-  private static final SecureRandom RANDOM = new SecureRandom();
 
   /**
    * Global rate limiter for hop-carrying reverse-garlic emission (L1, bug hunt 2026-07-26).
@@ -84,7 +83,7 @@ public final class ReverseGarlic {
     }
     byte[] packet;
     try {
-      packet = buildOnion(returnPath, payload);
+      packet = buildOnion(Protocol23Suites.onion(), returnPath, payload);
     } catch (GeneralSecurityException | IllegalArgumentException e) {
       log.debug("failed to build reverse-garlic onion, dropping: {}", e.getMessage());
       return;
@@ -114,7 +113,7 @@ public final class ReverseGarlic {
    * layer for the last hop, wrapped in {@code CMD_FORWARD} layers along the return path in reverse
    * order.
    */
-  private static byte[] buildOnion(ReturnPath returnPath, byte[] payload)
+  static byte[] buildOnion(OnionSuite suite, ReturnPath returnPath, byte[] payload)
       throws GeneralSecurityException {
     List<ReturnPath.Hop> hops = returnPath.hops();
     ReturnPath.Hop last = hops.get(hops.size() - 1);
@@ -130,7 +129,8 @@ public final class ReverseGarlic {
 
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            new X25519PublicKeyParameters(last.encryptionPub(), 0),
+            suite,
+            suite.keyAgreement().publicKey(last.encryptionPub()),
             last.kademliaId(),
             deliver.array());
 
@@ -142,10 +142,12 @@ public final class ReverseGarlic {
       forward.put(body);
       body =
           FlaschenpostV2.encryptLayer(
-              new X25519PublicKeyParameters(hop.encryptionPub(), 0),
+              suite,
+              suite.keyAgreement().publicKey(hop.encryptionPub()),
               hop.kademliaId(),
               forward.array());
     }
-    return FlaschenpostV2.buildPacket(RANDOM.nextInt(), hops.get(0).kademliaId(), body);
+    return FlaschenpostV2.buildPacket(
+        suite, SecureRandoms.nextInt(), hops.get(0).kademliaId(), body);
   }
 }
