@@ -2,7 +2,13 @@ package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
+import java.security.InvalidKeyException;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -245,6 +251,105 @@ class OutboundAuthOutcomeTest {
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(ERROR, true);
     assertThat(check(key, null, signature)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+  }
+
+  /**
+   * A verifier with 5-byte keys and 7-byte signatures; a signature is valid if every byte of it is
+   * the first key byte plus the first message byte. Keys starting with 0x66 do not decode.
+   */
+  private static final class TinyVerifier implements Verifier {
+    private final AlgId algId = Protocol23Suites.signature().algId();
+    private byte[] lastMessage;
+
+    @Override
+    public AlgId algId() {
+      return algId;
+    }
+
+    @Override
+    public int publicKeyLength() {
+      return 5;
+    }
+
+    @Override
+    public int signatureLength() {
+      return 7;
+    }
+
+    @Override
+    public PublicKey publicKey(byte[] encoded) throws InvalidKeyException {
+      if (encoded[0] == 0x66) {
+        throw new InvalidKeyException("tiny key does not decode");
+      }
+      return new PublicKey(algId, encoded);
+    }
+
+    @Override
+    public boolean verify(PublicKey publicKey, byte[] message, byte[] sig) {
+      lastMessage = message.clone();
+      byte expected = (byte) (publicKey.bytes()[0] + message[0]);
+      for (byte b : sig) {
+        if (b != expected) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  /**
+   * Nothing in the check is tied to Ed25519's sizes: key and signature length come from the
+   * verifier, and what it is asked to verify is {@code [0x02 | signing bytes]}.
+   */
+  @Test
+  void lengthsAndTheVersionedMessageComeFromTheVerifier() {
+    TinyVerifier tiny = new TinyVerifier();
+    byte[] tinyKey = {10, 0, 0, 0, 0};
+    byte[] tinySignature = new byte[7];
+    Arrays.fill(tinySignature, (byte) 12); // 10 + version byte 0x02
+    long now = System.currentTimeMillis();
+
+    events.clear();
+    assertThat(
+            new OutboundAuth(tiny)
+                .verify(tinyKey, PAYLOAD, tinySignature, now, ohId, "t1".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.OK);
+    assertThat(events).isEmpty();
+    assertThat(tiny.lastMessage[0]).isEqualTo(OutboundAuth.SIGNING_VERSION_ED25519);
+    assertThat(Arrays.copyOfRange(tiny.lastMessage, 1, tiny.lastMessage.length)).isEqualTo(PAYLOAD);
+
+    events.clear();
+    assertThat(new OutboundAuth(tiny).verify(key, PAYLOAD, signature, now, ohId, "t2".getBytes()))
+        .as("an Ed25519 key is not a key of this verifier")
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(KEY_LENGTH + "32 bytes", false);
+
+    events.clear();
+    assertThat(
+            new OutboundAuth(tiny)
+                .verify(tinyKey, PAYLOAD, new byte[64], now, ohId, "t3".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(LENGTH, false);
+
+    events.clear();
+    assertThat(
+            new OutboundAuth(tiny)
+                .verify(tinyKey, PAYLOAD, new byte[7], now, ohId, "t4".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+
+    events.clear();
+    assertThat(
+            new OutboundAuth(tiny)
+                .verify(
+                    new byte[] {0x66, 0, 0, 0, 0},
+                    PAYLOAD,
+                    new byte[3],
+                    now,
+                    ohId,
+                    "t5".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(ERROR, true);
   }
 }

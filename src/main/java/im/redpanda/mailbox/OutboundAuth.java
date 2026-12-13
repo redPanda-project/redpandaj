@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-public class OutboundAuth {
+public final class OutboundAuth {
 
   private static final Logger logger = LogManager.getLogger();
 
