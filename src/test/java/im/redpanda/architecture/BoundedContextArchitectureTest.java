@@ -362,6 +362,7 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("TransportCryptoLibraryFixture.javaxCrypto")
         .hasMessageContaining("TransportCryptoLibraryFixture.bouncyCastle")
         .hasMessageContaining("TransportCryptoLibraryFixture.cryptoUtils")
+        .hasMessageContaining("TransportCryptoLibraryFixture.adapter")
         .hasMessageContaining("TransportNodeIdViewFixture.publicView")
         .hasMessageContaining("TransportNodeIdViewFixture.privateView");
   }

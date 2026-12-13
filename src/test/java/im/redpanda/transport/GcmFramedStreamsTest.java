@@ -304,4 +304,67 @@ class GcmFramedStreamsTest {
         IllegalArgumentException.class,
         () -> new GcmFramedStreams(aead, randomKey(), new byte[33]));
   }
+
+  /**
+   * The frame counter is a {@code long}: an AEAD whose nonce cannot hold it is refused when the
+   * stream is built, before a frame is written. Eight bytes are the smallest nonce that fits.
+   */
+  @Test
+  void aeadWithANonceShorterThanTheFrameCounterIsRejected() {
+    byte[] key = randomKey();
+
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new GcmFramedStreams(new NonceLengthStubAead(7), key, key));
+    assertEquals("AEAD nonce of 7 bytes cannot hold the 8-byte frame counter", e.getMessage());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new GcmFramedStreams(new NonceLengthStubAead(0), key, key));
+
+    GcmFramedStreams smallest = new GcmFramedStreams(new NonceLengthStubAead(8), key, key);
+    ByteBuffer wire = ByteBuffer.allocate(64);
+    smallest.encrypt(ByteBuffer.wrap(new byte[] {1, 2, 3}), wire);
+    assertEquals(4 + 8 + 3, wire.position());
+  }
+
+  /** An "AEAD" that only declares lengths: 32-byte key, the given nonce length, no tag. */
+  private static final class NonceLengthStubAead implements Aead {
+
+    private final int nonceLength;
+
+    NonceLengthStubAead(int nonceLength) {
+      this.nonceLength = nonceLength;
+    }
+
+    @Override
+    public AlgId algId() {
+      return AlgId.of(0xFFFD);
+    }
+
+    @Override
+    public int keyLength() {
+      return 32;
+    }
+
+    @Override
+    public int nonceLength() {
+      return nonceLength;
+    }
+
+    @Override
+    public int tagLength() {
+      return 0;
+    }
+
+    @Override
+    public byte[] seal(byte[] key, byte[] nonce, byte[] plaintext, byte[] aad) {
+      return plaintext.clone();
+    }
+
+    @Override
+    public byte[] open(byte[] key, byte[] nonce, byte[] ciphertextAndTag, byte[] aad) {
+      return ciphertextAndTag.clone();
+    }
+  }
 }

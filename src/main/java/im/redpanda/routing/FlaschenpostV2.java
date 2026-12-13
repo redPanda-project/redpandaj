@@ -236,7 +236,6 @@ public final class FlaschenpostV2 {
   public static byte[] encryptLayer(
       OnionSuite suite, PublicKey hopEncryptionKey, KademliaId hopId, byte[] plaintext)
       throws GeneralSecurityException {
-    Objects.requireNonNull(hopEncryptionKey, "hopEncryptionKey");
     DiffieHellman keyAgreement = suite.keyAgreement();
     Aead aead = suite.aead();
 
@@ -245,6 +244,9 @@ public final class FlaschenpostV2 {
     KeyPair ephemeralKey = keyAgreement.generateKeyPair();
     byte[] ephemeralPub = ephemeralKey.publicKey().bytes();
 
+    // a missing hop key is a NullPointerException, and only here: the old code failed inside the
+    // key agreement, after both draws
+    Objects.requireNonNull(hopEncryptionKey, "hopEncryptionKey");
     byte[] key =
         deriveKey(
             suite, keyAgreement.agree(ephemeralKey.privateKey(), hopEncryptionKey), ephemeralPub);

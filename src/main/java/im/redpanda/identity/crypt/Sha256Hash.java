@@ -41,8 +41,8 @@ public class Sha256Hash {
   /**
    * Creates a Sha256Hash by decoding the given hex string. It must be 64 characters long.
    *
-   * @throws IllegalArgumentException if the string is not 64 characters long or is not hex, see
-   *     {@link Utils#decodeHex(String)}
+   * @throws IllegalArgumentException if the string is not 64 characters long
+   * @throws IllegalStateException if the string is not hex, see {@link Utils#decodeHex(String)}
    */
   public Sha256Hash(String hexString) {
     checkArgument(hexString.length() == 64);
