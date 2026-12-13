@@ -1,7 +1,10 @@
 package im.redpanda.mailbox;
 
-import im.redpanda.identity.NodeId;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.crypt.Utils;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -54,6 +57,22 @@ public class OutboundAuth {
       new ConcurrentHashMap<>();
 
   private final AtomicLong lastCleanupMs = new AtomicLong(0);
+
+  /**
+   * Verifies the signatures of the v2 signing-byte format; key and signature lengths are read from
+   * it.
+   */
+  private final Verifier verifier;
+
+  /** Checks with the signature scheme of protocol 23 (Ed25519). */
+  public OutboundAuth() {
+    this(Protocol23Suites.signature().verifier());
+  }
+
+  /** For tests that run the check over another verifier. */
+  OutboundAuth(Verifier verifier) {
+    this.verifier = Objects.requireNonNull(verifier, "verifier");
+  }
 
   public enum AuthResult {
     OK,
@@ -154,21 +173,19 @@ public class OutboundAuth {
    */
   private boolean verifySignature(byte[] ohAuthPublicKey, byte[] signingBytes, byte[] signature) {
     try {
-      if (ohAuthPublicKey.length == NodeId.KEY_COMPONENT_LEN) {
-        // Ed25519: clients send only the 32-byte verify key as oh_auth_public_key
-        org.bouncycastle.crypto.params.Ed25519PublicKeyParameters verifyKey =
-            new org.bouncycastle.crypto.params.Ed25519PublicKeyParameters(ohAuthPublicKey, 0);
-        if (signature == null || signature.length != NodeId.SIGNATURE_LEN) {
+      if (ohAuthPublicKey.length == verifier.publicKeyLength()) {
+        // Ed25519: clients send only the 32-byte verify key as oh_auth_public_key. Decoded before
+        // the signature is looked at: a key that is no valid encoding ends in the catch below.
+        PublicKey verifyKey = verifier.publicKey(ohAuthPublicKey);
+        if (signature == null || signature.length != verifier.signatureLength()) {
           logger.warn("OutboundAuth: invalid Ed25519 signature length");
           return false;
         }
-        org.bouncycastle.crypto.signers.Ed25519Signer signer =
-            new org.bouncycastle.crypto.signers.Ed25519Signer();
-        signer.init(false, verifyKey);
         // v2 signing-byte format: 1-byte version/algorithm prefix before CMD_BYTE
-        signer.update(SIGNING_VERSION_ED25519);
-        signer.update(signingBytes, 0, signingBytes.length);
-        if (!signer.verifySignature(signature)) {
+        byte[] versioned = new byte[1 + signingBytes.length];
+        versioned[0] = SIGNING_VERSION_ED25519;
+        System.arraycopy(signingBytes, 0, versioned, 1, signingBytes.length);
+        if (!verifier.verify(verifyKey, versioned, signature)) {
           logger.warn("OutboundAuth: Ed25519 signature verification failed");
           return false;
         }

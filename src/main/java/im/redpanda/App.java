@@ -3,6 +3,7 @@ package im.redpanda;
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.dht.KademliaSearchJobHousekeeper;
 import im.redpanda.mailbox.OhAnnounceJob;
@@ -37,6 +38,10 @@ public class App {
   private static final Logger logger = LogManager.getLogger();
 
   public static void main(String[] args) throws IOException {
+
+    // Composition root: the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
+    // First statement, so the provider is installed before any other class of the node runs.
+    BcProviderRegistration.ensureRegistered();
 
     System.out.println(
         """

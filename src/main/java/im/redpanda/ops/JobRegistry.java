@@ -1,5 +1,6 @@
 package im.redpanda.ops;
 
+import im.redpanda.identity.crypt.SecureRandoms;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
@@ -36,7 +37,7 @@ public final class JobRegistry {
     try {
       int jobId;
       do {
-        jobId = Job.rand.nextInt();
+        jobId = SecureRandoms.nextInt();
       } while (runningJobs.containsKey(jobId));
       job.jobId = jobId;
       runningJobs.put(jobId, job);

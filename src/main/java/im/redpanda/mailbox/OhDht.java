@@ -5,12 +5,11 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.dht.KadContent;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.outbound.v1.OhNodeRecord;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
-import java.security.Security;
 import java.util.Arrays;
 import java.util.List;
 
@@ -35,10 +34,6 @@ import java.util.List;
  */
 public final class OhDht {
 
-  static {
-    Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
-  }
-
   /** Domain separation tag: announce keys live in their own namespace, distinct from node ids. */
   private static final byte[] DOMAIN_TAG =
       "redpanda.oh.announce.v1".getBytes(StandardCharsets.UTF_8);
@@ -48,8 +43,6 @@ public final class OhDht {
 
   /** Maximum age of an announce record before it is considered stale at resolve time. */
   public static final long MAX_RECORD_AGE_MS = 1000L * 60 * 60 * 26; // 26h: daily rotation + slack
-
-  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
   private OhDht() {}
 
@@ -103,7 +96,7 @@ public final class OhDht {
         padLen <= RECORD_SIZE_BYTES - unpadded;
         padLen++) {
       byte[] padding = new byte[padLen];
-      SECURE_RANDOM.nextBytes(padding);
+      SecureRandoms.nextBytes(padding);
       byte[] serialized = record.setPadding(ByteString.copyFrom(padding)).build().toByteArray();
       if (serialized.length == RECORD_SIZE_BYTES) {
         return serialized;
