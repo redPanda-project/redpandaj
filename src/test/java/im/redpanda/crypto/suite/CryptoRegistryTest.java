@@ -10,6 +10,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.KeyPair;
+import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import java.io.IOException;
 import java.io.InputStream;
@@ -233,6 +234,36 @@ class CryptoRegistryTest {
         .contains("algorithm 0x0181 X25519", ", 0xFF81 Fake DH (test-only).");
     assertThat(withFakeRows.get(3)).contains("; E-C1, E-FAKE is listed");
     assertThat(withFakeRows.get(7)).startsWith("The LINK row 0x0100 L-P23 is");
+  }
+
+  /**
+   * Review 02-7: the LINK note lists the LINK rows from the registry but calls all of them "the
+   * link of protocol 23 (raw X25519)" in fixed text. That claim is checked here: the LINK rows are
+   * exactly protocol 23's link, over raw X25519, and the note names exactly them. A phase-2 L-C1
+   * row turns this red until the note is rewritten.
+   */
+  @Test
+  void theLinkNoteNamesExactlyTheLinkRows_whichAreProtocol23sLinkOverRawX25519() {
+    List<SuiteId> links =
+        standard.suites().stream()
+            .filter(suite -> suite.layer() == Layer.LINK && !suite.id().isTestOnly())
+            .map(Suite::id)
+            .toList();
+    LinkSuite protocol23 = Protocol23Suites.link();
+
+    assertThat(links)
+        .as("rewrite the LINK note of CryptoRegistry.notes when another LINK row arrives")
+        .containsExactly(protocol23.id());
+    assertThat(standard.algorithmName(protocol23.keyAgreement().algId()).orElseThrow())
+        .contains("X25519")
+        .contains("raw");
+    assertThat(CryptoRegistry.notes(standard).get(7))
+        .startsWith(
+            "The LINK row "
+                + protocol23.id()
+                + " "
+                + protocol23.name()
+                + " is the link of protocol 23 (raw X25519)");
   }
 
   /**

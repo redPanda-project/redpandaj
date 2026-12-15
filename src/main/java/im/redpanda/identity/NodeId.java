@@ -79,7 +79,10 @@ public class NodeId {
   private transient PrivateKey encryptionKey;
   private transient PublicKey encryptionPubKey;
 
-  KademliaId kademliaId;
+  // transient as well: with keys it is only a cache of SHA-256(verifyKey), and a reflective
+  // round trip must not graft a foreign id onto the freshly generated keys of the public
+  // no-argument constructor (an object equal to the original whose keys do not match its id).
+  transient KademliaId kademliaId;
 
   private NodeId(
       PrivateKey signingKey,

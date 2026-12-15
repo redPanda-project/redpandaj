@@ -8,6 +8,7 @@ import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import java.security.InvalidKeyException;
 import org.junit.jupiter.api.Test;
 
 /** {@link SuiteRegistry}: lookups, unknown ids, the test-only range, builder checks. */
@@ -188,7 +189,7 @@ class SuiteRegistryTest {
   }
 
   @Test
-  void theSignatureSchemeRefusesHalvesOfDifferentAlgorithms() {
+  void theSignatureSchemeRefusesHalvesOfDifferentAlgorithmsOrLengths() {
     SignatureScheme scheme = standard.signature();
     assertThat(scheme.algId()).isEqualTo(scheme.verifier().algId());
 
@@ -223,10 +224,52 @@ class SuiteRegistryTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("0x0201")
         .hasMessageContaining("0xFF21");
+    assertThatThrownBy(
+            () ->
+                new SignatureScheme(
+                    "S-X", scheme.signer(), withLengths(scheme.verifier(), 0, 1), "x"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("signature 64 / 65");
+    assertThatThrownBy(
+            () ->
+                new SignatureScheme(
+                    "S-X", scheme.signer(), withLengths(scheme.verifier(), 1, 0), "x"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("public key 32 / 33");
     assertThatThrownBy(() -> new SignatureScheme(" ", scheme.signer(), scheme.verifier(), "x"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new SignatureScheme("S-X", null, scheme.verifier(), "x"))
         .isInstanceOf(NullPointerException.class);
+  }
+
+  /** The verifier with its declared public key and signature lengths grown by the given deltas. */
+  private static Verifier withLengths(Verifier real, int publicKeyDelta, int signatureDelta) {
+    return new Verifier() {
+      @Override
+      public AlgId algId() {
+        return real.algId();
+      }
+
+      @Override
+      public int publicKeyLength() {
+        return real.publicKeyLength() + publicKeyDelta;
+      }
+
+      @Override
+      public int signatureLength() {
+        return real.signatureLength() + signatureDelta;
+      }
+
+      @Override
+      public PublicKey publicKey(byte[] encoded) throws InvalidKeyException {
+        return real.publicKey(encoded);
+      }
+
+      @Override
+      public boolean verify(PublicKey publicKey, byte[] message, byte[] signature) {
+        return real.verify(publicKey, message, signature);
+      }
+    };
   }
 
   private static SuiteRegistry.Builder fakeAlgorithms() {

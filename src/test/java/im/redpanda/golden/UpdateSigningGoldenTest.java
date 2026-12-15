@@ -133,6 +133,9 @@ class UpdateSigningGoldenTest {
     // Base58 of the 128-byte private export; line breaks of either kind anywhere are ignored
     String base58 = Reference.base58(Fixtures.privateExport(SIGNER));
     String keyFileContent = base58.substring(0, 40) + "\r\n" + base58.substring(40) + "\n";
+    // NB: "key-file.base58" pins the encoding this test computes itself (Reference.base58), not
+    // bytes the node produced; the node is held to it by the release step below, which must read
+    // this key file and sign with exactly this key
     GOLDEN.text("key-file.base58", base58);
     Path keyFile = directory.resolve("privateSigningKey.txt");
     Files.writeString(keyFile, keyFileContent, StandardCharsets.US_ASCII);

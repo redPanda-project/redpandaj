@@ -18,7 +18,8 @@ import java.util.Objects;
  *
  * @param name registry name of the signature set this scheme stands in for
  * @param signer the signing half
- * @param verifier the verifying half, same algorithm as the signer
+ * @param verifier the verifying half: same algorithm, public key length and signature length as the
+ *     signer (the registry row of the scheme shows the signer's lengths)
  * @param purpose what the scheme is used for
  */
 public record SignatureScheme(String name, Signer signer, Verifier verifier, String purpose) {
@@ -39,6 +40,22 @@ public record SignatureScheme(String name, Signer signer, Verifier verifier, Str
               + signer.algId()
               + " / "
               + verifier.algId());
+    }
+    if (signer.publicKeyLength() != verifier.publicKeyLength()
+        || signer.signatureLength() != verifier.signatureLength()) {
+      throw new IllegalArgumentException(
+          "signature scheme "
+              + name
+              + ": signer and verifier of "
+              + signer.algId()
+              + " declare different lengths: public key "
+              + signer.publicKeyLength()
+              + " / "
+              + verifier.publicKeyLength()
+              + ", signature "
+              + signer.signatureLength()
+              + " / "
+              + verifier.signatureLength());
     }
   }
 
