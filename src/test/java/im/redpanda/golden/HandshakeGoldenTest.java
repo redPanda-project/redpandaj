@@ -154,6 +154,10 @@ class HandshakeGoldenTest {
         Reference.hkdfSha256(shared, smaller, Fixtures.ascii("tcp-client"), 32);
     byte[] serverToClientKey =
         Reference.hkdfSha256(shared, larger, Fixtures.ascii("tcp-server"), 32);
+    // NB: "*.client-verify-key-is-the-smaller-one" and "*.key.*" pin values this test computes
+    // itself (Arrays.compareUnsigned, Reference.hkdfSha256), not bytes the node produced; the node
+    // is held to them by the frames below, which must equal the reference frames under exactly
+    // these keys
     golden.text(
         prefix + ".client-verify-key-is-the-smaller-one", Boolean.toString(clientIsSmaller));
     golden.bytes(prefix + ".key.client-to-server", clientToServerKey);

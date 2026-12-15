@@ -57,8 +57,9 @@ import org.junit.platform.commons.support.AnnotationSupport;
  * never mistaken for a green one. The property alone (without the environment variable) fails every
  * golden class. New values belong in a new file; the existing files are frozen. The file is written
  * below {@code src/test/resources/golden} (override with {@code -Dredpanda.golden.dir=...},
- * relative to the Maven base directory). A new value must be reviewed like a wire format, because
- * that is what it pins.
+ * relative to the Maven base directory), and in that mode it is also the only file read: the copy
+ * on the class path is ignored, so a file deleted from the source tree is recorded anew. A new
+ * value must be reviewed like a wire format, because that is what it pins.
  */
 final class GoldenFile implements AfterEachCallback, AfterAllCallback {
 
@@ -268,17 +269,19 @@ final class GoldenFile implements AfterEachCallback, AfterAllCallback {
     String source;
     Path file = directory().resolve(name + ".golden");
     try {
-      if (regenerate && Files.exists(file)) {
-        // merge into the file that will be written, not into the copy on the class path
+      if (regenerate) {
+        // merge into the file that will be written, never into the copy on the class path: a
+        // stale copy in target/test-classes of a file deleted from the source tree would make the
+        // run read old values, record nothing and pass
+        if (!Files.exists(file)) {
+          return; // a new file
+        }
         content = Files.readString(file, StandardCharsets.UTF_8);
         source = file.toString();
       } else {
         source = "/golden/" + name + ".golden";
         try (InputStream in = GoldenFile.class.getResourceAsStream(source)) {
           if (in == null) {
-            if (regenerate) {
-              return; // a new file
-            }
             fail("golden resource %s is missing (see GoldenFile for how to add one)", source);
             return;
           }
