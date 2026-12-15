@@ -48,6 +48,12 @@ class TestOnlyDhKemTest extends KemContract {
             hex.parseHex("a2a60d09348788add92059e4507243cf1a6bc8f7bd371d6ebab3fcfab3d7f795")));
   }
 
+  /** A DH-based KEM: the degenerate X25519 keys of RFC 7748 §6.1, as for {@link BcX25519}. */
+  @Override
+  protected List<byte[]> degenerateRecipientKeys() {
+    return new BcX25519Test().degeneratePeerKeys();
+  }
+
   /** The KEM itself; see the class comment of the test. */
   private record TestOnlyDhKem(DiffieHellman dh, Kdf kdf) implements Kem {
 

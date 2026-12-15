@@ -15,9 +15,9 @@ import java.util.random.RandomGenerator;
 /**
  * Deliberate offender for {@code BoundedContextArchitectureTest}: a class in the adapter package
  * {@code im.redpanda.crypto.provider.bc} that makes key material with a randomness other than
- * {@link SecureRandom} and reaches the environment (files, sockets, logging, preferences). The
- * adapters may use all of {@code java.security}, so the one {@code SecureRandom} here must not be
- * reported. Test source only, never run.
+ * {@link SecureRandom} and reaches the environment (files, sockets, logging, preferences). {@code
+ * SecureRandom} is on the adapters' class list, so its use here must not be reported by the
+ * dependency table. Test source only, never run.
  */
 public final class AdapterJdkFixture {
 
