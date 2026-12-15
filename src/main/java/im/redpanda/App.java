@@ -4,7 +4,6 @@ import im.redpanda.core.LocalSettings;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
-import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.dht.KademliaSearchJobHousekeeper;
 import im.redpanda.mailbox.OhAnnounceJob;
@@ -30,9 +29,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Set;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -41,19 +37,14 @@ public class App {
 
   private static final Logger logger = LogManager.getLogger();
 
+  private static final long SENTRY_FLUSH_TIMEOUT_MILLIS = 5_000;
+
   public static void main(String[] args) throws IOException {
 
     // Composition root: the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
     // Kept for behavioural parity with 0bcb045 only: no code path asks for the JCA provider "BC"
     // (see BcProviderRegistration).
     BcProviderRegistration.ensureRegistered();
-
-    // Fail fast, before anything reads or writes node state, if the crypto registry cannot be
-    // built: every later first use would report it as something else (an unreadable identity
-    // file, a malformed garlic message, ...).
-    if (!cryptoRegistryUsable(App::touchCryptoRegistry)) {
-      System.exit(1);
-    }
 
     System.out.println(
         """
@@ -95,6 +86,14 @@ public class App {
       Log.sentryAllowed = true;
     }
 
+    // Fail fast, before anything reads or writes node state, if the crypto registry cannot be
+    // built or its algorithms do not compute: every later first use would report it as something
+    // else (an unreadable identity file, a malformed garlic message, ...). After Sentry.init, which
+    // reads no node state, so that a broken jar rolled out by the updater still reports.
+    if (!cryptoStartCheck()) {
+      System.exit(1);
+    }
+
     if (gitRev != null) {
       logger.info("found git revision: " + gitRev + " Sentry: " + activateSentry);
     } else {
@@ -107,43 +106,38 @@ public class App {
     new ListenConsole(serverContext).start();
   }
 
-  /** Builds the protocol-23 crypto registry (on first use) by asking it for every suite in use. */
-  private static void touchCryptoRegistry() {
-    Protocol23Suites.link();
-    Protocol23Suites.onion();
-    Protocol23Suites.signature();
+  /**
+   * The start-up check of the crypto core: builds the protocol-23 crypto registry and runs the
+   * known-answer {@link CryptoSelfTest} on its ports. Draws no randomness and touches no file.
+   *
+   * @return whether the node may start; if not, the fatal line has been logged
+   */
+  static boolean cryptoStartCheck() {
+    return cryptoRegistryUsable(CryptoSelfTest::run);
   }
 
   /**
-   * The start-up check of the crypto registry: runs {@code touchRegistry} and reports whether it
-   * completed. If it fails, logs one fatal line that names the failure and its whole cause chain;
+   * Runs {@code check} and reports whether it completed. If it fails, logs one fatal line naming
+   * the failure (whose message names its cause) and reports it to Sentry when Sentry is enabled;
    * the caller then must not start the node.
    */
-  static boolean cryptoRegistryUsable(Runnable touchRegistry) {
+  static boolean cryptoRegistryUsable(Runnable check) {
     try {
-      touchRegistry.run();
+      check.run();
       return true;
     } catch (RuntimeException | LinkageError e) {
       logger.fatal(
-          "the crypto registry could not be built - redpanda cannot start (no node state was read"
-              + " or written): {}",
-          causeChain(e),
+          "the crypto registry is not usable - redpanda cannot start (no node state was read or"
+              + " written): {}",
+          e.toString(),
           e);
+      if (Log.sentryAllowed) {
+        Log.sentry(e);
+        // the caller exits right away: deliver the event first
+        Sentry.flush(SENTRY_FLUSH_TIMEOUT_MILLIS);
+      }
       return false;
     }
-  }
-
-  /** {@code e} and each of its causes, outermost first. */
-  static String causeChain(Throwable e) {
-    StringBuilder chain = new StringBuilder();
-    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable t = e; t != null && seen.add(t); t = t.getCause()) {
-      if (chain.length() > 0) {
-        chain.append(" <- caused by ");
-      }
-      chain.append(t);
-    }
-    return chain.toString();
   }
 
   private static void startServer(ServerContext serverContext) {

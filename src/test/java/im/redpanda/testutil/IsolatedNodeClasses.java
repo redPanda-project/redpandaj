@@ -10,6 +10,8 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A second copy of the node's classes ({@code im.redpanda..}, production and test) in a class
@@ -24,6 +26,7 @@ public final class IsolatedNodeClasses extends URLClassLoader {
   private static final String SERVICE = "META-INF/services/im.redpanda.crypto.AlgorithmProvider";
 
   private final URL services;
+  private final Set<String> hidden = ConcurrentHashMap.newKeySet();
 
   private IsolatedNodeClasses(URL[] classPath, URL services) {
     super(classPath, IsolatedNodeClasses.class.getClassLoader());
@@ -43,6 +46,17 @@ public final class IsolatedNodeClasses extends URLClassLoader {
     Files.writeString(registration, provider.getName() + "\n");
     URL[] classPath = {locationOf(productionClass), locationOf(provider)};
     return new IsolatedNodeClasses(classPath, registration.toUri().toURL());
+  }
+
+  /**
+   * Hides the named classes from the node's classes in this loader, the way a jar that lacks them
+   * would: a node class that refers to one gets a {@link NoClassDefFoundError} on first use. Only
+   * direct references from {@code im.redpanda..} classes are affected; library classes resolve
+   * their own references through the shared loader.
+   */
+  public IsolatedNodeClasses hiding(String... classNames) {
+    hidden.addAll(List.of(classNames));
+    return this;
   }
 
   private static URL locationOf(Class<?> type) {
@@ -70,6 +84,9 @@ public final class IsolatedNodeClasses extends URLClassLoader {
 
   @Override
   protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+    if (hidden.contains(name)) {
+      throw new ClassNotFoundException(name + " is hidden by the test");
+    }
     if (!name.startsWith("im.redpanda.")) {
       return super.loadClass(name, resolve);
     }
