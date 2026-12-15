@@ -7,16 +7,15 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
 import im.redpanda.transport.PeerProtocolException;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.Arrays;
 import java.util.Map;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the protocol-23 transport handshake between two fixed identities under fixed
@@ -39,21 +38,16 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class HandshakeGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("handshake");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("handshake");
 
   /** Values added in review round 1 (J0-1); {@code handshake.golden} itself stays untouched. */
-  private static final GoldenFile GOLDEN_KEY_ORDER = GoldenFile.open("handshake-key-order");
+  @RegisterExtension
+  static final GoldenFile GOLDEN_KEY_ORDER = GoldenFile.open("handshake-key-order");
 
   private static final byte[] FIRST_FROM_CLIENT = Fixtures.ascii("first frame, client to server");
   private static final byte[] SECOND_FROM_CLIENT = Fixtures.counting(0, 300);
   private static final byte[] FIRST_FROM_SERVER = Fixtures.ascii("first frame, server to client");
   private static final byte[] SECOND_FROM_SERVER = new byte[] {0x05};
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-    GOLDEN_KEY_ORDER.save();
-  }
 
   /** Both ends of one connection after the key exchange. */
   private record Connection(

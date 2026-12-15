@@ -16,17 +16,16 @@ import im.redpanda.outbound.v1.RoutingAck;
 import im.redpanda.routing.GarlicRouter;
 import im.redpanda.routing.ReverseGarlic;
 import im.redpanda.transport.Peer;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of flaschenpost v2 — the fixed 2048-byte onion packet ({@code [0x02][4 packet_id][20
@@ -62,7 +61,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class FlaschenpostGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("flaschenpost");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("flaschenpost");
 
   private static final byte CMD_FORWARD = 0x01;
   private static final byte CMD_DELIVER = 0x02;
@@ -76,11 +75,6 @@ class FlaschenpostGoldenTest {
 
   /** Header bytes in front of a layer body: version + packet id + next hop. */
   private static final int PACKET_PREFIX = 1 + 4 + 20;
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   /** A node that hosts the mailbox {@code ohId}. */
   private record Host(ServerContext context, OutboundMailboxStore mailbox) {}

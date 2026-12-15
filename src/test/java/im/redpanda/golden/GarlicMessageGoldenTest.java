@@ -14,14 +14,13 @@ import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.Peer;
-import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the garlic message v2 ({@code [0x02][len][20 dest][12 nonce][32 eph][ctLen][ct]},
@@ -54,14 +53,9 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class GarlicMessageGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("garlic-message");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("garlic-message");
 
   private static final int JOB_ID = 0x1A2B3C4D;
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   /** What the node queued for the peer: the content of the single FlaschenpostPut frame. */
   private static byte[] takeForwarded(Peer peer) throws InvalidProtocolBufferException {

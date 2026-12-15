@@ -5,10 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
-import java.io.IOException;
 import java.util.Arrays;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the node identity: key derivation from a seed, the 64-byte public and 128-byte
@@ -22,14 +21,9 @@ import org.junit.jupiter.api.Test;
  */
 class IdentityGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("identity");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("identity");
 
   private static final byte[] MESSAGE = Fixtures.ascii("redpanda golden message #1");
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   @Test
   void fromSeedDerivesBothKeypairsAndTheKademliaId() {

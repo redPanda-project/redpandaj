@@ -20,11 +20,10 @@ import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
 import im.redpanda.transport.Peer;
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the mailbox (outbound handle) authentication: the signing-byte layout of the five
@@ -59,7 +58,7 @@ import org.junit.jupiter.api.Test;
  */
 class MailboxAuthGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("mailbox-auth");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("mailbox-auth");
 
   private static final String OWNER = "mailbox-owner";
   private static final byte[] OH_ID = Fixtures.counting(0xE0, 20);
@@ -76,11 +75,6 @@ class MailboxAuthGoldenTest {
   private OutboundService service;
   private int nextPort = 9800;
   private int nextNonce = 1;
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   @BeforeEach
   void setUp() {

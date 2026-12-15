@@ -4,10 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.identity.NodeId;
 import im.redpanda.updater.Updater;
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the update signature (jar and android apk use the same envelope): {@code
@@ -29,17 +28,12 @@ import org.junit.jupiter.api.Test;
  */
 class UpdateSignatureGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("update-signature");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("update-signature");
 
   /** 2026-08-01T00:00:00Z — a release timestamp above the build-time floor. */
   private static final long TIMESTAMP = 1785542400000L;
 
   private static final byte[] JAR = Fixtures.counting(0x50, 4096);
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   private static byte[] signedBytes(long timestamp, byte[] file) {
     return ByteBuffer.allocate(8 + file.length).putLong(timestamp).put(file).array();
