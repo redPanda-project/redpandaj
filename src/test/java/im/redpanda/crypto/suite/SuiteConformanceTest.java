@@ -37,7 +37,7 @@ class SuiteConformanceTest {
 
     assertThat(names)
         .containsExactly(
-            "LINK 0x0101 L-C1",
+            "LINK 0x0100 L-P23",
             "LINK 0xFF01 L-FAKE",
             "ONION 0x0201 O-C1",
             "ONION 0xFF01 O-FAKE",

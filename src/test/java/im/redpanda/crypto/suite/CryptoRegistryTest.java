@@ -67,7 +67,7 @@ class CryptoRegistryTest {
     assertThat(markdown)
         .contains("| `0xFF31` | Fake AEAD (test-only) | AEAD | key 40, nonce 8, tag 20 |");
     assertThat(ids(JsonParser.parseString(json).getAsJsonObject().getAsJsonArray("suites")))
-        .containsExactly("0x0101", "0xFF01", "0x0201", "0xFF01", "0x0301", "0xFF01");
+        .containsExactly("0x0100", "0xFF01", "0x0201", "0xFF01", "0x0301", "0xFF01");
   }
 
   @Test
@@ -160,8 +160,8 @@ class CryptoRegistryTest {
     assertLengths(hkdf, "hash", link.kdf().hashLength(), "maxExpand", link.kdf().maxExpandLength());
 
     JsonArray suites = root.getAsJsonArray("suites");
-    assertThat(ids(suites)).containsExactly("0x0101", "0x0201", "0x0301");
-    String[] names = {"L-C1", "O-C1", "E-C1"};
+    assertThat(ids(suites)).containsExactly("0x0100", "0x0201", "0x0301");
+    String[] names = {"L-P23", "O-C1", "E-C1"};
     String[] layers = {"LINK", "ONION", "E2E"};
     for (int i = 0; i < suites.size(); i++) {
       JsonObject suite = suites.get(i).getAsJsonObject();
@@ -189,7 +189,9 @@ class CryptoRegistryTest {
     assertThat(scheme.get("name").getAsString()).isEqualTo("S-C");
     assertThat(scheme.getAsJsonArray("algorithms").toString()).isEqualTo("[\"0x0201\"]");
     assertThat(scheme.get("signatureEncoding").getAsString()).isEqualTo("raw");
-    assertThat(scheme.get("usedFor").getAsString()).isNotBlank();
+    assertThat(scheme.get("usedFor").getAsString())
+        .startsWith("Usage under protocol 23: node identity records")
+        .contains("With protocol 24 node identities move to S-H");
   }
 
   /**
@@ -214,11 +216,23 @@ class CryptoRegistryTest {
     assertThat(notes.get(3)).contains("; E-C1 is listed");
     assertThat(notes.get(4)).contains("the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.");
     assertThat(notes.get(6)).startsWith("Suite ids 0xFF00-0xFFFF are test-only");
+    assertThat(notes.get(7))
+        .startsWith("The LINK row 0x0100 L-P23 is the link of protocol 23")
+        .contains("L-C1 (0x0101 in SPEC-crypto-agility 2.3")
+        .contains("is not in phase 1");
+    assertThat(notes.get(8))
+        .isEqualTo(
+            "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and"
+                + " suite ids are separate namespaces, so one number can name both: 0x0201 is"
+                + " Ed25519 (RFC 8032) in the algorithm table and O-C1 in the suite table.");
+    assertThat(notes.get(9)).contains("notes, purpose and usedFor are informative");
+    assertThat(notes).hasSize(10);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
         .contains("algorithm 0x0181 X25519", ", 0xFF81 Fake DH (test-only).");
     assertThat(withFakeRows.get(3)).contains("; E-C1, E-FAKE is listed");
+    assertThat(withFakeRows.get(7)).startsWith("The LINK row 0x0100 L-P23 is");
   }
 
   /**
@@ -233,6 +247,9 @@ class CryptoRegistryTest {
         .contains("No suite uses a KEM")
         .contains("X25519 DHKEM (0x0101");
     assertThat(ids(root.getAsJsonArray("algorithms"))).doesNotContain("0x0101");
+    assertThat(ids(root.getAsJsonArray("suites")))
+        .as("no L-C1 in phase 1")
+        .doesNotContain("0x0101");
     for (JsonElement algorithm : root.getAsJsonArray("algorithms")) {
       assertThat(algorithm.getAsJsonObject().get("role").getAsString()).isNotEqualTo("KEM");
     }

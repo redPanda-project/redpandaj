@@ -96,7 +96,7 @@ public final class Protocol23Suites {
       SuiteRegistry registry = StandardSuites.registry(sole(found));
       return new Resolved(
           registry,
-          registry.link(StandardSuites.L_C1).orElseThrow(),
+          registry.link(StandardSuites.L_P23).orElseThrow(),
           registry.onion(StandardSuites.O_C1).orElseThrow(),
           registry.e2e(StandardSuites.E_C1).orElseThrow());
     }

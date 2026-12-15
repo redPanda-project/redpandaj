@@ -34,7 +34,7 @@ class Protocol23SuitesTest {
         .containsSame(Protocol23Suites.onion());
     assertThat(registry.e2e(Protocol23Suites.e2e().id())).containsSame(Protocol23Suites.e2e());
     assertThat(Protocol23Suites.signature()).isSameAs(registry.signature());
-    assertThat(Protocol23Suites.link().name()).isEqualTo("L-C1");
+    assertThat(Protocol23Suites.link().name()).isEqualTo("L-P23");
     assertThat(Protocol23Suites.onion().name()).isEqualTo("O-C1");
     assertThat(Protocol23Suites.e2e().name()).isEqualTo("E-C1");
     assertThat(Protocol23Suites.signature().name()).isEqualTo("S-C");

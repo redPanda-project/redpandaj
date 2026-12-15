@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Test;
 /** {@link SuiteRegistry}: lookups, unknown ids, the test-only range, builder checks. */
 class SuiteRegistryTest {
 
-  private static final SuiteId L_C1 = SuiteId.of(0x0101);
+  private static final SuiteId L_P23 = SuiteId.of(0x0100);
   private static final SuiteId O_C1 = SuiteId.of(0x0201);
   private static final SuiteId E_C1 = SuiteId.of(0x0301);
 
@@ -21,13 +21,13 @@ class SuiteRegistryTest {
 
   @Test
   void aLookupFindsARowOnlyInItsOwnLayer() {
-    assertThat(standard.link(L_C1)).map(LinkSuite::name).contains("L-C1");
+    assertThat(standard.link(L_P23)).map(LinkSuite::name).contains("L-P23");
     assertThat(standard.onion(O_C1)).map(OnionSuite::name).contains("O-C1");
     assertThat(standard.e2e(E_C1)).map(E2eSuite::name).contains("E-C1");
 
     assertThat(standard.link(O_C1)).isEmpty();
     assertThat(standard.onion(E_C1)).isEmpty();
-    assertThat(standard.e2e(L_C1)).isEmpty();
+    assertThat(standard.e2e(L_P23)).isEmpty();
   }
 
   @Test
@@ -42,12 +42,12 @@ class SuiteRegistryTest {
 
   @Test
   void shippedListsTheIdsOfALayerInRegistryOrder() {
-    assertThat(standard.shipped(Layer.LINK)).containsExactly(L_C1);
+    assertThat(standard.shipped(Layer.LINK)).containsExactly(L_P23);
     assertThat(standard.shipped(Layer.ONION)).containsExactly(O_C1);
     assertThat(standard.shipped(Layer.E2E)).containsExactly(E_C1);
 
     assertThat(TestSuites.registry().shipped(Layer.LINK))
-        .containsExactly(L_C1, TestSuites.FAKE_SUITE_ID);
+        .containsExactly(L_P23, TestSuites.FAKE_SUITE_ID);
     assertThatThrownBy(() -> standard.shipped(Layer.LINK).add(O_C1))
         .isInstanceOf(UnsupportedOperationException.class);
     assertThatThrownBy(() -> standard.suites().clear())
@@ -61,7 +61,7 @@ class SuiteRegistryTest {
     assertThat(extended.link(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeLink());
     assertThat(extended.onion(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeOnion());
     assertThat(extended.e2e(TestSuites.FAKE_SUITE_ID)).contains(TestSuites.fakeE2e());
-    assertThat(extended.link(L_C1)).isEqualTo(standard.link(L_C1));
+    assertThat(extended.link(L_P23)).isEqualTo(standard.link(L_P23));
     assertThat(extended.signature()).isEqualTo(standard.signature());
     assertThat(extended.algorithmName(FakeAead.ALG_ID)).contains("Fake AEAD (test-only)");
     assertThat(standard.link(TestSuites.FAKE_SUITE_ID))
@@ -117,12 +117,12 @@ class SuiteRegistryTest {
     assertThatThrownBy(
             () ->
                 new OnionSuite(
-                    L_C1, "O-X", link.keyAgreement(), link.aead(), link.kdf(), 512, "wrong layer"))
+                    L_P23, "O-X", link.keyAgreement(), link.aead(), link.kdf(), 512, "wrong layer"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(
             () ->
                 new E2eSuite(
-                    L_C1, "E-X", link.keyAgreement(), link.aead(), link.kdf(), "wrong layer"))
+                    L_P23, "E-X", link.keyAgreement(), link.aead(), link.kdf(), "wrong layer"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(
             () ->
