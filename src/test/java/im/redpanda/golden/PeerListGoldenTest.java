@@ -12,13 +12,12 @@ import im.redpanda.proto.SendPeerList;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the peer-list gossip (wire commands 7 REQUEST_PEERLIST and 8 SEND_PEERLIST): for
@@ -37,17 +36,12 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class PeerListGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("peer-list");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("peer-list");
 
   // public (documentation) addresses: the gossip filter drops local addresses for remote peers
   private static final String BOB_IP = "203.0.113.7";
   private static final String CAROL_IP = "198.51.100.23";
   private static final String ANONYMOUS_IP = "192.0.2.99";
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   private static PeerInfoProto entry(String ip, int port, String name) {
     return PeerInfoProto.newBuilder()
