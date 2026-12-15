@@ -86,7 +86,12 @@ final class RegistryAlgorithms {
     return Collections.unmodifiableSortedMap(sizes);
   }
 
-  /** Every algorithm the rows of the registry use, once per role, ordered by id and role. */
+  /**
+   * Every algorithm the rows of the registry use, once per role, ordered by id and role.
+   *
+   * @throws IllegalStateException if two port instances of the same algorithm and role report
+   *     different lengths — the registry could show only one of them
+   */
   static List<Row> of(SuiteRegistry registry) {
     Map<String, Row> rows = new LinkedHashMap<>();
     for (Suite suite : registry.suites()) {
@@ -107,7 +112,18 @@ final class RegistryAlgorithms {
   }
 
   private static void add(Map<String, Row> rows, Row row) {
-    rows.putIfAbsent(hex(row.id()) + "/" + row.role(), row);
+    Row previous = rows.putIfAbsent(hex(row.id()) + "/" + row.role(), row);
+    if (previous != null && !previous.lengths().equals(row.lengths())) {
+      throw new IllegalStateException(
+          "crypto registry: algorithm "
+              + hex(row.id())
+              + " in role "
+              + row.role()
+              + " is used by two port instances with different lengths: "
+              + previous.lengths()
+              + " and "
+              + row.lengths());
+    }
   }
 
   /** The registry's text form of an algorithm id: {@code 0x} and four upper-case hex digits. */

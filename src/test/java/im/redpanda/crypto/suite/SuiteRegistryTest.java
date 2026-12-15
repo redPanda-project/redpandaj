@@ -103,6 +103,36 @@ class SuiteRegistryTest {
         .hasMessageContaining("LINK");
   }
 
+  /**
+   * J2-8: the algorithm table shows one row per (id, role), so two port instances of the same
+   * algorithm must agree on every length. Here the fake DH wrapped twice: same id {@code 0xFF81},
+   * every length one byte larger.
+   */
+  @Test
+  void twoPortsOfOneAlgorithmWithDifferentLengthsFailTheBuild() {
+    FakeDiffieHellman wrappedTwice = new FakeDiffieHellman(TestSuites.FAKE_DH);
+    LinkSuite fake = TestSuites.fakeLink();
+    SuiteRegistry.Builder builder =
+        fakeAlgorithms()
+            .from(standard)
+            .allowTestOnlySuites()
+            .link(fake)
+            .link(
+                new LinkSuite(
+                    SuiteId.of(0xFF02),
+                    "L-FAKE2",
+                    wrappedTwice,
+                    fake.aead(),
+                    fake.kdf(),
+                    "same DH id, other lengths"));
+
+    assertThat(wrappedTwice.algId()).isEqualTo(TestSuites.FAKE_DH.algId());
+    assertThatThrownBy(builder::build)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("algorithm 0xFF81 in role DH")
+        .hasMessageContaining("different lengths");
+  }
+
   @Test
   void aSuiteIdMustBelongToTheLayerOfItsType() {
     LinkSuite link = TestSuites.fakeLink();
