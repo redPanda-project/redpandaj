@@ -3330,11 +3330,20 @@ class BoundedContextArchitectureTest {
         .anyMatch(A_SUITE_OR_A_PORT);
   }
 
-  /** A field or code unit that a class outside the crypto core declares, non-private, by hand. */
+  /**
+   * A field or code unit that a class outside the crypto core declares, non-private, by hand. The
+   * constructor of an anonymous or local class is left out like a synthetic member: javac passes
+   * the captured variables through it ({@code PeerInHandshake$1.<init>(LinkSuite)}), and no source
+   * outside the enclosing method can name the class to call it (round 1 pass 3, the sister of
+   * finding 9). Its methods and fields stay in: one that returns a suite still needs a supertype
+   * that says so to leave the method.
+   */
   private static boolean anOpenDeclarationOutside(JavaMember member) {
     return !resideInAPackage(CRYPTO_CORE).test(member.getOwner())
         && !member.getModifiers().contains(JavaModifier.PRIVATE)
-        && !member.getModifiers().contains(JavaModifier.SYNTHETIC);
+        && !member.getModifiers().contains(JavaModifier.SYNTHETIC)
+        && !(member instanceof JavaConstructor
+            && (member.getOwner().isAnonymousClass() || member.getOwner().isLocalClass()));
   }
 
   /** The key of {@link #SUITE_OR_PORT_DECLARATIONS_OUTSIDE} for a field or a code unit. */
@@ -4034,6 +4043,10 @@ class BoundedContextArchitectureTest {
         .as("javac still generates the captured field this test is about")
         .anyMatch(field -> field.getName().startsWith("val$"));
     entryPointsKeepTheirSuiteToThemselves(List.of(fixture)).check(offender);
+    suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly().check(offender);
+    assertThat(suiteOrPortDeclarationsOutside(offender))
+        .as("the anonymous class's constructor carries the captured suite, and is no hand-over")
+        .isEmpty();
   }
 
   /** Finding 7 in the crypto packages: the clock, identity hashes, threads of a pool. */
