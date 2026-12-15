@@ -56,6 +56,11 @@ public final class PortsEnvironmentFixture {
     return System.getProperty("crypto.provider") + System.getenv("CRYPTO");
   }
 
+  /** Key material on stderr through an allowed exception type. */
+  public static void printKey(String hexKey) {
+    new IllegalStateException(hexKey).printStackTrace();
+  }
+
   /** Reflection without naming {@code java.lang.reflect}. */
   @SuppressWarnings("deprecation")
   public static Object reflect() throws ReflectiveOperationException {
