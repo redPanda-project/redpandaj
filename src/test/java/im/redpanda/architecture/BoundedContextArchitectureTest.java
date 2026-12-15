@@ -1,12 +1,17 @@
 package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.belongToAnyOf;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
@@ -15,16 +20,22 @@ import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
+import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
+import im.redpanda.transport.TransportAdapterFixture;
+import java.io.IOException;
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -199,15 +210,41 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
+   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
+   * {@code ServiceLoader} ({@code java.util..}), buffers ({@code java.nio..}), and from {@code
+   * java.security} only the checked exception types the ports declare ({@code
+   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
+   * in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — and reflection stay out: they
+   * belong to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      resideInAnyPackage("java.lang", "java.util..", "java.nio..")
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (java.lang, java.util.., java.nio.., java.security exceptions)");
+
+  /**
+   * The two JDK types beyond {@link #PURE_JDK} that {@code crypto.suite} really needs: the registry
+   * generator ({@code CryptoRegistry.main}) writes the two registry files, whose {@code
+   * Files.writeString} throws {@code IOException}, and prints their paths to {@code System.out}.
+   * Nothing else of {@code java.io}.
+   */
+  private static final DescribedPredicate<JavaClass> REGISTRY_GENERATOR_IO =
+      belongToAnyOf(IOException.class, PrintStream.class);
+
+  /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
-   * exist: the ports know only the JDK, the registry only the ports, the adapters only the ports
-   * (and their libraries). {@code crypto.suite} in particular must not see an adapter: port
-   * implementations reach it through the {@code AlgorithmProvider} SPI.
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
+   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
+   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
-   * without anybody having to think of it first. {@code java..} is the JDK as far as these packages
-   * may use it; {@code javax.crypto..} is named for the adapters only.
+   * without anybody having to think of it first. Ports and registry get the narrowed {@link
+   * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, no reflection); only the adapters may use all of
+   * {@code java..}, and {@code javax.crypto..} is named for them alone.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
@@ -216,16 +253,17 @@ class BoundedContextArchitectureTest {
             .that()
             .resideInAPackage("im.redpanda.crypto")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage("im.redpanda.crypto", "java..")
+            .onlyDependOnClassesThat(resideInAPackage("im.redpanda.crypto").or(PURE_JDK))
             .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
     ArchRule suites =
         classes()
             .that()
             .resideInAPackage("im.redpanda.crypto.suite")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite", "java..")
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite")
+                    .or(PURE_JDK)
+                    .or(REGISTRY_GENERATOR_IO))
             .because(
                 "the registry is pure composition over the ports (MS-CA §8.1): no adapter, no"
                     + " other context, no library; "
@@ -280,6 +318,17 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void cryptoRule_rejectsAPortsClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
+  }
+
+  @Test
   void cryptoRule_rejectsASuiteClassThatReachesIntoAContext() {
     JavaClasses offender = cryptoClassesWith(SuiteDependencyFixture.class, FlaschenpostV2.class);
 
@@ -287,6 +336,17 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(SuiteDependencyFixture.class.getName())
         .hasMessageContaining(FlaschenpostV2.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsASuiteClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(SuiteJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(SuiteJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
   }
 
   @Test
@@ -298,6 +358,54 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
         .hasMessageContaining(Protocol23Suites.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
+    JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterContextFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName());
+  }
+
+  /**
+   * TD320: the adapter package is named in exactly one place outside itself, the composition root
+   * ({@code im.redpanda.App} installs the BouncyCastle provider through {@code
+   * BcProviderRegistration}). Everybody else gets port implementations through the {@code
+   * AlgorithmProvider} SPI, so swapping or adding a provider touches the root and nothing else.
+   */
+  static ArchRule onlyTheCompositionRootKnowsTheAdapters() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackages("im.redpanda", "im.redpanda.crypto.provider.bc..")
+        .should()
+        .dependOnClassesThat()
+        .resideInAPackage("im.redpanda.crypto.provider.bc..")
+        .because(
+            "the adapters are wired in the composition root and nowhere else (MS-CA §8.1, TD320);"
+                + " a context that names an adapter has bypassed the ports");
+  }
+
+  @Test
+  void theAdaptersAreKnownToTheCompositionRootOnly() {
+    onlyTheCompositionRootKnowsTheAdapters().check(productionClasses);
+  }
+
+  @Test
+  void adapterRule_rejectsAContextClassThatNamesAnAdapter() {
+    // Peer: a class outside the root that names no adapter, so the rule has a clean subject too
+    JavaClasses context =
+        new ClassFileImporter()
+            .importClasses(
+                TransportAdapterFixture.class, BcAlgorithmProvider.class, AlgId.class, Peer.class);
+
+    assertThatThrownBy(() -> onlyTheCompositionRootKnowsTheAdapters().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportAdapterFixture.adapter")
+        .hasMessageContaining(BcAlgorithmProvider.class.getName())
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
   }
 
   @Test

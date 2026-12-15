@@ -1,5 +1,7 @@
 package im.redpanda.crypto.suite;
 
+import static im.redpanda.crypto.suite.RegistryAlgorithms.hex;
+
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
@@ -23,6 +25,13 @@ import java.util.stream.IntStream;
  * <p>The output is deterministic: rows in registry order, algorithms by id, {@code \n} line ends,
  * no timestamp. Lengths come from the port implementations, so the generator needs the adapters on
  * the class path.
+ *
+ * <p><b>How to read the format</b> (also stated in the notes of both files): an algorithm is
+ * addressed by the pair {@code (id, role)}, a suite by its {@code id}. Algorithm ids and suite ids
+ * are separate namespaces — {@code 0x0201} is the algorithm Ed25519 and the suite O-C1. The prose
+ * fields {@code notes}, {@code purpose} and {@code usedFor} are informative; a mirror (the light
+ * client's registry test) must not compare them. Ids are written by the registry itself ({@link
+ * RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
@@ -69,8 +78,8 @@ public final class CryptoRegistry {
    * The notes at the top of both files. Whatever a note says about the rows is read from the
    * registry (and from {@link SuiteId} for the id layout), so that a note cannot go stale when a
    * row changes. {@code CryptoRegistryTest} asserts the remaining statements against the registry
-   * (no KEM and no algorithm {@code 0x0101} in use, signatures are the signer's raw output, the
-   * test-only range is contiguous).
+   * (no KEM and no algorithm {@code 0x0101} in use, no suite {@code 0x0101} L-C1, signatures are
+   * the signer's raw output, the test-only range is contiguous).
    */
   static List<String> notes(SuiteRegistry registry) {
     StringJoiner keyAgreements = new StringJoiner(", ");
@@ -78,13 +87,19 @@ public final class CryptoRegistry {
     for (Suite suite : registry.suites()) {
       AlgId algId = RegistryAlgorithms.keyAgreementOf(suite).algId();
       if (seen.add(algId)) {
-        keyAgreements.add(algId + " " + nameOf(registry, algId));
+        keyAgreements.add(hex(algId) + " " + nameOf(registry, algId));
       }
     }
     StringJoiner e2eRows = new StringJoiner(", ");
     for (Suite suite : registry.suites()) {
       if (suite.layer() == Layer.E2E) {
         e2eRows.add(suite.name());
+      }
+    }
+    StringJoiner protocol23Links = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (suite.layer() == Layer.LINK && !suite.id().isTestOnly()) {
+        protocol23Links.add(hex(suite.id()) + " " + suite.name());
       }
     }
     StringJoiner layers = new StringJoiner(", ");
@@ -120,11 +135,42 @@ public final class CryptoRegistry {
         "All lengths and sizes are in bytes. Algorithm lengths are read from the port"
             + " implementations, not written down in the registry.",
         "Suite ids "
-            + firstTestOnlySuiteId()
+            + hex(firstTestOnlySuiteId())
             + "-"
-            + lastTestOnlySuiteId()
+            + hex(lastTestOnlySuiteId())
             + " are test-only; production registries reject them and they never appear in this"
-            + " file.");
+            + " file.",
+        "The LINK row "
+            + protocol23Links
+            + " is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the"
+            + " flag day. L-C1 (0x0101 in SPEC-crypto-agility 2.3, the new handshake over the"
+            + " X25519 DHKEM) is not in phase "
+            + PHASE
+            + "; it arrives with phase 2. A registry id is never redefined.",
+        "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite"
+            + " ids are separate namespaces"
+            + sharedNumberExample(registry)
+            + ".",
+        "The prose fields notes, purpose and usedFor are informative; a mirror of this registry"
+            + " must not compare them.");
+  }
+
+  /** The first suite whose number is also an algorithm's number, as an example clause, or "". */
+  private static String sharedNumberExample(SuiteRegistry registry) {
+    for (Suite suite : registry.suites()) {
+      for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(registry)) {
+        if (hex(row.id()).equals(hex(suite.id()))) {
+          return ", so one number can name both: "
+              + hex(suite.id())
+              + " is "
+              + nameOf(registry, row.id())
+              + " in the algorithm table and "
+              + suite.name()
+              + " in the suite table";
+        }
+      }
+    }
+    return "";
   }
 
   /** The lowest suite id {@link SuiteId#isTestOnly()} accepts. */
@@ -185,7 +231,7 @@ public final class CryptoRegistry {
       StringJoiner lengths = new StringJoiner(", ");
       row.lengths().forEach((name, value) -> lengths.add(name + " " + value));
       sb.append("| `")
-          .append(row.id())
+          .append(hex(row.id()))
           .append("` | ")
           .append(cell(nameOf(registry, row.id())))
           .append(" | ")
@@ -203,7 +249,7 @@ public final class CryptoRegistry {
       StringJoiner sizes = new StringJoiner(", ");
       RegistryAlgorithms.sizesOf(suite).forEach((name, value) -> sizes.add(name + " " + value));
       sb.append("| `")
-          .append(suite.id())
+          .append(hex(suite.id()))
           .append("` | ")
           .append(cell(suite.name()))
           .append(" | ")
@@ -211,11 +257,11 @@ public final class CryptoRegistry {
           .append(" | ")
           .append(RegistryAlgorithms.ROLE_DH)
           .append(" `")
-          .append(RegistryAlgorithms.keyAgreementOf(suite).algId())
+          .append(hex(RegistryAlgorithms.keyAgreementOf(suite).algId()))
           .append("` | `")
-          .append(RegistryAlgorithms.aeadOf(suite).algId())
+          .append(hex(RegistryAlgorithms.aeadOf(suite).algId()))
           .append("` | `")
-          .append(RegistryAlgorithms.kdfOf(suite).algId())
+          .append(hex(RegistryAlgorithms.kdfOf(suite).algId()))
           .append("` | ")
           .append(sizes.length() == 0 ? "-" : sizes.toString())
           .append(" | ")
@@ -230,7 +276,7 @@ public final class CryptoRegistry {
     sb.append("| ")
         .append(cell(signature.name()))
         .append(" | `")
-        .append(signature.algId())
+        .append(hex(signature.algId()))
         .append("` | ")
         .append(SIGNATURE_ENCODING_RAW)
         .append(" | ")
@@ -258,9 +304,9 @@ public final class CryptoRegistry {
     sb.append("  ],\n");
 
     sb.append("  \"testOnlySuiteIds\": {\"first\": ")
-        .append(quote(firstTestOnlySuiteId().toString()))
+        .append(quote(hex(firstTestOnlySuiteId())))
         .append(", \"last\": ")
-        .append(quote(lastTestOnlySuiteId().toString()))
+        .append(quote(hex(lastTestOnlySuiteId())))
         .append("},\n");
 
     List<RegistryAlgorithms.Row> algorithms = RegistryAlgorithms.of(registry);
@@ -268,7 +314,7 @@ public final class CryptoRegistry {
     for (int i = 0; i < algorithms.size(); i++) {
       RegistryAlgorithms.Row row = algorithms.get(i);
       sb.append("    {\"id\": ")
-          .append(quote(row.id().toString()))
+          .append(quote(hex(row.id())))
           .append(", \"name\": ")
           .append(quote(nameOf(registry, row.id())))
           .append(", \"role\": ")
@@ -285,7 +331,7 @@ public final class CryptoRegistry {
     for (int i = 0; i < suites.size(); i++) {
       Suite suite = suites.get(i);
       sb.append("    {\"id\": ")
-          .append(quote(suite.id().toString()))
+          .append(quote(hex(suite.id())))
           .append(", \"name\": ")
           .append(quote(suite.name()))
           .append(", \"layer\": ")
@@ -293,11 +339,11 @@ public final class CryptoRegistry {
           .append(", \"keyAgreement\": {\"role\": ")
           .append(quote(RegistryAlgorithms.ROLE_DH))
           .append(", \"algorithms\": [")
-          .append(quote(RegistryAlgorithms.keyAgreementOf(suite).algId().toString()))
+          .append(quote(hex(RegistryAlgorithms.keyAgreementOf(suite).algId())))
           .append("]}, \"aead\": ")
-          .append(quote(RegistryAlgorithms.aeadOf(suite).algId().toString()))
+          .append(quote(hex(RegistryAlgorithms.aeadOf(suite).algId())))
           .append(", \"kdf\": ")
-          .append(quote(RegistryAlgorithms.kdfOf(suite).algId().toString()))
+          .append(quote(hex(RegistryAlgorithms.kdfOf(suite).algId())))
           .append(", \"sizes\": ")
           .append(object(RegistryAlgorithms.sizesOf(suite)))
           .append(", \"purpose\": ")
@@ -312,7 +358,7 @@ public final class CryptoRegistry {
     sb.append("    {\"name\": ")
         .append(quote(signature.name()))
         .append(", \"algorithms\": [")
-        .append(quote(signature.algId().toString()))
+        .append(quote(hex(signature.algId())))
         .append("], \"signatureEncoding\": ")
         .append(quote(SIGNATURE_ENCODING_RAW))
         .append(", \"usedFor\": ")

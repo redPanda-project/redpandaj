@@ -1,10 +1,16 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgorithmProvider;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.SuiteId;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
+import java.util.Set;
+import java.util.StringJoiner;
 
 /**
  * Where protocol code gets its suites from while the node speaks protocol 23.
@@ -96,10 +102,35 @@ public final class Protocol23Suites {
       SuiteRegistry registry = StandardSuites.registry(sole(found));
       return new Resolved(
           registry,
-          registry.link(StandardSuites.L_C1).orElseThrow(),
-          registry.onion(StandardSuites.O_C1).orElseThrow(),
-          registry.e2e(StandardSuites.E_C1).orElseThrow());
+          registry
+              .link(StandardSuites.L_P23)
+              .orElseThrow(() -> missing(Layer.LINK, StandardSuites.L_P23)),
+          registry
+              .onion(StandardSuites.O_C1)
+              .orElseThrow(() -> missing(Layer.ONION, StandardSuites.O_C1)),
+          registry
+              .e2e(StandardSuites.E_C1)
+              .orElseThrow(() -> missing(Layer.E2E, StandardSuites.E_C1)));
     }
+
+    private static IllegalStateException missing(Layer layer, SuiteId id) {
+      return new IllegalStateException(
+          "crypto registry: the standard registry has no " + layer + " suite " + id);
+    }
+  }
+
+  /**
+   * The failure and every cause below it, each as {@code class: message}, so that the one-line
+   * report names the root cause even where a wrapper ({@link ServiceConfigurationError}, {@link
+   * ExceptionInInitializerError}) says only "provider could not be instantiated".
+   */
+  static String describe(Throwable failure) {
+    StringJoiner chain = new StringJoiner("; caused by ");
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable t = failure; t != null && seen.add(t); t = t.getCause()) {
+      chain.add(t.getClass().getName() + ": " + t.getMessage());
+    }
+    return chain.toString();
   }
 
   /**
@@ -133,7 +164,7 @@ public final class Protocol23Suites {
     static Resolved get() {
       if (FAILURE != null) {
         throw new IllegalStateException(
-            "crypto registry could not be built: " + FAILURE.getMessage(), FAILURE);
+            "crypto registry could not be built: " + describe(FAILURE), FAILURE);
       }
       if (RESOLVED == null) {
         throw new IllegalStateException(
