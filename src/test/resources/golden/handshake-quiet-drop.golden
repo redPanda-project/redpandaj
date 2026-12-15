@@ -1,0 +1,31 @@
+# Golden values of im.redpanda.golden — do not edit by hand.
+# How to regenerate, and when that is legitimate: see GoldenFile.java.
+degenerate-one.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-one.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=0389fcdf0f9d25f2d498e57b09ad4042ab683853fd5092dad2c52bf5569e976b53+eof
+degenerate-order-8-other.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-order-8-other.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=035ca5ddf725d4541054c2002f16451b520660f3f06b901b6a8420e66b860e5539+eof
+degenerate-order-8.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-order-8.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=0302f272f8e833513904306d1121cf235e159db2051ba5fe855f16dd592331c758+eof
+degenerate-p-minus-1.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-p-minus-1.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=03958eda511605272ceffdd7cd8d725cc35e6b6d2a9b7d0def3336082e4d883a17+eof
+degenerate-p-plus-1.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-p-plus-1.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=03082ed884d56375bd66fe27f298b7b00c002bf41b25c21319fa3b5a262bb7f857+eof
+degenerate-p.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-p.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=03682e2ed64e1a08717cb2b16137391e13b7818fe3fbede6a9c0d407fd4e6f5f7c+eof
+degenerate-zero.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=-+eof
+degenerate-zero.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=false session-keys=false random-bytes=32 wrote=0321df858cb75657039814aba708f8e120347ee66195a9bd94fe52cc05875d8530+eof
+first-frame-counter-1.accepted-coalesced.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=0000001d000000000000000000000000330741dd2f95c53257baa33dc6ce345c81+eof
+first-frame-counter-1.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-counter-1.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-garbage.accepted-coalesced.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=0000001d00000000000000000000000038b98d85f5863e462d1d34bf44a47fd75f+eof
+first-frame-garbage.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-garbage.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-length-above-maximum.accepted-coalesced.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=0000001d0000000000000000000000009df2594809c06b2d72794477da478c7ae2+eof
+first-frame-length-above-maximum.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-length-above-maximum.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-length-zero.accepted-coalesced.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=0000001d0000000000000000000000001e5cd91e999130d2f5ccf79f2245318653+eof
+first-frame-length-zero.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-length-zero.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-tag-flipped.accepted-coalesced.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=0000001d000000000000000000000000f8118dfb09d5f7833ffe5be871b5d1c41d+eof
+first-frame-tag-flipped.accepted.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
+first-frame-tag-flipped.dialled.outcome = status=-1 channel-open=false key-valid=false in-handshake=true encryption-active=true session-keys=true random-bytes=64 wrote=-+eof
