@@ -9,10 +9,11 @@
     <!-- im.redpanda.crypto.AlgId is immutable (one final int, no setter). SpotBugs takes it for
          mutable because of its codec method writeTo(ByteBuffer) (a "write..." name counts as a
          mutator) and then reports every algId() getter that returns the field. Only that getter,
-         only that return type, only that pattern, only in the crypto packages. -->
+         only that return type, only that pattern, only in the classes that return an AlgId field:
+         the two key handles and the Bc* adapters (KeyPair delegates and needs no exclusion). -->
     <Match>
         <Bug pattern="EI_EXPOSE_REP"/>
-        <Class name="~im\.redpanda\.crypto\..*"/>
+        <Class name="~im\.redpanda\.crypto\.(PublicKey|PrivateKey|provider\.bc\.Bc\w+)"/>
         <Method name="algId" params="" returns="im.redpanda.crypto.AlgId"/>
     </Match>
     <!-- Same story for im.redpanda.crypto.SuiteId (immutable: one final int, no setter; its codec

@@ -9,6 +9,13 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
  *
  * <p>As before, the provider is appended <em>behind</em> the JDK providers, so algorithm lookups
  * without a provider name (AES-GCM, SHA-256, {@code SecureRandom}) keep resolving to the JDK.
+ *
+ * <p><b>Not required by any code path today.</b> Nothing asks for the provider "BC" by name (no
+ * {@code getInstance(..., "BC")}); the adapters use Bouncy Castle's lightweight API directly, and
+ * the JCA lookups resolve to SUN/SunJCE because "BC" comes last. The registration is kept only for
+ * behavioural parity with {@code 0bcb045} (the provider list a running node shows stays the same)
+ * and can be removed once nothing expects provider "BC" to be installed; the test that pins it is
+ * {@code BcAlgorithmProviderTest.providerRegistrationIsIdempotentAndKeepsTheJdkFirst}.
  */
 public final class BcProviderRegistration {
 

@@ -13,7 +13,7 @@ public sealed interface Suite permits LinkSuite, OnionSuite, E2eSuite {
   /** The registry id of this row. */
   SuiteId id();
 
-  /** Short registry name, e.g. {@code L-C1}. */
+  /** Short registry name, e.g. {@code L-P23}. */
   String name();
 
   /**

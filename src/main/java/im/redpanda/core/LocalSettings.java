@@ -165,8 +165,15 @@ public class LocalSettings {
    * from {@code REDPANDA_KNOWN_NODES} and gets a new KademliaId. That is the deliberate behaviour
    * for an unreadable, missing or pre-T117 file (user decision 2026-09-01: no users yet, so no
    * migration path is built). Nothing on disk is deleted.
+   *
+   * @throws IllegalStateException if the crypto registry could not be built; nothing is read or
+   *     written then
    */
   public static LocalSettings load(int port) {
+    // Outside the fallback below: a crypto registry that cannot be built says nothing about the
+    // file, and must neither be reported as an unreadable file nor replace the identity in it.
+    NodeId.requireCryptoAvailable();
+
     File file = settingsFile(port);
 
     if (file.exists()) {

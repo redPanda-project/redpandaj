@@ -49,6 +49,18 @@ class CryptoValueTypesTest {
     assertThat(AlgId.of(0xFFFE)).hasToString("0xFFFE");
   }
 
+  /** The hash code is not the id in disguise: {@code switch (id.hashCode())} names no id. */
+  @Test
+  void idHashCodesAreMixedAndStillConsistentWithEquals() {
+    for (int value : new int[] {0x0101, 0x0181, 0x0201, 0x0301, 0x0401, 0xFF01}) {
+      assertThat(AlgId.of(value).hashCode()).isNotEqualTo(value);
+      assertThat(SuiteId.of(value).hashCode()).isNotEqualTo(value);
+      assertThat(AlgId.of(value)).hasSameHashCodeAs(AlgId.of(value));
+      assertThat(SuiteId.of(value)).hasSameHashCodeAs(SuiteId.of(value));
+    }
+    assertThat(AlgId.of(0x0181).hashCode()).isNotEqualTo(AlgId.of(0x0201).hashCode());
+  }
+
   @Test
   void suiteId_isWrittenAsBigEndianU16WhateverTheBufferOrder() {
     for (ByteOrder order : new ByteOrder[] {ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {

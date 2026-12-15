@@ -61,7 +61,7 @@ public final class TransportOpaqueIdFixture {
   }
 
   public static SuiteId suiteIdConstantOfTheCore() {
-    return PublicIdConstantsFixture.L_C1;
+    return PublicIdConstantsFixture.L_P23;
   }
 
   /** The raw type of the field is {@code List}; only its generic signature mentions the id. */

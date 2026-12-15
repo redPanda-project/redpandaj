@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.provider.bc.Ed25519EdgeCases;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.security.InvalidKeyException;
@@ -152,6 +153,20 @@ class OutboundAuthOutcomeTest {
     byte[] otherKey = NodeId.generateWithSimpleKey().getVerifyKeyBytes();
     assertThat(check(otherKey, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(FAILED, false);
+  }
+
+  /**
+   * The malleable twin of a valid signature ({@code S + L} in place of {@code S}) satisfies the
+   * verification equation but is not canonical; it is rejected as a failed verification, exactly as
+   * before the check got its own injected verifier (recorded against {@code c5444e8}).
+   */
+  @Test
+  void nonCanonicalTwinOfAValidSignature_isAFailedVerification() {
+    byte[] twin = Ed25519EdgeCases.withScalarPlusGroupOrder(signature);
+    assertThat(twin).isNotEqualTo(signature);
+
+    assertThat(check(key, PAYLOAD, twin)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(FAILED, false);
   }
 

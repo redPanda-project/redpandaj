@@ -23,6 +23,9 @@ public final class AlgId {
   /** Encoded length in bytes. */
   public static final int ENCODED_LENGTH = 2;
 
+  /** A large odd constant (2^32 / golden ratio): multiplying by it is a bijection on int. */
+  private static final int HASH_MULTIPLIER = 0x9E3779B9;
+
   private final int value;
 
   private AlgId(int value) {
@@ -47,7 +50,13 @@ public final class AlgId {
     buffer.put((byte) (value >>> 8)).put((byte) value);
   }
 
-  /** Reads two bytes, big-endian, independent of the buffer's byte order. */
+  /**
+   * Reads two bytes, big-endian, independent of the buffer's byte order.
+   *
+   * <p>The caller checks {@code buffer.remaining() >= ENCODED_LENGTH} first, as for every other
+   * field of the frame it parses: this method does not, and fails with the buffer's own unchecked
+   * {@link java.nio.BufferUnderflowException} on fewer than two bytes.
+   */
   public static AlgId readFrom(ByteBuffer buffer) {
     int high = buffer.get() & 0xFF;
     int low = buffer.get() & 0xFF;
@@ -59,9 +68,14 @@ public final class AlgId {
     return obj instanceof AlgId other && other.value == value;
   }
 
+  /**
+   * Mixed rather than the raw value, so that {@code switch (id.hashCode())} cannot stand in for the
+   * {@code switch} over ids that the opaque type forbids (§8.2). Not stable across versions; never
+   * persist or transmit it.
+   */
   @Override
   public int hashCode() {
-    return value;
+    return Integer.rotateLeft(value * HASH_MULTIPLIER, 16);
   }
 
   @Override

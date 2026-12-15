@@ -2,6 +2,7 @@ package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.belongToAnyOf;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.equivalentTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
@@ -40,11 +41,13 @@ import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsJdkFixture;
 import im.redpanda.crypto.PublicIdConstantsFixture;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -57,6 +60,7 @@ import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.crypto.suite.SuiteIdLeakFixture;
+import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
@@ -76,6 +80,7 @@ import im.redpanda.transport.TransportIdParameterFixture;
 import im.redpanda.transport.TransportOpaqueIdFixture;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
@@ -456,17 +461,43 @@ class BoundedContextArchitectureTest {
   private static final String COMPOSITION_ROOT = "im\\.redpanda\\.App(\\$.*)?";
 
   /**
+   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
+   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
+   * {@code ServiceLoader} ({@code java.util..}), buffers ({@code java.nio..}), and from {@code
+   * java.security} only the checked exception types the ports declare ({@code
+   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
+   * in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — and reflection stay out: they
+   * belong to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      resideInAnyPackage("java.lang", "java.util..", "java.nio..")
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (java.lang, java.util.., java.nio.., java.security exceptions)");
+
+  /**
+   * The two JDK types beyond {@link #PURE_JDK} that {@code crypto.suite} really needs: the registry
+   * generator ({@code CryptoRegistry.main}) writes the two registry files, whose {@code
+   * Files.writeString} throws {@code IOException}, and prints their paths to {@code System.out}.
+   * Nothing else of {@code java.io}.
+   */
+  private static final DescribedPredicate<JavaClass> REGISTRY_GENERATOR_IO =
+      belongToAnyOf(IOException.class, PrintStream.class);
+
+  /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
-   * exist: the ports know only the JDK, the registry only the ports, the adapters only the ports
-   * (and their libraries). {@code crypto.suite} in particular must not see an adapter: port
-   * implementations reach it through the {@code AlgorithmProvider} SPI.
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
+   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
+   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
-   * without anybody having to think of it first. {@code java..} is the JDK as far as these packages
-   * may use it; {@code javax.crypto..} is named for the adapters only. Of {@code java.security} the
-   * ports and the registry use exception types only — that is not repeated here, {@link
-   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} holds for them as for everybody else.
+   * without anybody having to think of it first. Ports and registry get the narrowed {@link
+   * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, no reflection); only the adapters may use all of
+   * {@code java..}, and {@code javax.crypto..} is named for them alone. {@link
+   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} holds for the crypto packages as for
+   * everybody else.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
@@ -475,16 +506,17 @@ class BoundedContextArchitectureTest {
             .that()
             .resideInAPackage("im.redpanda.crypto")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage("im.redpanda.crypto", "java..")
+            .onlyDependOnClassesThat(resideInAPackage("im.redpanda.crypto").or(PURE_JDK))
             .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
     ArchRule suites =
         classes()
             .that()
             .resideInAPackage("im.redpanda.crypto.suite")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite", "java..")
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite")
+                    .or(PURE_JDK)
+                    .or(REGISTRY_GENERATOR_IO))
             .because(
                 "the registry is pure composition over the ports (MS-CA §8.1): no adapter, no"
                     + " other context, no library; "
@@ -825,7 +857,7 @@ class BoundedContextArchitectureTest {
    * the ports package {@code im.redpanda.crypto} such a field is private (today: the record
    * components of the key handles; fields javac generates, such as the {@code val$id} of an
    * anonymous class that captures an id, are not declarations and are left out). The registry and
-   * the adapters keep their package-private constants ({@code StandardSuites.L_C1}, {@code
+   * the adapters keep their package-private constants ({@code StandardSuites.L_P23}, {@code
    * BcX25519.ALG_ID}); those packages are closed by {@link
    * #suitesAndRegistriesAreComposedInCryptoSuiteOnly()}, {@link #isPackagePrivate(String)} and
    * {@link #onlyTheCompositionRootKnowsTheAdapters()}.
@@ -972,6 +1004,9 @@ class BoundedContextArchitectureTest {
    */
   private static final List<String> PROTOCOL_23_ENTRY_POINTS =
       List.of(
+          // the composition root: its start check builds the registry by asking for every suite
+          // in use (06 round 1, App.touchCryptoRegistry); it passes no suite on
+          "im.redpanda.App",
           "im.redpanda.identity.NodeId", // the identity's signature scheme and onion key agreement
           "im.redpanda.mailbox.OutboundAuth", // default constructor: the verifier of the scheme
           "im.redpanda.mailbox.ReturnPath", // key length of a hop descriptor
@@ -1183,6 +1218,17 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void cryptoRule_rejectsAPortsClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
+  }
+
+  @Test
   void cryptoRule_rejectsASuiteClassThatReachesIntoAContext() {
     JavaClasses offender = cryptoClassesWith(SuiteDependencyFixture.class, FlaschenpostV2.class);
 
@@ -1190,6 +1236,17 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(SuiteDependencyFixture.class.getName())
         .hasMessageContaining(FlaschenpostV2.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsASuiteClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(SuiteJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(SuiteJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
   }
 
   @Test
@@ -1201,6 +1258,16 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
         .hasMessageContaining(Protocol23Suites.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
+    JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterContextFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName());
   }
 
   @Test
@@ -1335,7 +1402,7 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("TransportOpaqueIdFixture.algIdConstantOfTheCore")
         .hasMessageContaining("PublicIdConstantsFixture.X25519")
         .hasMessageContaining("TransportOpaqueIdFixture.suiteIdConstantOfTheCore")
-        .hasMessageContaining("PublicIdConstantsFixture.L_C1")
+        .hasMessageContaining("PublicIdConstantsFixture.L_P23")
         .as("a List<AlgId> is an id by its generic signature only")
         .hasMessageContaining("TransportOpaqueIdFixture.idsInACollection")
         .hasMessageContaining("TransportOpaqueIdFixture.idFromAMethod")
@@ -1349,7 +1416,7 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> idFieldsOfTheCryptoCoreAreClosedByVisibility().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("PublicIdConstantsFixture.X25519")
-        .hasMessageContaining("PublicIdConstantsFixture.L_C1")
+        .hasMessageContaining("PublicIdConstantsFixture.L_P23")
         .hasMessageContaining("PublicIdConstantsFixture.ALL")
         .hasMessageContaining("PublicIdConstantsFixture.AS_ARRAY")
         .hasMessageContaining("PublicIdConstantsFixture.PACKAGE_PRIVATE")

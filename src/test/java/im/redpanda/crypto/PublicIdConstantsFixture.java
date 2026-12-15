@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 public final class PublicIdConstantsFixture {
 
   public static final AlgId X25519 = AlgId.of(0x0181);
-  public static final SuiteId L_C1 = SuiteId.of(0x0101);
+  public static final SuiteId L_P23 = SuiteId.of(0x0100);
   public static final List<AlgId> ALL = List.of(X25519);
   protected static final AlgId[] AS_ARRAY = {X25519};
 

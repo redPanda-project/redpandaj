@@ -67,10 +67,14 @@ public class NodeId {
   /** "No domain separation label": the seed is expanded exactly as the algorithm defines it. */
   private static final byte[] NO_LABEL = new byte[0];
 
-  private PrivateKey signingKey;
-  private PublicKey verifyKey;
-  private PrivateKey encryptionKey;
-  private PublicKey encryptionPubKey;
+  // transient: keeps reflective serialisers (Gson without NodeIdTypeAdapter) from writing the
+  // private keys out as plain JSON and from building key handles out of foreign JSON past the
+  // port checks; persistence goes through NodeIdCodec / NodeIdTypeAdapter only. NodeId is not
+  // Serializable, so this has no other effect.
+  private transient PrivateKey signingKey;
+  private transient PublicKey verifyKey;
+  private transient PrivateKey encryptionKey;
+  private transient PublicKey encryptionPubKey;
 
   KademliaId kademliaId;
 
@@ -101,6 +105,19 @@ public class NodeId {
   /** The key agreement the X25519 identity encryption key belongs to. */
   private static DiffieHellman keyAgreement() {
     return Protocol23Suites.onion().keyAgreement();
+  }
+
+  /**
+   * Fails unless the cryptography an identity needs is available, i.e. the crypto registry can be
+   * built. Draws no randomness and touches no key. For callers that must tell "the crypto is
+   * missing" apart from "the key material is bad" (an unreadable identity file).
+   *
+   * @throws IllegalStateException if the crypto registry could not be built
+   */
+  public static void requireCryptoAvailable() {
+    signer();
+    verifier();
+    keyAgreement();
   }
 
   /** Obtains a NodeId object from a given KademliaId, the keys are unknown. */

@@ -20,11 +20,17 @@ import java.util.function.Function;
  * <p><b>Phase 1 of MS-CA</b> ships exactly what protocol 23 runs today:
  *
  * <ul>
- *   <li>{@code 0x0101} L-C1, {@code 0x0201} O-C1, {@code 0x0301} E-C1 — key agreement <b>raw</b>
+ *   <li>{@code 0x0100} L-P23, {@code 0x0201} O-C1, {@code 0x0301} E-C1 — key agreement <b>raw</b>
  *       X25519 ({@code 0x0181}, not the DHKEM {@code 0x0101}), AES-256-GCM ({@code 0x0301}),
  *       HKDF-SHA-256 ({@code 0x0401});
  *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures.
  * </ul>
+ *
+ * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3, coordinator decision of 2026-12-13): the
+ * LINK suite {@code 0x0101} L-C1 is the suite of the new handshake and uses the X25519 DHKEM; it
+ * enters the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
+ * own row {@code 0x0100} L-P23, which is deleted with protocol 23 at the flag day. A registry id is
+ * never redefined. O-C1 and E-C1 keep raw X25519 as their composition and are listed as specified.
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
  * shared with the light client. Reserved and post-quantum rows arrive with their phases.
@@ -35,7 +41,9 @@ import java.util.function.Function;
  */
 final class StandardSuites {
 
-  static final SuiteId L_C1 = SuiteId.of(0x0101);
+  /** The protocol-23 link; never reuse 0x0101 (L-C1, phase 2) for it. */
+  static final SuiteId L_P23 = SuiteId.of(0x0100);
+
   static final SuiteId O_C1 = SuiteId.of(0x0201);
   static final SuiteId E_C1 = SuiteId.of(0x0301);
 
@@ -82,7 +90,12 @@ final class StandardSuites {
         .algorithm(HKDF_SHA_256, "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)")
         .link(
             new LinkSuite(
-                L_C1, "L-C1", x25519, aes256Gcm, hkdfSha256, "Today's protocol-23 handshake"))
+                L_P23,
+                "L-P23",
+                x25519,
+                aes256Gcm,
+                hkdfSha256,
+                "Protocol 23 link; removed with protocol 23 at the flag day"))
         .onion(
             new OnionSuite(
                 O_C1,
@@ -100,9 +113,10 @@ final class StandardSuites {
                 SIGNATURE_SET_S_C,
                 ed25519Signer,
                 ed25519Verifier,
-                "Node identity records, DHT record signers, mailbox auth, group members and"
-                    + " channel auth keys (clients), update signature (interim; the root gets its"
-                    + " own profile, spec section 7)"))
+                "Usage under protocol 23: node identity records, DHT record signers, mailbox"
+                    + " auth, group members and channel auth keys (clients), update signature."
+                    + " With protocol 24 node identities move to S-H and the update signature to"
+                    + " the root profile (spec section 7)"))
         .build();
   }
 

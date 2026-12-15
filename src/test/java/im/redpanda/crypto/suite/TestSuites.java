@@ -13,6 +13,11 @@ import im.redpanda.crypto.SuiteId;
  * <p>Tests of later steps (handshake, onion codec) take their rows from {@link #registry()} too, so
  * that every protocol-level conformance run covers the fake suite.
  *
+ * <p>Fakes are never registered via {@code META-INF/services}: the node's registry is built from
+ * exactly one {@code AlgorithmProvider} found by {@code ServiceLoader}, and a second registration
+ * on the test class path would make it fail (see {@code AlgorithmProvider}). The fake rows exist
+ * only in the registry this class builds by hand.
+ *
  * <p>This class is the only door: {@code SuiteRegistry.Builder.allowTestOnlySuites()} and {@code
  * StandardSuites} are package-private, so a test of another package cannot build a registry with
  * test-only rows on its own. That is why this class is public and lives in the package of the

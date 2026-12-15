@@ -8,9 +8,10 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.DiffieHellmanContract;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
-import im.redpanda.crypto.PublicKey;
 import java.security.InvalidKeyException;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Random;
 import org.bouncycastle.crypto.agreement.X25519Agreement;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
@@ -120,33 +121,36 @@ class BcX25519Test extends DiffieHellmanContract {
   }
 
   /**
-   * Degenerate peer keys (RFC 7748 §6.1, contributory behaviour): they force an all-zero output
-   * whatever our private key is and must never reach a KDF. The library signals them with an
-   * unchecked exception; the port turns that into the checked one packet parsers catch.
+   * The degenerate peer keys of RFC 7748 §6.1 (contributory behaviour), a superset of those the
+   * former {@code CryptoUtilsX25519ValidationTest} checked: every point of small order and its
+   * non-canonical encodings force an all-zero output whatever our private key is: {@code u = 0},
+   * {@code u = 1}, the two points of order 8, {@code u = p - 1}, and {@code u = p}, {@code u = p +
+   * 1} ({@code 0} and {@code 1} in disguise) — the list libsodium rejects — each also with the top
+   * bit set, which RFC 7748 §5 masks.
+   *
+   * <p>The library signals them with an unchecked exception; the port turns that into the checked
+   * one packet parsers catch.
    */
-  @Test
-  void agree_rejectsDegeneratePeerKeys() throws Exception {
-    byte[] allZero = new byte[32];
-    byte[] uOne = new byte[32];
-    uOne[0] = 1;
-    // An order-8 point (the classic small-order test vector).
-    byte[] orderEight =
-        HEX.parseHex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
-    // u = p = 2^255 - 19, i.e. 0 in disguise.
-    byte[] uP = HEX.parseHex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
-    // The same u = 0 with the ignored top bit set.
-    byte[] allZeroHighBit = new byte[32];
-    allZeroHighBit[31] = (byte) 0x80;
-
-    for (byte[] degenerate : new byte[][] {allZero, uOne, orderEight, uP, allZeroHighBit}) {
-      PublicKey peer = x25519.publicKey(degenerate);
-      for (int i = 0; i < 5; i++) {
-        PrivateKey ours = x25519.generateKeyPair().privateKey();
-        assertThatThrownBy(() -> x25519.agree(ours, peer))
-            .as("degenerate peer key %s must never reach the KDF", HEX.formatHex(degenerate))
-            .isInstanceOf(InvalidKeyException.class);
-      }
+  @Override
+  protected List<byte[]> degeneratePeerKeys() {
+    List<byte[]> keys = new ArrayList<>();
+    for (String canonical :
+        new String[] {
+          "0000000000000000000000000000000000000000000000000000000000000000",
+          "0100000000000000000000000000000000000000000000000000000000000000",
+          "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+          "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+          "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+          "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+          "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        }) {
+      byte[] key = HEX.parseHex(canonical);
+      keys.add(key);
+      byte[] highBit = key.clone();
+      highBit[31] |= (byte) 0x80;
+      keys.add(highBit);
     }
+    return keys;
   }
 
   /**
