@@ -4,6 +4,7 @@ import im.redpanda.core.LocalSettings;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.dht.KademliaSearchJobHousekeeper;
 import im.redpanda.mailbox.OhAnnounceJob;
@@ -29,6 +30,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -40,8 +44,16 @@ public class App {
   public static void main(String[] args) throws IOException {
 
     // Composition root: the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
-    // First statement, so the provider is installed before any other class of the node runs.
+    // Kept for behavioural parity with 0bcb045 only: no code path asks for the JCA provider "BC"
+    // (see BcProviderRegistration).
     BcProviderRegistration.ensureRegistered();
+
+    // Fail fast, before anything reads or writes node state, if the crypto registry cannot be
+    // built: every later first use would report it as something else (an unreadable identity
+    // file, a malformed garlic message, ...).
+    if (!cryptoRegistryUsable(App::touchCryptoRegistry)) {
+      System.exit(1);
+    }
 
     System.out.println(
         """
@@ -93,6 +105,45 @@ public class App {
     startServer(serverContext);
 
     new ListenConsole(serverContext).start();
+  }
+
+  /** Builds the protocol-23 crypto registry (on first use) by asking it for every suite in use. */
+  private static void touchCryptoRegistry() {
+    Protocol23Suites.link();
+    Protocol23Suites.onion();
+    Protocol23Suites.signature();
+  }
+
+  /**
+   * The start-up check of the crypto registry: runs {@code touchRegistry} and reports whether it
+   * completed. If it fails, logs one fatal line that names the failure and its whole cause chain;
+   * the caller then must not start the node.
+   */
+  static boolean cryptoRegistryUsable(Runnable touchRegistry) {
+    try {
+      touchRegistry.run();
+      return true;
+    } catch (RuntimeException | LinkageError e) {
+      logger.fatal(
+          "the crypto registry could not be built - redpanda cannot start (no node state was read"
+              + " or written): {}",
+          causeChain(e),
+          e);
+      return false;
+    }
+  }
+
+  /** {@code e} and each of its causes, outermost first. */
+  static String causeChain(Throwable e) {
+    StringBuilder chain = new StringBuilder();
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable t = e; t != null && seen.add(t); t = t.getCause()) {
+      if (chain.length() > 0) {
+        chain.append(" <- caused by ");
+      }
+      chain.append(t);
+    }
+    return chain.toString();
   }
 
   private static void startServer(ServerContext serverContext) {
