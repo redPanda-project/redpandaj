@@ -12,7 +12,9 @@ import java.util.Objects;
 public final class PrivateKey {
 
   private final AlgId algId;
-  private final byte[] bytes;
+  // transient: a reflective serialiser (Gson) must never write key material out, whatever object
+  // holds this handle; the class is not Serializable, so this has no other effect.
+  private final transient byte[] bytes;
 
   public PrivateKey(AlgId algId, byte[] bytes) {
     this.algId = Objects.requireNonNull(algId, "algId");
