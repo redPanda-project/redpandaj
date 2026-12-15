@@ -10,8 +10,9 @@ import java.util.Random;
  * {@code identity.crypt} class that keeps to {@code new SecureRandom()} and the one-argument {@code
  * MessageDigest.getInstance} and still weakens both — an anonymous {@code SecureRandom} that hands
  * out zeros, a seeded one, {@code java.util.Random}, {@code Math.random}, a {@code MessageDigest}
- * of its own and MD5 outside {@code Sha256Hash}/{@code Utils}. Test source only, so it never
- * reaches the production class set.
+ * of its own and MD5 outside {@code Sha256Hash}/{@code Utils}; and (pass 3, finding 7) randomness
+ * without a random class: {@code Collections.shuffle(List)}, the clock, identity hashes. Test
+ * source only, so it never reaches the production class set.
  */
 public final class IdentityCryptWeakRandomFixture {
 
@@ -38,6 +39,22 @@ public final class IdentityCryptWeakRandomFixture {
 
   public static double mathRandom() {
     return Math.random();
+  }
+
+  public static void shuffle(java.util.List<byte[]> keys) {
+    java.util.Collections.shuffle(keys);
+  }
+
+  public static long clock() {
+    return System.nanoTime() ^ System.identityHashCode(keys());
+  }
+
+  public static int objectHash() {
+    return new Object().hashCode();
+  }
+
+  private static Object keys() {
+    return new Object();
   }
 
   /** The algorithm name is a string: ArchUnit sees MessageDigest.getInstance, not "MD5". */
