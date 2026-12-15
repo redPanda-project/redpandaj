@@ -1785,13 +1785,15 @@ class BoundedContextArchitectureTest {
    * The members of {@code im.redpanda.crypto..} that production outside it uses today, as {@code
    * owner.member(parameter types)} with the owner as the call site names it (the static type of the
    * receiver, {@code LinkSuite.aead()} rather than the component it implements). Read off the
-   * compiled classes (2026-12-15) and kept exact in both directions by {@link
-   * #theCryptoCoreIsUsedThroughThePinnedMembersOnly()}: the three protocol-23 accessors, the ports
-   * and sizes a suite carries, the operations of the ports and the key handles, and the provider
-   * registration of the composition root. {@code AeadAuthenticationException} is only caught, which
-   * is no member access. A member goes on the list with its first use, on purpose; never one that
-   * yields an id or tells what a suite is ({@link #idsDoNotLeaveTheCryptoCore()}, {@link
-   * #protocolCodeDoesNotAskASuiteWhatItIs()} hold for the list as for everything else).
+   * compiled classes (2026-12-15) and kept exact in both directions: {@link
+   * #theCryptoCoreIsUsedThroughThePinnedMembersOnly()} rejects a member that is not on it, the
+   * production test a member on it that nobody uses any more. Today: the three protocol-23
+   * accessors, the ports and sizes a suite carries, the operations of the ports and the key
+   * handles, and the provider registration of the composition root. {@code
+   * AeadAuthenticationException} is only caught, which is no member access. A member goes on the
+   * list with its first use, on purpose; never one that yields an id or tells what a suite is
+   * ({@link #idsDoNotLeaveTheCryptoCore()}, {@link #protocolCodeDoesNotAskASuiteWhatItIs()} hold
+   * for the list as for everything else).
    */
   private static final SortedSet<String> CRYPTO_MEMBERS_USED_OUTSIDE =
       Stream.of(
