@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.ops.Log;
 import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMAck;
 import im.redpanda.routing.GMContent;
@@ -266,94 +267,102 @@ class GarlicMessageGoldenTest {
   @Test
   @Order(6)
   void tamperedPacketsYieldNoContent() {
-    byte[] nested = Reference.garlicPlaintext(Reference.garlicAck(5));
-    byte[] valid =
-        Reference.garlicPacket(
-            Fixtures.x25519Public("erin"),
-            Fixtures.kademliaId("erin"),
-            nested,
-            Fixtures.counting(0x40, 12),
-            Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-4")));
-    ServerContext erin = Fixtures.context("erin");
-    Peer bystander = Fixtures.connect(erin, "bob", 9504);
+    try (SentrySeam seam = SentrySeam.open()) {
+      byte[] nested = Reference.garlicPlaintext(Reference.garlicAck(5));
+      byte[] valid =
+          Reference.garlicPacket(
+              Fixtures.x25519Public("erin"),
+              Fixtures.kademliaId("erin"),
+              nested,
+              Fixtures.counting(0x40, 12),
+              Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-4")));
+      ServerContext erin = Fixtures.context("erin");
+      Peer bystander = Fixtures.connect(erin, "bob", 9504);
 
-    // [1][4][20 dest][12 nonce][32 eph][4][ct + tag]:
-    // 25 = first nonce byte, 37 = first byte of the ephemeral key, 73 = first ciphertext byte,
-    // last = last byte of the tag — the destination is not among them, see below
-    for (int position : new int[] {25, 37, 73, valid.length - 1}) {
-      byte[] tampered = valid.clone();
-      tampered[position] ^= 0x01;
-      GMContent parsed = GMParser.parse(erin, tampered);
-      assertThat(parsed).as("bit flip at %s", position).isInstanceOf(GarlicMessage.class);
-      assertThat(((GarlicMessage) parsed).isTargetedToUs()).as("bit flip at %s", position).isTrue();
-      assertThat(((GarlicMessage) parsed).getGMContent()).as("bit flip at %s", position).isEmpty();
-    }
-
-    // a flipped bit in the destination, bytes 5..24 (first, middle, last): no longer addressed to
-    // erin, so she does not decrypt it; with no route to that id nothing is forwarded either.
-    // One packet per position: the node's dedup store compares nonce, ephemeral key and ciphertext
-    // but not the destination, so a second copy that differs only there would be a duplicate.
-    NodeStore nodeStore = NodeStore.buildWithMemoryCacheOnly(erin);
-    erin.setNodeStore(nodeStore);
-    try {
-      for (int position : new int[] {5, 14, 24}) {
-        byte[] tampered =
-            Reference.garlicPacket(
-                Fixtures.x25519Public("erin"),
-                Fixtures.kademliaId("erin"),
-                nested,
-                Fixtures.counting(0x40 + position, 12),
-                Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-4")));
+      // [1][4][20 dest][12 nonce][32 eph][4][ct + tag]:
+      // 25 = first nonce byte, 37 = first byte of the ephemeral key, 73 = first ciphertext byte,
+      // last = last byte of the tag — the destination is not among them, see below
+      for (int position : new int[] {25, 37, 73, valid.length - 1}) {
+        byte[] tampered = valid.clone();
         tampered[position] ^= 0x01;
         GMContent parsed = GMParser.parse(erin, tampered);
         assertThat(parsed).as("bit flip at %s", position).isInstanceOf(GarlicMessage.class);
         assertThat(((GarlicMessage) parsed).isTargetedToUs())
             .as("bit flip at %s", position)
-            .isFalse();
+            .isTrue();
         assertThat(((GarlicMessage) parsed).getGMContent())
             .as("bit flip at %s", position)
             .isEmpty();
       }
-    } finally {
-      nodeStore.close();
+
+      // a flipped bit in the destination, bytes 5..24 (first, middle, last): no longer addressed to
+      // erin, so she does not decrypt it; with no route to that id nothing is forwarded either.
+      // One packet per position: the node's dedup store compares nonce, ephemeral key and
+      // ciphertext
+      // but not the destination, so a second copy that differs only there would be a duplicate.
+      NodeStore nodeStore = NodeStore.buildWithMemoryCacheOnly(erin);
+      erin.setNodeStore(nodeStore);
+      try {
+        for (int position : new int[] {5, 14, 24}) {
+          byte[] tampered =
+              Reference.garlicPacket(
+                  Fixtures.x25519Public("erin"),
+                  Fixtures.kademliaId("erin"),
+                  nested,
+                  Fixtures.counting(0x40 + position, 12),
+                  Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-4")));
+          tampered[position] ^= 0x01;
+          GMContent parsed = GMParser.parse(erin, tampered);
+          assertThat(parsed).as("bit flip at %s", position).isInstanceOf(GarlicMessage.class);
+          assertThat(((GarlicMessage) parsed).isTargetedToUs())
+              .as("bit flip at %s", position)
+              .isFalse();
+          assertThat(((GarlicMessage) parsed).getGMContent())
+              .as("bit flip at %s", position)
+              .isEmpty();
+        }
+      } finally {
+        nodeStore.close();
+      }
+      assertThat(Fixtures.takeWritten(bystander)).as("nothing was forwarded").isEmpty();
+
+      // the AAD binding proper: encrypted for frank's key and addressed to frank on the wire, but
+      // the ciphertext was bound (AAD) to erin's id — only the associated data is wrong
+      ServerContext frank = Fixtures.context("frank");
+      Reference.Garlic boundToErin =
+          Reference.Garlic.parse(
+              Reference.garlicPacket(
+                  Fixtures.x25519Public("frank"),
+                  Fixtures.kademliaId("erin"),
+                  nested,
+                  Fixtures.counting(0x58, 12),
+                  Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-6"))));
+      assertThat(boundToErin.decrypt(Fixtures.x25519Private("frank"))).isEqualTo(nested);
+      byte[] wrongAad =
+          rewrap(boundToErin, Fixtures.kademliaId("frank"), boundToErin.ephemeralPublic());
+      GMContent wrongAadAtFrank = GMParser.parse(frank, wrongAad);
+      assertThat(((GarlicMessage) wrongAadAtFrank).isTargetedToUs()).isTrue();
+      assertThat(((GarlicMessage) wrongAadAtFrank).getGMContent()).isEmpty();
+
+      // encrypted for erin's key but addressed (and bound) to frank: frank cannot open it — because
+      // he derives another key (his private key is not the one the sender encrypted for), not
+      // because of the AAD, which is correct here
+      byte[] misaddressed =
+          Reference.garlicPacket(
+              Fixtures.x25519Public("erin"),
+              Fixtures.kademliaId("frank"),
+              nested,
+              Fixtures.counting(0x50, 12),
+              Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-5")));
+      GMContent atFrank = GMParser.parse(frank, misaddressed);
+      assertThat(((GarlicMessage) atFrank).isTargetedToUs()).isTrue();
+      assertThat(((GarlicMessage) atFrank).getGMContent()).isEmpty();
+
+      // control: the untouched packet opens
+      GMContent parsed = GMParser.parse(erin, valid);
+      assertThat(((GarlicMessage) parsed).getGMContent()).hasSize(1);
+      assertThat(seam.loud()).as("nothing may reach Log.sentry").isEmpty();
     }
-    assertThat(Fixtures.takeWritten(bystander)).as("nothing was forwarded").isEmpty();
-
-    // the AAD binding proper: encrypted for frank's key and addressed to frank on the wire, but
-    // the ciphertext was bound (AAD) to erin's id — only the associated data is wrong
-    ServerContext frank = Fixtures.context("frank");
-    Reference.Garlic boundToErin =
-        Reference.Garlic.parse(
-            Reference.garlicPacket(
-                Fixtures.x25519Public("frank"),
-                Fixtures.kademliaId("erin"),
-                nested,
-                Fixtures.counting(0x58, 12),
-                Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-6"))));
-    assertThat(boundToErin.decrypt(Fixtures.x25519Private("frank"))).isEqualTo(nested);
-    byte[] wrongAad =
-        rewrap(boundToErin, Fixtures.kademliaId("frank"), boundToErin.ephemeralPublic());
-    GMContent wrongAadAtFrank = GMParser.parse(frank, wrongAad);
-    assertThat(((GarlicMessage) wrongAadAtFrank).isTargetedToUs()).isTrue();
-    assertThat(((GarlicMessage) wrongAadAtFrank).getGMContent()).isEmpty();
-
-    // encrypted for erin's key but addressed (and bound) to frank: frank cannot open it — because
-    // he derives another key (his private key is not the one the sender encrypted for), not
-    // because of the AAD, which is correct here
-    byte[] misaddressed =
-        Reference.garlicPacket(
-            Fixtures.x25519Public("erin"),
-            Fixtures.kademliaId("frank"),
-            nested,
-            Fixtures.counting(0x50, 12),
-            Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-5")));
-    GMContent atFrank = GMParser.parse(frank, misaddressed);
-    assertThat(((GarlicMessage) atFrank).isTargetedToUs()).isTrue();
-    assertThat(((GarlicMessage) atFrank).getGMContent()).isEmpty();
-
-    // control: the untouched packet opens
-    GMContent parsed = GMParser.parse(erin, valid);
-    assertThat(((GarlicMessage) parsed).getGMContent()).hasSize(1);
   }
 
   /**
@@ -387,46 +396,59 @@ class GarlicMessageGoldenTest {
   @Test
   @Order(7)
   void packetsWithADegenerateEphemeralKeyYieldNoContent() {
-    byte[] nested = Reference.garlicPlaintext(Reference.garlicAck(0x0D15EA5E));
-    ServerContext mallory = Fixtures.context("mallory");
-    Peer bystander = Fixtures.connect(mallory, "bob", 9505);
-    Reference.Garlic honest =
-        Reference.Garlic.parse(
-            Reference.garlicPacket(
-                Fixtures.x25519Public("mallory"),
-                Fixtures.kademliaId("mallory"),
-                nested,
-                Fixtures.counting(0x60, 12),
-                Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-7"))));
+    try (SentrySeam seam = SentrySeam.open()) {
+      byte[] nested = Reference.garlicPlaintext(Reference.garlicAck(0x0D15EA5E));
+      ServerContext mallory = Fixtures.context("mallory");
+      Peer bystander = Fixtures.connect(mallory, "bob", 9505);
+      Reference.Garlic honest =
+          Reference.Garlic.parse(
+              Reference.garlicPacket(
+                  Fixtures.x25519Public("mallory"),
+                  Fixtures.kademliaId("mallory"),
+                  nested,
+                  Fixtures.counting(0x60, 12),
+                  Reference.sha256(Fixtures.ascii("garlic/reference/ephemeral-7"))));
 
-    int index = 0;
-    for (Map.Entry<String, byte[]> key : Fixtures.degenerateX25519Keys().entrySet()) {
-      byte[] ephemeral = key.getValue();
-      byte[] nonce = Fixtures.counting(0x70 + index++, 12);
+      int index = 0;
+      for (Map.Entry<String, byte[]> key : Fixtures.degenerateX25519Keys().entrySet()) {
+        byte[] ephemeral = key.getValue();
+        byte[] nonce = Fixtures.counting(0x70 + index++, 12);
 
-      // the honest packet with nothing but the ephemeral key on the wire replaced
-      byte[] replaced = rewrap(honest, Fixtures.kademliaId("mallory"), ephemeral);
-      byte[] forged =
-          GOLDEN.input(
-              "degenerate." + key.getKey() + ".forged-packet",
-              () ->
-                  Reference.garlicPacketForSharedSecret(
-                      new byte[32], ephemeral, Fixtures.kademliaId("mallory"), nested, nonce));
-      assertThat(Reference.Garlic.parse(forged).ephemeralPublic()).isEqualTo(ephemeral);
+        // the honest packet with nothing but the ephemeral key on the wire replaced
+        byte[] replaced = rewrap(honest, Fixtures.kademliaId("mallory"), ephemeral);
+        byte[] forged =
+            GOLDEN.input(
+                "degenerate." + key.getKey() + ".forged-packet",
+                () ->
+                    Reference.garlicPacketForSharedSecret(
+                        new byte[32], ephemeral, Fixtures.kademliaId("mallory"), nested, nonce));
+        assertThat(Reference.Garlic.parse(forged).ephemeralPublic()).isEqualTo(ephemeral);
 
-      for (byte[] packet : List.of(replaced, forged)) {
-        GMContent parsed = GMParser.parse(mallory, packet);
-        assertThat(parsed).as(key.getKey()).isInstanceOf(GarlicMessage.class);
-        assertThat(((GarlicMessage) parsed).isTargetedToUs()).as(key.getKey()).isTrue();
-        assertThat(((GarlicMessage) parsed).getGMContent()).as(key.getKey()).isEmpty();
+        for (byte[] packet : List.of(replaced, forged)) {
+          GMContent parsed = GMParser.parse(mallory, packet);
+          assertThat(parsed).as(key.getKey()).isInstanceOf(GarlicMessage.class);
+          assertThat(((GarlicMessage) parsed).isTargetedToUs()).as(key.getKey()).isTrue();
+          assertThat(((GarlicMessage) parsed).getGMContent()).as(key.getKey()).isEmpty();
+        }
       }
-    }
-    assertThat(Fixtures.takeWritten(bystander)).as("nothing was forwarded").isEmpty();
+      assertThat(Fixtures.takeWritten(bystander)).as("nothing was forwarded").isEmpty();
 
-    // control: the honest packet opens
-    GMContent parsed =
-        GMParser.parse(
-            mallory, rewrap(honest, Fixtures.kademliaId("mallory"), honest.ephemeralPublic()));
-    assertThat(((GarlicMessage) parsed).getGMContent()).hasSize(1);
+      // control: the honest packet opens
+      GMContent parsed =
+          GMParser.parse(
+              mallory, rewrap(honest, Fixtures.kademliaId("mallory"), honest.ephemeralPublic()));
+      assertThat(((GarlicMessage) parsed).getGMContent()).hasSize(1);
+      assertThat(seam.loud()).as("nothing may reach Log.sentry").isEmpty();
+    }
+  }
+
+  /** The seam of the reject cases above sees a real {@code Log.sentry} call. */
+  @Test
+  @Order(8)
+  void theSentrySeamSeesARealLogSentryCall() {
+    try (SentrySeam seam = SentrySeam.open()) {
+      Log.sentry(new java.security.GeneralSecurityException("control"));
+      assertThat(seam.loud()).hasSize(1);
+    }
   }
 }
