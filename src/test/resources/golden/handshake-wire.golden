@@ -1,0 +1,7 @@
+# Golden values of im.redpanda.golden — do not edit by hand.
+# How to regenerate, and when that is legitimate: see GoldenFile.java.
+activate-encryption.alice = 03470a124776f2fd22bd26c7f31de1381ba28c3421700b06903186b5f3ee81666c
+first-ping.alice = 0000001d000000000000000000000000f697185169357ac89054c60efac59a8073
+hello.alice = 6b33675617004bd32d56a09e016a3a6e04da9d52f6200ab2f98b0000e8a9
+request-public-key.bob = 01
+send-public-key.alice = 023869f845a40e2fdbe7e1b1ad7d5f9b87ff1e2bd684fc911003fb67ba5d68e7a5ee90701edd9d21ed7dac9624eac5a03f7c7c2cd03aa5b6d27ee9e48b8c2bb53e
