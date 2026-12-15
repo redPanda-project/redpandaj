@@ -407,13 +407,14 @@ class BoundedContextArchitectureTest {
   // What no rule here can see, because ArchUnit reads bytecode references and nothing else:
   //  - comments and javadoc;
   //  - what a string names: a lookup by name is not a reference. The doors are closed instead:
-  //    reflectionIsConfinedToTheWireRegistry() forbids java.lang.reflect (Proxy, Method.invoke),
-  //    java.lang.invoke (MethodHandles) and Class.forName/ClassLoader.loadClass outside the one
-  //    class that needs reflection, the java.security rules keep Security and Provider out of
-  //    protocol code, and portsAreImplementedInTheAdapterPackageOnly() keeps port classes in the
-  //    adapters. What remains unseen: the name inside a META-INF/services file (a resource, not a
-  //    class; an entry naming a class outside the adapters fails at start-up, because that class
-  //    would have to implement AlgorithmProvider), and code that is not a class file at all.
+  //    reflectionIsConfinedToTheWireRegistry() forbids java.lang.reflect (Proxy, Method.invoke)
+  //    and java.lang.invoke (MethodHandles) outside the one class that needs reflection, and
+  //    Class.forName/ClassLoader.loadClass everywhere; the java.security rules keep Security and
+  //    Provider out of protocol code, and portsAreImplementedInTheAdapterPackageOnly() keeps port
+  //    classes in the adapters. What remains unseen: the name inside a META-INF/services file (a
+  //    resource, not a class; the class it names must implement AlgorithmProvider, so the port
+  //    rule catches it unless it lives in the adapters), what the reflection home itself does,
+  //    and code that is not a class file of this module (see "what a library does inside").
   //  - branching that leaves no reference: an if/else chain over equals(), a Map keyed by id, and
   //    comparisons of toString() values. AlgId, SuiteId and the suite records have a toString()
   //    and a hashCode() like every object, both derived from the raw value for the ids, and a call
@@ -439,9 +440,9 @@ class BoundedContextArchitectureTest {
   //    cryptoPackagesFollowTheirDependencyTable(), everything else to the third-party packages it
   //    uses today (contextsUseTheLibrariesTheyUseToday()): a transitive jar that is on the compile
   //    class path anyway (Guava's com.google.common.hash via mapdb, kotlin.random, commons-lang3)
-  //    fails the rule on first use, not only a pom.xml change. A listed library that grows a
-  //    crypto API in a listed package (Guava's com.google.common.io.ByteSource.hash needs a
-  //    com.google.common.hash.HashFunction, which is not listed) would pass.
+  //    fails the rule on first use, not only a pom.xml change. What would pass is crypto offered
+  //    in a listed package; none offers any today (Guava's com.google.common.io.ByteSource.hash
+  //    takes a com.google.common.hash.HashFunction, which is not listed).
   //  - the JDK's own hashing outside java.security: UUID.nameUUIDFromBytes (MD5) is closed like
   //    MessageDigest (javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()); java.util.zip's
   //    CRC32/Adler32 are checksums, not crypto, and stay allowed.
@@ -886,7 +887,8 @@ class BoundedContextArchitectureTest {
    * §8.2 "access to {@code StandardSuites} is forbidden outside {@code crypto.suite}": the compiler
    * enforces it as long as the class is package-private, so that is what is pinned. (The spec also
    * lets the composition root in; with the {@code AlgorithmProvider} SPI of PLAN §2.3 it has no
-   * need.) Reflection is not covered.
+   * need.) Reflection past the visibility ({@code setAccessible}) is closed by {@link
+   * #reflectionIsConfinedToTheWireRegistry()}.
    */
   static ArchRule isPackagePrivate(String className) {
     return classes()
