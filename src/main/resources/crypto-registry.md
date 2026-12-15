@@ -13,6 +13,9 @@
 - Ids are unsigned 16-bit numbers written as 0xNNNN (four upper-case hex digits). The high byte of a suite id is the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.
 - All lengths and sizes are in bytes. Algorithm lengths are read from the port implementations, not written down in the registry.
 - Suite ids 0xFF00-0xFFFF are test-only; production registries reject them and they never appear in this file.
+- The LINK row 0x0100 L-P23 is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the flag day. L-C1 (0x0101 in SPEC-crypto-agility 2.3, the new handshake over the X25519 DHKEM) is not in phase 1; it arrives with phase 2. A registry id is never redefined.
+- Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite ids are separate namespaces, so one number can name both: 0x0201 is Ed25519 (RFC 8032) in the algorithm table and O-C1 in the suite table.
+- The prose fields notes, purpose and usedFor are informative; a mirror of this registry must not compare them.
 
 ## Algorithms
 
@@ -27,7 +30,7 @@
 
 | SuiteId | Name | Layer | Key agreement | AEAD | KDF / hash | Sizes (bytes) | Purpose |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `0x0101` | L-C1 | LINK | DH `0x0181` | `0x0301` | `0x0401` | - | Today's protocol-23 handshake |
+| `0x0100` | L-P23 | LINK | DH `0x0181` | `0x0301` | `0x0401` | - | Protocol 23 link; removed with protocol 23 at the flag day |
 | `0x0201` | O-C1 | ONION | DH `0x0181` | `0x0301` | `0x0401` | cellSize 2048 | Today's layers, cell 2048 B |
 | `0x0301` | E-C1 | E2E | DH `0x0181` | `0x0301` | `0x0401` | - | Today's ratchet and group crypto |
 
@@ -35,4 +38,4 @@
 
 | Name | Algorithms | Signature encoding | Used for |
 | --- | --- | --- | --- |
-| S-C | `0x0201` | raw | Node identity records, DHT record signers, mailbox auth, group members and channel auth keys (clients), update signature (interim; the root gets its own profile, spec section 7) |
+| S-C | `0x0201` | raw | Usage under protocol 23: node identity records, DHT record signers, mailbox auth, group members and channel auth keys (clients), update signature. With protocol 24 node identities move to S-H and the update signature to the root profile (spec section 7) |

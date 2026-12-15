@@ -9,9 +9,12 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.ServiceConfigurationError;
+import java.util.ServiceLoader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,7 +39,8 @@ class Protocol23SuitesFailureTest {
       assertThat(first)
           .isInstanceOf(IllegalStateException.class)
           .hasMessage(
-              "crypto registry could not be built: " + MissingLibraryProviderFixture.MISSING_CLASS)
+              "crypto registry could not be built: java.lang.NoClassDefFoundError: "
+                  + MissingLibraryProviderFixture.MISSING_CLASS)
           .hasCauseInstanceOf(NoClassDefFoundError.class);
       for (int round = 0; round < 2; round++) {
         for (String accessor : ACCESSORS) {
@@ -69,11 +73,80 @@ class Protocol23SuitesFailureTest {
     }
   }
 
-  private IsolatedCrypto isolated(Class<? extends AlgorithmProvider> provider) throws Exception {
-    Path services = temp.resolve(provider.getSimpleName() + ".services");
-    Files.writeString(services, provider.getName() + "\n");
-    URL[] classPath = {locationOf(Protocol23Suites.class), locationOf(provider)};
-    return new IsolatedCrypto(classPath, services.toUri().toURL());
+  /**
+   * J1-2/J2-7: no registration at all. The thread's context class loader (the test class path) does
+   * see the real registration, so this case also shows that the lookup does not use it.
+   */
+  @Test
+  void noRegisteredProviderIsAStartupErrorThatNamesTheServiceFile() throws Exception {
+    assertThat(
+            ServiceLoader.load(
+                    AlgorithmProvider.class, Thread.currentThread().getContextClassLoader())
+                .findFirst())
+        .as("precondition: the context class loader would find the real provider")
+        .isPresent();
+
+    try (IsolatedCrypto isolated = isolated()) {
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("no AlgorithmProvider registered")
+            .hasMessageContaining(SERVICE);
+      }
+    }
+  }
+
+  @Test
+  void twoRegisteredProvidersAreAStartupErrorThatNamesBoth() throws Exception {
+    try (IsolatedCrypto isolated =
+        isolated(MissingLibraryProviderFixture.class, ReentrantProviderFixture.class)) {
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("exactly one AlgorithmProvider expected, found 2")
+            .hasMessageContaining(MissingLibraryProviderFixture.class.getName())
+            .hasMessageContaining(ReentrantProviderFixture.class.getName());
+      }
+    }
+  }
+
+  @Test
+  void aProviderWhoseConstructorThrowsIsKeptWithItsRootCause() throws Exception {
+    try (IsolatedCrypto isolated = isolated(ThrowingProviderFixture.class)) {
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageStartingWith(
+                "crypto registry could not be built: java.util.ServiceConfigurationError: ")
+            .hasMessageEndingWith(
+                "; caused by java.lang.IllegalStateException: " + ThrowingProviderFixture.MESSAGE)
+            .hasCauseInstanceOf(ServiceConfigurationError.class)
+            .hasRootCauseMessage(ThrowingProviderFixture.MESSAGE);
+      }
+    }
+  }
+
+  /** A second copy of the crypto classes whose service file lists exactly these providers. */
+  @SafeVarargs
+  private IsolatedCrypto isolated(Class<? extends AlgorithmProvider>... providers)
+      throws Exception {
+    List<URL> services = new ArrayList<>();
+    if (providers.length > 0) {
+      StringBuilder lines = new StringBuilder();
+      for (Class<? extends AlgorithmProvider> provider : providers) {
+        lines.append(provider.getName()).append('\n');
+      }
+      Path file = Files.createTempFile(temp, "providers", ".services");
+      Files.writeString(file, lines);
+      services.add(file.toUri().toURL());
+    }
+    URL[] classPath = {
+      locationOf(Protocol23Suites.class), locationOf(Protocol23SuitesFailureTest.class)
+    };
+    return new IsolatedCrypto(classPath, services);
   }
 
   private static URL locationOf(Class<?> type) {
@@ -82,13 +155,14 @@ class Protocol23SuitesFailureTest {
 
   /**
    * Defines every {@code im.redpanda.crypto..} class itself instead of asking its parent, and
-   * answers the service lookup with the one provider of the test.
+   * answers the service lookup with the service files of the test (none, or one listing the
+   * providers of the case).
    */
   private static final class IsolatedCrypto extends URLClassLoader {
 
-    private final URL services;
+    private final List<URL> services;
 
-    IsolatedCrypto(URL[] classPath, URL services) {
+    IsolatedCrypto(URL[] classPath, List<URL> services) {
       super(classPath, Protocol23SuitesFailureTest.class.getClassLoader());
       this.services = services;
     }
@@ -125,7 +199,7 @@ class Protocol23SuitesFailureTest {
     @Override
     public Enumeration<URL> getResources(String name) throws IOException {
       if (SERVICE.equals(name)) {
-        return Collections.enumeration(List.of(services));
+        return Collections.enumeration(services);
       }
       return super.getResources(name);
     }
