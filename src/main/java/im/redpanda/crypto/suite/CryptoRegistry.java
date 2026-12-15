@@ -26,12 +26,21 @@ import java.util.stream.IntStream;
  * no timestamp. Lengths come from the port implementations, so the generator needs the adapters on
  * the class path.
  *
- * <p><b>How to read the format</b> (also stated in the notes of both files): an algorithm is
- * addressed by the pair {@code (id, role)}, a suite by its {@code id}. Algorithm ids and suite ids
- * are separate namespaces — {@code 0x0201} is the algorithm Ed25519 and the suite O-C1. The prose
- * fields {@code notes}, {@code purpose} and {@code usedFor} are informative; a mirror (the light
- * client's registry test) must not compare them. Ids are written by the registry itself ({@link
- * RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
+ * <p><b>How to read the format.</b> This paragraph is the normative definition; the notes of both
+ * files repeat it for the reader, but they are prose and, like {@code purpose} and {@code usedFor},
+ * informative only (a mirror, the light client's registry test, must not compare them). An
+ * algorithm is addressed by the pair {@code (id, role)}, a suite by its {@code id}. The role of a
+ * reference to an algorithm is fixed by the field that holds it: {@code keyAgreement} carries its
+ * {@code role} explicitly, {@code aead} is role {@code AEAD}, {@code kdf} role {@code KDF}, and the
+ * {@code algorithms} of a signature scheme are role {@code SIG}. Algorithm ids and suite ids are
+ * separate namespaces — {@code 0x0201} is the algorithm Ed25519 and the suite O-C1. Ids are written
+ * by the registry itself ({@link RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
+ *
+ * <p><b>Ids are never redefined</b> (a statement of the notes). Nothing checks it yet: the drift
+ * test compares the files with what the code generates today, so changing the composition of a row
+ * or reusing a retired id and regenerating stays green, and the files carry no list of retired ids.
+ * Whoever changes or removes a row must keep its id retired by hand; an append-only ledger of every
+ * published row, checked by a test, is open (review 02-4).
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
@@ -75,11 +84,15 @@ public final class CryptoRegistry {
   private CryptoRegistry() {}
 
   /**
-   * The notes at the top of both files. Whatever a note says about the rows is read from the
-   * registry (and from {@link SuiteId} for the id layout), so that a note cannot go stale when a
-   * row changes. {@code CryptoRegistryTest} asserts the remaining statements against the registry
-   * (no KEM and no algorithm {@code 0x0101} in use, no suite {@code 0x0101} L-C1, signatures are
-   * the signer's raw output, the test-only range is contiguous).
+   * The notes at the top of both files. Ids, names and lists of rows in the notes are read from the
+   * registry (and from {@link SuiteId} for the id layout). The prose around them is fixed text, and
+   * some of it makes claims about the rows: the LINK note says that every LINK row it lists is the
+   * link of protocol 23 over raw X25519 and that L-C1 is not in this phase. {@code
+   * CryptoRegistryTest} asserts each such claim against the registry (no KEM and no algorithm
+   * {@code 0x0101} in use, no suite {@code 0x0101} L-C1, the only LINK row is protocol 23's link
+   * over raw X25519, signatures are the signer's raw output, the test-only range is contiguous), so
+   * a row that falsifies a note (an L-C1 row in phase 2) fails that test until the note is
+   * rewritten.
    */
   static List<String> notes(SuiteRegistry registry) {
     StringJoiner keyAgreements = new StringJoiner(", ");

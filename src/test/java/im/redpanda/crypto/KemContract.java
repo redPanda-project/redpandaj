@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -25,6 +27,36 @@ public abstract class KemContract {
 
   /** The implementation under test. */
   protected abstract Kem kem();
+
+  /**
+   * A decapsulation with a known answer: the recipient key pair is {@code deriveKeyPair(seed,
+   * label)}, and decapsulating {@code ciphertext} with its private key yields {@code sharedSecret}.
+   */
+  public record KnownAnswer(byte[] seed, byte[] label, byte[] ciphertext, byte[] sharedSecret) {}
+
+  /**
+   * Known answers of the algorithm, at least one: the published vectors of the standard (RFC 9180,
+   * FIPS 203) or, for a construction without them, vectors computed outside the implementation.
+   * Every other case of this contract compares the KEM only with itself, and a combiner that drops
+   * the private part ({@code secret = KDF(public data)}) passes all of them: encapsulate and
+   * decapsulate agree, every encapsulation is fresh, and a wrong key changes the public data.
+   */
+  protected abstract List<KnownAnswer> knownAnswers();
+
+  @Test
+  public void contract_decapsulateYieldsTheKnownAnswers() throws Exception {
+    Kem kem = kem();
+    List<KnownAnswer> answers = knownAnswers();
+
+    assertThat(answers).as("knownAnswers() must name at least one vector").isNotEmpty();
+    for (KnownAnswer answer : answers) {
+      KeyPair recipient = kem.deriveKeyPair(answer.seed(), answer.label());
+
+      assertThat(kem.decapsulate(recipient.privateKey(), answer.ciphertext()))
+          .as("secret of ciphertext %s", HexFormat.of().formatHex(answer.ciphertext()))
+          .isEqualTo(answer.sharedSecret());
+    }
+  }
 
   @Test
   public void contract_declaredLengthsMatchKeysCiphertextAndSecret() throws Exception {

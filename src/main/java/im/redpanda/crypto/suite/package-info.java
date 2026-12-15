@@ -8,7 +8,10 @@
  * <p>A suite is pure composition: it names the ports a layer uses and the sizes that are registry
  * values for that layer. This package depends on {@code im.redpanda.crypto} and the JDK only
  * (§8.1); the port implementations arrive through the {@link im.redpanda.crypto.AlgorithmProvider}
- * SPI, never by naming an adapter.
+ * SPI, never by naming an adapter. {@code BoundedContextArchitectureTest} enforces that from step
+ * 02 of T189 on (an explicit whitelist of JDK classes, the file output of {@code CryptoRegistry} as
+ * its one exception), and that the SPI is known to the crypto packages only and loaded by {@code
+ * Protocol23Suites} only.
  *
  * <p>Protocol code obtains its suite from {@link im.redpanda.crypto.suite.Protocol23Suites} and
  * reads everything else from the suite and its ports. It never touches {@code StandardSuites} or

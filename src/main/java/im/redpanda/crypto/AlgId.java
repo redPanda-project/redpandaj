@@ -14,8 +14,8 @@ import java.nio.ByteBuffer;
  *
  * <p>{@link #of(int)} is the only way to name an algorithm by number. It exists for the adapters
  * ({@code im.redpanda.crypto.provider.bc}), the registry ({@code im.redpanda.crypto.suite}) and
- * tests. Calling it from anywhere else is enforced by {@code BoundedContextArchitectureTest} from
- * step 07 of T189 on; until then it is a convention.
+ * tests. {@code BoundedContextArchitectureTest} ({@code idsAreNamedByNumberInTheCryptoCoreOnly})
+ * rejects a production call outside {@code im.redpanda.crypto..} from step 02 of T189 on.
  */
 public final class AlgId {
 
@@ -68,9 +68,11 @@ public final class AlgId {
   }
 
   /**
-   * Mixed rather than the raw value, so that {@code switch (id.hashCode())} cannot stand in for the
-   * {@code switch} over ids that the opaque type forbids (§8.2). Not stable across versions; never
-   * persist or transmit it.
+   * Mixed rather than the raw value, which only obscures the number: the mixing is a fixed
+   * bijection, so {@code switch (id.hashCode())} with precomputed constants (or {@code switch
+   * (id.toString())}) still stands in for the {@code switch} over ids that the opaque type forbids
+   * (§8.2). What closes that is the ban on the id types outside {@code im.redpanda.crypto..} (step
+   * 07 of T189), not this hash. Not stable across versions; never persist or transmit it.
    */
   @Override
   public int hashCode() {
