@@ -1,0 +1,100 @@
+package im.redpanda.crypto.provider.bc;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.AlgorithmProvider;
+import java.security.Provider;
+import java.security.Security;
+import java.util.List;
+import java.util.ServiceLoader;
+import java.util.stream.IntStream;
+import javax.crypto.Cipher;
+import org.junit.jupiter.api.Test;
+
+/** {@link BcAlgorithmProvider}, its {@link ServiceLoader} registration, provider registration. */
+class BcAlgorithmProviderTest {
+
+  private static final AlgId X25519_DHKEM = AlgId.of(0x0101);
+  private static final AlgId X25519 = AlgId.of(0x0181);
+  private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId AES_256_GCM = AlgId.of(0x0301);
+  private static final AlgId CHACHA20_POLY1305 = AlgId.of(0x0302);
+  private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
+
+  private final AlgorithmProvider provider = new BcAlgorithmProvider();
+
+  @Test
+  void isTheOneProviderTheServiceLoaderFinds() {
+    List<AlgorithmProvider> found =
+        ServiceLoader.load(AlgorithmProvider.class).stream()
+            .map(ServiceLoader.Provider::get)
+            .toList();
+
+    assertThat(found).hasSize(1);
+    assertThat(found.get(0)).isInstanceOf(BcAlgorithmProvider.class);
+  }
+
+  @Test
+  void handsOutEachAlgorithmInItsRoleOnly() {
+    assertThat(provider.diffieHellman(X25519)).containsInstanceOf(BcX25519.class);
+    assertThat(provider.signer(ED25519)).containsInstanceOf(BcEd25519.class);
+    assertThat(provider.verifier(ED25519)).containsInstanceOf(BcEd25519.class);
+    assertThat(provider.aead(AES_256_GCM)).containsInstanceOf(BcAes256Gcm.class);
+    assertThat(provider.kdf(HKDF_SHA_256)).containsInstanceOf(BcHkdfSha256.class);
+
+    for (AlgId algId : new AlgId[] {X25519, ED25519, AES_256_GCM, HKDF_SHA_256}) {
+      assertThat(provider.kem(algId)).isEmpty();
+      assertThat(provider.diffieHellman(algId).isPresent()).isEqualTo(algId.equals(X25519));
+      assertThat(provider.signer(algId).isPresent()).isEqualTo(algId.equals(ED25519));
+      assertThat(provider.verifier(algId).isPresent()).isEqualTo(algId.equals(ED25519));
+      assertThat(provider.aead(algId).isPresent()).isEqualTo(algId.equals(AES_256_GCM));
+      assertThat(provider.kdf(algId).isPresent()).isEqualTo(algId.equals(HKDF_SHA_256));
+    }
+  }
+
+  @Test
+  void everyPortReportsTheAlgIdItWasLookedUpWith() {
+    assertThat(provider.diffieHellman(X25519).orElseThrow().algId()).isEqualTo(X25519);
+    assertThat(provider.signer(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
+    assertThat(provider.verifier(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
+    assertThat(provider.aead(AES_256_GCM).orElseThrow().algId()).isEqualTo(AES_256_GCM);
+    assertThat(provider.kdf(HKDF_SHA_256).orElseThrow().algId()).isEqualTo(HKDF_SHA_256);
+  }
+
+  /** Phase 1 ships neither DHKEM nor the C2 algorithms; raw X25519 is not a KEM. */
+  @Test
+  void doesNotKnowWhatPhaseOneDoesNotShip() {
+    assertThat(provider.kem(X25519_DHKEM)).isEmpty();
+    assertThat(provider.kem(X25519)).isEmpty();
+    assertThat(provider.diffieHellman(X25519_DHKEM)).isEmpty();
+    assertThat(provider.aead(CHACHA20_POLY1305)).isEmpty();
+    assertThat(provider.kdf(AlgId.of(0x0402))).isEmpty();
+    assertThat(provider.signer(AlgId.of(0x0203))).isEmpty();
+  }
+
+  @Test
+  void returnsTheSameStatelessInstanceOnEveryLookup() {
+    assertThat(provider.aead(AES_256_GCM).orElseThrow())
+        .isSameAs(provider.aead(AES_256_GCM).orElseThrow())
+        .isSameAs(new BcAlgorithmProvider().aead(AES_256_GCM).orElseThrow());
+    assertThat(provider.signer(ED25519).orElseThrow())
+        .isSameAs(provider.verifier(ED25519).orElseThrow());
+  }
+
+  /**
+   * Registration is idempotent, also under concurrency, and appends: the provider must not move in
+   * front of the JDK providers, or {@code Cipher.getInstance("AES/GCM/NoPadding")} would change its
+   * implementation.
+   */
+  @Test
+  void providerRegistrationIsIdempotentAndKeepsTheJdkFirst() throws Exception {
+    IntStream.range(0, 32).parallel().forEach(i -> BcProviderRegistration.ensureRegistered());
+    BcProviderRegistration.ensureRegistered();
+
+    Provider[] providers = Security.getProviders();
+    assertThat(providers).filteredOn(p -> p.getName().equals("BC")).hasSize(1);
+    assertThat(providers[0].getName()).isNotEqualTo("BC");
+    assertThat(Cipher.getInstance("AES/GCM/NoPadding").getProvider().getName()).isNotEqualTo("BC");
+  }
+}

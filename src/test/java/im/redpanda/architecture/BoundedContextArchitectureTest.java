@@ -1,19 +1,45 @@
 package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.equivalentTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.AccessTarget.CodeUnitAccessTarget;
+import com.tngtech.archunit.core.domain.JavaAccess;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
+import com.tngtech.archunit.core.domain.JavaConstructor;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
+import com.tngtech.archunit.lang.CompositeArchRule;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsEnvironmentFixture;
+import im.redpanda.crypto.PortsJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterContextFixture;
+import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
+import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.transport.Peer;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.Security;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -48,6 +74,8 @@ class BoundedContextArchitectureTest {
     "im.redpanda.dht.nodeinfo", // N-DHT record schema
     "im.redpanda.identity", // N-IDENTITY
     "im.redpanda.identity.crypt", // N-IDENTITY supporting library
+    "im.redpanda.crypto", // MS-CA crypto core: ports, AlgId/SuiteId, key handles (JDK only)
+    "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
@@ -148,6 +176,544 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> opsUtilitiesDependOnlyOnCoreAndIdentity().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("OpsCycleFixture");
+  }
+
+  /**
+   * The JDK classes the crypto packages may use (MS-CA §8.1 "JDK", narrowed), as an explicit list:
+   * exactly what production in {@code crypto} and {@code crypto.provider.bc} uses today, none of
+   * which can make randomness, reach the environment (files, sockets, logging, preferences, system
+   * properties) or reflect. A package wildcard ({@code java.util..}, {@code java.nio..}) would let
+   * in {@code java.util.Random}, {@code ThreadLocalRandom}, {@code SplittableRandom}, {@code
+   * java.util.random}, {@code UUID.randomUUID}, {@code java.util.logging}, {@code java.util.prefs},
+   * {@code java.nio.file} and sockets. A new class goes on this list on purpose, after a look at
+   * its methods; where an allowed class carries a dangerous method, {@link #BANNED_JDK_METHODS}
+   * names it ({@code Throwable.printStackTrace} writes to stderr).
+   *
+   * <p>Known gap, not checkable: {@code Object.hashCode()} and {@code String.valueOf(Object)} of an
+   * object without its own {@code hashCode}/{@code toString} expose the identity hash, which is
+   * neither a dependency nor a distinct method to ArchUnit (it is the same {@code hashCode()} that
+   * every value type overrides). It is no randomness for key material; review catches it.
+   */
+  private static final Set<String> PURE_JDK_CLASSES =
+      Set.of(
+          "java.lang.Enum",
+          "java.lang.IllegalArgumentException",
+          "java.lang.IllegalStateException",
+          "java.lang.Integer",
+          "java.lang.Object",
+          "java.lang.Record",
+          "java.lang.RuntimeException",
+          "java.lang.String",
+          "java.lang.Throwable",
+          "java.nio.ByteBuffer",
+          "java.util.Arrays",
+          "java.util.HexFormat",
+          "java.util.Map",
+          "java.util.Objects",
+          "java.util.Optional");
+
+  /**
+   * {@link #PURE_JDK_CLASSES} plus the checked exception types of {@code java.security} the ports
+   * declare ({@code GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that
+   * computes crypto or makes randomness in the JDK — {@code MessageDigest}, {@code SecureRandom},
+   * {@code Signature}, {@code KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — stays
+   * out: it belongs to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      DescribedPredicate.<JavaClass>describe(
+              "a whitelisted pure JDK class, a primitive, or an array of either",
+              javaClass -> {
+                JavaClass base = javaClass.getBaseComponentType();
+                return base.isPrimitive() || PURE_JDK_CLASSES.contains(base.getName());
+              })
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (the whitelisted JDK classes, java.security exceptions)");
+
+  /**
+   * Methods the crypto packages must not call, per owner: what a class whitelist cannot express
+   * because the class is (or is likely to become) allowed for its harmless members, plus the usual
+   * suspects of randomness, environment and reflection, so that the ban holds even if their class
+   * is whitelisted one day. {@code "getDeclared*"} on {@code Class} is matched as a prefix. {@code
+   * printStackTrace} is banned on every {@code Throwable} (the owner of the call is the static type
+   * of the exception, not {@code Throwable}).
+   */
+  private static final Map<String, Set<String>> BANNED_JDK_METHODS =
+      Map.ofEntries(
+          Map.entry(
+              "java.lang.System",
+              Set.of(
+                  "setProperty",
+                  "getProperty",
+                  "getProperties",
+                  "setProperties",
+                  "clearProperty",
+                  "getenv",
+                  "exit",
+                  "load",
+                  "loadLibrary",
+                  "setIn",
+                  "setOut",
+                  "setErr",
+                  "console",
+                  "inheritedChannel",
+                  "setSecurityManager")),
+          Map.entry("java.lang.Integer", Set.of("getInteger")),
+          Map.entry("java.lang.Long", Set.of("getLong")),
+          Map.entry("java.lang.Boolean", Set.of("getBoolean")),
+          Map.entry("java.lang.Math", Set.of("random")),
+          Map.entry("java.lang.StrictMath", Set.of("random")),
+          Map.entry(
+              "java.lang.Thread",
+              Set.of("<init>", "start", "startVirtualThread", "ofPlatform", "ofVirtual")),
+          Map.entry(
+              "java.lang.Class",
+              Set.of(
+                  "forName",
+                  "newInstance",
+                  "getDeclared*",
+                  "getMethod",
+                  "getMethods",
+                  "getField",
+                  "getFields",
+                  "getConstructor",
+                  "getConstructors",
+                  "getRecordComponents",
+                  "getResource",
+                  "getResourceAsStream")),
+          Map.entry("java.util.Collections", Set.of("shuffle")),
+          Map.entry("java.util.UUID", Set.of("randomUUID")));
+
+  private static final DescribedPredicate<JavaAccess<?>> A_BANNED_JDK_METHOD =
+      DescribedPredicate.describe(
+          "a banned JDK method (BANNED_JDK_METHODS, ClassLoader.loadClass/findClass/defineClass,"
+              + " Throwable.printStackTrace)",
+          access -> {
+            Set<String> banned =
+                BANNED_JDK_METHODS.getOrDefault(access.getTargetOwner().getName(), Set.of());
+            String name = access.getName();
+            return banned.contains(name)
+                || (banned.contains("getDeclared*") && name.startsWith("getDeclared"))
+                || (access.getTargetOwner().isAssignableTo(ClassLoader.class)
+                    && Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
+                        .contains(name))
+                || (access.getTargetOwner().isAssignableTo(Throwable.class)
+                    && name.equals("printStackTrace"));
+          });
+
+  /**
+   * The method half of the crypto dependency table: the crypto packages (adapters included) call
+   * none of {@link #BANNED_JDK_METHODS}. Calls and method references are both covered.
+   */
+  static ArchRule cryptoPackagesCallNoBannedJdkMethod() {
+    return noClasses()
+        .that()
+        .resideInAPackage("im.redpanda.crypto..")
+        .should()
+        .accessTargetWhere(A_BANNED_JDK_METHOD)
+        .because(
+            "crypto code makes no randomness of its own (only java.security.SecureRandom in the"
+                + " adapters), reads no system property or environment, starts no thread,"
+                + " reflects on nothing and prints no stack trace (MS-CA §8.1)");
+  }
+
+  /**
+   * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the adapters only the ports, the
+   * classes of BouncyCastle and the JCA they use today ({@link #ADAPTER_LIBRARY_CLASSES}) and the
+   * pure JDK — so the only randomness of the adapters is {@code java.security.SecureRandom}.
+   *
+   * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
+   * path (a logging facade in a port) fails the rule without anybody having to think of it first.
+   * {@code javax.crypto} and BouncyCastle are named for the adapters only, class by class: the
+   * package wildcards let in BouncyCastle's {@code FixedSecureRandom}, {@code
+   * ThreadedSeedGenerator} (starts threads inside BouncyCastle), {@code
+   * CryptoServicesRegistrar.setSecureRandom} (the process-wide default randomness) and {@code
+   * Properties} (system properties past {@code System.getProperty}). {@link
+   * #cryptoPackagesCallNoBannedJdkMethod()} adds the method bans, {@link
+   * #adaptersTakeTheDefaultRandomnessAndProviderSetupOnly()} those of the listed JCA classes.
+   */
+  static ArchRule cryptoPackagesFollowTheirDependencyTable() {
+    String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
+    ArchRule ports =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto")
+            .should()
+            .onlyDependOnClassesThat(resideInAPackage("im.redpanda.crypto").or(PURE_JDK))
+            .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
+    ArchRule adapters =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.provider.bc")
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto", ADAPTERS)
+                    .or(AN_ADAPTER_LIBRARY_CLASS)
+                    .or(PURE_JDK))
+            .because(
+                "an adapter implements ports and wraps a library (MS-CA §8.1); it knows no"
+                    + " context, takes of BouncyCastle and the JCA only the classes it uses today"
+                    + " (a new one goes on ADAPTER_LIBRARY_CLASSES on purpose), and its only"
+                    + " randomness is java.security.SecureRandom");
+    return CompositeArchRule.of(ports).and(adapters);
+  }
+
+  @Test
+  void theCryptoPackagesFollowTheirDependencyTable() {
+    cryptoPackagesFollowTheirDependencyTable().check(productionClasses);
+  }
+
+  /** The adapter package. */
+  private static final String ADAPTERS = "im.redpanda.crypto.provider.bc";
+
+  /**
+   * The packages whose classes the adapters may use by name only ({@link
+   * #ADAPTER_LIBRARY_CLASSES}).
+   */
+  private static final String[] ADAPTER_LIBRARY_PACKAGES = {
+    "java.security..", "javax.crypto..", "org.bouncycastle.."
+  };
+
+  /**
+   * The classes of BouncyCastle, {@code java.security} and {@code javax.crypto} that production in
+   * {@code crypto.provider.bc} uses today, each by name, beyond {@link #PURE_JDK} (which admits the
+   * exception types of {@code java.security} already). The list is exact both ways ({@code
+   * theAdapterLibraryListIsExact}): a class the adapters stop using goes off the list, a new one
+   * goes on it on purpose, after a look at its members.
+   */
+  static final Set<String> ADAPTER_LIBRARY_CLASSES =
+      Set.of(
+          "java.security.SecureRandom", // BcSecureRandom; drawn from in BcX25519, BcEd25519
+          "java.security.Security", // BcProviderRegistration only, addProvider/getProvider
+          "javax.crypto.AEADBadTagException", // BcAes256Gcm
+          "javax.crypto.Cipher",
+          "javax.crypto.spec.GCMParameterSpec",
+          "javax.crypto.spec.SecretKeySpec",
+          "org.bouncycastle.crypto.agreement.X25519Agreement", // BcX25519
+          "org.bouncycastle.crypto.params.X25519PrivateKeyParameters",
+          "org.bouncycastle.crypto.params.X25519PublicKeyParameters",
+          "org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters", // BcEd25519
+          "org.bouncycastle.crypto.params.Ed25519PublicKeyParameters",
+          "org.bouncycastle.crypto.signers.Ed25519Signer",
+          "org.bouncycastle.crypto.digests.SHA256Digest", // BcHkdfSha256
+          "org.bouncycastle.crypto.generators.HKDFBytesGenerator",
+          "org.bouncycastle.crypto.params.HKDFParameters",
+          "org.bouncycastle.jce.provider.BouncyCastleProvider"); // BcProviderRegistration
+
+  private static final DescribedPredicate<JavaClass> AN_ADAPTER_LIBRARY_CLASS =
+      DescribedPredicate.describe(
+          "a class on ADAPTER_LIBRARY_CLASSES, or an array of one",
+          javaClass ->
+              ADAPTER_LIBRARY_CLASSES.contains(javaClass.getBaseComponentType().getName()));
+
+  /**
+   * What {@code classes} in the adapter package use of {@link #ADAPTER_LIBRARY_PACKAGES} beyond
+   * {@link #PURE_JDK}, by class name: the actual side of {@link #ADAPTER_LIBRARY_CLASSES}.
+   */
+  static Set<String> adapterLibraryClassesUsed(JavaClasses classes) {
+    DescribedPredicate<JavaClass> library = resideInAnyPackage(ADAPTER_LIBRARY_PACKAGES);
+    return classes.stream()
+        .filter(resideInAPackage(ADAPTERS)::test)
+        .flatMap(javaClass -> javaClass.getDirectDependenciesFromSelf().stream())
+        .map(dependency -> dependency.getTargetClass().getBaseComponentType())
+        .filter(target -> library.test(target) && !PURE_JDK.test(target))
+        .map(JavaClass::getName)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
+
+  /** The one class that makes the adapters' {@code SecureRandom}. */
+  private static final String RANDOMNESS_HOME = "im.redpanda.crypto.provider.bc.BcSecureRandom";
+
+  /** The one class that touches the JCA provider list. */
+  private static final String PROVIDER_HOME =
+      "im.redpanda.crypto.provider.bc.BcProviderRegistration";
+
+  private static DescribedPredicate<JavaClass> named(String name) {
+    return DescribedPredicate.describe(name, javaClass -> javaClass.getName().equals(name));
+  }
+
+  /**
+   * Every way to a {@code SecureRandom} other than the JDK's default instance: the static {@code
+   * getInstance*} (a seeded {@code SHA1PRNG} is fully deterministic), a constructor with arguments
+   * (the seeding one, {@code SecureRandom(byte[])}) and seeding afterwards ({@code setSeed}, {@code
+   * reseed}) — on {@code SecureRandom} or any subtype.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> NOT_THE_DEFAULT_RANDOMNESS =
+      DescribedPredicate.describe(
+          "SecureRandom.getInstance*(..), new SecureRandom(seed), setSeed or reseed",
+          access -> {
+            String name = access.getName();
+            return access.getTargetOwner().isAssignableTo(SecureRandom.class)
+                && (name.startsWith("getInstance")
+                    || name.equals("setSeed")
+                    || name.equals("reseed")
+                    || (name.equals(JavaConstructor.CONSTRUCTOR_NAME)
+                        && access.getTarget() instanceof CodeUnitAccessTarget target
+                        && !target.getRawParameterTypes().isEmpty()));
+          });
+
+  private static final DescribedPredicate<JavaAccess<?>> NEW_SECURE_RANDOM =
+      DescribedPredicate.describe(
+          "new SecureRandom(..)",
+          access ->
+              access.getName().equals(JavaConstructor.CONSTRUCTOR_NAME)
+                  && access.getTargetOwner().isEquivalentTo(SecureRandom.class));
+
+  private static final DescribedPredicate<JavaAccess<?>> SECURITY_BEYOND_ADD_AND_GET_PROVIDER =
+      DescribedPredicate.describe(
+          "a member of java.security.Security other than addProvider/getProvider",
+          access ->
+              access.getTargetOwner().isEquivalentTo(Security.class)
+                  && !Set.of("addProvider", "getProvider").contains(access.getName()));
+
+  /**
+   * The member half of the adapters' JCA classes (review round 1 pass 2, 01-1): randomness is the
+   * JDK's default {@code new SecureRandom()}, made in {@code BcSecureRandom} only, never seeded,
+   * never subclassed (an anonymous {@code new SecureRandom() {..}} calls the allowed constructor
+   * but can hand out zeros), and no adapter class is a {@code MessageDigest}. {@code
+   * java.security.Security} is the process-wide JCA setup: {@code BcProviderRegistration} alone may
+   * use it, and only to look up and add the BouncyCastle provider — no {@code setProperty} ({@code
+   * securerandom.source}), no {@code removeProvider}/{@code insertProviderAt}.
+   */
+  static ArchRule adaptersTakeTheDefaultRandomnessAndProviderSetupOnly() {
+    String why =
+        "the adapters' only randomness is the JDK's default SecureRandom of BcSecureRandom,"
+            + " unseeded and not subclassed, and the process-wide JCA setup is touched by"
+            + " BcProviderRegistration's addProvider/getProvider only (MS-CA §8.1, PLAN §2.8)";
+    ArchRule randomness =
+        noClasses()
+            .that()
+            .resideInAPackage(ADAPTERS)
+            .should()
+            .beAssignableTo(SecureRandom.class)
+            .orShould()
+            .beAssignableTo(MessageDigest.class)
+            .orShould()
+            .accessTargetWhere(NOT_THE_DEFAULT_RANDOMNESS)
+            .orShould()
+            .accessTargetWhere(SECURITY_BEYOND_ADD_AND_GET_PROVIDER)
+            .because(why);
+    ArchRule oneSource =
+        noClasses()
+            .that()
+            .resideInAPackage(ADAPTERS)
+            .and(not(named(RANDOMNESS_HOME)))
+            .should()
+            .accessTargetWhere(NEW_SECURE_RANDOM)
+            .because(why);
+    ArchRule oneProviderHome =
+        noClasses()
+            .that()
+            .resideInAPackage(ADAPTERS)
+            .and(not(named(PROVIDER_HOME)))
+            .should()
+            .dependOnClassesThat(equivalentTo(Security.class))
+            .because(why);
+    return CompositeArchRule.of(randomness).and(oneSource).and(oneProviderHome);
+  }
+
+  @Test
+  void theAdaptersTakeTheDefaultRandomnessAndProviderSetupOnly() {
+    adaptersTakeTheDefaultRandomnessAndProviderSetupOnly().check(productionClasses);
+  }
+
+  @Test
+  void theAdapterLibraryListIsExact() {
+    assertThat(adapterLibraryClassesUsed(productionClasses))
+        .as(
+            "classes of BouncyCastle/java.security/javax.crypto the adapters use today: a new one"
+                + " goes on ADAPTER_LIBRARY_CLASSES on purpose; one on the list that production no"
+                + " longer uses makes the list stale")
+        .containsExactlyInAnyOrderElementsOf(ADAPTER_LIBRARY_CLASSES);
+  }
+
+  @Test
+  void adapterLibraryList_noticesAClassNotOnIt() {
+    assertThat(adapterLibraryClassesUsed(cryptoClassesWith(AdapterRandomnessFixture.class)))
+        .contains(
+            "org.bouncycastle.util.test.FixedSecureRandom",
+            "org.bouncycastle.crypto.prng.ThreadedSeedGenerator")
+        .doesNotContain("java.security.GeneralSecurityException");
+  }
+
+  /**
+   * Review round 1 pass 2, 01-1: BouncyCastle's own randomness and environment are not on the list;
+   * the listed classes stay unreported.
+   */
+  @Test
+  void cryptoRule_rejectsBouncyCastleRandomnessAndEnvironmentInAnAdapter() {
+    JavaClasses offender = cryptoClassesWith(AdapterRandomnessFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("org.bouncycastle.util.test.FixedSecureRandom")
+        .hasMessageContaining("org.bouncycastle.crypto.prng.ThreadedSeedGenerator")
+        .hasMessageContaining("org.bouncycastle.crypto.CryptoServicesRegistrar.setSecureRandom")
+        .hasMessageContaining("org.bouncycastle.util.Properties.isOverrideSet")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the listed classes and the drawing from a handed-in SecureRandom")
+                    .doesNotContain("<java.security.SecureRandom")
+                    .doesNotContain("<java.security.Security")
+                    .doesNotContain("<org.bouncycastle.jce.provider.BouncyCastleProvider")
+                    .doesNotContain("allowedDraw"));
+  }
+
+  @Test
+  void randomnessRule_rejectsSeedingOtherInstancesSubclassesAndTheJcaSetup() {
+    JavaClasses offender =
+        cryptoClassesWith(
+            AdapterRandomnessFixture.class,
+            AdapterRandomnessFixture.zeros().getClass(),
+            AdapterRandomnessFixture.Zero.class,
+            AdapterRandomnessFixture.NoDigest.class);
+
+    assertThatThrownBy(() -> adaptersTakeTheDefaultRandomnessAndProviderSetupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.security.SecureRandom.getInstance(java.lang.String)")
+        .hasMessageContaining("java.security.SecureRandom.setSeed(long)")
+        .hasMessageContaining("java.security.SecureRandom.<init>([B)")
+        .hasMessageContaining("java.security.SecureRandom.reseed()")
+        .hasMessageContaining("java.security.SecureRandom.getInstanceStrong()")
+        .hasMessageContaining("AdapterRandomnessFixture$1")
+        .hasMessageContaining("AdapterRandomnessFixture$Zero")
+        .hasMessageContaining("AdapterRandomnessFixture$NoDigest")
+        .hasMessageContaining("java.security.Security.setProperty(")
+        .hasMessageContaining("java.security.Security.removeProvider(")
+        .hasMessageContaining(
+            "AdapterRandomnessFixture.processWideSetup()> calls method"
+                + " <java.security.Security.addProvider(")
+        .hasMessageContaining(
+            "AdapterRandomnessFixture.secondSource()> calls constructor"
+                + " <java.security.SecureRandom.<init>()")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("drawing from a handed-in SecureRandom is fine")
+                    .doesNotContain("allowedDraw"));
+  }
+
+  /**
+   * One real class per crypto package, so that no part of the rule is vacuous, plus the offender
+   * and what it refers to.
+   */
+  private static JavaClasses cryptoClassesWith(Class<?>... offenderAndTargets) {
+    List<Class<?>> classes = new ArrayList<>(List.of(AlgId.class, BcAlgorithmProvider.class));
+    classes.addAll(List.of(offenderAndTargets));
+    return new ClassFileImporter().importClasses(classes);
+  }
+
+  @Test
+  void theCryptoPackagesCallNoBannedJdkMethod() {
+    cryptoPackagesCallNoBannedJdkMethod().check(productionClasses);
+  }
+
+  @Test
+  void cryptoRule_theRealClassesAlonePassTheSelfTestSetup() {
+    cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
+    cryptoPackagesCallNoBannedJdkMethod().check(cryptoClassesWith());
+    adaptersTakeTheDefaultRandomnessAndProviderSetupOnly().check(cryptoClassesWith());
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatMakesRandomnessReachesTheEnvironmentOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.util.UUID.randomUUID")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("java.util.Collections.shuffle")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.lang.System.setProperty")
+        .hasMessageContaining("java.lang.Thread.start")
+        .hasMessageContaining("java.lang.Class.forName");
+  }
+
+  /**
+   * The method bans on their own, as they act once their class is whitelisted ({@code Integer} is
+   * already, {@code Collections} and {@code Class} are in {@code crypto.suite}).
+   */
+  @Test
+  void bannedMethodRule_rejectsRandomnessEnvironmentThreadsAndReflection() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesCallNoBannedJdkMethod().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.lang.Math.random()")
+        .hasMessageContaining("java.util.UUID.randomUUID()")
+        .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
+        .hasMessageContaining("java.lang.System.setProperty(")
+        .hasMessageContaining("java.lang.System.getProperty(")
+        .hasMessageContaining("java.lang.System.getenv(")
+        .hasMessageContaining("java.lang.System.exit(")
+        .hasMessageContaining("java.lang.Integer.getInteger(")
+        .hasMessageContaining("java.lang.Thread.<init>(")
+        .hasMessageContaining("java.lang.Thread.start()")
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.Class.newInstance()")
+        .hasMessageContaining("java.lang.Class.getDeclaredMethods()")
+        .hasMessageContaining("java.lang.ClassLoader.loadClass(")
+        .hasMessageContaining("java.lang.IllegalStateException.printStackTrace()");
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassWithAnotherRandomnessOrTheEnvironment() {
+    JavaClasses offender = cryptoClassesWith(AdapterJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterJdkFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageNotContaining("<java.security.SecureRandom");
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatUsesALibrary() {
+    JavaClasses offender = cryptoClassesWith(PortsDependencyFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsDependencyFixture.class.getName())
+        .hasMessageContaining("com.google.gson.Gson");
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
+    JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterContextFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName());
   }
 
   @Test
