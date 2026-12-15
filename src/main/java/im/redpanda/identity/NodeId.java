@@ -1,15 +1,19 @@
 package im.redpanda.identity;
 
+import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.KeyPair;
+import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.Signer;
+import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.crypt.CryptoUtils;
 import im.redpanda.identity.crypt.Sha256Hash;
 import java.nio.ByteBuffer;
-import java.security.SecureRandom;
+import java.security.InvalidKeyException;
 import java.util.Arrays;
-import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
-import org.bouncycastle.crypto.signers.Ed25519Signer;
 
 /**
  * MS03 node identity: a dual keypair with strict key separation.
@@ -31,6 +35,13 @@ import org.bouncycastle.crypto.signers.Ed25519Signer;
  * public  (64 bytes):  [32 verifyKey][32 encryptionPubKey]
  * private (128 bytes): [32 signingKey][32 verifyKey][32 encryptionKey][32 encryptionPubKey]
  * </pre>
+ *
+ * <p>MS-CA phase 1: the keys are held as opaque handles of the crypto ports and every key operation
+ * runs through the ports — the signature scheme for the Ed25519 pair, the key agreement of the
+ * onion suite for the X25519 pair (the encryption key is the node's static onion key; the transport
+ * uses its public half only as a public HKDF salt). Protocol 23 has exactly one of each, which is
+ * what {@link Protocol23Suites} stands for; the ports are looked up at each use, never in a static
+ * initialiser, so loading this class does not build the crypto registry.
  */
 public class NodeId {
 
@@ -56,24 +67,50 @@ public class NodeId {
    */
   public static final String HASHCASH_SKIP_PROPERTY = "redpanda.hashcash.skip";
 
-  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  /** "No domain separation label": the seed is expanded exactly as the algorithm defines it. */
+  private static final byte[] NO_LABEL = new byte[0];
 
-  private Ed25519PrivateKeyParameters signingKey;
-  private Ed25519PublicKeyParameters verifyKey;
-  private X25519PrivateKeyParameters encryptionKey;
-  private X25519PublicKeyParameters encryptionPubKey;
+  // transient: keeps reflective serialisers (Gson without NodeIdTypeAdapter) from writing the
+  // private keys out as plain JSON and from building key handles out of foreign JSON past the
+  // port checks; persistence goes through NodeIdCodec / NodeIdTypeAdapter only. NodeId is not
+  // Serializable, so this has no other effect.
+  private transient PrivateKey signingKey;
+  private transient PublicKey verifyKey;
+  private transient PrivateKey encryptionKey;
+  private transient PublicKey encryptionPubKey;
 
-  KademliaId kademliaId;
+  // transient as well: with keys it is only a cache of SHA-256(verifyKey), and a reflective
+  // round trip must not graft a foreign id onto the freshly generated keys of the public
+  // no-argument constructor (an object equal to the original whose keys do not match its id).
+  transient KademliaId kademliaId;
 
   private NodeId(
-      Ed25519PrivateKeyParameters signingKey,
-      Ed25519PublicKeyParameters verifyKey,
-      X25519PrivateKeyParameters encryptionKey,
-      X25519PublicKeyParameters encryptionPubKey) {
+      PrivateKey signingKey,
+      PublicKey verifyKey,
+      PrivateKey encryptionKey,
+      PublicKey encryptionPubKey) {
     this.signingKey = signingKey;
     this.verifyKey = verifyKey;
     this.encryptionKey = encryptionKey;
     this.encryptionPubKey = encryptionPubKey;
+  }
+
+  private NodeId(KeyPair signing, KeyPair encryption) {
+    this(
+        signing.privateKey(), signing.publicKey(), encryption.privateKey(), encryption.publicKey());
+  }
+
+  private static Signer signer() {
+    return Protocol23Suites.signature().signer();
+  }
+
+  private static Verifier verifier() {
+    return Protocol23Suites.signature().verifier();
+  }
+
+  /** The key agreement the X25519 identity encryption key belongs to. */
+  private static DiffieHellman keyAgreement() {
+    return Protocol23Suites.onion().keyAgreement();
   }
 
   /** Obtains a NodeId object from a given KademliaId, the keys are unknown. */
@@ -99,12 +136,15 @@ public class NodeId {
     }
   }
 
-  /** Generates a new NodeId with a new random key without the HashCash requirement. */
+  /**
+   * Generates a new NodeId with a new random key without the HashCash requirement. The order of the
+   * two random draws is part of the pinned behaviour: the signing key first, then the encryption
+   * key.
+   */
   public static NodeId generateWithSimpleKey() {
-    Ed25519PrivateKeyParameters signing = new Ed25519PrivateKeyParameters(SECURE_RANDOM);
-    X25519PrivateKeyParameters encryption = new X25519PrivateKeyParameters(SECURE_RANDOM);
-    return new NodeId(
-        signing, signing.generatePublicKey(), encryption, encryption.generatePublicKey());
+    KeyPair signing = signer().generateKeyPair();
+    KeyPair encryption = keyAgreement().generateKeyPair();
+    return new NodeId(signing, encryption);
   }
 
   /**
@@ -116,11 +156,9 @@ public class NodeId {
     if (seed == null || seed.length != KEY_COMPONENT_LEN) {
       throw new IllegalArgumentException("seed must be exactly 32 bytes");
     }
-    Ed25519PrivateKeyParameters signing = new Ed25519PrivateKeyParameters(seed, 0);
-    X25519PrivateKeyParameters encryption =
-        new X25519PrivateKeyParameters(Sha256Hash.create(seed).getBytes(), 0);
-    return new NodeId(
-        signing, signing.generatePublicKey(), encryption, encryption.generatePublicKey());
+    KeyPair signing = signer().deriveKeyPair(seed, NO_LABEL);
+    KeyPair encryption = keyAgreement().deriveKeyPair(Sha256Hash.create(seed).getBytes(), NO_LABEL);
+    return new NodeId(signing, encryption);
   }
 
   /**
@@ -128,7 +166,7 @@ public class NodeId {
    * verify key starts with at least {@link #POW_MIN_LEADING_ZERO_BITS} zero bits.
    */
   public boolean checkValid() {
-    Sha256Hash sha256Hash = Sha256Hash.createDouble(verifyKey.getEncoded());
+    Sha256Hash sha256Hash = Sha256Hash.createDouble(verifyKey.bytes());
     return CryptoUtils.countLeadingZeroBits(sha256Hash.getBytes()) >= POW_MIN_LEADING_ZERO_BITS;
   }
 
@@ -143,7 +181,7 @@ public class NodeId {
   /** The KademliaId is the SHA-256 of the 32-byte Ed25519 verify key (first 20 bytes). */
   public KademliaId getKademliaId() {
     if (kademliaId == null) {
-      kademliaId = fromVerifyKey(verifyKey.getEncoded());
+      kademliaId = fromVerifyKey(verifyKey.bytes());
     }
     return kademliaId;
   }
@@ -155,8 +193,8 @@ public class NodeId {
   /** Exports the public keys: {@code [32 verifyKey][32 encryptionPubKey]}. */
   public byte[] exportPublic() {
     ByteBuffer buffer = ByteBuffer.allocate(PUBLIC_KEYLEN);
-    buffer.put(verifyKey.getEncoded());
-    buffer.put(encryptionPubKey.getEncoded());
+    buffer.put(verifyKey.bytes());
+    buffer.put(encryptionPubKey.bytes());
     return buffer.array();
   }
 
@@ -169,21 +207,38 @@ public class NodeId {
       throw new IllegalStateException("this NodeId has no private keys to export!");
     }
     ByteBuffer buffer = ByteBuffer.allocate(PRIVATE_KEYLEN);
-    buffer.put(signingKey.getEncoded());
-    buffer.put(verifyKey.getEncoded());
-    buffer.put(encryptionKey.getEncoded());
-    buffer.put(encryptionPubKey.getEncoded());
+    buffer.put(signingKey.bytes());
+    buffer.put(verifyKey.bytes());
+    buffer.put(encryptionKey.bytes());
+    buffer.put(encryptionPubKey.bytes());
     return buffer.array();
   }
 
-  /** Imports a 64-byte public export. */
+  /**
+   * Imports a 64-byte public export.
+   *
+   * @throws IllegalArgumentException if the length is wrong or the first half is not a valid
+   *     Ed25519 public key encoding (message {@code "invalid public key"}); every caller that reads
+   *     untrusted bytes catches exactly this type
+   */
   public static NodeId importPublic(byte[] bytes) {
     if (bytes == null || bytes.length != PUBLIC_KEYLEN) {
       throw new IllegalArgumentException(
           "public NodeId export must be exactly " + PUBLIC_KEYLEN + " bytes");
     }
-    Ed25519PublicKeyParameters verify = new Ed25519PublicKeyParameters(bytes, 0);
-    X25519PublicKeyParameters encryption = new X25519PublicKeyParameters(bytes, KEY_COMPONENT_LEN);
+    PublicKey verify;
+    try {
+      verify = verifier().publicKey(Arrays.copyOfRange(bytes, 0, KEY_COMPONENT_LEN));
+    } catch (InvalidKeyException e) {
+      throw new IllegalArgumentException("invalid public key", e);
+    }
+    PublicKey encryption;
+    try {
+      encryption = keyAgreement().publicKey(Arrays.copyOfRange(bytes, KEY_COMPONENT_LEN, 64));
+    } catch (InvalidKeyException e) {
+      // any 32 bytes are an X25519 public key encoding, so only a wrong length could end up here
+      throw new IllegalArgumentException("invalid encryption public key", e);
+    }
     return new NodeId(null, verify, null, encryption);
   }
 
@@ -201,18 +256,22 @@ public class NodeId {
       String message = "private NodeId export must be exactly " + PRIVATE_KEYLEN + " bytes";
       throw new IllegalArgumentException(message); // NOSONAR (javabugs:S6416): see the javadoc
     }
-    Ed25519PrivateKeyParameters signing = new Ed25519PrivateKeyParameters(bytes, 0);
-    X25519PrivateKeyParameters encryption =
-        new X25519PrivateKeyParameters(bytes, 2 * KEY_COMPONENT_LEN);
+    KeyPair signing;
+    KeyPair encryption;
+    try {
+      signing = signer().keyPairFromPrivate(Arrays.copyOfRange(bytes, 0, 32));
+      encryption = keyAgreement().keyPairFromPrivate(Arrays.copyOfRange(bytes, 64, 96));
+    } catch (InvalidKeyException e) {
+      // any 32 bytes are a private key of either algorithm, so only a wrong length could end up
+      // here
+      throw new IllegalArgumentException("invalid private key", e);
+    }
 
-    Ed25519PublicKeyParameters verify = signing.generatePublicKey();
-    X25519PublicKeyParameters encryptionPub = encryption.generatePublicKey();
-
-    if (!Arrays.equals(verify.getEncoded(), Arrays.copyOfRange(bytes, 32, 64))
-        || !Arrays.equals(encryptionPub.getEncoded(), Arrays.copyOfRange(bytes, 96, 128))) {
+    if (!Arrays.equals(signing.publicKey().bytes(), Arrays.copyOfRange(bytes, 32, 64))
+        || !Arrays.equals(encryption.publicKey().bytes(), Arrays.copyOfRange(bytes, 96, 128))) {
       throw new IllegalArgumentException("public keys in private export do not match private keys");
     }
-    return new NodeId(signing, verify, encryption, encryptionPub);
+    return new NodeId(signing, encryption);
   }
 
   /** Signs the bytes with Ed25519 — deterministic 64-byte signature (no hashing beforehand). */
@@ -221,10 +280,12 @@ public class NodeId {
       throw new RuntimeException(
           "this NodeId can not be used for signing since there is no private key!");
     }
-    Ed25519Signer signer = new Ed25519Signer();
-    signer.init(true, signingKey);
-    signer.update(bytesToSign, 0, bytesToSign.length);
-    return signer.generateSignature();
+    try {
+      return signer().sign(signingKey, bytesToSign);
+    } catch (InvalidKeyException e) {
+      // the handle was produced by this very signer, so it cannot be rejected
+      throw new IllegalStateException("signing key rejected by its own signer", e);
+    }
   }
 
   /** Verifies an Ed25519 signature (64 bytes) over the given bytes. */
@@ -232,27 +293,59 @@ public class NodeId {
     if (verifyKey == null || signature == null || signature.length != SIGNATURE_LEN) {
       return false;
     }
-    try {
-      Ed25519Signer signer = new Ed25519Signer();
-      signer.init(false, verifyKey);
-      signer.update(bytesToVerify, 0, bytesToVerify.length);
-      return signer.verifySignature(signature);
-    } catch (RuntimeException e) {
-      return false;
-    }
+    // the port never throws for bad input (null message, malformed signature): it answers false
+    return verifier().verify(verifyKey, bytesToVerify, signature);
   }
 
   /** The 32-byte Ed25519 verify key. */
   public byte[] getVerifyKeyBytes() {
-    return verifyKey.getEncoded();
+    return verifyKey.bytes();
   }
 
-  public X25519PublicKeyParameters getEncryptionPubKey() {
+  /**
+   * The X25519 identity encryption public key (the node's static onion key) as a handle for the key
+   * agreement port, or {@code null} if this NodeId has no keys.
+   */
+  public PublicKey encryptionPublicKey() {
     return encryptionPubKey;
   }
 
-  public X25519PrivateKeyParameters getEncryptionKey() {
+  /**
+   * The X25519 identity encryption private key as a handle for the key agreement port, or {@code
+   * null} if this NodeId has no private keys.
+   */
+  public PrivateKey encryptionPrivateKey() {
     return encryptionKey;
+  }
+
+  /**
+   * The 32-byte X25519 identity encryption public key, i.e. the second half of {@link
+   * #exportPublic()}.
+   */
+  public byte[] getEncryptionPublicKeyBytes() {
+    return encryptionPubKey.bytes();
+  }
+
+  /**
+   * BouncyCastle view of {@link #encryptionPublicKey()}, built on demand.
+   *
+   * @deprecated use {@link #encryptionPublicKey()} or {@link #getEncryptionPublicKeyBytes()}
+   */
+  @Deprecated
+  public X25519PublicKeyParameters getEncryptionPubKey() { // bridge until T189 step 07
+    return encryptionPubKey == null
+        ? null
+        : new X25519PublicKeyParameters(encryptionPubKey.bytes(), 0);
+  }
+
+  /**
+   * BouncyCastle view of {@link #encryptionPrivateKey()}, built on demand.
+   *
+   * @deprecated use {@link #encryptionPrivateKey()}
+   */
+  @Deprecated
+  public X25519PrivateKeyParameters getEncryptionKey() { // bridge until T189 step 07
+    return encryptionKey == null ? null : new X25519PrivateKeyParameters(encryptionKey.bytes(), 0);
   }
 
   /**

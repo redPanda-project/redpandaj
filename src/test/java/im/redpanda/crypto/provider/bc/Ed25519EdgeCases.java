@@ -1,16 +1,17 @@
 package im.redpanda.crypto.provider.bc;
 
 import java.math.BigInteger;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
  * Edge-case inputs for Ed25519 (RFC 8032) that implementations are known to disagree on: public
  * keys of small order, non-canonical encodings, and signatures with a scalar outside {@code [0,
- * L)}. Shared by the adapter test and the NodeId equivalence test, so that both pin the same
- * accept/reject decisions.
+ * L)}. Shared by the adapter test and {@code NodeIdApiContractTest} (which is why it is public), so
+ * that both pin the same accept/reject decisions.
  */
-final class Ed25519EdgeCases {
+public final class Ed25519EdgeCases {
 
   private Ed25519EdgeCases() {}
 
@@ -19,7 +20,7 @@ final class Ed25519EdgeCases {
       BigInteger.ONE.shiftLeft(252).add(new BigInteger("27742317777372353535851937790883648493"));
 
   /** 32-byte public key encodings (y little-endian, top bit = sign of x), by description. */
-  static final Map<String, String> PUBLIC_KEYS = publicKeys();
+  public static final Map<String, String> PUBLIC_KEYS = Collections.unmodifiableMap(publicKeys());
 
   private static Map<String, String> publicKeys() {
     Map<String, String> keys = new LinkedHashMap<>();
@@ -58,7 +59,7 @@ final class Ed25519EdgeCases {
    * The same signature with {@code S + L} in place of {@code S} — the malleable twin that satisfies
    * the same verification equation. {@code S + L} always fits into the 32 bytes.
    */
-  static byte[] withScalarPlusGroupOrder(byte[] signature) {
+  public static byte[] withScalarPlusGroupOrder(byte[] signature) {
     byte[] bigEndian = new byte[32];
     for (int i = 0; i < 32; i++) {
       bigEndian[i] = signature[63 - i];

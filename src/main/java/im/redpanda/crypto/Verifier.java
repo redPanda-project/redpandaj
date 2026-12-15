@@ -29,8 +29,9 @@ public interface Verifier {
   /**
    * Checks a signature over the message as given.
    *
-   * <p>Never throws for bad input: a {@code null} or wrong-length signature, a key handle of
-   * another algorithm and a malformed key all yield {@code false}.
+   * <p>Never throws for bad input: a {@code null} message, a {@code null} or wrong-length
+   * signature, a {@code null} key handle, a key handle of another algorithm and a malformed key all
+   * yield {@code false}. Callers rely on this and do not catch around the call.
    */
   boolean verify(PublicKey publicKey, byte[] message, byte[] signature);
 }

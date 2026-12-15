@@ -146,6 +146,21 @@ public abstract class SignatureContract {
         .isFalse();
   }
 
+  /**
+   * {@code NodeId.verify} has no catch of its own: it relies on this for a {@code null} message.
+   */
+  @Test
+  public void contract_aNullMessageIsFalseNotAnException() throws Exception {
+    Signer signer = signer();
+    KeyPair keys = signer.generateKeyPair();
+
+    assertThat(verifier().verify(keys.publicKey(), null, signer.sign(keys.privateKey(), MESSAGE)))
+        .isFalse();
+    assertThat(
+            verifier().verify(keys.publicKey(), null, signer.sign(keys.privateKey(), new byte[0])))
+        .isFalse();
+  }
+
   @Test
   public void contract_keyHandlesOfAnotherAlgorithmAreRejected() throws Exception {
     Signer signer = signer();
