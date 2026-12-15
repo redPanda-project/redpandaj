@@ -65,6 +65,7 @@ import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
 import im.redpanda.crypto.provider.bc.AdapterWeakRandomFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -456,8 +457,10 @@ class BoundedContextArchitectureTest {
   //         -> cryptoPackagesFollowTheirDependencyTable() over ADAPTER_LIBRARY_CLASSES,
   //            theRandomnessHomesUseTheDefaultInstancesOnly() (identity.crypt and the adapters: no
   //            getInstance*, seed, reseed, subclass, java.util.Random, shuffle, clock or identity
-  //            hash), securityIsTouchedByTheProviderRegistrationOnly() (Security.getProvider/
-  //            addProvider, from BcProviderRegistration only)
+  //            hash), adapterRandomnessIsMadeInBcSecureRandomOnly() (new SecureRandom() in
+  //            the adapters in BcSecureRandom only),
+  // securityIsTouchedByTheProviderRegistrationOnly()
+  //            (Security.getProvider/addProvider, from BcProviderRegistration only)
   //  PLAN §2.9 for the entry points, without a suite type in the signature
   //         -> entryPointsHandOutNothingUntyped() against UNTYPED_ENTRY_POINT_DECLARATIONS (no <T>
   // T,
@@ -750,8 +753,10 @@ class BoundedContextArchitectureTest {
    * Object.hashCode} on a plain {@code Object}) and loading or reflecting by name ({@code
    * Class.forName}, {@code newInstance}, the {@code getDeclared}, {@code getMethod}, {@code
    * getField} and {@code getConstructor} families, {@code getRecordComponents}, {@code
-   * getResource(AsStream)}, {@code ClassLoader.loadClass/findClass/findSystemClass/defineClass}).
-   * Of these only {@code System} (the registry generator's {@code System.out}), {@code Integer},
+   * getResource(AsStream)}, {@code ClassLoader.loadClass/findClass/findSystemClass/defineClass})
+   * and {@code printStackTrace} on any {@code Throwable} (stderr; the owner of the call is the
+   * static type of the exception, so it is matched on every subtype, step 01 round 1 pass 3). Of
+   * these only {@code System} (the registry generator's {@code System.out}), {@code Integer},
    * {@code Class} and {@code Collections} are on an allow-list today; the others are named so that
    * putting their class on {@link #PURE_JDK_CLASSES} does not open them. The union of the method
    * bans of step 01 ({@code BANNED_JDK_METHODS}) and of step 07; {@link
@@ -768,8 +773,8 @@ class BoundedContextArchitectureTest {
               + " Executor, CompletableFuture.*Async, System.nanoTime/currentTimeMillis/"
               + "identityHashCode, Object.hashCode, Class.forName/newInstance/getDeclared*/"
               + "getMethod*/getField*/getConstructor*/getRecordComponents/getResource/"
-              + "getResourceAsStream or"
-              + " ClassLoader.loadClass/findClass/findSystemClass/defineClass",
+              + "getResourceAsStream, ClassLoader.loadClass/findClass/findSystemClass/defineClass"
+              + " or Throwable.printStackTrace",
           access -> {
             JavaClass owner = access.getTargetOwner();
             String name = access.getName();
@@ -826,7 +831,8 @@ class BoundedContextArchitectureTest {
                         || name.startsWith("getConstructor")))
                 || (owner.isAssignableTo(ClassLoader.class)
                     && Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
-                        .contains(name));
+                        .contains(name))
+                || (owner.isAssignableTo(Throwable.class) && name.equals("printStackTrace"));
           });
 
   /**
@@ -843,7 +849,8 @@ class BoundedContextArchitectureTest {
         .because(
             "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
                 + " an adapter's SecureRandom, and no crypto class reads or writes the process"
-                + " environment, starts a thread or loads or reflects by name");
+                + " environment, starts a thread, loads or reflects by name or prints a stack"
+                + " trace");
   }
 
   /**
@@ -1113,7 +1120,8 @@ class BoundedContextArchitectureTest {
    * no subclass of {@code SecureRandom} or {@code MessageDigest} (anonymous ones included), no
    * {@code MessageDigest.getInstance} that names a provider, no {@code java.util.Random} or other
    * {@code RandomGenerator}, and none of the randomness without a random class ({@link
-   * #HIDDEN_RANDOMNESS}).
+   * #HIDDEN_RANDOMNESS}). Where in the adapters the default instance is made: {@link
+   * #adapterRandomnessIsMadeInBcSecureRandomOnly()}.
    */
   static ArchRule theRandomnessHomesUseTheDefaultInstancesOnly() {
     return noClasses()
@@ -1135,6 +1143,29 @@ class BoundedContextArchitectureTest {
                 + " included) or a seeded or named instance can hand every key the same bytes,"
                 + " and java.util.Random, a shuffle, the clock and identity hashes are no"
                 + " randomness for keys");
+  }
+
+  /** The one adapter class that makes a {@code SecureRandom}, with its nested classes. */
+  private static final DescribedPredicate<JavaClass> ADAPTER_RANDOMNESS_HOME =
+      classOrNestedIn("im.redpanda.crypto.provider.bc.BcSecureRandom");
+
+  /**
+   * Step 01, round 1 pass 3 (01-1): in the adapters even the default {@code new SecureRandom()} is
+   * made in one class, {@code BcSecureRandom} ({@link #ADAPTER_RANDOMNESS_HOME}); every other
+   * adapter draws from the instance it is handed. {@link
+   * #theRandomnessHomesUseTheDefaultInstancesOnly()} says which instance, this rule where it is
+   * made, so a second source in an adapter is a conscious change here.
+   */
+  static ArchRule adapterRandomnessIsMadeInBcSecureRandomOnly() {
+    return noClasses()
+        .that()
+        .resideInAPackage(ADAPTERS)
+        .and(not(ADAPTER_RANDOMNESS_HOME))
+        .should()
+        .accessTargetWhere(constructorOf(java.security.SecureRandom.class))
+        .because(
+            "the adapters' one SecureRandom is made by BcSecureRandom; every other adapter draws"
+                + " from the instance it is handed (MS-CA §8.1, PLAN §2.8)");
   }
 
   /** The two classes of {@code identity.crypt} that make a {@code MessageDigest}. */
@@ -1226,11 +1257,13 @@ class BoundedContextArchitectureTest {
 
   /**
    * Both halves of the {@code java.security} sentence of §8.1, checked and reported together, with
-   * the default-instance rule for both homes and the {@code Security} rule.
+   * the default-instance rule for both homes, the one randomness source of the adapters and the
+   * {@code Security} rule.
    */
   static ArchRule javaSecurityIsConfinedToItsTwoHomes() {
     return CompositeArchRule.of(javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly())
         .and(identityCryptTakesDigestAndRandomOfJavaSecurityOnly())
+        .and(adapterRandomnessIsMadeInBcSecureRandomOnly())
         .and(securityIsTouchedByTheProviderRegistrationOnly());
   }
 
@@ -1860,6 +1893,76 @@ class BoundedContextArchitectureTest {
   @Test
   void cryptoRule_theRealClassesAlonePassTheSelfTestSetup() {
     cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
+    theRandomnessHomesUseTheDefaultInstancesOnly().check(cryptoClassesWith());
+    adapterRandomnessIsMadeInBcSecureRandomOnly().check(cryptoClassesWith());
+  }
+
+  /**
+   * Step 01, round 1 pass 3 (01-1): BouncyCastle's own randomness and environment are not on {@link
+   * #ADAPTER_LIBRARY_CLASSES}; the listed classes stay unreported.
+   */
+  @Test
+  void cryptoRule_rejectsBouncyCastleRandomnessAndEnvironmentInAnAdapter() {
+    JavaClasses offender = cryptoClassesWith(AdapterRandomnessFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("org.bouncycastle.util.test.FixedSecureRandom")
+        .hasMessageContaining("org.bouncycastle.crypto.prng.ThreadedSeedGenerator")
+        .hasMessageContaining("org.bouncycastle.crypto.CryptoServicesRegistrar.setSecureRandom")
+        .hasMessageContaining("org.bouncycastle.util.Properties.isOverrideSet")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the listed classes and the drawing from a handed-in SecureRandom")
+                    .doesNotContain("<java.security.SecureRandom")
+                    .doesNotContain("<java.security.Security")
+                    .doesNotContain("<org.bouncycastle.jce.provider.BouncyCastleProvider")
+                    .doesNotContain("allowedDraw"));
+  }
+
+  /**
+   * Step 01, round 1 pass 3 (01-1): seeding, other instances, subclasses (anonymous and named, of
+   * {@code SecureRandom} and {@code MessageDigest}), the process-wide JCA setup and a second {@code
+   * new SecureRandom()} in an adapter, all seen by the three adapter rules of the {@code
+   * java.security} sentence together.
+   */
+  @Test
+  void randomnessRule_rejectsSeedingOtherInstancesSubclassesAndTheJcaSetup() {
+    JavaClasses offender =
+        cryptoClassesWith(
+            AdapterRandomnessFixture.class,
+            AdapterRandomnessFixture.zeros().getClass(),
+            AdapterRandomnessFixture.Zero.class,
+            AdapterRandomnessFixture.NoDigest.class);
+
+    ArchRule adapterRules =
+        CompositeArchRule.of(theRandomnessHomesUseTheDefaultInstancesOnly())
+            .and(adapterRandomnessIsMadeInBcSecureRandomOnly())
+            .and(securityIsTouchedByTheProviderRegistrationOnly());
+    assertThatThrownBy(() -> adapterRules.check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.security.SecureRandom.getInstance(java.lang.String)")
+        .hasMessageContaining("java.security.SecureRandom.setSeed(long)")
+        .hasMessageContaining("java.security.SecureRandom.<init>([B)")
+        .hasMessageContaining("java.security.SecureRandom.reseed()")
+        .hasMessageContaining("java.security.SecureRandom.getInstanceStrong()")
+        .hasMessageContaining("AdapterRandomnessFixture$1")
+        .hasMessageContaining("AdapterRandomnessFixture$Zero")
+        .hasMessageContaining("AdapterRandomnessFixture$NoDigest")
+        .hasMessageContaining("java.security.Security.setProperty(")
+        .hasMessageContaining("java.security.Security.removeProvider(")
+        .hasMessageContaining(
+            "AdapterRandomnessFixture.processWideSetup()> calls method"
+                + " <java.security.Security.addProvider(")
+        .hasMessageContaining(
+            "AdapterRandomnessFixture.secondSource()> calls constructor"
+                + " <java.security.SecureRandom.<init>()")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("drawing from a handed-in SecureRandom is fine")
+                    .doesNotContain("allowedDraw"));
   }
 
   @Test
@@ -2010,7 +2113,8 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.lang.Class.forName(")
         .hasMessageContaining("java.lang.Class.newInstance()")
         .hasMessageContaining("java.lang.Class.getDeclaredMethods()")
-        .hasMessageContaining("java.lang.ClassLoader.loadClass(");
+        .hasMessageContaining("java.lang.ClassLoader.loadClass(")
+        .hasMessageContaining("java.lang.IllegalStateException.printStackTrace()");
   }
 
   @Test
@@ -2053,7 +2157,14 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
         .hasMessageContaining("java.lang.Thread.start()")
         .hasMessageContaining("java.lang.Class.forName(")
-        .hasMessageContaining("java.lang.Class.newInstance()");
+        .hasMessageContaining("java.lang.Class.newInstance()")
+        .as("threads without new Thread (02-4, J2-7)")
+        .hasMessageContaining("java.util.List.parallelStream()")
+        .hasMessageContaining("java.util.stream.IntStream.parallel()")
+        .hasMessageContaining("java.util.concurrent.ForkJoinPool.commonPool()")
+        .hasMessageContaining("java.util.concurrent.Executors.newSingleThreadExecutor()")
+        .hasMessageContaining("java.util.concurrent.ExecutorService.shutdown()")
+        .hasMessageContaining("java.util.concurrent.CompletableFuture.supplyAsync(");
   }
 
   @Test
@@ -2718,17 +2829,13 @@ class BoundedContextArchitectureTest {
   /**
    * Review 02-3: {@code SuiteRegistry.Builder.allowTestOnlySuites()} is package-private, so any
    * production class of {@code crypto.suite} could build a production registry with a test-only
-   * suite in it. Only tests call it.
+   * suite in it. Only tests call it. Calls and method references ({@code
+   * SuiteRegistry.Builder::allowTestOnlySuites}, review round 1 pass 2, 02-3) are both covered.
    */
   static ArchRule noProductionClassOpensARegistryForTestOnlySuites() {
     return noClasses()
         .should()
-        .callMethodWhere(
-            DescribedPredicate.describe(
-                "SuiteRegistry.Builder.allowTestOnlySuites()",
-                call ->
-                    call.getName().equals("allowTestOnlySuites")
-                        && call.getTargetOwner().isEquivalentTo(SuiteRegistry.Builder.class)))
+        .accessTargetWhere(member(SuiteRegistry.Builder.class, "allowTestOnlySuites"))
         .because(
             "a registry a node runs with never contains a test-only suite (0xFF00-0xFFFF); only"
                 + " tests open a builder for them");
@@ -2789,6 +2896,14 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.lang.reflect.Method")
         .hasMessageContaining("java.lang.invoke.MethodHandles")
         .hasMessageContaining("java.beans.Introspector");
+    // review round 1 pass 2, 02-1: X25519 named by number past AlgId.of, and an id on the wire
+    assertThatThrownBy(() -> idsAreNotOnTheWireInPhaseOne().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("im.redpanda.crypto.AlgId.readFrom(java.nio.ByteBuffer)")
+        .hasMessageContaining("im.redpanda.crypto.SuiteId.readFrom(java.nio.ByteBuffer)")
+        .hasMessageContaining("im.redpanda.crypto.AlgId.writeTo(java.nio.ByteBuffer)")
+        .hasMessageContaining("TransportBypassFixture.readFromByReference")
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
   }
 
   @Test
@@ -2800,6 +2915,8 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> noProductionClassOpensARegistryForTestOnlySuites().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("SuiteEnvironmentFixture.openForTestOnlySuites")
+        .hasMessageContaining("SuiteEnvironmentFixture.openByReference")
+        .hasMessageContaining("references method <im.redpanda.crypto.suite.SuiteRegistry$Builder")
         .hasMessageContaining("allowTestOnlySuites()");
   }
 
@@ -3221,7 +3338,10 @@ class BoundedContextArchitectureTest {
    * signature is untyped ({@link #isUntyped(JavaType)}), as {@link #declarationKey}. Read off the
    * compiled classes (2026-12-15, round 1 pass 3) and kept exact in both directions: four {@code
    * equals(Object)} and the {@code compute()} of {@code CryptoSelfTest}'s private {@code Step}
-   * interface (interface methods are public; the interface itself is not).
+   * interface (interface methods are public; the interface itself is not). Not on it, on purpose:
+   * {@code CryptoSelfTest.run()} returns {@code List<String>} (step 06, round 1 pass 3), a generic
+   * type with a concrete, non-suite type argument, which is typed by {@link #isUntyped(JavaType)};
+   * a {@code List<?>}, a raw {@code List} or a {@code List<T>} there would have to be pinned.
    */
   private static final SortedSet<String> UNTYPED_ENTRY_POINT_DECLARATIONS =
       new TreeSet<>(
@@ -3885,6 +4005,13 @@ class BoundedContextArchitectureTest {
         .as("FixedSecureRandom is a class of its own, not a package")
         .contains("org.bouncycastle.util.test.FixedSecureRandom")
         .doesNotContain("org.bouncycastle.crypto.signers.Ed25519Signer");
+    assertThat(
+            cryptoDependencies(cryptoClassesWith(AdapterRandomnessFixture.class)).adapterLibrary())
+        .as("BouncyCastle's randomness (step 01, 01-1); an exception type is pure JDK")
+        .contains(
+            "org.bouncycastle.util.test.FixedSecureRandom",
+            "org.bouncycastle.crypto.prng.ThreadedSeedGenerator")
+        .doesNotContain("java.security.GeneralSecurityException");
     assertThat(crypto.pure())
         .as("the dollar fixture is no generator: its Files is counted against the pure JDK")
         .contains("java.nio.file.Files");
