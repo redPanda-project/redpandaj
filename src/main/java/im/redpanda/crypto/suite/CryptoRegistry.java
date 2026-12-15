@@ -1,0 +1,420 @@
+package im.redpanda.crypto.suite;
+
+import static im.redpanda.crypto.suite.RegistryAlgorithms.hex;
+
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.SuiteId;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import java.util.stream.IntStream;
+
+/**
+ * Renders the crypto registry (SPEC-crypto-agility §2.1) from {@link StandardSuites}: {@code
+ * src/main/resources/crypto-registry.md} for people and {@code crypto-registry.json} for machines.
+ * Both are checked in and verified by {@code CryptoRegistryTest}; the light client vendors the JSON
+ * and tests its registry mirror against it.
+ *
+ * <p>The output is deterministic: rows in registry order, algorithms by id, {@code \n} line ends,
+ * no timestamp. Lengths come from the port implementations, so the generator needs the adapters on
+ * the class path.
+ *
+ * <p><b>How to read the format.</b> This paragraph is the normative definition; the notes of both
+ * files repeat it for the reader, but they are prose and, like {@code purpose} and {@code usedFor},
+ * informative only (a mirror, the light client's registry test, must not compare them). An
+ * algorithm is addressed by the pair {@code (id, role)}, a suite by its {@code id}. The role of a
+ * reference to an algorithm is fixed by the field that holds it: {@code keyAgreement} carries its
+ * {@code role} explicitly, {@code aead} is role {@code AEAD}, {@code kdf} role {@code KDF}, and the
+ * {@code algorithms} of a signature scheme are role {@code SIG}. Algorithm ids and suite ids are
+ * separate namespaces — {@code 0x0201} is the algorithm Ed25519 and the suite O-C1. Ids are written
+ * by the registry itself ({@link RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
+ *
+ * <p><b>Ids are never redefined</b> (a statement of the notes). Nothing checks it yet: the drift
+ * test compares the files with what the code generates today, so changing the composition of a row
+ * or reusing a retired id and regenerating stays green, and the files carry no list of retired ids.
+ * Whoever changes or removes a row must keep its id retired by hand; an append-only ledger of every
+ * published row, checked by a test, is open (review 02-4).
+ *
+ * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
+ *
+ * <pre>{@code
+ * mvn -q -DskipTests package
+ * java -cp target/redpanda.jar im.redpanda.crypto.suite.CryptoRegistry
+ * }</pre>
+ */
+public final class CryptoRegistry {
+
+  /** Paths of the generated files inside the repository, relative to the project directory. */
+  public static final String MARKDOWN_PATH = "src/main/resources/crypto-registry.md";
+
+  public static final String JSON_PATH = "src/main/resources/crypto-registry.json";
+
+  /** Class path locations of the same files, for tests and runtime lookups. */
+  public static final String MARKDOWN_RESOURCE = "/crypto-registry.md";
+
+  public static final String JSON_RESOURCE = "/crypto-registry.json";
+
+  /** How to regenerate; shown in the generated files and by the drift test. */
+  public static final String REGENERATE_COMMAND =
+      "mvn -q -DskipTests package && java -cp target/redpanda.jar "
+          + CryptoRegistry.class.getName();
+
+  /**
+   * Version of the JSON layout. Raised when a field is renamed, removed or changes meaning; adding
+   * a field or a row does not raise it.
+   */
+  static final int FORMAT_VERSION = 1;
+
+  /** The MS-CA phase whose content the standard registry holds. */
+  private static final int PHASE = 1;
+
+  /**
+   * How a signature of a {@link SignatureScheme} is encoded: the signer's output as it is, no
+   * {@code SignatureBlock} around it. {@code CryptoRegistryTest} checks that against the scheme.
+   */
+  static final String SIGNATURE_ENCODING_RAW = "raw";
+
+  private CryptoRegistry() {}
+
+  /**
+   * The notes at the top of both files. Ids, names and lists of rows in the notes are read from the
+   * registry (and from {@link SuiteId} for the id layout). The prose around them is fixed text, and
+   * some of it makes claims about the rows: the LINK note says that every LINK row it lists is the
+   * link of protocol 23 over raw X25519 and that L-C1 is not in this phase. {@code
+   * CryptoRegistryTest} asserts each such claim against the registry (no KEM and no algorithm
+   * {@code 0x0101} in use, no suite {@code 0x0101} L-C1, the only LINK row is protocol 23's link
+   * over raw X25519, signatures are the signer's raw output, the test-only range is contiguous), so
+   * a row that falsifies a note (an L-C1 row in phase 2) fails that test until the note is
+   * rewritten.
+   */
+  static List<String> notes(SuiteRegistry registry) {
+    StringJoiner keyAgreements = new StringJoiner(", ");
+    Set<AlgId> seen = new LinkedHashSet<>();
+    for (Suite suite : registry.suites()) {
+      AlgId algId = RegistryAlgorithms.keyAgreementOf(suite).algId();
+      if (seen.add(algId)) {
+        keyAgreements.add(hex(algId) + " " + nameOf(registry, algId));
+      }
+    }
+    StringJoiner e2eRows = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (suite.layer() == Layer.E2E) {
+        e2eRows.add(suite.name());
+      }
+    }
+    StringJoiner protocol23Links = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (suite.layer() == Layer.LINK && !suite.id().isTestOnly()) {
+        protocol23Links.add(hex(suite.id()) + " " + suite.name());
+      }
+    }
+    StringJoiner layers = new StringJoiner(", ");
+    for (int highByte = 0; highByte <= 0xFF; highByte++) {
+      String prefix = String.format("0x%02X ", highByte);
+      SuiteId.of(highByte << 8).layer().ifPresent(layer -> layers.add(prefix + layer.name()));
+    }
+    return List.of(
+        "MS-CA phase "
+            + PHASE
+            + " (crypto core): this registry lists exactly what the node ships today under"
+            + " protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
+        "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
+            + " through the suite's KDF: algorithm "
+            + keyAgreements
+            + ". No suite uses a KEM; in particular the X25519 DHKEM (0x0101 in"
+            + " SPEC-crypto-agility 2.2) is not shipped.",
+        "The signature scheme "
+            + registry.signature().name()
+            + " is one algorithm producing "
+            + SIGNATURE_ENCODING_RAW
+            + " signatures over the message as given. The composite signature prefix"
+            + " \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is not applied in phase "
+            + PHASE
+            + ".",
+        "The node does not run end-to-end crypto itself; "
+            + e2eRows
+            + " is listed because the registry is shared with the clients.",
+        "Ids are unsigned 16-bit numbers written as 0xNNNN (four upper-case hex digits). The"
+            + " high byte of a suite id is the layer: "
+            + layers
+            + ".",
+        "All lengths and sizes are in bytes. Algorithm lengths are read from the port"
+            + " implementations, not written down in the registry.",
+        "Suite ids "
+            + hex(firstTestOnlySuiteId())
+            + "-"
+            + hex(lastTestOnlySuiteId())
+            + " are test-only; production registries reject them and they never appear in this"
+            + " file.",
+        "The LINK row "
+            + protocol23Links
+            + " is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the"
+            + " flag day. L-C1 (0x0101 in SPEC-crypto-agility 2.3, the new handshake over the"
+            + " X25519 DHKEM) is not in phase "
+            + PHASE
+            + "; it arrives with phase 2. A registry id is never redefined.",
+        "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite"
+            + " ids are separate namespaces"
+            + sharedNumberExample(registry)
+            + ".",
+        "The prose fields notes, purpose and usedFor are informative; a mirror of this registry"
+            + " must not compare them.");
+  }
+
+  /** The first suite whose number is also an algorithm's number, as an example clause, or "". */
+  private static String sharedNumberExample(SuiteRegistry registry) {
+    for (Suite suite : registry.suites()) {
+      for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(registry)) {
+        if (hex(row.id()).equals(hex(suite.id()))) {
+          return ", so one number can name both: "
+              + hex(suite.id())
+              + " is "
+              + nameOf(registry, row.id())
+              + " in the algorithm table and "
+              + suite.name()
+              + " in the suite table";
+        }
+      }
+    }
+    return "";
+  }
+
+  /** The lowest suite id {@link SuiteId#isTestOnly()} accepts. */
+  static SuiteId firstTestOnlySuiteId() {
+    return IntStream.rangeClosed(0, 0xFFFF)
+        .mapToObj(SuiteId::of)
+        .filter(SuiteId::isTestOnly)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  /** The highest suite id {@link SuiteId#isTestOnly()} accepts. */
+  static SuiteId lastTestOnlySuiteId() {
+    return IntStream.iterate(0xFFFF, value -> value >= 0, value -> value - 1)
+        .mapToObj(SuiteId::of)
+        .filter(SuiteId::isTestOnly)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  /**
+   * Regenerates both files from the standard registry.
+   *
+   * @param args optional: {@code [0]} project directory (default: the working directory)
+   */
+  public static void main(String[] args) throws IOException {
+    Path projectDir = Path.of(args.length > 0 ? args[0] : ".");
+    SuiteRegistry registry = Protocol23Suites.registry();
+    write(projectDir.resolve(MARKDOWN_PATH), renderMarkdown(registry));
+    write(projectDir.resolve(JSON_PATH), renderJson(registry));
+  }
+
+  private static void write(Path target, String content) throws IOException {
+    Files.writeString(target, content, StandardCharsets.UTF_8);
+    System.out.println("wrote " + target.toAbsolutePath().normalize());
+  }
+
+  /** Renders the Markdown document for a registry. */
+  public static String renderMarkdown(SuiteRegistry registry) {
+    StringBuilder sb = new StringBuilder();
+    sb.append("<!-- Redpanda crypto registry - GENERATED FILE, do not edit by hand.\n");
+    sb.append("     Source: ").append(StandardSuites.class.getName()).append("\n");
+    sb.append("     Regenerate: ").append(REGENERATE_COMMAND).append("\n");
+    sb.append("     Verified by: im.redpanda.crypto.suite.CryptoRegistryTest\n");
+    sb.append("     Machine-readable twin: crypto-registry.json (format version ")
+        .append(FORMAT_VERSION)
+        .append(") -->\n\n");
+
+    sb.append("## Notes\n\n");
+    for (String note : notes(registry)) {
+      sb.append("- ").append(note).append("\n");
+    }
+
+    sb.append("\n## Algorithms\n\n");
+    sb.append("| AlgId | Algorithm | Role | Lengths (bytes) |\n");
+    sb.append("| --- | --- | --- | --- |\n");
+    for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(registry)) {
+      StringJoiner lengths = new StringJoiner(", ");
+      row.lengths().forEach((name, value) -> lengths.add(name + " " + value));
+      sb.append("| `")
+          .append(hex(row.id()))
+          .append("` | ")
+          .append(cell(nameOf(registry, row.id())))
+          .append(" | ")
+          .append(row.role())
+          .append(" | ")
+          .append(lengths)
+          .append(" |\n");
+    }
+
+    sb.append("\n## Suites\n\n");
+    sb.append("| SuiteId | Name | Layer | Key agreement | AEAD | KDF / hash | Sizes (bytes) |");
+    sb.append(" Purpose |\n");
+    sb.append("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    for (Suite suite : registry.suites()) {
+      StringJoiner sizes = new StringJoiner(", ");
+      RegistryAlgorithms.sizesOf(suite).forEach((name, value) -> sizes.add(name + " " + value));
+      sb.append("| `")
+          .append(hex(suite.id()))
+          .append("` | ")
+          .append(cell(suite.name()))
+          .append(" | ")
+          .append(suite.layer().name())
+          .append(" | ")
+          .append(RegistryAlgorithms.ROLE_DH)
+          .append(" `")
+          .append(hex(RegistryAlgorithms.keyAgreementOf(suite).algId()))
+          .append("` | `")
+          .append(hex(RegistryAlgorithms.aeadOf(suite).algId()))
+          .append("` | `")
+          .append(hex(RegistryAlgorithms.kdfOf(suite).algId()))
+          .append("` | ")
+          .append(sizes.length() == 0 ? "-" : sizes.toString())
+          .append(" | ")
+          .append(cell(suite.purpose()))
+          .append(" |\n");
+    }
+
+    SignatureScheme signature = registry.signature();
+    sb.append("\n## Signature schemes\n\n");
+    sb.append("| Name | Algorithms | Signature encoding | Used for |\n");
+    sb.append("| --- | --- | --- | --- |\n");
+    sb.append("| ")
+        .append(cell(signature.name()))
+        .append(" | `")
+        .append(hex(signature.algId()))
+        .append("` | ")
+        .append(SIGNATURE_ENCODING_RAW)
+        .append(" | ")
+        .append(cell(signature.purpose()))
+        .append(" |\n");
+    return sb.toString();
+  }
+
+  /**
+   * Renders the JSON document for a registry. Written by hand because this package depends on the
+   * JDK and the ports only; the output is plain ASCII.
+   */
+  public static String renderJson(SuiteRegistry registry) {
+    StringBuilder sb = new StringBuilder();
+    sb.append("{\n");
+    sb.append("  \"formatVersion\": ").append(FORMAT_VERSION).append(",\n");
+    sb.append("  \"generatedFrom\": ").append(quote(StandardSuites.class.getName())).append(",\n");
+    sb.append("  \"phase\": ").append(PHASE).append(",\n");
+
+    List<String> notes = notes(registry);
+    sb.append("  \"notes\": [\n");
+    for (int i = 0; i < notes.size(); i++) {
+      sb.append("    ").append(quote(notes.get(i))).append(separator(i, notes.size()));
+    }
+    sb.append("  ],\n");
+
+    sb.append("  \"testOnlySuiteIds\": {\"first\": ")
+        .append(quote(hex(firstTestOnlySuiteId())))
+        .append(", \"last\": ")
+        .append(quote(hex(lastTestOnlySuiteId())))
+        .append("},\n");
+
+    List<RegistryAlgorithms.Row> algorithms = RegistryAlgorithms.of(registry);
+    sb.append("  \"algorithms\": [\n");
+    for (int i = 0; i < algorithms.size(); i++) {
+      RegistryAlgorithms.Row row = algorithms.get(i);
+      sb.append("    {\"id\": ")
+          .append(quote(hex(row.id())))
+          .append(", \"name\": ")
+          .append(quote(nameOf(registry, row.id())))
+          .append(", \"role\": ")
+          .append(quote(row.role()))
+          .append(", \"lengths\": ")
+          .append(object(row.lengths()))
+          .append("}")
+          .append(separator(i, algorithms.size()));
+    }
+    sb.append("  ],\n");
+
+    List<Suite> suites = registry.suites();
+    sb.append("  \"suites\": [\n");
+    for (int i = 0; i < suites.size(); i++) {
+      Suite suite = suites.get(i);
+      sb.append("    {\"id\": ")
+          .append(quote(hex(suite.id())))
+          .append(", \"name\": ")
+          .append(quote(suite.name()))
+          .append(", \"layer\": ")
+          .append(quote(suite.layer().name()))
+          .append(", \"keyAgreement\": {\"role\": ")
+          .append(quote(RegistryAlgorithms.ROLE_DH))
+          .append(", \"algorithms\": [")
+          .append(quote(hex(RegistryAlgorithms.keyAgreementOf(suite).algId())))
+          .append("]}, \"aead\": ")
+          .append(quote(hex(RegistryAlgorithms.aeadOf(suite).algId())))
+          .append(", \"kdf\": ")
+          .append(quote(hex(RegistryAlgorithms.kdfOf(suite).algId())))
+          .append(", \"sizes\": ")
+          .append(object(RegistryAlgorithms.sizesOf(suite)))
+          .append(", \"purpose\": ")
+          .append(quote(suite.purpose()))
+          .append("}")
+          .append(separator(i, suites.size()));
+    }
+    sb.append("  ],\n");
+
+    SignatureScheme signature = registry.signature();
+    sb.append("  \"signatureSchemes\": [\n");
+    sb.append("    {\"name\": ")
+        .append(quote(signature.name()))
+        .append(", \"algorithms\": [")
+        .append(quote(hex(signature.algId())))
+        .append("], \"signatureEncoding\": ")
+        .append(quote(SIGNATURE_ENCODING_RAW))
+        .append(", \"usedFor\": ")
+        .append(quote(signature.purpose()))
+        .append("}\n");
+    sb.append("  ]\n");
+    sb.append("}\n");
+    return sb.toString();
+  }
+
+  private static String nameOf(SuiteRegistry registry, AlgId algId) {
+    // SuiteRegistry.Builder.build() guarantees a name for every algorithm a row uses.
+    return registry.algorithmName(algId).orElseThrow();
+  }
+
+  private static String separator(int index, int size) {
+    return index < size - 1 ? ",\n" : "\n";
+  }
+
+  private static String object(Map<String, Integer> values) {
+    StringJoiner joiner = new StringJoiner(", ", "{", "}");
+    values.forEach((name, value) -> joiner.add(quote(name) + ": " + value));
+    return joiner.toString();
+  }
+
+  /** A JSON string literal; everything outside printable ASCII is written as {@code \\uXXXX}. */
+  static String quote(String text) {
+    StringBuilder sb = new StringBuilder(text.length() + 2).append('"');
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c == '"' || c == '\\') {
+        sb.append('\\').append(c);
+      } else if (c < 0x20 || c > 0x7E) {
+        sb.append(String.format("\\u%04x", (int) c));
+      } else {
+        sb.append(c);
+      }
+    }
+    return sb.append('"').toString();
+  }
+
+  /** Text for a Markdown table cell: no cell separators, no line breaks. */
+  private static String cell(String text) {
+    return text.replace("|", "\\|").replace('\n', ' ').replace('\r', ' ');
+  }
+}
