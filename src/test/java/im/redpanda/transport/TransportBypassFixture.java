@@ -6,7 +6,9 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.SuiteId;
 import java.beans.Introspector;
 import java.lang.invoke.MethodHandles;
+import java.nio.ByteBuffer;
 import java.util.ServiceLoader;
+import java.util.function.Function;
 
 /**
  * Deliberate offender for {@code BoundedContextArchitectureTest}: a context class that gets raw
@@ -39,5 +41,18 @@ public final class TransportBypassFixture {
     MethodHandles.lookup().findVirtual(provider, "toString", null);
     Introspector.getBeanInfo(provider);
     return provider.getMethod("diffieHellman", AlgId.class).invoke(instance, (Object) null);
+  }
+
+  /** X25519 named by number without {@code of} (review round 1 pass 2, 02-1), and on the wire. */
+  public static AlgId readFromConstantBytes(ByteBuffer out) {
+    AlgId x25519 = AlgId.readFrom(ByteBuffer.wrap(new byte[] {0x01, (byte) 0x81}));
+    x25519.writeTo(out);
+    SuiteId.readFrom(ByteBuffer.wrap(new byte[] {0x01, 0x00})).writeTo(out);
+    return x25519;
+  }
+
+  /** The same through a method reference. */
+  public static Function<ByteBuffer, AlgId> readFromByReference() {
+    return AlgId::readFrom;
   }
 }

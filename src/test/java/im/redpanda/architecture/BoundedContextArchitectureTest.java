@@ -17,11 +17,15 @@ import com.tngtech.archunit.core.domain.JavaAccess;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.JavaConstructor;
-import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
+import im.redpanda.core.LocalSettings;
+import im.redpanda.core.NodeIdCodec;
+import im.redpanda.core.StateFormat;
+import im.redpanda.core.WireRegistry;
+import im.redpanda.core.WireRegistry$Bypass;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.PortsDependencyFixture;
@@ -34,13 +38,18 @@ import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.CryptoRegistry;
+import im.redpanda.crypto.suite.CryptoRegistry$Leak;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
+import im.redpanda.crypto.suite.Protocol23Suites$Loader;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.crypto.suite.SuiteEnvironmentFixture;
 import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.ops.Log;
 import im.redpanda.ops.OpsCycleFixture;
+import im.redpanda.ops.Settings;
+import im.redpanda.ops.SystemUpTimeData;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportAdapterFixture;
@@ -53,10 +62,17 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.stream.BaseStream;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
@@ -326,10 +342,34 @@ class BoundedContextArchitectureTest {
           Map.entry("java.util.Collections", Set.of("shuffle")),
           Map.entry("java.util.UUID", Set.of("randomUUID")));
 
+  /**
+   * Threads that no {@code new Thread} shows (review round 1 pass 2, 02-4): a parallel stream
+   * ({@code parallel()} on any stream, {@code parallelStream()} on any collection) runs its lambdas
+   * on the common {@code ForkJoinPool}; in the static initializer of {@code Protocol23Suites} (or a
+   * provider it builds) the workers block on the class-initialisation lock the caller holds, and
+   * the node hangs (J2-7). {@code ForkJoinPool}, {@code Executors}, {@code ExecutorService} and the
+   * {@code ...Async} methods of {@code CompletableFuture} are not on {@link #PURE_JDK_CLASSES}
+   * either; they are named here so that the ban holds if their class is listed one day.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> A_THREAD_POOL =
+      DescribedPredicate.describe(
+          "parallel()/parallelStream(), ForkJoinPool, Executors, ExecutorService,"
+              + " CompletableFuture.*Async",
+          access -> {
+            JavaClass owner = access.getTargetOwner();
+            String name = access.getName();
+            return (owner.isAssignableTo(BaseStream.class) && name.equals("parallel"))
+                || (owner.isAssignableTo(Collection.class) && name.equals("parallelStream"))
+                || owner.isAssignableTo(ForkJoinPool.class)
+                || owner.isEquivalentTo(Executors.class)
+                || owner.isAssignableTo(ExecutorService.class)
+                || (owner.isAssignableTo(CompletableFuture.class) && name.endsWith("Async"));
+          });
+
   private static final DescribedPredicate<JavaAccess<?>> A_BANNED_JDK_METHOD =
       DescribedPredicate.describe(
           "a banned JDK method (BANNED_JDK_METHODS, ClassLoader.loadClass/findClass/defineClass,"
-              + " Throwable.printStackTrace)",
+              + " Throwable.printStackTrace, parallel streams and thread pools)",
           access -> {
             Set<String> banned =
                 BANNED_JDK_METHODS.getOrDefault(access.getTargetOwner().getName(), Set.of());
@@ -340,7 +380,8 @@ class BoundedContextArchitectureTest {
                     && Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
                         .contains(name))
                 || (access.getTargetOwner().isAssignableTo(Throwable.class)
-                    && name.equals("printStackTrace"));
+                    && name.equals("printStackTrace"))
+                || A_THREAD_POOL.test(access);
           });
 
   /**
@@ -355,8 +396,8 @@ class BoundedContextArchitectureTest {
         .accessTargetWhere(A_BANNED_JDK_METHOD)
         .because(
             "crypto code makes no randomness of its own (only java.security.SecureRandom in the"
-                + " adapters), reads no system property or environment, starts no thread,"
-                + " reflects on nothing and prints no stack trace (MS-CA §8.1)");
+                + " adapters), reads no system property or environment, starts no thread (nor"
+                + " a parallel stream or a pool: J2-7), reflects on nothing and prints no stack trace (MS-CA §8.1)");
   }
 
   /**
@@ -372,9 +413,13 @@ class BoundedContextArchitectureTest {
           .as(
               "the registry generator's file output (IOException, PrintStream, System, Files, Path)");
 
-  /** The registry generator, with nested classes. */
-  private static final String REGISTRY_GENERATOR =
-      "im\\.redpanda\\.crypto\\.suite\\.CryptoRegistry(\\$.*)?";
+  /**
+   * The registry generator with its real nested classes. A class predicate, not a name pattern:
+   * {@code CryptoRegistry(\$.*)?} also matches a separate top-level class {@code
+   * CryptoRegistry$Leak}, which is legal Java (review round 1 pass 2, 02-1).
+   */
+  private static final DescribedPredicate<JavaClass> REGISTRY_GENERATOR =
+      belongToAnyOf(CryptoRegistry.class);
 
   /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
@@ -412,16 +457,14 @@ class BoundedContextArchitectureTest {
         classes()
             .that()
             .resideInAPackage("im.redpanda.crypto.suite")
-            .and()
-            .haveNameNotMatching(REGISTRY_GENERATOR)
+            .and(not(REGISTRY_GENERATOR))
             .should()
             .onlyDependOnClassesThat(
                 resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite").or(PURE_JDK))
             .because(registry);
     ArchRule generator =
         classes()
-            .that()
-            .haveNameMatching(REGISTRY_GENERATOR)
+            .that(REGISTRY_GENERATOR)
             .should()
             .onlyDependOnClassesThat(
                 resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.suite")
@@ -841,7 +884,13 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
         .hasMessageContaining("java.lang.Thread.start()")
         .hasMessageContaining("java.lang.Class.forName(")
-        .hasMessageContaining("java.lang.Class.newInstance()");
+        .hasMessageContaining("java.lang.Class.newInstance()")
+        .hasMessageContaining("java.util.List.parallelStream()")
+        .hasMessageContaining("java.util.stream.IntStream.parallel()")
+        .hasMessageContaining("java.util.concurrent.ForkJoinPool.commonPool()")
+        .hasMessageContaining("java.util.concurrent.Executors.newSingleThreadExecutor()")
+        .hasMessageContaining("java.util.concurrent.ExecutorService.shutdown()")
+        .hasMessageContaining("java.util.concurrent.CompletableFuture.supplyAsync(");
   }
 
   @Test
@@ -928,8 +977,8 @@ class BoundedContextArchitectureTest {
   }
 
   /** {@code Protocol23Suites} with nested classes: the one class that runs the service loader. */
-  private static final String SERVICE_LOADER_HOME =
-      "im\\.redpanda\\.crypto\\.suite\\.Protocol23Suites(\\$.*)?";
+  private static final DescribedPredicate<JavaClass> SERVICE_LOADER_HOME =
+      belongToAnyOf(Protocol23Suites.class);
 
   /**
    * The one {@code ServiceLoader} of the node is the one that finds the {@code AlgorithmProvider}
@@ -938,11 +987,9 @@ class BoundedContextArchitectureTest {
    */
   static ArchRule onlyProtocol23SuitesUsesTheServiceLoader() {
     return noClasses()
-        .that()
-        .haveNameNotMatching(SERVICE_LOADER_HOME)
+        .that(not(SERVICE_LOADER_HOME))
         .should()
-        .dependOnClassesThat()
-        .haveNameMatching("java\\.util\\.ServiceLoader(\\$.*)?")
+        .dependOnClassesThat(belongToAnyOf(ServiceLoader.class))
         .because(
             "the AlgorithmProvider is discovered in one place, Protocol23Suites (MS-CA §8.1,"
                 + " review 02-1)");
@@ -971,8 +1018,57 @@ class BoundedContextArchitectureTest {
                 + " covered");
   }
 
+  /**
+   * §8.2 gives codecs {@code writeTo}/{@code readFrom}. Phase 1 has no codec that may use them:
+   * protocol 23 carries no algorithm or suite id anywhere, and one appearing on the wire would
+   * break "byte-identical". It also closes the second spelling of {@code AlgId.of} that review
+   * round 1 pass 2 (02-1) found: {@code AlgId.readFrom(ByteBuffer.wrap(new byte[] {0x01, (byte)
+   * 0x81}))} names X25519 by number without calling {@code of}. Phase 2 (protocol 24, suite-tagged
+   * formats) opens this rule for the codecs that then carry an id. Same name and meaning as on step
+   * 07.
+   */
+  static ArchRule idsAreNotOnTheWireInPhaseOne() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage("im.redpanda.crypto..")
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "AlgId/SuiteId.readFrom or writeTo",
+                access ->
+                    Set.of("readFrom", "writeTo").contains(access.getName())
+                        && (access.getTargetOwner().isEquivalentTo(AlgId.class)
+                            || access.getTargetOwner().isEquivalentTo(SuiteId.class))))
+        .because(
+            "no wire format of protocol 23 carries an AlgId or a SuiteId (MS-CA phase 1 is"
+                + " byte-identical), and readFrom on constant bytes would name an id by number"
+                + " past AlgId.of; phase 2 opens this for the codecs of the suite-tagged formats."
+                + " Calls and method references are both covered");
+  }
+
+  @Test
+  void idsAreNotOnTheWireInPhaseOne_inProduction() {
+    idsAreNotOnTheWireInPhaseOne().check(productionClasses);
+  }
+
+  @Test
+  void wireRule_rejectsAnIdReadFromConstantBytesOrWritten() {
+    JavaClasses context =
+        new ClassFileImporter()
+            .importClasses(TransportBypassFixture.class, Peer.class, AlgId.class, SuiteId.class);
+
+    assertThatThrownBy(() -> idsAreNotOnTheWireInPhaseOne().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("im.redpanda.crypto.AlgId.readFrom(java.nio.ByteBuffer)")
+        .hasMessageContaining("im.redpanda.crypto.SuiteId.readFrom(java.nio.ByteBuffer)")
+        .hasMessageContaining("im.redpanda.crypto.AlgId.writeTo(java.nio.ByteBuffer)")
+        .hasMessageContaining("TransportBypassFixture.readFromByReference")
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
+  }
+
   /** The one production class that reflects (over its own constant fields), with nested classes. */
-  private static final String REFLECTION_HOME = "im\\.redpanda\\.core\\.WireRegistry(\\$.*)?";
+  private static final DescribedPredicate<JavaClass> REFLECTION_HOME =
+      belongToAnyOf(WireRegistry.class);
 
   /** The members of {@code Class} and {@code ClassLoader} that load or reflect. */
   private static final DescribedPredicate<JavaAccess<?>> A_CLASS_BY_NAME_OR_REFLECTION =
@@ -1010,8 +1106,7 @@ class BoundedContextArchitectureTest {
    */
   static ArchRule reflectionIsConfinedToTheWireRegistry() {
     return noClasses()
-        .that()
-        .haveNameNotMatching(REFLECTION_HOME)
+        .that(not(REFLECTION_HOME))
         .should()
         .dependOnClassesThat(
             resideInAnyPackage("java.lang.reflect..", "java.lang.invoke..", "java.beans..")
@@ -1028,17 +1123,18 @@ class BoundedContextArchitectureTest {
   /**
    * Review 02-3: {@code SuiteRegistry.Builder.allowTestOnlySuites()} is package-private, so any
    * production class of {@code crypto.suite} could build a production registry with a test-only
-   * suite in it. Only tests call it.
+   * suite in it. Only tests call it. Calls and method references ({@code
+   * SuiteRegistry.Builder::allowTestOnlySuites}, review round 1 pass 2, 02-3) are both covered.
    */
   static ArchRule noProductionClassOpensARegistryForTestOnlySuites() {
     return noClasses()
         .should()
-        .callMethodWhere(
+        .accessTargetWhere(
             DescribedPredicate.describe(
                 "SuiteRegistry.Builder.allowTestOnlySuites()",
-                call ->
-                    call.getName().equals("allowTestOnlySuites")
-                        && call.getTargetOwner().isEquivalentTo(SuiteRegistry.Builder.class)))
+                access ->
+                    access.getName().equals("allowTestOnlySuites")
+                        && access.getTargetOwner().isEquivalentTo(SuiteRegistry.Builder.class)))
         .because(
             "a registry a node runs with never contains a test-only suite (0xFF00-0xFFFF); only"
                 + " tests open a builder for them");
@@ -1113,8 +1209,7 @@ class BoundedContextArchitectureTest {
   void reflectionRule_leavesTheWireRegistryAndTheTypeOfGsonAlone() {
     JavaClasses home =
         new ClassFileImporter()
-            .importClasses(
-                im.redpanda.core.WireRegistry.class, im.redpanda.dht.nodeinfo.NodeInfoModel.class);
+            .importClasses(WireRegistry.class, im.redpanda.dht.nodeinfo.NodeInfoModel.class);
 
     reflectionIsConfinedToTheWireRegistry().check(home);
   }
@@ -1128,7 +1223,50 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> noProductionClassOpensARegistryForTestOnlySuites().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("SuiteEnvironmentFixture.openForTestOnlySuites")
+        .hasMessageContaining("SuiteEnvironmentFixture.openByReference")
+        .hasMessageContaining("references method <im.redpanda.crypto.suite.SuiteRegistry$Builder")
         .hasMessageContaining("allowTestOnlySuites()");
+  }
+
+  /**
+   * Review round 1 pass 2, 02-1: a {@code $} is legal in a top-level class name, so a name pattern
+   * {@code Foo(\$.*)?} would exempt {@code Foo$Bypass} along with the real nested classes of {@code
+   * Foo}. The three homes are class predicates; the look-alikes are reported, the homes are not.
+   */
+  @Test
+  void homeExemptions_doNotCoverATopLevelClassWithADollarInItsName() {
+    JavaClasses reflection =
+        new ClassFileImporter().importClasses(WireRegistry$Bypass.class, WireRegistry.class);
+    assertThatThrownBy(() -> reflectionIsConfinedToTheWireRegistry().check(reflection))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("im.redpanda.core.WireRegistry$Bypass.rawDiffieHellman")
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.reflect.Method.invoke(")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<im.redpanda.core.WireRegistry."));
+
+    JavaClasses loader =
+        new ClassFileImporter()
+            .importClasses(Protocol23Suites$Loader.class, Protocol23Suites.class);
+    assertThatThrownBy(() -> onlyProtocol23SuitesUsesTheServiceLoader().check(loader))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("Protocol23Suites$Loader.provider()")
+        .hasMessageContaining("java.util.ServiceLoader.load(")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .doesNotContain("<im.redpanda.crypto.suite.Protocol23Suites."));
+
+    JavaClasses generator = cryptoClassesWith(CryptoRegistry$Leak.class);
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(generator))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("CryptoRegistry$Leak.leak(")
+        .hasMessageContaining("java.nio.file.Files.write(")
+        .hasMessageContaining("java.lang.System.out")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .doesNotContain("<im.redpanda.crypto.suite.CryptoRegistry."));
   }
 
   @Test
@@ -1155,18 +1293,21 @@ class BoundedContextArchitectureTest {
    */
   @Test
   void persistedSettingsDoNotDependOnAnyContext() {
-    String stateHelpers = "im\\.redpanda\\.core\\.(LocalSettings|StateFormat|NodeIdCodec)(\\$.*)?";
-    String opsLeaves = "im\\.redpanda\\.ops\\.(Settings|SystemUpTimeData|Log)(\\$.*)?";
+    // classes with their real nested classes, not name patterns: Foo(\$.*)? also matches a
+    // separate top-level class Foo$Bypass (review round 1 pass 2, 02-1)
+    DescribedPredicate<JavaClass> stateHelpers =
+        belongToAnyOf(LocalSettings.class, StateFormat.class, NodeIdCodec.class);
+    DescribedPredicate<JavaClass> opsLeaves =
+        belongToAnyOf(Settings.class, SystemUpTimeData.class, Log.class);
     ArchRule rule =
         noClasses()
-            .that()
-            .haveNameMatching(stateHelpers)
+            .that(stateHelpers)
             .should()
             .dependOnClassesThat(
                 resideInAPackage("im.redpanda..")
                     .and(not(resideInAnyPackage("im.redpanda.identity..")))
-                    .and(not(HasName.Predicates.nameMatching(stateHelpers)))
-                    .and(not(HasName.Predicates.nameMatching(opsLeaves))))
+                    .and(not(stateHelpers))
+                    .and(not(opsLeaves)))
             .because(
                 "the node graph is persisted by routing.graph.NodeGraphFile, not by the settings"
                     + " (TD174); the state helpers may only use each other, identity and the ops"
