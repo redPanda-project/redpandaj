@@ -43,6 +43,32 @@ public abstract class KemContract {
    */
   protected abstract List<KnownAnswer> knownAnswers();
 
+  /**
+   * Well-formed recipient public key encodings ({@link Kem#publicKeyLength()} bytes each) that
+   * {@link Kem#encapsulate} must reject with {@link InvalidKeyException}, because the shared secret
+   * would not depend on any private value: for a KEM with a Diffie-Hellman part (DHKEM, the
+   * classical half of a hybrid) the degenerate peer keys of its DH, as in {@code
+   * DiffieHellmanContract#degeneratePeerKeys()}. Empty only for a KEM without a DH part (ML-KEM),
+   * and the override says why.
+   */
+  protected abstract List<byte[]> degenerateRecipientKeys();
+
+  @Test
+  public void contract_encapsulatingToADegenerateRecipientKeyThrows() {
+    Kem kem = kem();
+    for (byte[] encoded : degenerateRecipientKeys()) {
+      String hex = HexFormat.of().formatHex(encoded);
+      assertThat(encoded)
+          .as("degenerate key %s has the declared length", hex)
+          .hasSize(kem.publicKeyLength());
+      // Built directly, so that the test reaches encapsulate() even if publicKey() rejected it.
+      PublicKey recipient = new PublicKey(kem.algId(), encoded);
+      assertThatThrownBy(() -> kem.encapsulate(recipient))
+          .as("encapsulating to degenerate recipient key %s", hex)
+          .isInstanceOf(InvalidKeyException.class);
+    }
+  }
+
   @Test
   public void contract_decapsulateYieldsTheKnownAnswers() throws Exception {
     Kem kem = kem();
