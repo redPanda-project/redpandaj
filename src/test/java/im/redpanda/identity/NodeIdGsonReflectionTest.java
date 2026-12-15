@@ -1,7 +1,9 @@
 package im.redpanda.identity;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -9,6 +11,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.gson.Gson;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -80,6 +84,42 @@ class NodeIdGsonReflectionTest {
     assertArrayEquals(export, NodeId.importWithPrivate(export).exportWithPrivate());
   }
 
+  /**
+   * The KademliaId is transient too: Gson writes nothing of a NodeId, whether the id was already
+   * computed or the NodeId was built from a bare KademliaId, so the output does not depend on when
+   * {@link NodeId#getKademliaId()} was first called.
+   */
+  @Test
+  void defaultGsonWritesNoKademliaId() {
+    NodeId withKeys = NodeId.generateWithSimpleKey();
+    assertEquals("{}", new Gson().toJson(withKeys));
+    withKeys.getKademliaId();
+    assertEquals("{}", new Gson().toJson(withKeys));
+    assertEquals("{}", new Gson().toJson(new NodeId(withKeys.getKademliaId())));
+  }
+
+  /**
+   * A foreign KademliaId in the JSON is ignored as well: the result is the fresh identity of the
+   * no-argument constructor with an id that matches its own keys, so it is not equal to the NodeId
+   * the id came from (an object equal to the original whose keys do not match the id would sign as
+   * an identity it is not).
+   */
+  @Test
+  void defaultGsonIgnoresAForeignKademliaId() {
+    NodeId original = NodeId.generateWithSimpleKey();
+    String json = "{\"kademliaId\":" + new Gson().toJson(original.getKademliaId()) + "}";
+
+    NodeId nodeId = new Gson().fromJson(json, NodeId.class);
+
+    assertNotEquals(original, nodeId);
+    assertNotEquals(original.getKademliaId(), nodeId.getKademliaId());
+    assertTrue(nodeId.hasPrivate());
+    assertEquals(
+        NodeId.importPublic(nodeId.exportPublic()).getKademliaId(), nodeId.getKademliaId());
+    byte[] message = {1, 2, 3};
+    assertFalse(original.verify(message, nodeId.sign(message)));
+  }
+
   /** A PrivateKey has no no-argument constructor: Gson yields a handle without key bytes. */
   @Test
   void defaultGsonCannotBuildAPrivateKeyWithForeignBytes() {
@@ -87,6 +127,10 @@ class NodeIdGsonReflectionTest {
 
     assertNotNull(key);
     assertThrows(NullPointerException.class, key::bytes);
+    // such a handle is unusable at the ports too: it fails loudly instead of yielding a secret
+    PublicKey peer = NodeId.generateWithSimpleKey().encryptionPublicKey();
+    assertThrows(
+        NullPointerException.class, () -> Protocol23Suites.onion().keyAgreement().agree(key, peer));
   }
 
   private static String foreignKeyJson() {
