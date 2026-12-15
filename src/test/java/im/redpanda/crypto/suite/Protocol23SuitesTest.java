@@ -55,6 +55,31 @@ class Protocol23SuitesTest {
     assertThat(identities).hasSize(1);
   }
 
+  /** J2-6: the one-line report names every cause down to the root, with its class. */
+  @Test
+  void aFailureIsDescribedWithItsWholeCauseChain() {
+    Exception root = new java.io.IOException("root");
+    Exception failure =
+        new IllegalStateException("outer", new IllegalArgumentException("middle", root));
+
+    assertThat(Protocol23Suites.describe(failure))
+        .isEqualTo(
+            "java.lang.IllegalStateException: outer; caused by"
+                + " java.lang.IllegalArgumentException: middle; caused by java.io.IOException:"
+                + " root");
+  }
+
+  @Test
+  void aCyclicCauseChainIsDescribedOnce() {
+    RuntimeException first = new RuntimeException("first");
+    RuntimeException second = new RuntimeException("second", first);
+    first.initCause(second);
+
+    assertThat(Protocol23Suites.describe(first))
+        .isEqualTo(
+            "java.lang.RuntimeException: first; caused by java.lang.RuntimeException: second");
+  }
+
   @Test
   void exactlyOneProviderIsAccepted() {
     AlgorithmProvider only = new FirstProvider();

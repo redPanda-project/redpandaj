@@ -36,7 +36,8 @@ class Protocol23SuitesFailureTest {
       assertThat(first)
           .isInstanceOf(IllegalStateException.class)
           .hasMessage(
-              "crypto registry could not be built: " + MissingLibraryProviderFixture.MISSING_CLASS)
+              "crypto registry could not be built: java.lang.NoClassDefFoundError: "
+                  + MissingLibraryProviderFixture.MISSING_CLASS)
           .hasCauseInstanceOf(NoClassDefFoundError.class);
       for (int round = 0; round < 2; round++) {
         for (String accessor : ACCESSORS) {
