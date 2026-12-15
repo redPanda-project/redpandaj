@@ -1,12 +1,15 @@
 package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
@@ -15,6 +18,8 @@ import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.LinkSuite;
@@ -165,10 +170,25 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
+   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
+   * {@code ServiceLoader} ({@code java.util..}), buffers ({@code java.nio..}), and from {@code
+   * java.security} only the checked exception types the ports declare ({@code
+   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
+   * in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — and reflection stay out: they
+   * belong to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      resideInAnyPackage("java.lang", "java.util..", "java.nio..")
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (java.lang, java.util.., java.nio.., java.security exceptions)");
+
+  /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
-   * exist: the ports know only the JDK, the registry only the ports, the adapters only the ports
-   * (and their libraries). {@code crypto.suite} in particular must not see an adapter: port
-   * implementations reach it through the {@code AlgorithmProvider} SPI.
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
+   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
+   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
@@ -182,8 +202,7 @@ class BoundedContextArchitectureTest {
             .that()
             .resideInAPackage("im.redpanda.crypto")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage("im.redpanda.crypto", "java..")
+            .onlyDependOnClassesThat(resideInAPackage("im.redpanda.crypto").or(PURE_JDK))
             .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
     ArchRule suites =
         classes()
@@ -246,6 +265,17 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void cryptoRule_rejectsAPortsClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
+  }
+
+  @Test
   void cryptoRule_rejectsASuiteClassThatReachesIntoAContext() {
     JavaClasses offender = cryptoClassesWith(SuiteDependencyFixture.class, FlaschenpostV2.class);
 
@@ -264,6 +294,16 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
         .hasMessageContaining(Protocol23Suites.class.getName());
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
+    JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterContextFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName());
   }
 
   @Test

@@ -15,6 +15,10 @@ import java.util.Objects;
  * one</b> — public key one marker byte longer, private key two, seed one, shared secret three. The
  * different id and lengths make sure that nothing run over the fake suite depends on X25519's
  * numbers: a codec that hard-codes 32 for any of them fails here.
+ *
+ * <p>Degenerate peer keys are those of the wrapped key agreement behind the marker byte ({@link
+ * #publicEncoding}): {@link #agree} hands the real part to the real {@code agree}, which rejects
+ * them with {@link InvalidKeyException}.
  */
 final class FakeDiffieHellman implements DiffieHellman {
 
@@ -87,7 +91,10 @@ final class FakeDiffieHellman implements DiffieHellman {
     return new PublicKey(ALG_ID, encoded);
   }
 
-  /** The real shared secret, followed by its first bytes in reverse order. */
+  /**
+   * The real shared secret, followed by its first bytes in reverse order. A peer key whose real
+   * part is degenerate for the wrapped algorithm is rejected by it.
+   */
   @Override
   public byte[] agree(PrivateKey privateKey, PublicKey peerPublicKey) throws InvalidKeyException {
     if (privateKey == null || !ALG_ID.equals(privateKey.algId())) {
@@ -120,11 +127,16 @@ final class FakeDiffieHellman implements DiffieHellman {
     return Arrays.copyOf(encoded, real.privateKeyLength());
   }
 
-  private static KeyPair retag(KeyPair realPair) {
-    byte[] realPublic = realPair.publicKey().bytes();
+  /** The fake encoding of a public key of the wrapped algorithm: the marker byte, then the key. */
+  static byte[] publicEncoding(byte[] realPublic) {
     byte[] fakePublic = new byte[realPublic.length + 1];
     fakePublic[0] = PUBLIC_MARKER;
     System.arraycopy(realPublic, 0, fakePublic, 1, realPublic.length);
+    return fakePublic;
+  }
+
+  private static KeyPair retag(KeyPair realPair) {
+    byte[] fakePublic = publicEncoding(realPair.publicKey().bytes());
     byte[] realPrivate = realPair.privateKey().bytes();
     byte[] fakePrivate = Arrays.copyOf(realPrivate, realPrivate.length + PRIVATE_TRAILER);
     Arrays.fill(fakePrivate, realPrivate.length, fakePrivate.length, PRIVATE_MARKER);
