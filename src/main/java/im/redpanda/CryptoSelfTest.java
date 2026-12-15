@@ -84,18 +84,21 @@ final class CryptoSelfTest {
   /**
    * Runs every vector against the ports of {@link Protocol23Suites}.
    *
+   * <p>A suite is labelled by its accessor, not by {@code name()}: protocol code outside {@code
+   * im.redpanda.crypto..} does not ask a suite what it is (MS-CA §8.2).
+   *
    * @throws IllegalStateException if a port gives a wrong answer or fails; the message names the
-   *     suite, the step and the failure, which is also the cause
+   *     suite (by its accessor), the step and the failure, which is also the cause
    */
   static void run() {
     LinkSuite link = Protocol23Suites.link();
-    check(link.name(), link.keyAgreement(), link.kdf(), link.aead());
+    check("Protocol23Suites.link()", link.keyAgreement(), link.kdf(), link.aead());
     OnionSuite onion = Protocol23Suites.onion();
-    check(onion.name(), onion.keyAgreement(), onion.kdf(), onion.aead());
+    check("Protocol23Suites.onion()", onion.keyAgreement(), onion.kdf(), onion.aead());
     E2eSuite e2e = Protocol23Suites.e2e();
-    check(e2e.name(), e2e.keyAgreement(), e2e.kdf(), e2e.aead());
+    check("Protocol23Suites.e2e()", e2e.keyAgreement(), e2e.kdf(), e2e.aead());
     SignatureScheme signature = Protocol23Suites.signature();
-    check(signature.name(), signature.signer(), signature.verifier());
+    check("Protocol23Suites.signature()", signature.signer(), signature.verifier());
   }
 
   private static void check(String suite, DiffieHellman dh, Kdf kdf, Aead aead) {

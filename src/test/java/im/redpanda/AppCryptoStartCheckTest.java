@@ -165,7 +165,7 @@ class AppCryptoStartCheckTest {
       assertThat(usable).isEqualTo(false);
       assertThat(theOneFatalLine())
           .contains(
-              "crypto self test: L-P23 key agreement (RFC 7748 6.1): shared secret failed:"
+              "crypto self test: Protocol23Suites.link() key agreement (RFC 7748 6.1): shared secret failed:"
                   + " java.lang.NoClassDefFoundError: org/bouncycastle/crypto/agreement/"
                   + "X25519Agreement");
     }
@@ -181,7 +181,7 @@ class AppCryptoStartCheckTest {
       assertThat(usable).isEqualTo(false);
       assertThat(theOneFatalLine())
           .endsWith(
-              ": java.lang.IllegalStateException: crypto self test: L-P23 hash (SHA-256 of"
+              ": java.lang.IllegalStateException: crypto self test: Protocol23Suites.link() hash (SHA-256 of"
                   + " \"abc\") gave a wrong answer");
     }
   }
