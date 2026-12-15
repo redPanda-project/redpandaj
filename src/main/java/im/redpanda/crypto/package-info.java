@@ -8,8 +8,10 @@
  * <p>This package depends on the JDK only (SPEC-crypto-agility §8.1). Libraries are reached through
  * adapters in {@code im.redpanda.crypto.provider.bc}, which are found through the {@link
  * im.redpanda.crypto.AlgorithmProvider} SPI; protocol code depends on the ports and never on an
- * adapter or an algorithm constant. These dependency rules (§8.1, §8.2) are enforced by {@code
- * BoundedContextArchitectureTest} from step 07 of T189 on; until then they are conventions.
+ * adapter or an algorithm constant. {@code BoundedContextArchitectureTest} enforces the §8.1
+ * dependency table of the crypto packages (this package: an explicit whitelist of JDK classes, no
+ * library, no reflection, no randomness) from step 01 of T189 on; the open/closed rules of §8.2 and
+ * "BouncyCastle and {@code javax.crypto} nowhere else" for the rest of the node follow in step 07.
  *
  * <p><b>Failure signalling, the same for every port.</b>
  *

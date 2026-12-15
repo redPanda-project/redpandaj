@@ -22,6 +22,25 @@ below unchanged. A red golden test means a changed byte (or a changed API below,
 
   A full-class run fails if the file has keys no test reads any more.
 - `SentrySeam` captures what reaches `Log.sentry(Throwable)` on the test thread.
+- Values the tests compute themselves (with `Reference` or the JDK, not taken from production
+  output) are labelled in the test source with an `NB:` comment; production bytes are checked
+  against them right next to it:
+  - `handshake-key-order.golden`: `*.key.*` (`Reference.hkdfSha256`) and
+    `*.client-verify-key-is-the-smaller-one` (`Arrays.compareUnsigned`), `HandshakeGoldenTest`;
+  - `update-signing.golden`: `key-file.base58` (`Reference.base58`), `UpdateSigningGoldenTest`;
+  - `mailbox-auth.golden`: `*.signing-bytes` (the documented layout), `MailboxAuthGoldenTest`.
+
+## What the golden tests cannot see
+
+- `SentrySeam` sees only `Log.sentry(Throwable)`, and only on the thread that opened it (with
+  Sentry off, that method logs through `Log`'s log4j logger at WARN). Invisible to it:
+  `Log.sentry(String)` (returns without a trace while Sentry is off), a direct
+  `io.sentry.Sentry.captureException` / `captureMessage`, a new logging helper that bypasses
+  `Log.sentry(Throwable)`, and anything reported from another thread (selector, reader, executor
+  threads). The quiet-drop pins therefore drive the code under test synchronously on the test
+  thread (`HandshakeTestSupport` for the handshake handler). A later step that routes a quiet path
+  to Sentry by one of those other ways stays green here; guarding that needs a rule outside this
+  package (for example an ArchUnit rule that allows `io.sentry.*` only in `ops.Log`).
 
 ## JVM-wide state
 
@@ -46,8 +65,8 @@ meaning on every later branch (checked by compiling and running this package on 
   `UpdateTransfer.updateTaskPool`, `SAME_THREAD_TASK_POOL`, `restartAction`).
 - `im.redpanda.transport.HandshakeTestSupport`: `handleHandshakeEvent(ConnectionHandler,
   SelectionKey)` (needs the private `ConnectionHandler.handlePeerInHandshake(SelectionKey)`,
-  reached by reflection — the only reflection of the package; used by `HandshakeWireGoldenTest`
-  and `HandshakeReceiveGoldenTest`).
+  reached by reflection — the only reflection of the package; used by `HandshakeWireGoldenTest`,
+  `HandshakeReceiveGoldenTest` and `HandshakeQuietDropGoldenTest`).
 
 ### Production API
 
