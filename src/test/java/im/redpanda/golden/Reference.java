@@ -1,5 +1,6 @@
 package im.redpanda.golden;
 
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -69,6 +70,81 @@ final class Reference {
 
   static boolean ed25519Verify(byte[] publicKey, byte[] message, byte[] signature) {
     return Ed25519.verify(signature, 0, publicKey, 0, message, 0, message.length);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Ed25519 edge cases (RFC 8032 section 5.1.6/5.1.7), by hand: scalars as BigInteger, points only
+  // through ed25519Public. Used to build the signatures a strict verifier must refuse.
+  // ---------------------------------------------------------------------------------------------
+
+  /** The order of the Ed25519 base point. */
+  static final BigInteger ED25519_L =
+      BigInteger.TWO.pow(252).add(new BigInteger("27742317777372353535851937790883648493"));
+
+  /** The secret scalar of a seed: the clamped lower half of SHA-512(seed), little-endian. */
+  static BigInteger ed25519Scalar(byte[] seed) {
+    byte[] h = sha512(seed);
+    h[0] &= (byte) 248;
+    h[31] &= 127;
+    h[31] |= 64;
+    return littleEndian(java.util.Arrays.copyOf(h, 32));
+  }
+
+  /** The challenge {@code k = SHA-512(R || A || M) mod L}. */
+  static BigInteger ed25519Challenge(byte[] r, byte[] publicKey, byte[] message) {
+    return littleEndian(sha512(r, publicKey, message)).mod(ED25519_L);
+  }
+
+  /**
+   * {@code R || S} with {@code S = (rScalar + k * aScalar) mod L}: the signature of the key {@code
+   * publicKey} (secret scalar {@code aScalar}) whose first half is the given encoding {@code r} of
+   * the point {@code [rScalar]B} — which need not be the canonical one.
+   */
+  static byte[] ed25519SignWithR(
+      byte[] r, BigInteger rScalar, byte[] publicKey, BigInteger aScalar, byte[] message) {
+    BigInteger s =
+        rScalar.add(ed25519Challenge(r, publicKey, message).multiply(aScalar)).mod(ED25519_L);
+    return concat(r, littleEndian32(s));
+  }
+
+  /** The signature with {@code L} added to its scalar half: same point equation, S not reduced. */
+  static byte[] ed25519AddLToS(byte[] signature) {
+    BigInteger s = littleEndian(java.util.Arrays.copyOfRange(signature, 32, 64));
+    return concat(java.util.Arrays.copyOf(signature, 32), littleEndian32(s.add(ED25519_L)));
+  }
+
+  static byte[] sha512(byte[]... parts) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-512");
+      for (byte[] part : parts) {
+        digest.update(part);
+      }
+      return digest.digest();
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  static BigInteger littleEndian(byte[] bytes) {
+    byte[] bigEndian = new byte[bytes.length];
+    for (int i = 0; i < bytes.length; i++) {
+      bigEndian[i] = bytes[bytes.length - 1 - i];
+    }
+    return new BigInteger(1, bigEndian);
+  }
+
+  static byte[] littleEndian32(BigInteger value) {
+    byte[] bigEndian = value.toByteArray();
+    byte[] out = new byte[32];
+    for (int i = 0; i < bigEndian.length && i < 33; i++) {
+      int target = bigEndian.length - 1 - i;
+      if (i < 32) {
+        out[i] = bigEndian[target];
+      } else if (bigEndian[target] != 0) {
+        throw new IllegalArgumentException("does not fit in 32 bytes: " + value);
+      }
+    }
+    return out;
   }
 
   /** RFC 5869 HKDF-SHA-256. */
