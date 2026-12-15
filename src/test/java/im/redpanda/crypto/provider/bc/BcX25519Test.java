@@ -8,6 +8,7 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.DiffieHellmanContract;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
 import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -145,6 +146,24 @@ class BcX25519Test extends DiffieHellmanContract {
       keys.add(highBit);
     }
     return keys;
+  }
+
+  /**
+   * When a degenerate key is rejected, as at {@code 0bcb045} ({@code X25519PublicKeyParameters}
+   * plus {@code CryptoUtils.x25519}): wrapping the 32 bytes into a handle succeeds, only {@code
+   * agree} throws. A caller that parses a peer key and agrees later sees the same exception at the
+   * same point as before the port existed.
+   */
+  @Test
+  void publicKeyAcceptsADegenerateEncoding_agreeRejectsIt() throws Exception {
+    PrivateKey ours = x25519.generateKeyPair().privateKey();
+    for (byte[] encoded : degeneratePeerKeys()) {
+      PublicKey peer = x25519.publicKey(encoded);
+
+      assertThat(peer.bytes()).isEqualTo(encoded);
+      assertThat(peer.algId()).isEqualTo(X25519);
+      assertThatThrownBy(() -> x25519.agree(ours, peer)).isInstanceOf(InvalidKeyException.class);
+    }
   }
 
   /**

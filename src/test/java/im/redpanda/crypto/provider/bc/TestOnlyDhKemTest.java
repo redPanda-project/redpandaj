@@ -12,6 +12,8 @@ import im.redpanda.crypto.PublicKey;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
 
 /**
  * Runs the {@link KemContract} against a trivial KEM, so that the contract itself is exercised
@@ -25,6 +27,25 @@ class TestOnlyDhKemTest extends KemContract {
   @Override
   protected Kem kem() {
     return new TestOnlyDhKem(new BcX25519(), new BcHkdfSha256());
+  }
+
+  /**
+   * Computed once outside the KEM from the RFC-vector-tested {@link BcX25519} and {@link
+   * BcHkdfSha256}: recipient {@code deriveKeyPair(0x31 * 32)}, {@code enc} the public key of {@code
+   * deriveKeyPair(0x32 * 32)}, secret {@code HKDF-Extract(salt = enc || pkR, ikm = X25519(skR,
+   * enc))} with {@code pkR = 04f5f291…2b8f3a}. A combiner that ignores the DH output fails it.
+   */
+  @Override
+  protected List<KnownAnswer> knownAnswers() {
+    byte[] seed = new byte[32];
+    Arrays.fill(seed, (byte) 0x31);
+    HexFormat hex = HexFormat.of();
+    return List.of(
+        new KnownAnswer(
+            seed,
+            NO_LABEL,
+            hex.parseHex("59d9225473451efffe6b36dbcaefdbf7b1895de62084509a7f5b58bf01d06418"),
+            hex.parseHex("a2a60d09348788add92059e4507243cf1a6bc8f7bd371d6ebab3fcfab3d7f795")));
   }
 
   /** The KEM itself; see the class comment of the test. */

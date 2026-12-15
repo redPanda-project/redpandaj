@@ -11,6 +11,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaAccess;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.properties.HasName;
@@ -20,9 +21,11 @@ import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsEnvironmentFixture;
 import im.redpanda.crypto.PortsJdkFixture;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
+import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
@@ -34,8 +37,12 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportAdapterFixture;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -176,41 +183,178 @@ class BoundedContextArchitectureTest {
   }
 
   /**
-   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
-   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
-   * {@code ServiceLoader} ({@code java.util..}), buffers ({@code java.nio..}), and from {@code
-   * java.security} only the checked exception types the ports declare ({@code
-   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
-   * in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
-   * KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — and reflection stay out: they
-   * belong to an adapter.
+   * The JDK classes the crypto packages may use (MS-CA §8.1 "JDK", narrowed), as an explicit list:
+   * exactly what production in {@code crypto}, {@code crypto.suite} and {@code crypto.provider.bc}
+   * uses today, none of which can make randomness, reach the environment (files, sockets, logging,
+   * preferences, system properties) or reflect. A package wildcard ({@code java.util..}, {@code
+   * java.nio..}) would let in {@code java.util.Random}, {@code ThreadLocalRandom}, {@code
+   * SplittableRandom}, {@code java.util.random}, {@code UUID.randomUUID}, {@code
+   * java.util.logging}, {@code java.util.prefs}, {@code java.nio.file} and sockets. A new class
+   * goes on this list on purpose, after a look at its methods; where an allowed class carries a
+   * dangerous method, {@link #BANNED_JDK_METHODS} names it.
    */
-  private static final DescribedPredicate<JavaClass> PURE_JDK =
-      resideInAnyPackage("java.lang", "java.util..", "java.nio..")
-          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
-          .as("the pure JDK (java.lang, java.util.., java.nio.., java.security exceptions)");
+  private static final Set<String> PURE_JDK_CLASSES =
+      Set.of(
+          "java.lang.Class",
+          "java.lang.Enum",
+          "java.lang.IllegalArgumentException",
+          "java.lang.IllegalStateException",
+          "java.lang.Integer",
+          "java.lang.LinkageError",
+          "java.lang.MatchException",
+          "java.lang.Object",
+          "java.lang.Record",
+          "java.lang.RuntimeException",
+          "java.lang.String",
+          "java.lang.StringBuilder",
+          "java.lang.Throwable",
+          "java.nio.ByteBuffer",
+          "java.nio.charset.StandardCharsets",
+          "java.util.ArrayList",
+          "java.util.Arrays",
+          "java.util.Collection",
+          "java.util.Collections",
+          "java.util.Comparator",
+          "java.util.HexFormat",
+          "java.util.IdentityHashMap",
+          "java.util.Iterator",
+          "java.util.LinkedHashMap",
+          "java.util.LinkedHashSet",
+          "java.util.List",
+          "java.util.Map",
+          "java.util.Objects",
+          "java.util.Optional",
+          "java.util.ServiceConfigurationError",
+          "java.util.ServiceLoader",
+          "java.util.Set",
+          "java.util.SortedMap",
+          "java.util.StringJoiner",
+          "java.util.TreeMap",
+          "java.util.function.Function",
+          "java.util.stream.IntStream",
+          "java.util.stream.Stream");
 
   /**
-   * The two JDK types beyond {@link #PURE_JDK} that {@code crypto.suite} really needs: the registry
-   * generator ({@code CryptoRegistry.main}) writes the two registry files, whose {@code
-   * Files.writeString} throws {@code IOException}, and prints their paths to {@code System.out}.
-   * Nothing else of {@code java.io}.
+   * {@link #PURE_JDK_CLASSES} plus the checked exception types of {@code java.security} the ports
+   * declare ({@code GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that
+   * computes crypto or makes randomness in the JDK — {@code MessageDigest}, {@code SecureRandom},
+   * {@code Signature}, {@code KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — stays
+   * out: it belongs to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      DescribedPredicate.<JavaClass>describe(
+              "a whitelisted pure JDK class, a primitive, or an array of either",
+              javaClass -> {
+                JavaClass base = javaClass.getBaseComponentType();
+                return base.isPrimitive() || PURE_JDK_CLASSES.contains(base.getName());
+              })
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (the whitelisted JDK classes, java.security exceptions)");
+
+  /**
+   * Methods the crypto packages must not call, per owner: what a class whitelist cannot express
+   * because the class is (or is likely to become) allowed for its harmless members, plus the usual
+   * suspects of randomness, environment and reflection, so that the ban holds even if their class
+   * is whitelisted one day. {@code "getDeclared*"} on {@code Class} is matched as a prefix.
+   */
+  private static final Map<String, Set<String>> BANNED_JDK_METHODS =
+      Map.ofEntries(
+          Map.entry(
+              "java.lang.System",
+              Set.of(
+                  "setProperty",
+                  "getProperty",
+                  "getProperties",
+                  "setProperties",
+                  "clearProperty",
+                  "getenv",
+                  "exit",
+                  "load",
+                  "loadLibrary",
+                  "setIn",
+                  "setOut",
+                  "setErr",
+                  "console",
+                  "inheritedChannel",
+                  "setSecurityManager")),
+          Map.entry("java.lang.Integer", Set.of("getInteger")),
+          Map.entry("java.lang.Long", Set.of("getLong")),
+          Map.entry("java.lang.Boolean", Set.of("getBoolean")),
+          Map.entry("java.lang.Math", Set.of("random")),
+          Map.entry("java.lang.StrictMath", Set.of("random")),
+          Map.entry(
+              "java.lang.Thread",
+              Set.of("<init>", "start", "startVirtualThread", "ofPlatform", "ofVirtual")),
+          Map.entry(
+              "java.lang.Class",
+              Set.of(
+                  "forName",
+                  "newInstance",
+                  "getDeclared*",
+                  "getMethod",
+                  "getMethods",
+                  "getField",
+                  "getFields",
+                  "getConstructor",
+                  "getConstructors",
+                  "getRecordComponents",
+                  "getResource",
+                  "getResourceAsStream")),
+          Map.entry("java.util.Collections", Set.of("shuffle")),
+          Map.entry("java.util.UUID", Set.of("randomUUID")));
+
+  private static final DescribedPredicate<JavaAccess<?>> A_BANNED_JDK_METHOD =
+      DescribedPredicate.describe(
+          "a banned JDK method (BANNED_JDK_METHODS, ClassLoader.loadClass/findClass/defineClass)",
+          access -> {
+            Set<String> banned =
+                BANNED_JDK_METHODS.getOrDefault(access.getTargetOwner().getName(), Set.of());
+            String name = access.getName();
+            return banned.contains(name)
+                || (banned.contains("getDeclared*") && name.startsWith("getDeclared"))
+                || (access.getTargetOwner().isAssignableTo(ClassLoader.class)
+                    && Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
+                        .contains(name));
+          });
+
+  /**
+   * The method half of the crypto dependency table: the crypto packages (adapters included) call
+   * none of {@link #BANNED_JDK_METHODS}. Calls and method references are both covered.
+   */
+  static ArchRule cryptoPackagesCallNoBannedJdkMethod() {
+    return noClasses()
+        .that()
+        .resideInAPackage("im.redpanda.crypto..")
+        .should()
+        .accessTargetWhere(A_BANNED_JDK_METHOD)
+        .because(
+            "crypto code makes no randomness of its own (only java.security.SecureRandom in the"
+                + " adapters), reads no system property or environment, starts no thread and"
+                + " reflects on nothing (MS-CA §8.1)");
+  }
+
+  /**
+   * The JDK types beyond {@link #PURE_JDK} that {@code crypto.suite} really needs: the registry
+   * generator ({@code CryptoRegistry.main}) writes the two registry files with {@code Files} and
+   * {@code Path}, whose {@code Files.writeString} throws {@code IOException}, and prints their
+   * paths to {@code System.out}.
    */
   private static final DescribedPredicate<JavaClass> REGISTRY_GENERATOR_IO =
-      belongToAnyOf(IOException.class, PrintStream.class);
+      belongToAnyOf(IOException.class, PrintStream.class, System.class, Files.class, Path.class);
 
   /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
-   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
-   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
-   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports and
+   * the pure JDK (its generator also {@link #REGISTRY_GENERATOR_IO}), the adapters only the ports,
+   * their libraries, the JCA ({@code java.security..}, {@code javax.crypto..}) and the pure JDK —
+   * so the only randomness of the adapters is {@code java.security.SecureRandom}. {@code
+   * crypto.suite} in particular must not see an adapter: port implementations reach it through the
+   * {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
-   * without anybody having to think of it first. Ports and registry get the narrowed {@link
-   * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
-   * KeyAgreement}, {@code KeyPairGenerator}, no reflection); only the adapters may use all of
-   * {@code java..}, and {@code javax.crypto..} is named for them alone.
+   * without anybody having to think of it first. {@code javax.crypto..} and BouncyCastle are named
+   * for the adapters only. {@link #cryptoPackagesCallNoBannedJdkMethod()} adds the method bans.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
@@ -239,16 +383,18 @@ class BoundedContextArchitectureTest {
             .that()
             .resideInAPackage("im.redpanda.crypto.provider.bc")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage(
-                "im.redpanda.crypto",
-                "im.redpanda.crypto.provider.bc",
-                "java..",
-                "javax.crypto..",
-                "org.bouncycastle..")
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.provider.bc",
+                        "java.security..",
+                        "javax.crypto..",
+                        "org.bouncycastle..")
+                    .or(PURE_JDK))
             .because(
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
-                    + " the registry nor any context");
+                    + " the registry nor any context, and its only randomness is"
+                    + " java.security.SecureRandom");
     return CompositeArchRule.of(ports).and(suites).and(adapters);
   }
 
@@ -269,8 +415,85 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void theCryptoPackagesCallNoBannedJdkMethod() {
+    cryptoPackagesCallNoBannedJdkMethod().check(productionClasses);
+  }
+
+  @Test
   void cryptoRule_theRealClassesAlonePassTheSelfTestSetup() {
     cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
+    cryptoPackagesCallNoBannedJdkMethod().check(cryptoClassesWith());
+  }
+
+  /**
+   * {@code Collections.shuffle} and {@code Class.forName} are not in this list: their classes are
+   * whitelisted for {@code crypto.suite}, so the method bans catch them (next test).
+   */
+  @Test
+  void cryptoRule_rejectsAPortsClassThatMakesRandomnessReachesTheEnvironmentOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.util.UUID.randomUUID")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.lang.System.setProperty")
+        .hasMessageContaining("java.lang.Thread.start")
+        .hasMessageContaining("java.lang.ClassLoader");
+  }
+
+  /**
+   * The method bans on their own, as they act once their class is whitelisted ({@code Integer} is
+   * already, {@code Collections} and {@code Class} are in {@code crypto.suite}).
+   */
+  @Test
+  void bannedMethodRule_rejectsRandomnessEnvironmentThreadsAndReflection() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesCallNoBannedJdkMethod().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.lang.Math.random()")
+        .hasMessageContaining("java.util.UUID.randomUUID()")
+        .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
+        .hasMessageContaining("java.lang.System.setProperty(")
+        .hasMessageContaining("java.lang.System.getProperty(")
+        .hasMessageContaining("java.lang.System.getenv(")
+        .hasMessageContaining("java.lang.System.exit(")
+        .hasMessageContaining("java.lang.Integer.getInteger(")
+        .hasMessageContaining("java.lang.Thread.<init>(")
+        .hasMessageContaining("java.lang.Thread.start()")
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.Class.newInstance()")
+        .hasMessageContaining("java.lang.Class.getDeclaredMethods()")
+        .hasMessageContaining("java.lang.ClassLoader.loadClass(");
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassWithAnotherRandomnessOrTheEnvironment() {
+    JavaClasses offender = cryptoClassesWith(AdapterJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterJdkFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageNotContaining("<java.security.SecureRandom");
   }
 
   @Test

@@ -83,9 +83,11 @@ public final class SuiteId {
   }
 
   /**
-   * Mixed rather than the raw value, so that {@code switch (id.hashCode())} cannot stand in for the
-   * {@code switch} over ids that the opaque type forbids (§8.2). Not stable across versions; never
-   * persist or transmit it.
+   * Mixed rather than the raw value, which only obscures the number: the mixing is a fixed
+   * bijection, so {@code switch (id.hashCode())} with precomputed constants (or {@code switch
+   * (id.toString())}) still stands in for the {@code switch} over ids that the opaque type forbids
+   * (§8.2). What closes that is the ban on the id types outside {@code im.redpanda.crypto..} (step
+   * 07 of T189), not this hash. Not stable across versions; never persist or transmit it.
    */
   @Override
   public int hashCode() {
