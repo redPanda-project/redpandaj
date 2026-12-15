@@ -70,10 +70,14 @@ public class NodeId {
   /** "No domain separation label": the seed is expanded exactly as the algorithm defines it. */
   private static final byte[] NO_LABEL = new byte[0];
 
-  private PrivateKey signingKey;
-  private PublicKey verifyKey;
-  private PrivateKey encryptionKey;
-  private PublicKey encryptionPubKey;
+  // transient: keeps reflective serialisers (Gson without NodeIdTypeAdapter) from writing the
+  // private keys out as plain JSON and from building key handles out of foreign JSON past the
+  // port checks; persistence goes through NodeIdCodec / NodeIdTypeAdapter only. NodeId is not
+  // Serializable, so this has no other effect.
+  private transient PrivateKey signingKey;
+  private transient PublicKey verifyKey;
+  private transient PrivateKey encryptionKey;
+  private transient PublicKey encryptionPubKey;
 
   KademliaId kademliaId;
 

@@ -55,6 +55,14 @@ public final class GoldenRandom {
   /** The call stack of the install, as evidence of when in the JVM's life it happened. */
   private static volatile String installStack;
 
+  /**
+   * What {@link #install(String)} threw, if it failed. Kept instead of thrown: the install runs in
+   * the static initialiser of {@link GoldenRandomBootstrapEngine}, which the launcher loads through
+   * {@code ServiceLoader} — an exception there would abort every test of the JVM, not only the
+   * golden ones. {@link #assertEffective()} reports it in the golden tests.
+   */
+  private static volatile Throwable installFailure;
+
   private static final ThreadLocal<Stream> ACTIVE = new ThreadLocal<>();
 
   static final String BOOTSTRAP = "GoldenRandomBootstrapEngine";
@@ -69,19 +77,29 @@ public final class GoldenRandom {
    * initialised.
    */
   static synchronized void install(String by) {
-    if (installedBy != null) {
+    if (installedBy != null || installFailure != null) {
       return;
     }
-    SecureRandom jdkDefault = new SecureRandom();
-    realAlgorithm = jdkDefault.getAlgorithm();
-    realProvider = jdkDefault.getProvider();
-    Security.insertProviderAt(new GoldenRandomProvider(), 1);
-    StringBuilder stack = new StringBuilder();
-    for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-      stack.append(frame.getClassName()).append('.').append(frame.getMethodName()).append('\n');
+    try {
+      SecureRandom jdkDefault = new SecureRandom();
+      realAlgorithm = jdkDefault.getAlgorithm();
+      realProvider = jdkDefault.getProvider();
+      Security.insertProviderAt(new GoldenRandomProvider(), 1);
+      StringBuilder stack = new StringBuilder();
+      for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+        stack.append(frame.getClassName()).append('.').append(frame.getMethodName()).append('\n');
+      }
+      installStack = stack.toString();
+      installedBy = by;
+    } catch (Throwable t) {
+      // never take the launcher (and with it every test of the JVM) down; see installFailure
+      installFailure = t;
     }
-    installStack = stack.toString();
-    installedBy = by;
+  }
+
+  /** What the install threw, or {@code null}. */
+  static Throwable installFailure() {
+    return installFailure;
   }
 
   /** A fresh instance of the PRNG {@code new SecureRandom()} would have returned without us. */
@@ -130,6 +148,10 @@ public final class GoldenRandom {
    * ones created from now on (canary) and the ones production classes created earlier (bootstrap).
    */
   static void assertEffective() {
+    if (installFailure != null) {
+      throw new AssertionError(
+          "GoldenRandom: installing " + GoldenRandomProvider.NAME + " failed", installFailure);
+    }
     if (!BOOTSTRAP.equals(installedBy)) {
       throw new AssertionError(
           "GoldenRandom: the provider was not installed by "

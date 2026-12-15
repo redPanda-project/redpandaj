@@ -17,7 +17,6 @@ import im.redpanda.outbound.v1.OhNodeRecord;
 import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.Peer;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -29,6 +28,7 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the signed DHT records: the generic {@code KadContent} (the node-info record is
@@ -51,7 +51,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class DhtRecordGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("dht-record");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("dht-record");
 
   /** 2026-07-15T12:34:56.789Z. */
   private static final long TIMESTAMP = 1784118896789L;
@@ -93,11 +93,6 @@ class DhtRecordGoldenTest {
     Locale.setDefault(localeBefore);
     Locale.setDefault(Locale.Category.FORMAT, formatLocaleBefore);
     Locale.setDefault(Locale.Category.DISPLAY, displayLocaleBefore);
-  }
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
   }
 
   private static byte[] signedHash(long timestamp, byte[] content) {
