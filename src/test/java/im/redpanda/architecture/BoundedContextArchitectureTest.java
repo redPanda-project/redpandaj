@@ -1,19 +1,30 @@
 package im.redpanda.architecture;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.base.DescribedPredicate;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
+import com.tngtech.archunit.lang.CompositeArchRule;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsJdkFixture;
+import im.redpanda.crypto.provider.bc.AdapterContextFixture;
+import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.transport.Peer;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -150,6 +161,108 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> opsUtilitiesDependOnlyOnCoreAndIdentity().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("OpsCycleFixture");
+  }
+
+  /**
+   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
+   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
+   * {@code ServiceLoader} ({@code java.util..}), buffers ({@code java.nio..}), and from {@code
+   * java.security} only the checked exception types the ports declare ({@code
+   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
+   * in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
+   * KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto} — and reflection stay out: they
+   * belong to an adapter.
+   */
+  private static final DescribedPredicate<JavaClass> PURE_JDK =
+      resideInAnyPackage("java.lang", "java.util..", "java.nio..")
+          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
+          .as("the pure JDK (java.lang, java.util.., java.nio.., java.security exceptions)");
+
+  /**
+   * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
+   * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the adapters only the ports and
+   * their libraries.
+   *
+   * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
+   * path (a logging facade in a port) fails the rule without anybody having to think of it first.
+   * {@code javax.crypto..} and BouncyCastle are named for the adapters only.
+   */
+  static ArchRule cryptoPackagesFollowTheirDependencyTable() {
+    String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
+    ArchRule ports =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto")
+            .should()
+            .onlyDependOnClassesThat(resideInAPackage("im.redpanda.crypto").or(PURE_JDK))
+            .because("the crypto ports depend on the JDK only (MS-CA §8.1); " + libraries);
+    ArchRule adapters =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.provider.bc")
+            .should()
+            .onlyDependOnClassesThat()
+            .resideInAnyPackage(
+                "im.redpanda.crypto",
+                "im.redpanda.crypto.provider.bc",
+                "java..",
+                "javax.crypto..",
+                "org.bouncycastle..")
+            .because(
+                "an adapter implements ports and wraps a library (MS-CA §8.1); it knows no"
+                    + " context");
+    return CompositeArchRule.of(ports).and(adapters);
+  }
+
+  @Test
+  void theCryptoPackagesFollowTheirDependencyTable() {
+    cryptoPackagesFollowTheirDependencyTable().check(productionClasses);
+  }
+
+  /**
+   * One real class per crypto package, so that no part of the rule is vacuous, plus the offender
+   * and what it refers to.
+   */
+  private static JavaClasses cryptoClassesWith(Class<?>... offenderAndTargets) {
+    List<Class<?>> classes = new ArrayList<>(List.of(AlgId.class, BcAlgorithmProvider.class));
+    classes.addAll(List.of(offenderAndTargets));
+    return new ClassFileImporter().importClasses(classes);
+  }
+
+  @Test
+  void cryptoRule_theRealClassesAlonePassTheSelfTestSetup() {
+    cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatUsesALibrary() {
+    JavaClasses offender = cryptoClassesWith(PortsDependencyFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsDependencyFixture.class.getName())
+        .hasMessageContaining("com.google.gson.Gson");
+  }
+
+  @Test
+  void cryptoRule_rejectsAPortsClassThatComputesCryptoOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsJdkFixture.class.getName())
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("java.lang.reflect.Method");
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
+    JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterContextFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName());
   }
 
   @Test
