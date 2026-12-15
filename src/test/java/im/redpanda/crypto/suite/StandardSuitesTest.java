@@ -29,12 +29,15 @@ class StandardSuitesTest {
 
   @Test
   void phaseOneShipsExactlyTodaysThreeSuitesAndOneSignatureScheme() {
-    LinkSuite link = standard.link(SuiteId.of(0x0101)).orElseThrow();
+    LinkSuite link = standard.link(SuiteId.of(0x0100)).orElseThrow();
     OnionSuite onion = standard.onion(SuiteId.of(0x0201)).orElseThrow();
     E2eSuite e2e = standard.e2e(SuiteId.of(0x0301)).orElseThrow();
 
     assertThat(standard.suites()).containsExactly(link, onion, e2e);
-    assertThat(standard.suites()).extracting(Suite::name).containsExactly("L-C1", "O-C1", "E-C1");
+    assertThat(standard.link(SuiteId.of(0x0101)))
+        .as("L-C1 (DHKEM, new handshake) arrives with phase 2; its id is never reused")
+        .isEmpty();
+    assertThat(standard.suites()).extracting(Suite::name).containsExactly("L-P23", "O-C1", "E-C1");
     assertThat(standard.suites())
         .extracting(Suite::layer)
         .containsExactly(Layer.LINK, Layer.ONION, Layer.E2E);

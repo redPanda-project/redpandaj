@@ -34,7 +34,7 @@ class Protocol23SuitesTest {
         .containsSame(Protocol23Suites.onion());
     assertThat(registry.e2e(Protocol23Suites.e2e().id())).containsSame(Protocol23Suites.e2e());
     assertThat(Protocol23Suites.signature()).isSameAs(registry.signature());
-    assertThat(Protocol23Suites.link().name()).isEqualTo("L-C1");
+    assertThat(Protocol23Suites.link().name()).isEqualTo("L-P23");
     assertThat(Protocol23Suites.onion().name()).isEqualTo("O-C1");
     assertThat(Protocol23Suites.e2e().name()).isEqualTo("E-C1");
     assertThat(Protocol23Suites.signature().name()).isEqualTo("S-C");
@@ -53,6 +53,31 @@ class Protocol23SuitesTest {
             .collect(Collectors.toSet());
 
     assertThat(identities).hasSize(1);
+  }
+
+  /** J2-6: the one-line report names every cause down to the root, with its class. */
+  @Test
+  void aFailureIsDescribedWithItsWholeCauseChain() {
+    Exception root = new java.io.IOException("root");
+    Exception failure =
+        new IllegalStateException("outer", new IllegalArgumentException("middle", root));
+
+    assertThat(Protocol23Suites.describe(failure))
+        .isEqualTo(
+            "java.lang.IllegalStateException: outer; caused by"
+                + " java.lang.IllegalArgumentException: middle; caused by java.io.IOException:"
+                + " root");
+  }
+
+  @Test
+  void aCyclicCauseChainIsDescribedOnce() {
+    RuntimeException first = new RuntimeException("first");
+    RuntimeException second = new RuntimeException("second", first);
+    first.initCause(second);
+
+    assertThat(Protocol23Suites.describe(first))
+        .isEqualTo(
+            "java.lang.RuntimeException: first; caused by java.lang.RuntimeException: second");
   }
 
   @Test

@@ -5,13 +5,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.security.InvalidKeyException;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 /**
  * Contract every {@link DiffieHellman} implementation must pass (SPEC-crypto-agility §8.3,
- * "Liskov"): round trip, wrong key, declared lengths, rejection of foreign key handles. Subclass it
- * per implementation and add the known-answer vectors of the algorithm there.
+ * "Liskov"): round trip, wrong key, declared lengths, rejection of foreign key handles and of
+ * degenerate peer keys. Subclass it per implementation and add the known-answer vectors of the
+ * algorithm there.
  */
 public abstract class DiffieHellmanContract {
 
@@ -22,6 +25,37 @@ public abstract class DiffieHellmanContract {
 
   /** The implementation under test. */
   protected abstract DiffieHellman dh();
+
+  /**
+   * Well-formed peer public key encodings ({@link DiffieHellman#publicKeyLength()} bytes each) that
+   * {@link DiffieHellman#agree} must reject because they would force a shared secret independent of
+   * our private key (for X25519: the small-order points of RFC 7748 §6.1 and their non-canonical
+   * encodings). Must not be empty: every DH has such inputs, and an implementation that cannot name
+   * them has not looked.
+   */
+  protected abstract List<byte[]> degeneratePeerKeys();
+
+  @Test
+  public void contract_agreeRejectsDegeneratePeerKeys() {
+    DiffieHellman dh = dh();
+    List<byte[]> degenerate = degeneratePeerKeys();
+
+    assertThat(degenerate).as("degeneratePeerKeys() must name at least one key").isNotEmpty();
+    for (byte[] encoded : degenerate) {
+      String hex = HexFormat.of().formatHex(encoded);
+      assertThat(encoded)
+          .as("degenerate key %s has the declared length", hex)
+          .hasSize(dh.publicKeyLength());
+      // Built directly, so that the test reaches agree() even if publicKey() rejected it early.
+      PublicKey peer = new PublicKey(dh.algId(), encoded);
+      for (int i = 0; i < 5; i++) {
+        PrivateKey ours = dh.generateKeyPair().privateKey();
+        assertThatThrownBy(() -> dh.agree(ours, peer))
+            .as("degenerate peer key %s must never reach the KDF", hex)
+            .isInstanceOf(InvalidKeyException.class);
+      }
+    }
+  }
 
   @Test
   public void contract_declaredLengthsMatchGeneratedKeysAndSharedSecret() throws Exception {

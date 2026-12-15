@@ -16,6 +16,8 @@ class GoldenRandomTest {
 
   @Test
   void theProviderWasInstalledByTheBootstrapBeforeThisClassWasInitialised() {
+    // a failed install is recorded, not thrown (it must not abort the launcher); it shows here
+    assertThat(GoldenRandom.installFailure()).isNull();
     assertThat(GoldenRandom.installedBy()).isEqualTo(GoldenRandom.BOOTSTRAP);
     assertThat(Security.getProviders()[0].getName()).isEqualTo(GoldenRandomProvider.NAME);
     assertThat(CREATED_AT_CLASS_INIT.getAlgorithm()).isEqualTo(GoldenRandomProvider.ALGORITHM);

@@ -7,16 +7,15 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
 import im.redpanda.transport.PeerProtocolException;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.Arrays;
 import java.util.Map;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Golden bytes of the protocol-23 transport handshake between two fixed identities under fixed
@@ -39,17 +38,16 @@ import org.junit.jupiter.api.TestMethodOrder;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class HandshakeGoldenTest {
 
-  private static final GoldenFile GOLDEN = GoldenFile.open("handshake");
+  @RegisterExtension static final GoldenFile GOLDEN = GoldenFile.open("handshake");
+
+  /** Values added in review round 1 (J0-1); {@code handshake.golden} itself stays untouched. */
+  @RegisterExtension
+  static final GoldenFile GOLDEN_KEY_ORDER = GoldenFile.open("handshake-key-order");
 
   private static final byte[] FIRST_FROM_CLIENT = Fixtures.ascii("first frame, client to server");
   private static final byte[] SECOND_FROM_CLIENT = Fixtures.counting(0, 300);
   private static final byte[] FIRST_FROM_SERVER = Fixtures.ascii("first frame, server to client");
   private static final byte[] SECOND_FROM_SERVER = new byte[] {0x05};
-
-  @AfterAll
-  static void save() throws IOException {
-    GOLDEN.save();
-  }
 
   /** Both ends of one connection after the key exchange. */
   private record Connection(
@@ -124,6 +122,12 @@ class HandshakeGoldenTest {
 
   private static void pinHandshake(String prefix, String seed, String clientName, String serverName)
       throws Exception {
+    pinHandshake(GOLDEN, prefix, seed, clientName, serverName);
+  }
+
+  private static void pinHandshake(
+      GoldenFile golden, String prefix, String seed, String clientName, String serverName)
+      throws Exception {
     Connection connection = connect(seed, clientName, serverName);
 
     // --- ephemeral keys: 32 random bytes each, client first ---
@@ -134,8 +138,8 @@ class HandshakeGoldenTest {
         .isEqualTo(Reference.x25519Public(clientEphemeralPrivate));
     assertThat(connection.serverEphemeralPublic())
         .isEqualTo(Reference.x25519Public(serverEphemeralPrivate));
-    GOLDEN.bytes(prefix + ".client.ephemeral-public", connection.clientEphemeralPublic());
-    GOLDEN.bytes(prefix + ".server.ephemeral-public", connection.serverEphemeralPublic());
+    golden.bytes(prefix + ".client.ephemeral-public", connection.clientEphemeralPublic());
+    golden.bytes(prefix + ".server.ephemeral-public", connection.serverEphemeralPublic());
 
     // --- key schedule, derived independently ---
     byte[] shared = Reference.x25519(clientEphemeralPrivate, connection.serverEphemeralPublic());
@@ -150,20 +154,20 @@ class HandshakeGoldenTest {
         Reference.hkdfSha256(shared, smaller, Fixtures.ascii("tcp-client"), 32);
     byte[] serverToClientKey =
         Reference.hkdfSha256(shared, larger, Fixtures.ascii("tcp-server"), 32);
-    GOLDEN.text(
+    golden.text(
         prefix + ".client-verify-key-is-the-smaller-one", Boolean.toString(clientIsSmaller));
-    GOLDEN.bytes(prefix + ".key.client-to-server", clientToServerKey);
-    GOLDEN.bytes(prefix + ".key.server-to-client", serverToClientKey);
+    golden.bytes(prefix + ".key.client-to-server", clientToServerKey);
+    golden.bytes(prefix + ".key.server-to-client", serverToClientKey);
 
     // --- first frames of both directions ---
     byte[] c0 = encrypt(connection.client(), FIRST_FROM_CLIENT);
     byte[] c1 = encrypt(connection.client(), SECOND_FROM_CLIENT);
     byte[] s0 = encrypt(connection.server(), FIRST_FROM_SERVER);
     byte[] s1 = encrypt(connection.server(), SECOND_FROM_SERVER);
-    GOLDEN.bytes(prefix + ".frame.client-to-server.0", c0);
-    GOLDEN.bytes(prefix + ".frame.client-to-server.1", c1);
-    GOLDEN.bytes(prefix + ".frame.server-to-client.0", s0);
-    GOLDEN.bytes(prefix + ".frame.server-to-client.1", s1);
+    golden.bytes(prefix + ".frame.client-to-server.0", c0);
+    golden.bytes(prefix + ".frame.client-to-server.1", c1);
+    golden.bytes(prefix + ".frame.server-to-client.0", s0);
+    golden.bytes(prefix + ".frame.server-to-client.1", s1);
 
     // the node's frames are exactly what the independently derived keys produce
     assertThat(c0).isEqualTo(referenceFrame(clientToServerKey, 0, FIRST_FROM_CLIENT));
@@ -371,5 +375,144 @@ class HandshakeGoldenTest {
     assertThat(ByteBuffer.wrap(largest).getInt()).isEqualTo(maximum);
     Connection ceiling = connect("handshake/alice-dials-bob", "alice", "bob");
     assertThat(decrypt(ceiling.server(), largest)).isEqualTo(full);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // J0-1: which verify key is the salt of which direction
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * The pair alice/bob cannot tell how the two verify keys are ordered for the HKDF salt: their
+   * verify keys start with {@code 0x38}/{@code 0x40} and their KademliaIds with {@code 4b}/{@code
+   * e6}, so a signed byte comparison, a comparison of the KademliaIds or of the 64-byte public
+   * exports all yield the same order. rupert and sybil can:
+   *
+   * <ul>
+   *   <li>verify keys {@code 0e86...} and {@code bea0...} lie on both sides of {@code 0x80}, so the
+   *       unsigned comparison (production: {@code Arrays.compareUnsigned(...) <= 0}, rupert first)
+   *       and the signed one (sybil first) disagree;
+   *   <li>KademliaIds {@code 5217...} and {@code 3ddc...} are ordered the other way round than the
+   *       verify keys (sybil first, signed and unsigned alike);
+   *   <li>the 64-byte public export starts with the verify key, so its order is <b>always</b> the
+   *       verify-key order (unsigned: rupert first, signed: sybil first). Comparing the exports
+   *       unsigned instead of the verify keys is therefore an equivalent change that no fixture can
+   *       detect; comparing them signed is caught like the signed verify-key comparison.
+   * </ul>
+   *
+   * <p>Found by enumerating the fixture names {@code alice, bob, carol, dave, erin, frank, grace,
+   * heidi, ivan, judy, mallory, niaj, olivia, peggy, rupert, sybil, trent, victor, walter, oscar}
+   * through {@link Fixtures#verifyKey}/{@link Fixtures#kademliaId} and keeping the pairs whose
+   * verify keys straddle {@code 0x80} and whose KademliaId order (signed and unsigned) is the
+   * reverse of the unsigned verify-key order; rupert/sybil is the first such pair of two otherwise
+   * unused names. The search is not part of the tests: {@link
+   * #keyOrderFixtureStraddlesTheSignBit()} pins the properties it selected for.
+   */
+  @Test
+  @Order(8)
+  void keyOrderFixtureStraddlesTheSignBit() {
+    byte[] rupert = Fixtures.verifyKey("rupert");
+    byte[] sybil = Fixtures.verifyKey("sybil");
+    assertThat(Arrays.compareUnsigned(rupert, sybil)).as("unsigned verify keys").isNegative();
+    assertThat(Arrays.compare(rupert, sybil)).as("signed verify keys").isPositive();
+    byte[] rupertId = Fixtures.kademliaId("rupert");
+    byte[] sybilId = Fixtures.kademliaId("sybil");
+    assertThat(Arrays.compareUnsigned(rupertId, sybilId)).as("unsigned KademliaIds").isPositive();
+    assertThat(Arrays.compare(rupertId, sybilId)).as("signed KademliaIds").isPositive();
+    // the public identities production sees carry exactly these bytes
+    assertThat(Fixtures.publicIdentity("rupert").getKademliaId().getBytes()).isEqualTo(rupertId);
+    assertThat(Fixtures.publicIdentity("sybil").getKademliaId().getBytes()).isEqualTo(sybilId);
+  }
+
+  /** rupert (the smaller verify key, unsigned) dials: its key is the salt of "tcp-client". */
+  @Test
+  @Order(9)
+  void rupertDialsSybil() throws Exception {
+    pinHandshake(
+        GOLDEN_KEY_ORDER, "rupert-dials-sybil", "handshake/rupert-dials-sybil", "rupert", "sybil");
+  }
+
+  /** sybil (the larger verify key, unsigned) dials: the client's key is the "tcp-server" salt. */
+  @Test
+  @Order(10)
+  void sybilDialsRupert() throws Exception {
+    pinHandshake(
+        GOLDEN_KEY_ORDER, "sybil-dials-rupert", "handshake/sybil-dials-rupert", "sybil", "rupert");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // J0-8: reassembly of frames that arrive in pieces, and the empty write
+  // ---------------------------------------------------------------------------------------------
+
+  /** Feeds {@code wire} in pieces of the given sizes (the rest last) and collects the plaintext. */
+  private static byte[] decryptInPieces(PeerInHandshake side, byte[] wire, int... pieceSizes)
+      throws PeerProtocolException {
+    ByteBuffer out = ByteBuffer.allocate(wire.length);
+    int offset = 0;
+    for (int size : pieceSizes) {
+      side.getPeerChiperStreams().decrypt(ByteBuffer.wrap(wire, offset, size), out);
+      offset += size;
+    }
+    side.getPeerChiperStreams().decrypt(ByteBuffer.wrap(wire, offset, wire.length - offset), out);
+    return Arrays.copyOf(out.array(), out.position());
+  }
+
+  /**
+   * TCP delivers a frame in whatever pieces it likes: the receiver buffers the partial frame and
+   * yields nothing until it is complete — a frame in pieces of 4, 10 and the rest, and two frames
+   * cut inside the length field, inside the nonce and inside the tag of the first one.
+   */
+  @Test
+  @Order(11)
+  void aFrameDeliveredInPiecesIsReassembled() throws Exception {
+    byte[] frame0 = GOLDEN.input("alice-dials-bob.frame.client-to-server.0");
+    byte[] frame1 = GOLDEN.input("alice-dials-bob.frame.client-to-server.1");
+
+    Connection pieces = connect("handshake/alice-dials-bob", "alice", "bob");
+    ByteBuffer out = ByteBuffer.allocate(frame0.length);
+    pieces.server().getPeerChiperStreams().decrypt(ByteBuffer.wrap(frame0, 0, 4), out);
+    assertThat(out.position()).as("after the length field").isZero();
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isEqualTo(4);
+    pieces.server().getPeerChiperStreams().decrypt(ByteBuffer.wrap(frame0, 4, 10), out);
+    assertThat(out.position()).as("after 14 bytes").isZero();
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isEqualTo(14);
+    pieces
+        .server()
+        .getPeerChiperStreams()
+        .decrypt(ByteBuffer.wrap(frame0, 14, frame0.length - 14), out);
+    assertThat(Arrays.copyOf(out.array(), out.position())).isEqualTo(FIRST_FROM_CLIENT);
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isZero();
+
+    byte[] both = Reference.concat(frame0, frame1);
+    byte[] expected = Reference.concat(FIRST_FROM_CLIENT, SECOND_FROM_CLIENT);
+    // a cut inside frame 1's length field, inside its nonce, one byte before its end, and one
+    // inside frame 0's tag
+    for (int cut :
+        new int[] {frame0.length + 2, frame0.length + 4 + 6, both.length - 1, frame0.length - 3}) {
+      Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+      assertThat(decryptInPieces(connection.server(), both, cut))
+          .as("cut at %s", cut)
+          .isEqualTo(expected);
+    }
+    // byte by byte
+    Connection byteByByte = connect("handshake/alice-dials-bob", "alice", "bob");
+    int[] ones = new int[both.length - 1];
+    Arrays.fill(ones, 1);
+    assertThat(decryptInPieces(byteByByte.server(), both, ones)).isEqualTo(expected);
+  }
+
+  /**
+   * Encrypting nothing writes nothing and uses no nonce: the next write is still frame 0. Pinned as
+   * today's behaviour (there is no empty frame on the wire unless a peer sends one, see the length
+   * floor above).
+   */
+  @Test
+  @Order(12)
+  void encryptingNothingWritesNoFrameAndUsesNoNonce() throws Exception {
+    Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+
+    assertThat(encrypt(connection.client(), new byte[0])).isEmpty();
+
+    assertThat(encrypt(connection.client(), FIRST_FROM_CLIENT))
+        .isEqualTo(GOLDEN.input("alice-dials-bob.frame.client-to-server.0"));
   }
 }
