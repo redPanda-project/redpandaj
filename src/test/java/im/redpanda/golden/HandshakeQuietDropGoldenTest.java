@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.HandshakeTestSupport;
@@ -95,12 +94,18 @@ class HandshakeQuietDropGoldenTest {
           "garbage",
           far -> Fixtures.counting(0, PING_FRAME_LENGTH));
 
-  /** The node under test with a handshaking connection; the test plays the far side. */
+  /**
+   * The node under test with a handshaking connection; the test plays the far side. No {@code
+   * NodeStore}: no drop path gets as far as {@code setupConnection}, and an access to the missing
+   * store would end in the generic catch, i.e. in {@code Log.sentry}, which the seam reports. (A
+   * memory-only {@code NodeStore} per case also risked a hang in {@code NodeStore.close}: MapDB's
+   * {@code HTreeMap.close} holds the segment locks while {@code DB.close} waits for the expiry
+   * executor, whose task waits for one of those locks.)
+   */
   private static final class Node implements AutoCloseable {
     final boolean dialled;
     final ServerContext context;
     final ServerContext farContext;
-    final NodeStore nodeStore;
     final ConnectionHandler handler;
     final ServerSocketChannel listener;
     final Selector selector;
@@ -117,8 +122,6 @@ class HandshakeQuietDropGoldenTest {
       ByteBufferPool.init();
       context = Fixtures.context(dialled ? "alice" : "bob");
       farContext = Fixtures.context(dialled ? "bob" : "alice");
-      nodeStore = NodeStore.buildWithMemoryCacheOnly(context);
-      context.setNodeStore(nodeStore);
       handler = new ConnectionHandler(context, false);
       listener = ServerSocketChannel.open();
       listener.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -246,7 +249,6 @@ class HandshakeQuietDropGoldenTest {
         channel.close();
         selector.close();
         listener.close();
-        nodeStore.close();
       }
     }
   }
