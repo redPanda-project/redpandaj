@@ -41,11 +41,6 @@ public class App {
 
   public static void main(String[] args) throws IOException {
 
-    // Composition root: the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
-    // Kept for behavioural parity with 0bcb045 only: no code path asks for the JCA provider "BC"
-    // (see BcProviderRegistration).
-    BcProviderRegistration.ensureRegistered();
-
     System.out.println(
         """
                           _ _____                _      \s
@@ -89,7 +84,8 @@ public class App {
     // Fail fast, before anything reads or writes node state, if the crypto registry cannot be
     // built or its algorithms do not compute: every later first use would report it as something
     // else (an unreadable identity file, a malformed garlic message, ...). After Sentry.init, which
-    // reads no node state, so that a broken jar rolled out by the updater still reports.
+    // reads no node state, so that a broken jar rolled out by the updater still reports (pinned by
+    // AppCryptoStartCheckTest).
     if (!cryptoStartCheck()) {
       System.exit(1);
     }
@@ -107,19 +103,34 @@ public class App {
   }
 
   /**
-   * The start-up check of the crypto core: builds the protocol-23 crypto registry and runs the
-   * known-answer {@link CryptoSelfTest} on its ports. Draws no randomness and touches no file.
+   * The start-up check of the crypto core: registers the BouncyCastle JCA provider, builds the
+   * protocol-23 crypto registry and runs the known-answer {@link CryptoSelfTest} on its ports. The
+   * self test draws no randomness; nothing here touches a file.
+   *
+   * <p>The provider registration is kept for behavioural parity with 0bcb045 only: no code path
+   * asks for the JCA provider "BC" (see BcProviderRegistration). It is part of the check so that a
+   * jar without {@code BouncyCastleProvider} stops with the fatal line and a Sentry report instead
+   * of a bare {@code NoClassDefFoundError} before Sentry is up (review 06, finding 4). App is the
+   * composition root, the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
    *
    * @return whether the node may start; if not, the fatal line has been logged
    */
   static boolean cryptoStartCheck() {
-    return cryptoRegistryUsable(CryptoSelfTest::run);
+    return cryptoRegistryUsable(
+        () -> {
+          BcProviderRegistration.ensureRegistered();
+          CryptoSelfTest.run();
+        });
   }
 
   /**
    * Runs {@code check} and reports whether it completed. If it fails, logs one fatal line naming
-   * the failure (whose message names its cause) and reports it to Sentry when Sentry is enabled;
-   * the caller then must not start the node.
+   * the failure (whose message names its cause) and reports the failure itself to Sentry when
+   * Sentry is enabled, waiting a bounded time for its delivery; the caller then must not start the
+   * node. The failure branch throws nothing.
+   *
+   * <p>Not through {@code Log.sentry}: its throttle only exists once {@code Log.init} has run at
+   * the end of {@code startServer}, long after this check (review 06, finding 1).
    */
   static boolean cryptoRegistryUsable(Runnable check) {
     try {
@@ -132,11 +143,19 @@ public class App {
           e.toString(),
           e);
       if (Log.sentryAllowed) {
-        Log.sentry(e);
-        // the caller exits right away: deliver the event first
-        Sentry.flush(SENTRY_FLUSH_TIMEOUT_MILLIS);
+        reportToSentry(e);
       }
       return false;
+    }
+  }
+
+  private static void reportToSentry(Throwable failure) {
+    try {
+      Sentry.captureException(failure);
+      // the caller exits right away: deliver the event first
+      Sentry.flush(SENTRY_FLUSH_TIMEOUT_MILLIS);
+    } catch (RuntimeException | LinkageError e) {
+      logger.error("could not report the crypto start failure to Sentry: {}", e.toString(), e);
     }
   }
 

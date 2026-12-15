@@ -1,6 +1,7 @@
 package im.redpanda;
 
 import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.AeadAuthenticationException;
 import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Signer;
@@ -11,7 +12,9 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SignatureScheme;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -24,6 +27,10 @@ import java.util.Objects;
  * <p>Each port of each suite and of the signature scheme computes one fixed, published vector. No
  * step draws randomness or touches a file: keys come from the vectors, the AEAD nonce is the
  * vector's, and Ed25519 signatures are deterministic. Only port methods are used.
+ *
+ * <p>Besides the positive vectors, the two security-relevant directions are checked negatively: the
+ * verifier must reject the RFC 8032 TEST 1 signature with one bit flipped, and the AEAD must refuse
+ * to open the GCM test case 16 ciphertext with one tag bit flipped.
  */
 final class CryptoSelfTest {
 
@@ -67,6 +74,9 @@ final class CryptoSelfTest {
           "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
               + "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
               + "76fc6ece0f4e1768cddf8853bb2d551b");
+  // the same with the lowest bit of the last tag byte flipped: must not authenticate
+  private static final byte[] GCM_CIPHERTEXT_AND_FORGED_TAG =
+      flipLowestBit(GCM_CIPHERTEXT_AND_TAG, GCM_CIPHERTEXT_AND_TAG.length - 1);
 
   // RFC 8032 section 7.1, TEST 1 (Ed25519, empty message)
   private static final byte[] ED25519_SECRET =
@@ -78,6 +88,8 @@ final class CryptoSelfTest {
       hex(
           "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555"
               + "fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+  // the same with the lowest bit of the first byte (of R) flipped: must not verify
+  private static final byte[] ED25519_FORGED_SIGNATURE = flipLowestBit(ED25519_SIGNATURE, 0);
 
   private CryptoSelfTest() {}
 
@@ -87,21 +99,26 @@ final class CryptoSelfTest {
    * <p>A suite is labelled by its accessor, not by {@code name()}: protocol code outside {@code
    * im.redpanda.crypto..} does not ask a suite what it is (MS-CA §8.2).
    *
+   * @return the accessors whose suite or scheme passed every step, in the order checked (for the
+   *     test that pins that every accessor of {@link Protocol23Suites} is checked)
    * @throws IllegalStateException if a port gives a wrong answer or fails; the message names the
    *     suite (by its accessor), the step and the failure, which is also the cause
    */
-  static void run() {
+  static List<String> run() {
+    List<String> checked = new ArrayList<>();
     LinkSuite link = Protocol23Suites.link();
-    check("Protocol23Suites.link()", link.keyAgreement(), link.kdf(), link.aead());
+    check("Protocol23Suites.link()", link.keyAgreement(), link.kdf(), link.aead(), checked);
     OnionSuite onion = Protocol23Suites.onion();
-    check("Protocol23Suites.onion()", onion.keyAgreement(), onion.kdf(), onion.aead());
+    check("Protocol23Suites.onion()", onion.keyAgreement(), onion.kdf(), onion.aead(), checked);
     E2eSuite e2e = Protocol23Suites.e2e();
-    check("Protocol23Suites.e2e()", e2e.keyAgreement(), e2e.kdf(), e2e.aead());
+    check("Protocol23Suites.e2e()", e2e.keyAgreement(), e2e.kdf(), e2e.aead(), checked);
     SignatureScheme signature = Protocol23Suites.signature();
-    check("Protocol23Suites.signature()", signature.signer(), signature.verifier());
+    check("Protocol23Suites.signature()", signature.signer(), signature.verifier(), checked);
+    return checked;
   }
 
-  private static void check(String suite, DiffieHellman dh, Kdf kdf, Aead aead) {
+  private static void check(
+      String suite, DiffieHellman dh, Kdf kdf, Aead aead, List<String> checked) {
     String agreement = suite + " key agreement (RFC 7748 6.1)";
     expect(
         agreement + ": public key",
@@ -139,9 +156,18 @@ final class CryptoSelfTest {
                 GCM_NONCE.clone(),
                 GCM_CIPHERTEXT_AND_TAG.clone(),
                 GCM_AAD.clone()));
+    expectNotAuthenticated(
+        gcm + ": open with one tag bit flipped",
+        () ->
+            aead.open(
+                GCM_KEY.clone(),
+                GCM_NONCE.clone(),
+                GCM_CIPHERTEXT_AND_FORGED_TAG.clone(),
+                GCM_AAD.clone()));
+    checked.add(suite);
   }
 
-  private static void check(String scheme, Signer signer, Verifier verifier) {
+  private static void check(String scheme, Signer signer, Verifier verifier, List<String> checked) {
     String what = scheme + " signature (RFC 8032 7.1 TEST 1)";
     expect(
         what + ": public key",
@@ -162,6 +188,15 @@ final class CryptoSelfTest {
                 verifier.publicKey(ED25519_PUBLIC.clone()),
                 ED25519_MESSAGE.clone(),
                 ED25519_SIGNATURE.clone()));
+    expect(
+        what + ": verify with one signature bit flipped",
+        false,
+        () ->
+            verifier.verify(
+                verifier.publicKey(ED25519_PUBLIC.clone()),
+                ED25519_MESSAGE.clone(),
+                ED25519_FORGED_SIGNATURE.clone()));
+    checked.add(scheme);
   }
 
   /** One step of a vector: computes a value from fixed inputs. */
@@ -179,6 +214,25 @@ final class CryptoSelfTest {
     if (!Objects.deepEquals(expected, actual)) {
       throw new IllegalStateException("crypto self test: " + what + " gave a wrong answer");
     }
+  }
+
+  /** A step that must be refused with {@link AeadAuthenticationException}. */
+  private static void expectNotAuthenticated(String what, Step step) {
+    try {
+      step.compute();
+    } catch (AeadAuthenticationException expected) {
+      return;
+    } catch (GeneralSecurityException | RuntimeException | LinkageError e) {
+      throw new IllegalStateException("crypto self test: " + what + " failed: " + e, e);
+    }
+    throw new IllegalStateException(
+        "crypto self test: " + what + " was accepted (it must not authenticate)");
+  }
+
+  private static byte[] flipLowestBit(byte[] bytes, int index) {
+    byte[] flipped = bytes.clone();
+    flipped[index] ^= 1;
+    return flipped;
   }
 
   private static byte[] hex(String hex) {
