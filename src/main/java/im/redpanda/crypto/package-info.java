@@ -9,7 +9,8 @@
  * adapters in {@code im.redpanda.crypto.provider.bc}, which are found through the {@link
  * im.redpanda.crypto.AlgorithmProvider} SPI; protocol code depends on the ports and never on an
  * adapter or an algorithm constant. These dependency rules (§8.1, §8.2) are enforced by {@code
- * BoundedContextArchitectureTest}.
+ * BoundedContextArchitectureTest}; for this package that is an explicit allow-list of JDK classes,
+ * no library, no reflection and no randomness.
  *
  * <p><b>Failure signalling, the same for every port.</b>
  *

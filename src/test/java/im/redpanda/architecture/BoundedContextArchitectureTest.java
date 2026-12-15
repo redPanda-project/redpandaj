@@ -48,6 +48,7 @@ import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PortsDependencyFixture;
+import im.redpanda.crypto.PortsEnvironmentFixture;
 import im.redpanda.crypto.PortsIdLeakFixture;
 import im.redpanda.crypto.PortsJdkFixture;
 import im.redpanda.crypto.PrivateKey;
@@ -58,6 +59,7 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
+import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.crypto.suite.CryptoRegistry;
@@ -68,6 +70,7 @@ import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
+import im.redpanda.crypto.suite.SuiteEnvironmentFixture;
 import im.redpanda.crypto.suite.SuiteIdLeakFixture;
 import im.redpanda.crypto.suite.SuiteImpureJdkFixture;
 import im.redpanda.crypto.suite.SuiteJdkFixture;
@@ -87,6 +90,7 @@ import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
 import im.redpanda.transport.SuiteHandOverFixture;
+import im.redpanda.transport.TransportBypassFixture;
 import im.redpanda.transport.TransportCodeByNameFixture;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
 import im.redpanda.transport.TransportHiddenCryptoFixture;
@@ -418,8 +422,14 @@ class BoundedContextArchitectureTest {
   //            log4j-core are not on it)
   //  §8.1 table, "JDK" for crypto and crypto.suite, narrowed
   //         -> cryptoPackagesFollowTheirDependencyTable() over PURE_JDK_CLASSES (a class
-  //            allow-list) and IMPURE_JDK_MEMBERS (System properties/environment, Math.random,
-  //            UUID.randomUUID, Collections.shuffle, Thread.start, Runtime, ProcessBuilder)
+  //            allow-list) and cryptoPackagesCallNoBannedJdkMethod() over IMPURE_JDK_MEMBERS
+  //            (System properties/environment, Integer.getInteger, Math.random, UUID.randomUUID,
+  //            Collections.shuffle, threads, Runtime, ProcessBuilder, loading or reflecting by
+  // name)
+  //  §8.1 "port implementations are reached through the suite registry" (review 02-1, 02-3)
+  //         -> theAlgorithmProviderIsKnownToTheCryptoPackagesOnly() (the SPI hands out raw ports
+  //            without a suite), onlyProtocol23SuitesUsesTheServiceLoader() (one discovery path),
+  //            noProductionClassOpensARegistryForTestOnlySuites()
   //  §8.2 "SuiteId and AlgId are opaque", for an id handed out under another type (Object, bytes,
   //       text, a number) whatever the member is called
   //         -> theCryptoCoreIsUsedThroughThePinnedMembersOnly() (outside crypto.. only the members
@@ -529,10 +539,11 @@ class BoundedContextArchitectureTest {
    * core is a conscious addition here. Arrays count as their component type, primitives are always
    * allowed.
    *
-   * <p>Three classes on the list have members that are not pure; {@link #IMPURE_JDK_MEMBERS} closes
-   * those for the crypto packages, and {@link #reflectionIsConfinedToTheWireRegistry()} closes the
-   * reflective members of {@code Class} for everybody. The adapters get this list plus {@code
-   * java.security..} and {@code javax.crypto..}: whatever they need beyond it is crypto.
+   * <p>Some classes on the list ({@code Class}, {@code Collections}, {@code Integer}) have members
+   * that are not pure; {@link #IMPURE_JDK_MEMBERS} closes those for the crypto packages, and {@link
+   * #reflectionIsConfinedToTheWireRegistry()} closes the reflective members of {@code Class} for
+   * everybody. The adapters get this list plus {@code java.security..} and {@code javax.crypto..}:
+   * whatever they need beyond it is crypto.
    */
   private static final Set<String> PURE_JDK_CLASSES =
       Set.of(
@@ -592,18 +603,31 @@ class BoundedContextArchitectureTest {
 
   /**
    * Members of JDK classes that are not pure, closed for the crypto packages: the process
-   * environment ({@code System.getProperty/setProperty/getenv/exit}, {@code Runtime}, {@code
+   * environment ({@code System.getProperty/setProperty/getenv/exit/load/setOut/..}, {@code
+   * Integer.getInteger}, {@code Long.getLong}, {@code Boolean.getBoolean}, {@code Runtime}, {@code
    * ProcessBuilder}), randomness outside an adapter ({@code Math/StrictMath.random}, {@code
    * UUID.randomUUID}, {@code Collections.shuffle} — the one-argument form uses a hidden {@code
-   * Random}) and threads ({@code Thread.start}). Of these only {@code System} (the registry
-   * generator's {@code System.out}) and {@code Collections} are on an allow-list today; the others
-   * are named so that putting their class on {@link #PURE_JDK_CLASSES} does not open them.
+   * Random}), threads ({@code new Thread}, {@code Thread.start/startVirtualThread/ofPlatform/
+   * ofVirtual}) and loading or reflecting by name ({@code Class.forName}, {@code newInstance}, the
+   * {@code getDeclared}, {@code getMethod}, {@code getField} and {@code getConstructor} families,
+   * {@code getRecordComponents}, {@code getResource(AsStream)}, {@code
+   * ClassLoader.loadClass/findClass/findSystemClass/defineClass}). Of these only {@code System}
+   * (the registry generator's {@code System.out}), {@code Integer}, {@code Class} and {@code
+   * Collections} are on an allow-list today; the others are named so that putting their class on
+   * {@link #PURE_JDK_CLASSES} does not open them. The union of the method bans of step 01 ({@code
+   * BANNED_JDK_METHODS}) and of step 07; {@link #cryptoPackagesCallNoBannedJdkMethod()} is the one
+   * rule that applies it.
    */
   private static final DescribedPredicate<JavaAccess<?>> IMPURE_JDK_MEMBERS =
       DescribedPredicate.describe(
-          "System.getProperty/setProperty/clearProperty/getProperties/setProperties/getenv/exit,"
+          "System.getProperty/setProperty/clearProperty/getProperties/setProperties/getenv/exit/"
+              + "load/loadLibrary/setIn/setOut/setErr/console/inheritedChannel/"
+              + "setSecurityManager, Integer.getInteger, Long.getLong, Boolean.getBoolean,"
               + " Runtime, ProcessBuilder, Math/StrictMath.random, UUID.randomUUID,"
-              + " Collections.shuffle or Thread.start",
+              + " Collections.shuffle, new Thread or Thread.start/startVirtualThread/ofPlatform/"
+              + "ofVirtual, Class.forName/newInstance/getDeclared*/getMethod*/getField*/"
+              + "getConstructor*/getRecordComponents/getResource/getResourceAsStream or"
+              + " ClassLoader.loadClass/findClass/findSystemClass/defineClass",
           access -> {
             JavaClass owner = access.getTargetOwner();
             String name = access.getName();
@@ -615,16 +639,66 @@ class BoundedContextArchitectureTest {
                             "getProperties",
                             "setProperties",
                             "getenv",
-                            "exit")
+                            "exit",
+                            "load",
+                            "loadLibrary",
+                            "setIn",
+                            "setOut",
+                            "setErr",
+                            "console",
+                            "inheritedChannel",
+                            "setSecurityManager")
                         .contains(name))
+                || (owner.isEquivalentTo(Integer.class) && name.equals("getInteger"))
+                || (owner.isEquivalentTo(Long.class) && name.equals("getLong"))
+                || (owner.isEquivalentTo(Boolean.class) && name.equals("getBoolean"))
                 || owner.isEquivalentTo(Runtime.class)
                 || owner.isEquivalentTo(ProcessBuilder.class)
                 || ((owner.isEquivalentTo(Math.class) || owner.isEquivalentTo(StrictMath.class))
                     && name.equals("random"))
                 || (owner.isEquivalentTo(UUID.class) && name.equals("randomUUID"))
                 || (owner.isEquivalentTo(java.util.Collections.class) && name.equals("shuffle"))
-                || (owner.isAssignableTo(Thread.class) && name.equals("start"));
+                || (owner.isAssignableTo(Thread.class)
+                    && Set.of(
+                            JavaConstructor.CONSTRUCTOR_NAME,
+                            "start",
+                            "startVirtualThread",
+                            "ofPlatform",
+                            "ofVirtual")
+                        .contains(name))
+                || (owner.isEquivalentTo(Class.class)
+                    && (Set.of(
+                                "forName",
+                                "newInstance",
+                                "getRecordComponents",
+                                "getResource",
+                                "getResourceAsStream")
+                            .contains(name)
+                        || name.startsWith("getDeclared")
+                        || name.startsWith("getMethod")
+                        || name.startsWith("getField")
+                        || name.startsWith("getConstructor")))
+                || (owner.isAssignableTo(ClassLoader.class)
+                    && Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
+                        .contains(name));
           });
+
+  /**
+   * The method half of the crypto dependency table: the crypto packages (adapters included) call
+   * none of {@link #IMPURE_JDK_MEMBERS}. Calls and method references are both covered. Part of
+   * {@link #cryptoPackagesFollowTheirDependencyTable()}.
+   */
+  static ArchRule cryptoPackagesCallNoBannedJdkMethod() {
+    return noClasses()
+        .that()
+        .resideInAPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(IMPURE_JDK_MEMBERS)
+        .because(
+            "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
+                + " an adapter's SecureRandom, and no crypto class reads or writes the process"
+                + " environment, starts a thread or loads or reflects by name");
+  }
 
   /**
    * What the registry generator {@code CryptoRegistry} (its {@code main}) needs beyond {@link
@@ -712,17 +786,11 @@ class BoundedContextArchitectureTest {
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
                     + " the registry nor any context, and of the JDK its crypto and the pure"
                     + " part");
-    ArchRule pureMembers =
-        noClasses()
-            .that()
-            .resideInAPackage(CRYPTO_CORE)
-            .should()
-            .accessTargetWhere(IMPURE_JDK_MEMBERS)
-            .because(
-                "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
-                    + " an adapter's SecureRandom, and no crypto class reads or writes the process"
-                    + " environment or starts a thread");
-    return CompositeArchRule.of(ports).and(suites).and(generator).and(adapters).and(pureMembers);
+    return CompositeArchRule.of(ports)
+        .and(suites)
+        .and(generator)
+        .and(adapters)
+        .and(cryptoPackagesCallNoBannedJdkMethod());
   }
 
   /**
@@ -1267,9 +1335,10 @@ class BoundedContextArchitectureTest {
    */
   private static final List<String> PROTOCOL_23_ENTRY_POINTS =
       List.of(
-          // the composition root: its start check builds the registry by asking for every suite
-          // in use (06 round 1, App.touchCryptoRegistry); it passes no suite on
-          "im.redpanda.App",
+          // the start self test of the composition root (review 06-1): runs a known-answer
+          // vector through every port of every protocol-23 suite; private, passes no suite on.
+          // App itself no longer names Protocol23Suites (it calls CryptoSelfTest.run())
+          "im.redpanda.CryptoSelfTest",
           "im.redpanda.identity.NodeId", // the identity's signature scheme and onion key agreement
           "im.redpanda.mailbox.OutboundAuth", // default constructor: the verifier of the scheme
           "im.redpanda.mailbox.ReturnPath", // key length of a hop descriptor
@@ -1612,6 +1681,102 @@ class BoundedContextArchitectureTest {
             e ->
                 assertThat(e.getMessage())
                     .doesNotContain("<im.redpanda.crypto.suite.CryptoRegistry."));
+  }
+
+  /**
+   * {@code Collections.shuffle} and {@code Class.forName} are not in this list: their classes are
+   * whitelisted for {@code crypto.suite}, so the method bans catch them (next test).
+   */
+  @Test
+  void cryptoRule_rejectsAPortsClassThatMakesRandomnessReachesTheEnvironmentOrReflects() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.util.UUID.randomUUID")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.lang.System.setProperty")
+        .hasMessageContaining("java.lang.Thread.start")
+        .hasMessageContaining("java.lang.ClassLoader");
+  }
+
+  /**
+   * The method bans on their own, as they act once their class is whitelisted ({@code Integer} is
+   * already, {@code Collections} and {@code Class} are in {@code crypto.suite}).
+   */
+  @Test
+  void bannedMethodRule_rejectsRandomnessEnvironmentThreadsAndReflection() {
+    JavaClasses offender = cryptoClassesWith(PortsEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesCallNoBannedJdkMethod().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PortsEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.lang.Math.random()")
+        .hasMessageContaining("java.util.UUID.randomUUID()")
+        .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
+        .hasMessageContaining("java.lang.System.setProperty(")
+        .hasMessageContaining("java.lang.System.getProperty(")
+        .hasMessageContaining("java.lang.System.getenv(")
+        .hasMessageContaining("java.lang.System.exit(")
+        .hasMessageContaining("java.lang.Integer.getInteger(")
+        .hasMessageContaining("java.lang.Thread.<init>(")
+        .hasMessageContaining("java.lang.Thread.start()")
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.Class.newInstance()")
+        .hasMessageContaining("java.lang.Class.getDeclaredMethods()")
+        .hasMessageContaining("java.lang.ClassLoader.loadClass(");
+  }
+
+  @Test
+  void cryptoRule_rejectsAnAdapterClassWithAnotherRandomnessOrTheEnvironment() {
+    JavaClasses offender = cryptoClassesWith(AdapterJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(AdapterJdkFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
+        .hasMessageContaining("java.util.SplittableRandom")
+        .hasMessageContaining("java.util.random.RandomGenerator")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageNotContaining("<java.security.SecureRandom");
+  }
+
+  @Test
+  void cryptoRule_rejectsASuiteClassWithRandomnessAFileOrAThread() {
+    JavaClasses offender = cryptoClassesWith(SuiteEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(SuiteEnvironmentFixture.class.getName())
+        .hasMessageContaining("java.util.Random.<init>")
+        .hasMessageContaining("java.util.random.RandomGenerator.of")
+        .hasMessageContaining("java.nio.file.Files.write")
+        .hasMessageContaining("java.lang.Thread");
+  }
+
+  @Test
+  void bannedMethodRule_rejectsASuiteClassThatShufflesStartsAThreadOrLoadsAnAdapterByName() {
+    JavaClasses offender = cryptoClassesWith(SuiteEnvironmentFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesCallNoBannedJdkMethod().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.util.Collections.shuffle(java.util.List)")
+        .hasMessageContaining("java.lang.Thread.start()")
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.Class.newInstance()");
   }
 
   @Test
@@ -2065,6 +2230,139 @@ class BoundedContextArchitectureTest {
                 + " library never");
   }
 
+  /** The crypto packages that may name the {@code AlgorithmProvider} SPI. */
+  private static final String[] ALGORITHM_PROVIDER_HOMES = {
+    "im.redpanda.crypto", "im.redpanda.crypto.suite", "im.redpanda.crypto.provider.bc"
+  };
+
+  /**
+   * Review 02-1 (J2-3 at the root): a context does not need to name an adapter to get raw ports;
+   * {@code ServiceLoader.load(AlgorithmProvider.class)} hands it the provider, and with an id named
+   * by number ({@code AlgId.of(0x0181)}) it has raw X25519 without a suite. The SPI type is
+   * therefore known to the crypto packages only: the ports package declares it, {@code
+   * crypto.suite} loads it, {@code crypto.provider.bc} implements it.
+   */
+  static ArchRule theAlgorithmProviderIsKnownToTheCryptoPackagesOnly() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackages(ALGORITHM_PROVIDER_HOMES)
+        .should()
+        .dependOnClassesThat()
+        .belongToAnyOf(AlgorithmProvider.class)
+        .because(
+            "port implementations are reached through the suite registry (MS-CA §8.1); the"
+                + " AlgorithmProvider SPI hands out raw ports without a suite");
+  }
+
+  /** {@code Protocol23Suites} with nested classes: the one class that runs the service loader. */
+  private static final String SERVICE_LOADER_HOME =
+      "im\\.redpanda\\.crypto\\.suite\\.Protocol23Suites(\\$.*)?";
+
+  /**
+   * The one {@code ServiceLoader} of the node is the one that finds the {@code AlgorithmProvider}
+   * (review 02-1). Any other one is a second discovery path for providers, adapters or whatever
+   * else a jar registers.
+   */
+  static ArchRule onlyProtocol23SuitesUsesTheServiceLoader() {
+    return noClasses()
+        .that()
+        .haveNameNotMatching(SERVICE_LOADER_HOME)
+        .should()
+        .dependOnClassesThat()
+        .haveNameMatching("java\\.util\\.ServiceLoader(\\$.*)?")
+        .because(
+            "the AlgorithmProvider is discovered in one place, Protocol23Suites (MS-CA §8.1,"
+                + " review 02-1)");
+  }
+
+  /**
+   * Review 02-3: {@code SuiteRegistry.Builder.allowTestOnlySuites()} is package-private, so any
+   * production class of {@code crypto.suite} could build a production registry with a test-only
+   * suite in it. Only tests call it.
+   */
+  static ArchRule noProductionClassOpensARegistryForTestOnlySuites() {
+    return noClasses()
+        .should()
+        .callMethodWhere(
+            DescribedPredicate.describe(
+                "SuiteRegistry.Builder.allowTestOnlySuites()",
+                call ->
+                    call.getName().equals("allowTestOnlySuites")
+                        && call.getTargetOwner().isEquivalentTo(SuiteRegistry.Builder.class)))
+        .because(
+            "a registry a node runs with never contains a test-only suite (0xFF00-0xFFFF); only"
+                + " tests open a builder for them");
+  }
+
+  @Test
+  void theAlgorithmProviderIsKnownToTheCryptoPackagesOnly_inProduction() {
+    theAlgorithmProviderIsKnownToTheCryptoPackagesOnly().check(productionClasses());
+  }
+
+  @Test
+  void onlyProtocol23SuitesUsesTheServiceLoader_inProduction() {
+    onlyProtocol23SuitesUsesTheServiceLoader().check(productionClasses());
+  }
+
+  @Test
+  void noProductionClassOpensARegistryForTestOnlySuites_inProduction() {
+    noProductionClassOpensARegistryForTestOnlySuites().check(productionClasses());
+  }
+
+  /** The bypass of review 02-1, from a context class, is seen by all four rules. */
+  @Test
+  void bypassRules_rejectTheSpiTheServiceLoaderAnIdByNumberAndAnAdapterByName() {
+    // Peer: a context class that does none of it, so every rule has a clean subject too;
+    // WireRegistry: the home of the reflection rule, which must not be empty
+    JavaClasses context =
+        new ClassFileImporter()
+            .importClasses(
+                TransportBypassFixture.class,
+                Peer.class,
+                WireRegistry.class,
+                AlgorithmProvider.class,
+                AlgId.class,
+                SuiteId.class,
+                Protocol23Suites.class);
+
+    assertThatThrownBy(() -> theAlgorithmProviderIsKnownToTheCryptoPackagesOnly().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportBypassFixture.throughTheSpi")
+        .hasMessageContaining(AlgorithmProvider.class.getName())
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
+    assertThatThrownBy(() -> onlyProtocol23SuitesUsesTheServiceLoader().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportBypassFixture.throughTheSpi")
+        .hasMessageContaining("java.util.ServiceLoader.load(")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + Protocol23Suites.class.getName()));
+    assertThatThrownBy(() -> idsAreNamedByNumberInTheCryptoCoreOnly().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("im.redpanda.crypto.AlgId.of(int)")
+        .hasMessageContaining("im.redpanda.crypto.SuiteId.of(int)");
+    assertThatThrownBy(() -> reflectionIsConfinedToTheWireRegistry().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.lang.Class.forName(")
+        .hasMessageContaining("java.lang.Class.getDeclaredConstructor(")
+        .hasMessageContaining("java.lang.ClassLoader.loadClass(")
+        .hasMessageContaining("java.lang.reflect.Constructor")
+        .hasMessageContaining("java.lang.reflect.Method")
+        .hasMessageContaining("java.lang.invoke.MethodHandles")
+        .hasMessageContaining("java.beans.Introspector");
+  }
+
+  @Test
+  void testOnlyRule_rejectsAProductionClassThatOpensABuilder() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(SuiteEnvironmentFixture.class, SuiteRegistry.class, LinkSuite.class);
+
+    assertThatThrownBy(() -> noProductionClassOpensARegistryForTestOnlySuites().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteEnvironmentFixture.openForTestOnlySuites")
+        .hasMessageContaining("allowTestOnlySuites()");
+  }
+
   /** The one production class that reflects (over its own constant fields), with nested classes. */
   private static final String REFLECTION_HOME = "im\\.redpanda\\.core\\.WireRegistry(\\$.*)?";
 
@@ -2253,8 +2551,11 @@ class BoundedContextArchitectureTest {
    */
   private static final SortedSet<String> CRYPTO_MEMBERS_USED_OUTSIDE =
       Stream.of(
-              members(Protocol23Suites.class, "link()", "onion()", "signature()"),
+              // e2e(), E2eSuite and Kdf.hash: the start self test im.redpanda.CryptoSelfTest
+              // (review 06-1) runs a known-answer vector through every port of every suite
+              members(Protocol23Suites.class, "link()", "onion()", "e2e()", "signature()"),
               members(LinkSuite.class, "keyAgreement()", "aead()", "kdf()"),
+              members(E2eSuite.class, "keyAgreement()", "aead()", "kdf()"),
               members(OnionSuite.class, "keyAgreement()", "aead()", "kdf()", "cellSize()"),
               members(SignatureScheme.class, "signer()", "verifier()"),
               members(
@@ -2264,7 +2565,11 @@ class BoundedContextArchitectureTest {
                   "tagLength()",
                   "seal(byte[], byte[], byte[], byte[])",
                   "open(byte[], byte[], byte[], byte[])"),
-              members(Kdf.class, "extract(byte[], byte[])", "expand(byte[], byte[], int)"),
+              members(
+                  Kdf.class,
+                  "extract(byte[], byte[])",
+                  "expand(byte[], byte[], int)",
+                  "hash(byte[])"),
               members(
                   DiffieHellman.class,
                   "generateKeyPair()",

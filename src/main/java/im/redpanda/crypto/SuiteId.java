@@ -10,7 +10,8 @@ import java.util.Optional;
  * <p>The same rules as for {@link AlgId} apply: protocol code compares, reads and writes suite ids
  * but cannot name one by number. {@link #of(int)} is for the registry ({@code
  * im.redpanda.crypto.suite}) and tests only; {@code BoundedContextArchitectureTest} fails the build
- * if production code outside {@code im.redpanda.crypto..} calls it, asks an id for its {@link
+ * if production code outside {@code im.redpanda.crypto..} calls it ({@code
+ * idsAreNamedByNumberInTheCryptoCoreOnly}, from step 02 of T189 on), asks an id for its {@link
  * #layer()}, or uses {@link #writeTo}/{@link #readFrom} before a wire format carries an id (phase
  * 2).
  */
@@ -85,9 +86,11 @@ public final class SuiteId {
   }
 
   /**
-   * Mixed rather than the raw value, so that {@code switch (id.hashCode())} cannot stand in for the
-   * {@code switch} over ids that the opaque type forbids (§8.2). Not stable across versions; never
-   * persist or transmit it.
+   * Mixed rather than the raw value, which only obscures the number: the mixing is a fixed
+   * bijection, so {@code switch (id.hashCode())} with precomputed constants (or {@code switch
+   * (id.toString())}) still stands in for the {@code switch} over ids that the opaque type forbids
+   * (§8.2). What closes that is the ban on the id types outside {@code im.redpanda.crypto..} (step
+   * 07 of T189), not this hash. Not stable across versions; never persist or transmit it.
    */
   @Override
   public int hashCode() {
