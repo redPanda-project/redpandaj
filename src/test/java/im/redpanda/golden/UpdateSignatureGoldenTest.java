@@ -13,15 +13,13 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  * Ed25519([8 timestamp BE][file bytes])} — pure Ed25519 over the raw bytes, no pre-hash — made with
  * the update-signing identity and checked with {@code Updater.getPublicUpdaterKey().verify(...)}.
  *
- * <p><b>Not pinned at handler level, deliberately.</b> {@code JarUpdateHandler / ApkUpdateHandler
- * .handleAnswerContent} verify against the hard-coded key of the core developers (no test can make
- * a signature it accepts), install files, write settings and trigger a process exit; the only way
- * to substitute the key is the package-private {@code Updater.setPublicUpdaterKeyForTests}, which
- * the existing {@code im.redpanda.updater.UpdateHardeningTest} uses for exactly those handler
- * paths. Signing ({@code Updater.insertNewUpdate}) reads a key file and the wall clock. What both
- * sides compute is pinned here instead: the signed byte layout, a signature made by {@code
- * NodeId.sign} with a fixed key, its acceptance/rejection by {@code NodeId.verify}, and the
- * hard-coded public key the node checks against.
+ * <p>The handler level ({@code JarUpdateHandler / ApkUpdateHandler .handleAnswerContent}: the bytes
+ * they assemble and verify, install and settings) is pinned in {@link UpdateHandlerGoldenTest}, the
+ * signing side ({@code Updater.insertNewUpdate / insertNewAndroidUpdate}: key file format, signed
+ * bytes, stored signature) in {@link UpdateSigningGoldenTest}. What both sides compute is pinned
+ * here: the signed byte layout, a signature made by {@code NodeId.sign} with a fixed key, its
+ * acceptance/rejection by {@code NodeId.verify}, and the hard-coded public key the node checks
+ * against.
  *
  * <p>Production API used: {@code NodeId.importWithPrivate / importPublic / sign / verify /
  * exportPublic / getVerifyKeyBytes}, {@code Updater.getPublicUpdaterKey()}.

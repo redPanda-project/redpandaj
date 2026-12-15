@@ -75,6 +75,8 @@ class UpdateHandlerGoldenTest {
   @AfterEach
   void tearDown() {
     updater.close();
+    // buildDefaultServerContext() gave the node a memory-backed NodeStore with an expiry executor
+    node.getNodeStore().close();
     System.clearProperty(INSTALL_PATH_PROPERTY);
     System.clearProperty(APK_PATH_PROPERTY);
     System.clearProperty(JAR_PATH_PROPERTY);

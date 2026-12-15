@@ -162,6 +162,9 @@ class MailboxAuthGoldenTest {
 
     for (int i = 0; i < names.length; i++) {
       byte[] layout = layouts[i];
+      // NB: "*.signing-bytes" pins the bytes this test assembles itself (the documented layout),
+      // not bytes the node produced; the node is held to them by the signature checks below and
+      // by the handler tests, which only accept a signature over exactly this layout
       GOLDEN.bytes(names[i] + ".signing-bytes", layout);
       byte[] signature = GOLDEN.input(names[i] + ".signature", () -> sign(layout));
       assertThat(signature).as(names[i]).isEqualTo(sign(layout));

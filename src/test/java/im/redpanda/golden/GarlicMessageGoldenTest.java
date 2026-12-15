@@ -43,6 +43,14 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  * can pass {@code GMParser.parse} only once — no second hop would accept the packet the first one
  * just forwarded.
  *
+ * <p><b>JVM-wide state (J0-11).</b> The node keeps two static dedup stores ({@code GMStoreManager}:
+ * the garlic messages it has seen and the flaschenpost-v2 packet ids) and a static rate limiter for
+ * reverse garlic ({@code ReverseGarlic.reflectionRateLimiter}, 60 emissions, one more per second).
+ * So the results of this class depend on what other classes of a reused Surefire fork did before
+ * (one that used up the limiter or replayed one of these packets would make it fail), and running
+ * the class a second time in the same JVM fails: every packet is a duplicate by then. Run it in a
+ * fresh JVM or once per fork, as Surefire does.
+ *
  * <p>Production API used: {@code new GarlicMessage(ServerContext, NodeId)}, {@code
  * addGMContent(GMContent)}, {@code getContent()}, {@code getGMContent()}, {@code getDestination()},
  * {@code isTargetedToUs()}, {@code new GMAck(int)}, {@code GMAck.getAckid()}, {@code
