@@ -365,6 +365,25 @@ final class Reference {
     return buffer.array();
   }
 
+  private static final String BASE58_ALPHABET =
+      "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+  /** Bitcoin-style Base58: big-endian number in the alphabet above, one '1' per leading zero. */
+  static String base58(byte[] bytes) {
+    StringBuilder out = new StringBuilder();
+    BigInteger value = new BigInteger(1, bytes);
+    BigInteger radix = BigInteger.valueOf(58);
+    while (value.signum() > 0) {
+      BigInteger[] divmod = value.divideAndRemainder(radix);
+      out.append(BASE58_ALPHABET.charAt(divmod[1].intValue()));
+      value = divmod[0];
+    }
+    for (int i = 0; i < bytes.length && bytes[i] == 0; i++) {
+      out.append('1');
+    }
+    return out.reverse().toString();
+  }
+
   private static byte[] asciiBytes(String text) {
     return text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
   }
