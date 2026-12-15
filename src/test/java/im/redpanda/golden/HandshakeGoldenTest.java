@@ -438,4 +438,81 @@ class HandshakeGoldenTest {
     pinHandshake(
         GOLDEN_KEY_ORDER, "sybil-dials-rupert", "handshake/sybil-dials-rupert", "sybil", "rupert");
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // J0-8: reassembly of frames that arrive in pieces, and the empty write
+  // ---------------------------------------------------------------------------------------------
+
+  /** Feeds {@code wire} in pieces of the given sizes (the rest last) and collects the plaintext. */
+  private static byte[] decryptInPieces(PeerInHandshake side, byte[] wire, int... pieceSizes)
+      throws PeerProtocolException {
+    ByteBuffer out = ByteBuffer.allocate(wire.length);
+    int offset = 0;
+    for (int size : pieceSizes) {
+      side.getPeerChiperStreams().decrypt(ByteBuffer.wrap(wire, offset, size), out);
+      offset += size;
+    }
+    side.getPeerChiperStreams().decrypt(ByteBuffer.wrap(wire, offset, wire.length - offset), out);
+    return Arrays.copyOf(out.array(), out.position());
+  }
+
+  /**
+   * TCP delivers a frame in whatever pieces it likes: the receiver buffers the partial frame and
+   * yields nothing until it is complete — a frame in pieces of 4, 10 and the rest, and two frames
+   * cut inside the length field, inside the nonce and inside the tag of the first one.
+   */
+  @Test
+  @Order(11)
+  void aFrameDeliveredInPiecesIsReassembled() throws Exception {
+    byte[] frame0 = GOLDEN.input("alice-dials-bob.frame.client-to-server.0");
+    byte[] frame1 = GOLDEN.input("alice-dials-bob.frame.client-to-server.1");
+
+    Connection pieces = connect("handshake/alice-dials-bob", "alice", "bob");
+    ByteBuffer out = ByteBuffer.allocate(frame0.length);
+    pieces.server().getPeerChiperStreams().decrypt(ByteBuffer.wrap(frame0, 0, 4), out);
+    assertThat(out.position()).as("after the length field").isZero();
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isEqualTo(4);
+    pieces.server().getPeerChiperStreams().decrypt(ByteBuffer.wrap(frame0, 4, 10), out);
+    assertThat(out.position()).as("after 14 bytes").isZero();
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isEqualTo(14);
+    pieces
+        .server()
+        .getPeerChiperStreams()
+        .decrypt(ByteBuffer.wrap(frame0, 14, frame0.length - 14), out);
+    assertThat(Arrays.copyOf(out.array(), out.position())).isEqualTo(FIRST_FROM_CLIENT);
+    assertThat(pieces.server().getPeerChiperStreams().pendingDecryptBytes()).isZero();
+
+    byte[] both = Reference.concat(frame0, frame1);
+    byte[] expected = Reference.concat(FIRST_FROM_CLIENT, SECOND_FROM_CLIENT);
+    // a cut inside frame 1's length field, inside its nonce, one byte before its end, and one
+    // inside frame 0's tag
+    for (int cut :
+        new int[] {frame0.length + 2, frame0.length + 4 + 6, both.length - 1, frame0.length - 3}) {
+      Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+      assertThat(decryptInPieces(connection.server(), both, cut))
+          .as("cut at %s", cut)
+          .isEqualTo(expected);
+    }
+    // byte by byte
+    Connection byteByByte = connect("handshake/alice-dials-bob", "alice", "bob");
+    int[] ones = new int[both.length - 1];
+    Arrays.fill(ones, 1);
+    assertThat(decryptInPieces(byteByByte.server(), both, ones)).isEqualTo(expected);
+  }
+
+  /**
+   * Encrypting nothing writes nothing and uses no nonce: the next write is still frame 0. Pinned as
+   * today's behaviour (there is no empty frame on the wire unless a peer sends one, see the length
+   * floor above).
+   */
+  @Test
+  @Order(12)
+  void encryptingNothingWritesNoFrameAndUsesNoNonce() throws Exception {
+    Connection connection = connect("handshake/alice-dials-bob", "alice", "bob");
+
+    assertThat(encrypt(connection.client(), new byte[0])).isEmpty();
+
+    assertThat(encrypt(connection.client(), FIRST_FROM_CLIENT))
+        .isEqualTo(GOLDEN.input("alice-dials-bob.frame.client-to-server.0"));
+  }
 }
