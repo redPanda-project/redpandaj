@@ -9,8 +9,9 @@ import java.util.Optional;
  *
  * <p>The same rules as for {@link AlgId} apply: protocol code compares, reads and writes suite ids
  * but cannot name one by number. {@link #of(int)} is for the registry ({@code
- * im.redpanda.crypto.suite}) and tests only, enforced by {@code BoundedContextArchitectureTest}
- * from step 07 of T189 on; until then it is a convention.
+ * im.redpanda.crypto.suite}) and tests only; {@code BoundedContextArchitectureTest} ({@code
+ * idsAreNamedByNumberInTheCryptoCoreOnly}) rejects a production call outside {@code
+ * im.redpanda.crypto..} from step 02 of T189 on.
  */
 public final class SuiteId {
 
