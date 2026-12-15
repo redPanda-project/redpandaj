@@ -36,6 +36,15 @@ public final class PortsJdkFixture {
     return SocketChannel.open();
   }
 
+  /** On the allow-list's class System only for the registry generator, and banned as a member. */
+  public static String systemProperty() {
+    return System.getProperty("rp.linkSuite");
+  }
+
+  public static void shuffle(java.util.List<String> rows) {
+    java.util.Collections.shuffle(rows);
+  }
+
   /** A real use of {@code java.lang.reflect.Method}. */
   public static String firstMethodName() {
     Method[] methods = PortsJdkFixture.class.getDeclaredMethods();

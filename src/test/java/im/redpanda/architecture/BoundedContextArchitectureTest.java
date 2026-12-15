@@ -6,7 +6,9 @@ import static com.tngtech.archunit.core.domain.JavaClass.Predicates.belongToAnyO
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.equivalentTo;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
+import static com.tngtech.archunit.lang.conditions.ArchConditions.be;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.codeUnits;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.fields;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.methods;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
@@ -22,16 +24,21 @@ import com.tngtech.archunit.core.domain.AccessTarget.FieldAccessTarget;
 import com.tngtech.archunit.core.domain.JavaAccess;
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
+import com.tngtech.archunit.core.domain.JavaCodeUnit;
 import com.tngtech.archunit.core.domain.JavaConstructor;
 import com.tngtech.archunit.core.domain.JavaField;
+import com.tngtech.archunit.core.domain.JavaMember;
 import com.tngtech.archunit.core.domain.JavaMethod;
 import com.tngtech.archunit.core.domain.JavaModifier;
+import com.tngtech.archunit.core.domain.JavaType;
 import com.tngtech.archunit.core.domain.properties.HasName;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.App;
 import im.redpanda.CompositionRootCryptoFixture;
+import im.redpanda.core.ReflectionHomeFixture;
+import im.redpanda.core.WireRegistry;
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
@@ -62,20 +69,25 @@ import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.crypto.suite.SuiteIdLeakFixture;
+import im.redpanda.crypto.suite.SuiteImpureJdkFixture;
 import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.IdentityCryptJcaFixture;
+import im.redpanda.identity.crypt.IdentityCryptWeakRandomFixture;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Sha256Hash;
+import im.redpanda.identity.crypt.Utils;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
+import im.redpanda.transport.SuiteHandOverFixture;
+import im.redpanda.transport.TransportCodeByNameFixture;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
 import im.redpanda.transport.TransportHiddenCryptoFixture;
 import im.redpanda.transport.TransportIdLeakFixture;
@@ -83,7 +95,6 @@ import im.redpanda.transport.TransportIdParameterFixture;
 import im.redpanda.transport.TransportOpaqueIdFixture;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.PrintStream;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
@@ -393,12 +404,22 @@ class BoundedContextArchitectureTest {
   //  §8 "protocol code depends on ports only", PLAN §2.9 "only the outer entry points call
   //       Protocol23Suites; codecs get their suite as a parameter"
   //         -> classesThatPickTheirSuiteThemselves() against PROTOCOL_23_ENTRY_POINTS,
-  //            entryPointsKeepTheirSuiteToThemselves() (an entry point does not pass its suite on)
+  //            entryPointsKeepTheirSuiteToThemselves() (an entry point does not pass its suite on),
+  //            suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly() (nor does anybody else
+  //            outside crypto.. by a field, callback, setter or constructor that is not on
+  //            SUITE_OR_PORT_DECLARATIONS_OUTSIDE; no global suite)
   //  §8.1 "one adapter class per algorithm" in crypto.provider.bc, reached through the ports
   //         -> portsAreImplementedInTheAdapterPackageOnly(),
-  //            reflectionIsConfinedToTheWireRegistry() (no Proxy, no lookup by name)
+  //            reflectionIsConfinedToTheWireRegistry() (no Proxy, no java.beans, no method handle,
+  //            no lookup by name, no reflective member of Class; WireRegistry reads fields only)
   //  §8.1 "crypto packages ... only in crypto.provider.bc", for libraries that wrap crypto
-  //         -> contextsUseTheLibrariesTheyUseToday() (whitelist; Guava's hashing is not on it)
+  //         -> contextsUseTheLibrariesTheyUseToday() (allow-lists of exact packages: the JDK
+  //            areas and the libraries production uses; Guava's hashing, io.sentry.util and
+  //            log4j-core are not on it)
+  //  §8.1 table, "JDK" for crypto and crypto.suite, narrowed
+  //         -> cryptoPackagesFollowTheirDependencyTable() over PURE_JDK_CLASSES (a class
+  //            allow-list) and IMPURE_JDK_MEMBERS (System properties/environment, Math.random,
+  //            UUID.randomUUID, Collections.shuffle, Thread.start, Runtime, ProcessBuilder)
   //  §8.2 "SuiteId and AlgId are opaque", for an id handed out under another type (Object, bytes,
   //       text, a number) whatever the member is called
   //         -> theCryptoCoreIsUsedThroughThePinnedMembersOnly() (outside crypto.. only the members
@@ -419,22 +440,30 @@ class BoundedContextArchitectureTest {
   // What no rule here can see, because ArchUnit reads bytecode references and nothing else:
   //  - comments and javadoc;
   //  - what a string names: a lookup by name is not a reference. The doors are closed instead:
-  //    reflectionIsConfinedToTheWireRegistry() forbids java.lang.reflect (Proxy, Method.invoke)
-  //    and java.lang.invoke (MethodHandles) outside the one class that needs reflection, and
-  //    Class.forName/ClassLoader.loadClass everywhere; the java.security rules keep Security and
-  //    Provider out of protocol code, and portsAreImplementedInTheAdapterPackageOnly() keeps port
-  //    classes in the adapters. What remains unseen: the name inside a META-INF/services file (a
-  //    resource, not a class; the class it names must implement AlgorithmProvider, so the port
-  //    rule catches it unless it lives in the adapters), what the reflection home itself does,
-  //    and code that is not a class file of this module (see "what a library does inside").
+  //    reflectionIsConfinedToTheWireRegistry() forbids every JDK area that calls, loads or
+  //    implements code by name (java.lang.reflect, java.lang.invoke, java.beans, javax.script,
+  //    java.lang.instrument, javax.management, java.rmi, javax.naming, jdk.., sun.., com.sun..)
+  //    and the reflective members of Class and ClassLoader, with WireRegistry reading its own
+  //    fields as the one exemption; contextsUseTheLibrariesTheyUseToday() admits only the JDK
+  //    packages production uses, so a further such area fails there too. The java.security rules
+  //    keep Security and Provider out of protocol code, and portsAreImplementedInTheAdapter-
+  //    PackageOnly() keeps port classes in the adapters. What remains unseen: the name inside a
+  //    META-INF/services file (a resource, not a class; the class it names must implement
+  //    AlgorithmProvider, so the port rule catches it unless it lives in the adapters), the field
+  //    names WireRegistry reads, the algorithm name passed to MessageDigest.getInstance in
+  //    identity.crypt ("MD5" and "SHA-256" are the same call; only Sha256Hash and Utils make the
+  //    call), and code that is not a class file of this module (see "what a library does
+  //    inside").
   //  - branching that leaves no reference: an if/else chain over equals(), a Map keyed by id, and
   //    comparisons of toString() values. AlgId, SuiteId and the suite records have a toString()
   //    and a hashCode() like every object (the ids' toString() shows the raw value; their
-  //    hashCode() mixes it, see AlgId/SuiteId). A call through a crypto type
+  //    hashCode() mixes it, which obscures the value but prevents nothing: the mixing is a fixed
+  //    bijection whose case values can be computed ahead). A call through a crypto type
   //    (`linkSuite.toString()`) names that type and fails theCryptoCoreIsUsedThroughThePinned-
   //    MembersOnly(), but one through Object (`Object o = suite; o.toString()`), String.valueOf
   //    (Object), Objects.hashCode(Object) or string concatenation (invokedynamic) does not name
-  //    its receiver's type, so `String.valueOf(suite).contains("X25519")` passes every rule. A new
+  //    its receiver's type, so `String.valueOf(suite).contains("X25519")` passes every rule, in
+  //    every class that holds a suite (any codec that gets one as a parameter). A new
   //    member of the crypto core that hands out an id under another type — `Object idObject()`,
   //    `byte[] idBytes()`, `String name(Suite)`, `int idLength(Suite)` — is caught on its first
   //    use from outside, whatever it returns and whatever it is called: only the members of
@@ -445,6 +474,15 @@ class BoundedContextArchitectureTest {
   //    knows as an id. The one exception is a switch over such an enum outside the crypto core: its
   //    $SwitchMap$im$redpanda$crypto$... synthetic is caught by
   //    nothingOutsideTheCryptoCoreBranchesOnTheLayer().
+  //  - a suite handed on as Object: `public static Object linkSuiteAsObject()` of an entry point,
+  //    a `public static Object` holder field, a `Consumer<Object>` callback, a `List<Object>`.
+  //    The static type is Object, so neither entryPointsKeepTheirSuiteToThemselves() nor
+  //    suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly() can tell it from any other
+  //    Object; the receiver casts it back (`(LinkSuite) o`, a checkcast that names the suite type,
+  //    which every protocol class may name) or never casts and branches on its text (above). A
+  //    rule against every public Object in the node would forbid Gson, the job scheduler and
+  //    equals(Object). What still holds: the receiver uses the suite through the pinned members
+  //    only (theCryptoCoreIsUsedThroughThePinnedMembersOnly()), so it gets ports, not ids.
   //  - instanceof and pattern matching on the suite record types (`suite instanceof LinkSuite`).
   //    Tolerated on purpose: the record types are the public vocabulary of protocol code, the
   //    layer of a suite is its type (see nothingOutsideTheCryptoCoreBranchesOnTheLayer()), and a
@@ -456,12 +494,18 @@ class BoundedContextArchitectureTest {
   //    cryptoPackagesFollowTheirDependencyTable(), everything else to the third-party packages it
   //    uses today (contextsUseTheLibrariesTheyUseToday()): a transitive jar that is on the compile
   //    class path anyway (Guava's com.google.common.hash via mapdb, kotlin.random, commons-lang3)
-  //    fails the rule on first use, not only a pom.xml change. What would pass is crypto offered
-  //    in a listed package; none offers any today (Guava's com.google.common.io.ByteSource.hash
-  //    takes a com.google.common.hash.HashFunction, which is not listed).
-  //  - the JDK's own hashing outside java.security: UUID.nameUUIDFromBytes (MD5) is closed like
-  //    MessageDigest (javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()); java.util.zip's
-  //    CRC32/Adler32 are checksums, not crypto, and stay allowed.
+  //    fails the rule on first use, not only a pom.xml change. Packages are listed exactly, not
+  //    with their sub-packages: pass 1 listed io.sentry.. and org.apache.logging.log4j.., which
+  //    admitted io.sentry.util.StringUtils.calculateStringHash (SHA-1) and log4j-core's
+  //    NameUtil.md5. What would pass is crypto offered in a listed package itself; a scan of the
+  //    listed packages (round 1 pass 2, see LIBRARIES_OF_THE_CONTEXTS) found none.
+  //  - the JDK's own hashing and randomness outside java.security: UUID.nameUUIDFromBytes (MD5)
+  //    and UUID.randomUUID (SecureRandom) are closed like MessageDigest and SecureRandom
+  //    (javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()); java.util.Random, Math.random and
+  //    Collections.shuffle stay allowed in the contexts (job jitter, sampling, node order; no key
+  // material) and
+  //    are closed in the crypto packages and identity.crypt; java.util.zip's CRC32/Adler32 are
+  //    checksums, not crypto, and stay allowed in the contexts.
   // ===============================================================================================
 
   private static final String CRYPTO_CORE = "im.redpanda.crypto..";
@@ -472,35 +516,131 @@ class BoundedContextArchitectureTest {
   private static final String COMPOSITION_ROOT = "im\\.redpanda\\.App(\\$.*)?";
 
   /**
-   * The part of the JDK the pure crypto packages may use (MS-CA §8.1 "JDK", narrowed): the language
-   * itself ({@code java.lang} without {@code reflect}/{@code invoke}/{@code ref}), collections and
-   * {@code ServiceLoader} ({@code java.util..}) without its random number generators ({@code
-   * Random}, {@code ThreadLocalRandom}, {@code SplittableRandom}, {@code java.util.random..}),
-   * buffers ({@code java.nio}) and {@code java.nio.charset} — not channels, sockets or files — and
-   * from {@code java.security} only the checked exception types the ports declare ({@code
-   * GeneralSecurityException}, {@code InvalidKeyException}, ...). Everything that computes crypto
-   * or makes randomness in the JDK — {@code MessageDigest}, {@code SecureRandom}, {@code
-   * Signature}, {@code KeyAgreement}, {@code KeyPairGenerator}, {@code javax.crypto}, the
-   * generators of {@code java.util} — and reflection stay out: they belong to an adapter.
+   * The JDK classes the crypto packages use today (MS-CA §8.1 "JDK", narrowed), class by class,
+   * read off the compiled classes of {@code crypto}, {@code crypto.suite} and {@code
+   * crypto.provider.bc} (2026-12-15, round 1 pass 2): the language types, collections, {@code
+   * ServiceLoader}, {@code ByteBuffer}, two streams, {@code StandardCharsets}, and of {@code
+   * java.security} the two checked exception types the ports declare. An allow-list rather than
+   * packages minus what is known to be bad: {@code java.util} alone has {@code Random}, {@code
+   * UUID.randomUUID()} (a {@code SecureRandom} behind a {@code java.util} name), {@code
+   * java.util.logging} and {@code java.util.prefs} (both can carry key bytes out of the process),
+   * {@code java.util.zip}; {@code java.lang} has {@code Math.random()}, {@code ProcessBuilder},
+   * {@code Runtime}, {@code Thread}. None of that is on the list, so a new JDK class in the crypto
+   * core is a conscious addition here. Arrays count as their component type, primitives are always
+   * allowed.
+   *
+   * <p>Three classes on the list have members that are not pure; {@link #IMPURE_JDK_MEMBERS} closes
+   * those for the crypto packages, and {@link #reflectionIsConfinedToTheWireRegistry()} closes the
+   * reflective members of {@code Class} for everybody. The adapters get this list plus {@code
+   * java.security..} and {@code javax.crypto..}: whatever they need beyond it is crypto.
    */
+  private static final Set<String> PURE_JDK_CLASSES =
+      Set.of(
+          "java.lang.Class",
+          "java.lang.Enum",
+          "java.lang.IllegalArgumentException",
+          "java.lang.IllegalStateException",
+          "java.lang.Integer",
+          "java.lang.LinkageError",
+          "java.lang.MatchException",
+          "java.lang.Object",
+          "java.lang.Record",
+          "java.lang.RuntimeException",
+          "java.lang.String",
+          "java.lang.StringBuilder",
+          "java.lang.Throwable",
+          "java.nio.ByteBuffer",
+          "java.nio.charset.StandardCharsets",
+          "java.security.GeneralSecurityException",
+          "java.security.InvalidKeyException",
+          "java.util.ArrayList",
+          "java.util.Arrays",
+          "java.util.Collection",
+          "java.util.Collections",
+          "java.util.Comparator",
+          "java.util.HexFormat",
+          "java.util.IdentityHashMap",
+          "java.util.Iterator",
+          "java.util.LinkedHashMap",
+          "java.util.LinkedHashSet",
+          "java.util.List",
+          "java.util.Map",
+          "java.util.Objects",
+          "java.util.Optional",
+          "java.util.ServiceConfigurationError",
+          "java.util.ServiceLoader",
+          "java.util.Set",
+          "java.util.SortedMap",
+          "java.util.StringJoiner",
+          "java.util.TreeMap",
+          "java.util.function.Function",
+          "java.util.stream.IntStream",
+          "java.util.stream.Stream");
+
+  private static DescribedPredicate<JavaClass> jdkClassesNamed(
+      String description, Set<String> names) {
+    return DescribedPredicate.describe(
+        description,
+        javaClass ->
+            javaClass.getBaseComponentType().isPrimitive()
+                || names.contains(javaClass.getBaseComponentType().getName()));
+  }
+
+  /** The predicate of {@link #PURE_JDK_CLASSES}. */
   private static final DescribedPredicate<JavaClass> PURE_JDK =
-      resideInAnyPackage("java.lang", "java.util..", "java.nio", "java.nio.charset")
-          .and(not(resideInAPackage("java.util.random..")))
-          .and(not(assignableTo(java.util.random.RandomGenerator.class)))
-          .or(resideInAPackage("java.security").and(assignableTo(Throwable.class)))
-          .as(
-              "the pure JDK (java.lang, java.util.. without its random generators, java.nio,"
-                  + " java.nio.charset, java.security exceptions)");
+      jdkClassesNamed("the pure JDK (PURE_JDK_CLASSES)", PURE_JDK_CLASSES);
+
+  /**
+   * Members of JDK classes that are not pure, closed for the crypto packages: the process
+   * environment ({@code System.getProperty/setProperty/getenv/exit}, {@code Runtime}, {@code
+   * ProcessBuilder}), randomness outside an adapter ({@code Math/StrictMath.random}, {@code
+   * UUID.randomUUID}, {@code Collections.shuffle} — the one-argument form uses a hidden {@code
+   * Random}) and threads ({@code Thread.start}). Of these only {@code System} (the registry
+   * generator's {@code System.out}) and {@code Collections} are on an allow-list today; the others
+   * are named so that putting their class on {@link #PURE_JDK_CLASSES} does not open them.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> IMPURE_JDK_MEMBERS =
+      DescribedPredicate.describe(
+          "System.getProperty/setProperty/clearProperty/getProperties/setProperties/getenv/exit,"
+              + " Runtime, ProcessBuilder, Math/StrictMath.random, UUID.randomUUID,"
+              + " Collections.shuffle or Thread.start",
+          access -> {
+            JavaClass owner = access.getTargetOwner();
+            String name = access.getName();
+            return (owner.isEquivalentTo(System.class)
+                    && Set.of(
+                            "getProperty",
+                            "setProperty",
+                            "clearProperty",
+                            "getProperties",
+                            "setProperties",
+                            "getenv",
+                            "exit")
+                        .contains(name))
+                || owner.isEquivalentTo(Runtime.class)
+                || owner.isEquivalentTo(ProcessBuilder.class)
+                || ((owner.isEquivalentTo(Math.class) || owner.isEquivalentTo(StrictMath.class))
+                    && name.equals("random"))
+                || (owner.isEquivalentTo(UUID.class) && name.equals("randomUUID"))
+                || (owner.isEquivalentTo(java.util.Collections.class) && name.equals("shuffle"))
+                || (owner.isAssignableTo(Thread.class) && name.equals("start"));
+          });
 
   /**
    * What the registry generator {@code CryptoRegistry} (its {@code main}) needs beyond {@link
-   * #PURE_JDK}: it writes the two registry files with {@code java.nio.file} ({@code Files}, {@code
-   * Path}, {@code OpenOption}), whose {@code Files.writeString} throws {@code IOException}, and
-   * prints their paths to {@code System.out}. Nothing else of {@code java.io}, and for that one
-   * class only: the rest of {@code crypto.suite} touches no file.
+   * #PURE_JDK}: it writes the two registry files with {@code Files.writeString(Path, ..)}, which
+   * throws {@code IOException}, and prints their paths to {@code System.out} (a {@code
+   * PrintStream}). For that one class only: the rest of {@code crypto.suite} touches no file.
    */
   private static final DescribedPredicate<JavaClass> REGISTRY_GENERATOR_IO =
-      belongToAnyOf(IOException.class, PrintStream.class).or(resideInAPackage("java.nio.file"));
+      jdkClassesNamed(
+          "the registry generator's file output (Files, Path, IOException, System.out)",
+          Set.of(
+              "java.io.IOException",
+              "java.io.PrintStream",
+              "java.lang.System",
+              "java.nio.file.Files",
+              "java.nio.file.Path"));
 
   /** The registry generator, with nested classes. */
   private static final String REGISTRY_GENERATOR =
@@ -516,10 +656,11 @@ class BoundedContextArchitectureTest {
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
    * without anybody having to think of it first. Ports and registry get the narrowed {@link
    * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
-   * KeyAgreement}, {@code KeyPairGenerator}, no reflection); only the adapters may use all of
-   * {@code java..}, and {@code javax.crypto..} is named for them alone. {@link
-   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} holds for the crypto packages as for
-   * everybody else.
+   * KeyAgreement}, {@code KeyPairGenerator}, no reflection, no file, no randomness); the adapters
+   * get {@link #PURE_JDK} plus {@code java.security..} and {@code javax.crypto..}, named for them
+   * alone. All three keep off {@link #IMPURE_JDK_MEMBERS}. {@link
+   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} and {@link
+   * #reflectionIsConfinedToTheWireRegistry()} hold for the crypto packages as for everybody else.
    */
   static ArchRule cryptoPackagesFollowTheirDependencyTable() {
     String libraries = "the libraries are reached through im.redpanda.crypto.provider.bc only";
@@ -559,17 +700,29 @@ class BoundedContextArchitectureTest {
             .that()
             .resideInAPackage("im.redpanda.crypto.provider.bc")
             .should()
-            .onlyDependOnClassesThat()
-            .resideInAnyPackage(
-                "im.redpanda.crypto",
-                "im.redpanda.crypto.provider.bc",
-                "java..",
-                "javax.crypto..",
-                "org.bouncycastle..")
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.provider.bc",
+                        "java.security..",
+                        "javax.crypto..",
+                        "org.bouncycastle..")
+                    .or(PURE_JDK))
             .because(
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
-                    + " the registry nor any context");
-    return CompositeArchRule.of(ports).and(suites).and(generator).and(adapters);
+                    + " the registry nor any context, and of the JDK its crypto and the pure"
+                    + " part");
+    ArchRule pureMembers =
+        noClasses()
+            .that()
+            .resideInAPackage(CRYPTO_CORE)
+            .should()
+            .accessTargetWhere(IMPURE_JDK_MEMBERS)
+            .because(
+                "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
+                    + " an adapter's SecureRandom, and no crypto class reads or writes the process"
+                    + " environment or starts a thread");
+    return CompositeArchRule.of(ports).and(suites).and(generator).and(adapters).and(pureMembers);
   }
 
   /**
@@ -600,9 +753,10 @@ class BoundedContextArchitectureTest {
    * and the composition root: none of them is exempt. What {@code identity.crypt} may take is the
    * subject of {@link #identityCryptTakesDigestAndRandomOfJavaSecurityOnly()}.
    *
-   * <p>The JDK hashes in one place outside {@code java.security}: {@code UUID.nameUUIDFromBytes} is
-   * MD5 behind a {@code java.util} name. Production does not use it, so it gets the same two homes
-   * as {@code MessageDigest}.
+   * <p>The JDK hashes and makes secure randomness in one place outside {@code java.security}:
+   * {@code UUID.nameUUIDFromBytes} is MD5 and {@code UUID.randomUUID} is {@code SecureRandom}
+   * output, both behind a {@code java.util} name. Production uses neither, so they get the same two
+   * homes as {@code MessageDigest} and {@code SecureRandom}.
    */
   static ArchRule javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly() {
     return noClasses()
@@ -613,11 +767,14 @@ class BoundedContextArchitectureTest {
             resideInAPackage("java.security..").and(not(assignableTo(Throwable.class))))
         .orShould()
         .callMethod(UUID.class, "nameUUIDFromBytes", byte[].class)
+        .orShould()
+        .callMethod(UUID.class, "randomUUID")
         .because(
             "randomness and hashing have two homes, the adapters and identity.crypt"
                 + " (SecureRandoms, Sha256Hash), and the JCA provider is installed by the adapter"
                 + " package (MS-CA §8.1, TD320); outside them java.security is its exception"
-                + " types and nothing else, and UUID.nameUUIDFromBytes (MD5) is hashing too");
+                + " types and nothing else, UUID.nameUUIDFromBytes (MD5) is hashing and"
+                + " UUID.randomUUID (SecureRandom) is randomness too");
   }
 
   /**
@@ -635,7 +792,16 @@ class BoundedContextArchitectureTest {
    * getInstanceStrong()}, no {@code getInstance("DRBG")} — the golden tests fix the random stream
    * through the default instance): every static {@code SecureRandom.getInstance*} and the seeding
    * constructor are closed. The overloads that take a {@code Provider} object are closed by the
-   * type already.
+   * type already. So are the ways around the default instance: no class of the package extends
+   * {@code SecureRandom} or {@code MessageDigest} (an anonymous {@code new SecureRandom() {..}}
+   * calls the allowed constructor, but is a subclass), nobody calls {@code SecureRandom.setSeed}/
+   * {@code reseed}, and {@code java.util.Random} with its relatives and {@code Math.random} are
+   * out. A {@code MessageDigest} is made by {@code Sha256Hash} and {@code Utils} only.
+   *
+   * <p>Not visible: the algorithm name. {@code MessageDigest.getInstance("MD5")} and {@code
+   * getInstance("SHA-256")} are the same call to ArchUnit; the string is an argument in the
+   * constant pool, not a reference. What keeps it SHA-256 is that only the two classes above call
+   * it, and the golden tests over their output.
    */
   private static final DescribedPredicate<JavaAccess<?>> NOT_THE_DEFAULT_DIGEST_OR_RANDOM =
       DescribedPredicate.describe(
@@ -652,24 +818,77 @@ class BoundedContextArchitectureTest {
                                   && !target.getRawParameterTypes().isEmpty())))));
 
   static ArchRule identityCryptTakesDigestAndRandomOfJavaSecurityOnly() {
-    return noClasses()
-        .that()
-        .resideInAPackage(IDENTITY_CRYPT)
-        .should()
-        .dependOnClassesThat(
-            resideInAPackage("java.security..")
-                .and(not(assignableTo(Throwable.class)))
-                .and(not(equivalentTo(java.security.MessageDigest.class)))
-                .and(not(equivalentTo(java.security.SecureRandom.class))))
-        .orShould()
-        .accessTargetWhere(NOT_THE_DEFAULT_DIGEST_OR_RANDOM)
-        .because(
-            "identity.crypt is the home of hashing and randomness outside the adapters and of"
-                + " nothing else (MS-CA §8.1): of java.security it takes MessageDigest,"
-                + " SecureRandom and exception types, with the default provider and randomness"
-                + " by new SecureRandom() only (PLAN §2.8); providers, signatures and key"
-                + " factories belong to im.redpanda.crypto.provider.bc");
+    String why =
+        "identity.crypt is the home of hashing and randomness outside the adapters and of"
+            + " nothing else (MS-CA §8.1): of java.security it takes MessageDigest,"
+            + " SecureRandom and exception types, with the default provider and randomness"
+            + " by new SecureRandom() only (PLAN §2.8); providers, signatures and key"
+            + " factories belong to im.redpanda.crypto.provider.bc";
+    ArchRule twoClasses =
+        noClasses()
+            .that()
+            .resideInAPackage(IDENTITY_CRYPT)
+            .should()
+            .dependOnClassesThat(
+                resideInAPackage("java.security..")
+                    .and(not(assignableTo(Throwable.class)))
+                    .and(not(equivalentTo(java.security.MessageDigest.class)))
+                    .and(not(equivalentTo(java.security.SecureRandom.class))))
+            .orShould()
+            .accessTargetWhere(NOT_THE_DEFAULT_DIGEST_OR_RANDOM)
+            .because(why);
+    ArchRule defaultInstancesOnly =
+        noClasses()
+            .that()
+            .resideInAPackage(IDENTITY_CRYPT)
+            .should()
+            .beAssignableTo(java.security.SecureRandom.class)
+            .orShould()
+            .beAssignableTo(java.security.MessageDigest.class)
+            .orShould()
+            .dependOnClassesThat(WEAK_RANDOMNESS)
+            .orShould()
+            .accessTargetWhere(RESEEDING_OR_MATH_RANDOM)
+            .because(
+                why
+                    + "; the SecureRandom is the JDK's own, unseeded (a subclass, anonymous ones"
+                    + " included, could hand every caller of SecureRandoms zeros), and"
+                    + " java.util.Random and its relatives are no randomness for keys");
+    ArchRule digestHomes =
+        noClasses()
+            .that()
+            .resideInAPackage(IDENTITY_CRYPT)
+            .and()
+            .haveNameNotMatching(DIGEST_HOMES)
+            .should()
+            .accessTargetWhere(member(java.security.MessageDigest.class, "getInstance"))
+            .because(
+                why
+                    + "; a MessageDigest is made by Sha256Hash and Utils (SHA-256), nowhere else"
+                    + " in the package");
+    return CompositeArchRule.of(twoClasses).and(defaultInstancesOnly).and(digestHomes);
   }
+
+  /** The two classes of {@code identity.crypt} that make a {@code MessageDigest}. */
+  private static final String DIGEST_HOMES =
+      "im\\.redpanda\\.identity\\.crypt\\.(Sha256Hash|Utils)(\\$.*)?";
+
+  /**
+   * Randomness of the JDK other than {@code SecureRandom}: {@code java.util.Random} and every other
+   * {@code RandomGenerator} ({@code ThreadLocalRandom}, {@code SplittableRandom}, {@code
+   * java.util.random..}).
+   */
+  private static final DescribedPredicate<JavaClass> WEAK_RANDOMNESS =
+      assignableTo(java.util.random.RandomGenerator.class)
+          .and(not(equivalentTo(java.security.SecureRandom.class)))
+          .or(resideInAPackage("java.util.random.."))
+          .as("java.util.Random or another RandomGenerator than SecureRandom");
+
+  private static final DescribedPredicate<JavaAccess<?>> RESEEDING_OR_MATH_RANDOM =
+      member(java.security.SecureRandom.class, "setSeed", "reseed")
+          .or(member(Math.class, "random"))
+          .or(member(StrictMath.class, "random"))
+          .as("SecureRandom.setSeed/reseed or Math/StrictMath.random");
 
   /** Both halves of the {@code java.security} sentence of §8.1, checked and reported together. */
   static ArchRule javaSecurityIsConfinedToItsTwoHomes() {
@@ -1169,6 +1388,7 @@ class BoundedContextArchitectureTest {
                 IdentityCryptJcaFixture.class,
                 SecureRandoms.class,
                 Sha256Hash.class,
+                Utils.class,
                 BcProviderRegistration.class,
                 Peer.class);
 
@@ -1188,17 +1408,56 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.security.SecureRandom.getInstanceStrong")
         .hasMessageContaining("IdentityCryptJcaFixture.drbgRandom")
         .hasMessageContaining("IdentityCryptJcaFixture.seededRandom")
+        .as("a MessageDigest is made by Sha256Hash and Utils, not by another class of the package")
+        .hasMessageContaining("IdentityCryptJcaFixture.allowedDigest()> calls method")
         .satisfies(
             e ->
                 assertThat(e.getMessage())
-                    .as("the two allowances, exception types, real classes and the adapters")
-                    .doesNotContain("allowedDigest")
+                    .as("the allowances, exception types, real classes and the adapters")
                     .doesNotContain("allowedRandom")
+                    .doesNotContain("<im.redpanda.identity.crypt.Utils.")
                     .doesNotContain("GeneralSecurityException")
                     .doesNotContain("NoSuchAlgorithmException")
                     .doesNotContain("<im.redpanda.identity.crypt.SecureRandoms.")
                     .doesNotContain("<im.redpanda.identity.crypt.Sha256Hash.")
                     .doesNotContain("BcProviderRegistration"));
+  }
+
+  /**
+   * Review round 1 pass 2 (J7r-5): the fixture keeps to {@code new SecureRandom()} and the
+   * one-argument {@code getInstance} and still weakens both. The algorithm name ("MD5") is not
+   * visible; the call is, because the fixture is not one of the two digest homes.
+   */
+  @Test
+  void identityCryptRule_rejectsASubclassedOrSeededRandomAndWeakRandomness() throws Exception {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(
+                IdentityCryptWeakRandomFixture.class,
+                IdentityCryptWeakRandomFixture.OwnDigest.class,
+                Class.forName(IdentityCryptWeakRandomFixture.class.getName() + "$1"),
+                SecureRandoms.class,
+                Sha256Hash.class,
+                Utils.class);
+
+    assertThatThrownBy(() -> identityCryptTakesDigestAndRandomOfJavaSecurityOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .as("an anonymous subclass calls the allowed constructor and is still a subclass")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture$1")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture$OwnDigest")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture.seeded()> calls method")
+        .hasMessageContaining("java.security.SecureRandom.setSeed")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture.utilRandom")
+        .hasMessageContaining("java.util.Random")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture.mathRandom")
+        .hasMessageContaining("IdentityCryptWeakRandomFixture.md5()> calls method")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the real SecureRandoms, Sha256Hash and Utils pass")
+                    .doesNotContain("<im.redpanda.identity.crypt.SecureRandoms.")
+                    .doesNotContain("<im.redpanda.identity.crypt.Sha256Hash.")
+                    .doesNotContain("<im.redpanda.identity.crypt.Utils."));
   }
 
   @Test
@@ -1279,7 +1538,51 @@ class BoundedContextArchitectureTest {
         .as("java.util.. without its random generators, java.nio without channels")
         .hasMessageContaining("java.util.concurrent.ThreadLocalRandom")
         .hasMessageContaining("java.util.SplittableRandom")
-        .hasMessageContaining("java.nio.channels.SocketChannel");
+        .hasMessageContaining("java.nio.channels.SocketChannel")
+        .as("System is no class of the ports, and its properties are banned as members")
+        .hasMessageContaining("PortsJdkFixture.systemProperty")
+        .hasMessageContaining("java.lang.System.getProperty")
+        .as("Collections is on the list, its shuffle is not")
+        .hasMessageContaining("PortsJdkFixture.shuffle")
+        .hasMessageContaining("java.util.Collections.shuffle");
+  }
+
+  /**
+   * Review round 1 pass 2 (J7r-3): what the class allow-list {@link #PURE_JDK_CLASSES} and the
+   * member bans {@link #IMPURE_JDK_MEMBERS} keep out of {@code crypto.suite} — each one passed the
+   * package-level whitelist of pass 1.
+   */
+  @Test
+  void cryptoRule_rejectsASuiteClassThatUsesTheImpureJdk() {
+    JavaClasses offender = cryptoClassesWith(SuiteImpureJdkFixture.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteImpureJdkFixture.mathRandomNonce")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("SuiteImpureJdkFixture.uuidRandom")
+        .hasMessageContaining("java.util.UUID.randomUUID")
+        .hasMessageContaining("SuiteImpureJdkFixture.shuffle")
+        .hasMessageContaining("java.util.Collections.shuffle")
+        .hasMessageContaining("SuiteImpureJdkFixture.logKey")
+        .hasMessageContaining("java.util.logging.Logger")
+        .hasMessageContaining("SuiteImpureJdkFixture.persistKey")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .hasMessageContaining("SuiteImpureJdkFixture.publishSuite")
+        .hasMessageContaining("java.lang.System.setProperty")
+        .hasMessageContaining("SuiteImpureJdkFixture.environment")
+        .hasMessageContaining("java.lang.System.getenv")
+        .hasMessageContaining("SuiteImpureJdkFixture.thread")
+        .hasMessageContaining("java.lang.Thread.start")
+        .hasMessageContaining("SuiteImpureJdkFixture.process")
+        .hasMessageContaining("java.lang.ProcessBuilder")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the pure part of Collections, and the real classes")
+                    .doesNotContain("allowedUnmodifiable")
+                    .doesNotContain("<im.redpanda.crypto.suite.CryptoRegistry.")
+                    .doesNotContain("<im.redpanda.crypto.suite.LinkSuite."));
   }
 
   @Test
@@ -1319,7 +1622,12 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
-        .hasMessageContaining(Protocol23Suites.class.getName());
+        .hasMessageContaining(Protocol23Suites.class.getName())
+        .as("of the JDK an adapter gets the pure part and its crypto, not files or the environment")
+        .hasMessageContaining("AdapterDependencyFixture.keyFromFile")
+        .hasMessageContaining("java.nio.file.Files")
+        .hasMessageContaining("AdapterDependencyFixture.keyFromEnvironment")
+        .hasMessageContaining("java.lang.System.getenv");
   }
 
   @Test
@@ -1654,24 +1962,82 @@ class BoundedContextArchitectureTest {
 
   /**
    * The third-party packages production outside {@code im.redpanda.crypto..} uses today, read off
-   * the compiled classes (jdeps, 2026-12-15). Not on the list although on the compile class path
-   * (transitively): Guava apart from {@code com.google.common.io} ({@code com.google.common.hash}
-   * computes HMACs), kotlin-stdlib, commons-lang3/-text, eclipse-collections, apfloat, antlr,
-   * jheaps. A package goes on the list with its first use, consciously; never a crypto library.
+   * the compiled classes (ArchUnit and jdeps, 2026-12-15, round 1 pass 2), each exactly — no {@code
+   * ..}: a library's sub-packages are other APIs. Two of them hash: {@code
+   * io.sentry.util.StringUtils.calculateStringHash} (SHA-1) and {@code
+   * org.apache.logging.log4j.core.util.NameUtil.md5}; production uses only {@code io.sentry} and
+   * {@code org.apache.logging.log4j} themselves, so neither is listed. The listed packages were
+   * scanned (jdeps for {@code MessageDigest}, {@code SecureRandom}, {@code javax.crypto}, Guava's
+   * hash, BouncyCastle; javap for public methods named like md5/sha/hmac/digest/cipher/crc): none
+   * offers crypto; {@code org.mapdb} uses a {@code SecureRandom} internally for the seed of its
+   * hash maps, which hands out nothing. Not on the list although on the compile class path
+   * (transitively): the rest of Guava ({@code com.google.common.hash} computes HMACs),
+   * kotlin-stdlib, commons-lang3/-text, eclipse-collections, apfloat, antlr, jheaps, log4j-core,
+   * the sub-packages of sentry. A package goes on the list with its first use, consciously; never
+   * one that offers crypto.
    */
   private static final String[] LIBRARIES_OF_THE_CONTEXTS = {
-    "com.google.gson..", // JSON: settings, node info, outbound API
-    "com.google.protobuf..", // wire messages, the generated im.redpanda.proto and outbound.v1
-    "com.google.common.io", // Guava's ByteStreams in identity.crypt.Sha256Hash — this package only
-    "org.apache.commons.pool2..", // transport.ByteBufferPool
-    "org.apache.logging.log4j..", // logging
-    "org.slf4j..", // logging
-    "io.sentry..", // error reporting
-    "org.jgrapht..", // routing.graph (jgrapht-core, jgrapht-io)
-    "org.mapdb..", // stores
-    "com.sun.net.httpserver..", // JDK module jdk.httpserver, updater.HTTPServer
-    "lombok..", // @lombok.Generated on generated accessors
-    "org.jetbrains.annotations..", // @NotNull (annotations-13.0, via kotlin-stdlib)
+    "com.google.gson", // JSON: settings, node info, outbound API
+    "com.google.gson.stream", // JsonReader/JsonWriter
+    "com.google.protobuf", // wire messages, the generated im.redpanda.proto and outbound.v1
+    "com.google.common.io", // Guava's ByteStreams in identity.crypt.Sha256Hash
+    "org.apache.commons.pool2", // transport.ByteBufferPool
+    "org.apache.commons.pool2.impl", // its GenericObjectPool
+    "org.apache.logging.log4j", // logging (log4j-api)
+    "org.slf4j", // logging
+    "io.sentry", // error reporting: Sentry, SentryOptions — not io.sentry.util
+    "org.jgrapht", // routing.graph
+    "org.jgrapht.alg.shortestpath",
+    "org.jgrapht.graph",
+    "org.jgrapht.nio.csv", // jgrapht-io
+    "org.mapdb", // stores
+    "org.mapdb.serializer",
+    "com.sun.net.httpserver", // JDK module jdk.httpserver, updater.HTTPServer
+    "lombok", // @lombok.Generated on generated accessors
+    "org.jetbrains.annotations", // @NotNull (annotations-13.0, via kotlin-stdlib)
+  };
+
+  /**
+   * The JDK packages production outside {@code im.redpanda.crypto..} uses today (same reading as
+   * {@link #LIBRARIES_OF_THE_CONTEXTS}), each exactly. An allow-list rather than {@code java..}
+   * minus the known reflective areas: {@code java.beans} reflects without naming {@code
+   * java.lang.reflect} ({@code new Expression(Class.class, "forName", ..)}, {@code
+   * EventHandler.create(Aead.class, ..)} is a port without a class file), and so do {@code
+   * javax.script}, {@code java.lang.instrument}, {@code javax.management}, {@code java.rmi}, {@code
+   * javax.naming}; the next such area would pass a block-list. With the allow-list, any new JDK
+   * area is a conscious addition here. The crypto parts of the listed packages have rules of their
+   * own: {@code java.security} ({@link #javaSecurityIsConfinedToItsTwoHomes()}), {@code
+   * java.lang.reflect} and the reflective members of {@code java.lang} ({@link
+   * #reflectionIsConfinedToTheWireRegistry()}), {@code UUID} in {@code java.util}. {@code
+   * java.lang.invoke} and {@code java.lang.runtime} are not listed: the {@code invokedynamic}
+   * bootstraps of lambdas, string concatenation, records and pattern switches are no dependency to
+   * ArchUnit, and nothing in production names those packages.
+   */
+  private static final String[] JDK_OF_THE_CONTEXTS = {
+    "java.io",
+    "java.lang",
+    "java.lang.annotation",
+    "java.lang.management", // ops.driver.ListenConsole: thread dump (ThreadMXBean)
+    "java.lang.ref", // mailbox.OutboundService: WeakReference
+    "java.lang.reflect", // core.WireRegistry only, see reflectionIsConfinedToTheWireRegistry()
+    "java.math",
+    "java.net",
+    "java.nio",
+    "java.nio.channels",
+    "java.nio.charset",
+    "java.nio.file",
+    "java.nio.file.attribute",
+    "java.security", // exception types; MessageDigest/SecureRandom in identity.crypt
+    "java.text",
+    "java.time",
+    "java.util",
+    "java.util.concurrent",
+    "java.util.concurrent.atomic",
+    "java.util.concurrent.locks",
+    "java.util.function",
+    "java.util.logging", // transport.ConnectionHandler
+    "java.util.regex",
+    "java.util.stream",
   };
 
   /**
@@ -1679,9 +2045,8 @@ class BoundedContextArchitectureTest {
    * the rule of {@link #cryptoLibrariesAreUsedInTheAdapterPackageOnly()} does not name: Guava is on
    * the compile class path through mapdb, and {@code Hashing.hmacSha256(key).hashBytes(data)} in
    * transport would be a MAC of its own without any pom.xml change. So the classes outside the
-   * crypto core get a whitelist like the crypto packages have one: {@code im.redpanda..}, the JDK's
-   * {@code java..} (whose crypto parts have rules of their own) and {@link
-   * #LIBRARIES_OF_THE_CONTEXTS}.
+   * crypto core get an allow-list like the crypto packages have one: {@code im.redpanda..}, {@link
+   * #JDK_OF_THE_CONTEXTS} and {@link #LIBRARIES_OF_THE_CONTEXTS}, every package named exactly.
    */
   static ArchRule contextsUseTheLibrariesTheyUseToday() {
     return classes()
@@ -1689,61 +2054,152 @@ class BoundedContextArchitectureTest {
         .resideOutsideOfPackage(CRYPTO_CORE)
         .should()
         .onlyDependOnClassesThat(
-            resideInAnyPackage("im.redpanda..", "java..")
+            resideInAPackage("im.redpanda..")
+                .or(resideInAnyPackage(JDK_OF_THE_CONTEXTS))
                 .or(resideInAnyPackage(LIBRARIES_OF_THE_CONTEXTS)))
         .because(
-            "crypto is reached through the ports (MS-CA §8.1), and a library on the class path"
-                + " can wrap crypto (Guava's com.google.common.hash is there through mapdb); a"
-                + " third-party package production starts to use goes on LIBRARIES_OF_THE_CONTEXTS"
-                + " on purpose, a crypto library never");
+            "crypto is reached through the ports (MS-CA §8.1), and a library or a JDK area can"
+                + " wrap crypto or reflect (Guava's com.google.common.hash is there through"
+                + " mapdb, java.beans calls methods by name); a package production starts to use"
+                + " goes on JDK_OF_THE_CONTEXTS or LIBRARIES_OF_THE_CONTEXTS on purpose, a crypto"
+                + " library never");
   }
 
   /** The one production class that reflects (over its own constant fields), with nested classes. */
   private static final String REFLECTION_HOME = "im\\.redpanda\\.core\\.WireRegistry(\\$.*)?";
 
+  /**
+   * The parts of the JDK that call, load or implement code by name: reflection and method handles,
+   * {@code java.beans} ({@code Expression}, {@code Statement}, {@code EventHandler}), scripting,
+   * instrumentation, JMX, RMI, JNDI, and the JDK's internal and vendor packages ({@code jdk..},
+   * {@code sun..}, {@code com.sun..}) — except {@code com.sun.net.httpserver}, the updater's HTTP
+   * server, which reflects nothing.
+   */
+  private static final DescribedPredicate<JavaClass> CODE_BY_NAME =
+      resideInAnyPackage(
+              "java.beans..",
+              "java.lang.reflect..",
+              "java.lang.invoke..",
+              "javax.script..",
+              "java.lang.instrument..",
+              "javax.management..",
+              "java.rmi..",
+              "javax.naming..",
+              "jdk..",
+              "sun..",
+              "com.sun..")
+          .and(not(resideInAPackage("com.sun.net.httpserver..")))
+          .as(
+              "java.beans, java.lang.reflect, java.lang.invoke, javax.script,"
+                  + " java.lang.instrument, javax.management, java.rmi, javax.naming, jdk, sun or"
+                  + " com.sun (but com.sun.net.httpserver)");
+
+  /**
+   * What {@code WireRegistry} needs of {@link #CODE_BY_NAME}: it reads the {@code public static
+   * final byte} constants of the command classes through {@code Class.getDeclaredFields()}, {@code
+   * Field.getModifiers/getType/getName/getByte/isAnnotationPresent} and {@code Modifier.isX}. No
+   * {@code Method}, {@code Constructor} or {@code Proxy}, nothing that writes a field.
+   */
+  private static final DescribedPredicate<JavaClass> WHAT_THE_WIRE_REGISTRY_READS =
+      belongToAnyOf(java.lang.reflect.Field.class, java.lang.reflect.Modifier.class);
+
+  /** {@code setAccessible}, {@code trySetAccessible} and {@code Field.set*}. */
+  private static final DescribedPredicate<JavaAccess<?>> WRITING_THROUGH_REFLECTION =
+      DescribedPredicate.describe(
+          "AccessibleObject.setAccessible/trySetAccessible or Field.set*",
+          access ->
+              access.getTargetOwner().isAssignableTo(java.lang.reflect.AccessibleObject.class)
+                  && (access.getName().startsWith("set")
+                      || access.getName().equals("trySetAccessible")));
+
   private static final DescribedPredicate<JavaAccess<?>> A_CLASS_BY_NAME =
       DescribedPredicate.describe(
-          "Class.forName or ClassLoader.loadClass/findClass/findSystemClass/defineClass",
+          "Class.forName/newInstance or ClassLoader.loadClass/findClass/findSystemClass/"
+              + "defineClass",
           access ->
-              (access.getName().equals("forName")
+              (Set.of("forName", "newInstance").contains(access.getName())
                       && access.getTargetOwner().isEquivalentTo(Class.class))
                   || (Set.of("loadClass", "findClass", "findSystemClass", "defineClass")
                           .contains(access.getName())
                       && access.getTargetOwner().isAssignableTo(ClassLoader.class)));
 
   /**
+   * The members of {@code Class} that hand out the reflective objects: {@code getMethod*}, {@code
+   * getDeclared*}, {@code getConstructor*}, {@code getField*}, {@code getRecordComponents}, {@code
+   * getEnclosingMethod/Constructor}.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> A_REFLECTIVE_MEMBER_OF_CLASS =
+      DescribedPredicate.describe(
+          "Class.getMethod*/getDeclared*/getConstructor*/getField*/getRecordComponents/"
+              + "getEnclosingMethod/getEnclosingConstructor",
+          access ->
+              access.getTargetOwner().isEquivalentTo(Class.class)
+                  && (access.getName().startsWith("getMethod")
+                      || access.getName().startsWith("getDeclared")
+                      || access.getName().startsWith("getConstructor")
+                      || access.getName().startsWith("getField")
+                      || Set.of(
+                              "getRecordComponents",
+                              "getEnclosingMethod",
+                              "getEnclosingConstructor")
+                          .contains(access.getName())));
+
+  /**
    * A port implemented outside the adapters does not need to name an adapter, a library or an id:
-   * {@code Proxy.newProxyInstance(loader, new Class<?>[] {Aead.class}, handler)} is an {@code Aead}
-   * that the real codecs accept, and {@code Class.forName("javax.crypto.Cipher")} plus {@code
-   * Method.invoke} is {@code javax.crypto} without a reference to it. Production reflects in one
-   * place, {@code core.WireRegistry} (its own {@code Field}s); {@code dht.nodeinfo.NodeInfoModel}
-   * names {@code java.lang.reflect.Type} for Gson's {@code TypeToken}, a marker interface without
-   * behaviour, which is therefore allowed everywhere.
+   * {@code Proxy.newProxyInstance(loader, new Class<?>[] {Aead.class}, handler)} or {@code
+   * java.beans.EventHandler.create(Aead.class, target, "action")} is an {@code Aead} without a
+   * class file, and {@code Class.forName("javax.crypto.Cipher")} plus {@code Method.invoke} — or
+   * {@code new java.beans.Expression(Class.class, "forName", ..)} plus {@code Statement} — is
+   * {@code javax.crypto} without a reference to it. So the whole family of {@link #CODE_BY_NAME} is
+   * closed for every class, the crypto packages included, and so are the members of {@code Class}
+   * and {@code ClassLoader} that load a class or hand out a reflective object. The one exemption is
+   * what production needs: {@code core.WireRegistry} reads its command constants through {@code
+   * Class.getDeclaredFields()}, {@code Field} and {@code Modifier}, and nothing else.
    *
    * <p>Lambdas, string concatenation, records and pattern switches compile to {@code invokedynamic}
    * with bootstrap methods of {@code java.lang.invoke} ({@code LambdaMetafactory}, {@code
    * StringConcatFactory}, {@code ObjectMethods}, {@code SwitchBootstraps}); ArchUnit does not
    * report those as dependencies, so only code that names {@code java.lang.invoke} itself fails
-   * ({@code MethodHandles.lookup()}). Loading a class by name is forbidden everywhere, the
-   * reflection home included.
+   * ({@code MethodHandles.lookup()}); the production run of this rule is the proof.
    */
   static ArchRule reflectionIsConfinedToTheWireRegistry() {
+    return reflectionIsConfinedTo(REFLECTION_HOME);
+  }
+
+  /**
+   * {@link #reflectionIsConfinedToTheWireRegistry()} for a given home (the self-test's fixture).
+   */
+  static ArchRule reflectionIsConfinedTo(String home) {
     String why =
         "the crypto ports are implemented by the adapters and reached through the registry (MS-CA"
-            + " §8.1): a Proxy, a method handle or a class loaded by name implements or calls"
-            + " crypto without any reference the other rules could see; production reflects in"
-            + " core.WireRegistry only";
-    ArchRule noReflection =
+            + " §8.1): a Proxy, an EventHandler, a method handle, a java.beans Expression or a"
+            + " class loaded by name implements or calls crypto without any reference the other"
+            + " rules could see; production reflects in core.WireRegistry only, over its own"
+            + " constant fields";
+    ArchRule noCodeByName =
         noClasses()
             .that()
-            .haveNameNotMatching(REFLECTION_HOME)
+            .haveNameNotMatching(home)
             .should()
-            .dependOnClassesThat(
-                resideInAnyPackage("java.lang.reflect..", "java.lang.invoke..")
-                    .and(not(equivalentTo(java.lang.reflect.Type.class))))
+            .dependOnClassesThat(CODE_BY_NAME)
+            .orShould()
+            .accessTargetWhere(A_REFLECTIVE_MEMBER_OF_CLASS)
+            .because(why);
+    ArchRule theHomeReadsFieldsOnly =
+        noClasses()
+            .that()
+            .haveNameMatching(home)
+            .should()
+            .dependOnClassesThat(CODE_BY_NAME.and(not(WHAT_THE_WIRE_REGISTRY_READS)))
+            .orShould()
+            .accessTargetWhere(
+                A_REFLECTIVE_MEMBER_OF_CLASS.and(
+                    not(member(Class.class, "getDeclaredFields").as("Class.getDeclaredFields"))))
+            .orShould()
+            .accessTargetWhere(WRITING_THROUGH_REFLECTION)
             .because(why);
     ArchRule noClassByName = noClasses().should().accessTargetWhere(A_CLASS_BY_NAME).because(why);
-    return CompositeArchRule.of(noReflection).and(noClassByName);
+    return CompositeArchRule.of(noCodeByName).and(theHomeReadsFieldsOnly).and(noClassByName);
   }
 
   /** The ports of {@code im.redpanda.crypto} and the SPI that hands them out. */
@@ -1986,6 +2442,154 @@ class BoundedContextArchitectureTest {
     return CompositeArchRule.of(accessors).and(fields);
   }
 
+  /**
+   * The declarations outside {@code im.redpanda.crypto..} that are not private and whose type or
+   * signature involves a suite or a port (return type, parameter types, field type; type arguments
+   * and arrays included), as {@code owner.member(parameter types)} with {@code <init>} for a
+   * constructor and {@code owner.field} for a field. Read off the compiled classes (2026-12-15,
+   * round 1 pass 2) and kept exact in both directions: the codecs and the key schedule that take
+   * their suite as a parameter (PLAN §2.9), the package-private constructors of {@code
+   * GarlicMessage} and {@code PeerInHandshake} and the one of {@code OutboundAuth} that take
+   * theirs, and the package-private onion helpers of routing. No field: nothing outside the crypto
+   * core publishes a suite or a port.
+   */
+  private static final SortedSet<String> SUITE_OR_PORT_DECLARATIONS_OUTSIDE =
+      new TreeSet<>(
+          List.of(
+              "im.redpanda.mailbox.OutboundAuth.<init>(Verifier)",
+              "im.redpanda.routing.FlaschenpostV2.bodyHeaderLength(OnionSuite)",
+              "im.redpanda.routing.FlaschenpostV2.buildPacket(OnionSuite, int, KademliaId, byte[])",
+              "im.redpanda.routing.FlaschenpostV2.encryptLayer(OnionSuite, PublicKey, KademliaId,"
+                  + " byte[])",
+              "im.redpanda.routing.FlaschenpostV2.headerLength(OnionSuite)",
+              "im.redpanda.routing.FlaschenpostV2.maxCiphertextLength(OnionSuite)",
+              "im.redpanda.routing.FlaschenpostV2.minCiphertextLength(OnionSuite)",
+              "im.redpanda.routing.FlaschenpostV2.parse(OnionSuite, byte[])",
+              "im.redpanda.routing.GarlicMessage.<init>(OnionSuite, ServerContext, KademliaId,"
+                  + " Supplier)",
+              "im.redpanda.routing.GarlicMessage.<init>(OnionSuite, ServerContext, byte[])",
+              "im.redpanda.routing.GarlicMessage.openLayer(OnionSuite, PrivateKey, byte[], byte[],"
+                  + " byte[], byte[])",
+              "im.redpanda.routing.GarlicMessage.sealLayer(OnionSuite, PrivateKey, byte[],"
+                  + " PublicKey, byte[], byte[], byte[])",
+              "im.redpanda.routing.ReverseGarlic.buildOnion(OnionSuite, ReturnPath, byte[])",
+              "im.redpanda.transport.GcmFramedStreams.<init>(Aead, byte[], byte[])",
+              "im.redpanda.transport.GcmFramedStreams.frameOverhead(Aead)",
+              "im.redpanda.transport.LinkKeySchedule.derive(LinkSuite, PrivateKey, byte[], byte[],"
+                  + " byte[], boolean)",
+              "im.redpanda.transport.PeerInHandshake.<init>(String, Peer, SocketChannel, boolean,"
+                  + " LinkSuite)"));
+
+  private static boolean involveASuiteOrAPort(JavaType type) {
+    return Stream.concat(
+            Stream.of(type.toErasure().getBaseComponentType()),
+            type.getAllInvolvedRawTypes().stream())
+        .anyMatch(A_SUITE_OR_A_PORT);
+  }
+
+  /** A field or code unit that a class outside the crypto core declares, non-private, by hand. */
+  private static boolean anOpenDeclarationOutside(JavaMember member) {
+    return !resideInAPackage(CRYPTO_CORE).test(member.getOwner())
+        && !member.getModifiers().contains(JavaModifier.PRIVATE)
+        && !member.getModifiers().contains(JavaModifier.SYNTHETIC);
+  }
+
+  /** The key of {@link #SUITE_OR_PORT_DECLARATIONS_OUTSIDE} for a field or a code unit. */
+  private static String declarationKey(JavaMember member) {
+    String parameters =
+        member instanceof JavaCodeUnit codeUnit
+            ? codeUnit.getRawParameterTypes().stream()
+                .map(JavaClass::getSimpleName)
+                .collect(Collectors.joining(", ", "(", ")"))
+            : "";
+    return member.getOwner().getName() + "." + member.getName() + parameters;
+  }
+
+  private static boolean involvesASuiteOrAPort(JavaMember member) {
+    if (member instanceof JavaField field) {
+      return involveASuiteOrAPort(field.getType());
+    }
+    JavaCodeUnit codeUnit = (JavaCodeUnit) member;
+    return involveASuiteOrAPort(codeUnit.getReturnType())
+        || codeUnit.getParameterTypes().stream()
+            .anyMatch(BoundedContextArchitectureTest::involveASuiteOrAPort);
+  }
+
+  /** The open declarations outside the crypto core that involve a suite or a port. */
+  static SortedSet<String> suiteOrPortDeclarationsOutside(JavaClasses classes) {
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      Stream.concat(javaClass.getFields().stream(), javaClass.getCodeUnits().stream())
+          .filter(BoundedContextArchitectureTest::anOpenDeclarationOutside)
+          .filter(BoundedContextArchitectureTest::involvesASuiteOrAPort)
+          .map(BoundedContextArchitectureTest::declarationKey)
+          .forEach(result::add);
+    }
+    return result;
+  }
+
+  private static final DescribedPredicate<JavaMember> PINNED_OR_FREE_OF_SUITES_AND_PORTS =
+      DescribedPredicate.describe(
+          "be private, free of suite and port types, or on SUITE_OR_PORT_DECLARATIONS_OUTSIDE",
+          member ->
+              !anOpenDeclarationOutside(member)
+                  || !involvesASuiteOrAPort(member)
+                  || SUITE_OR_PORT_DECLARATIONS_OUTSIDE.contains(declarationKey(member)));
+
+  /**
+   * {@link #entryPointsKeepTheirSuiteToThemselves(List)} looks at the entry points. A suite leaves
+   * an entry point as easily through a callback ({@code public static void
+   * withLinkSuite(Consumer<LinkSuite>)}), through a holder of another class ({@code Holder.link =
+   * suite} into a {@code public static LinkSuite}) or a setter there, and every class that reads it
+   * then picks the suite without naming {@code Protocol23Suites} (PLAN §2.9). So the question goes
+   * to every declaration outside {@code im.redpanda.crypto..}: a non-private field, method or
+   * constructor whose type or signature involves a suite or a port — return or parameter type, a
+   * type argument ({@code Consumer<LinkSuite>}, {@code AtomicReference<Aead>}), an array — is on
+   * {@link #SUITE_OR_PORT_DECLARATIONS_OUTSIDE}, which a reviewer sees. And no static field outside
+   * the crypto core holds a suite or a port unless it is private, pinned or not: a static field is
+   * a global, and a global suite is an entry point for everybody.
+   *
+   * <p>Private members, lambdas (private synthetic methods) and the fields javac generates for
+   * captured variables ({@code val$suite}, synthetic) are left alone: no other class can reach
+   * them.
+   */
+  static ArchRule suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly() {
+    String why =
+        "a suite is picked by the protocol-23 entry points and handed down to the codecs as a"
+            + " parameter (PLAN §2.9); a field, accessor or callback that hands one on is a new"
+            + " way to get a suite and goes on SUITE_OR_PORT_DECLARATIONS_OUTSIDE on purpose";
+    ArchRule fieldsPinned =
+        fields()
+            .that()
+            .areDeclaredInClassesThat()
+            .resideOutsideOfPackage(CRYPTO_CORE)
+            .should(be(PINNED_OR_FREE_OF_SUITES_AND_PORTS))
+            .because(why);
+    ArchRule codeUnitsPinned =
+        codeUnits()
+            .that()
+            .areDeclaredInClassesThat()
+            .resideOutsideOfPackage(CRYPTO_CORE)
+            .should(be(PINNED_OR_FREE_OF_SUITES_AND_PORTS))
+            .because(why);
+    ArchRule noGlobalSuite =
+        fields()
+            .that()
+            .areDeclaredInClassesThat()
+            .resideOutsideOfPackage(CRYPTO_CORE)
+            .and()
+            .areStatic()
+            .should(
+                be(
+                    DescribedPredicate.describe(
+                        "private or free of suite and port types",
+                        field ->
+                            field.getModifiers().contains(JavaModifier.PRIVATE)
+                                || !involveASuiteOrAPort(field.getType()))))
+            .because(why);
+    return CompositeArchRule.of(fieldsPinned).and(codeUnitsPinned).and(noGlobalSuite);
+  }
+
   @Test
   void theContextsUseTheLibrariesTheyUseToday() {
     contextsUseTheLibrariesTheyUseToday().check(productionClasses());
@@ -2000,6 +2604,11 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("TransportHiddenCryptoFixture.guavaHmac")
         .hasMessageContaining("com.google.common.hash.Hashing")
+        .as("listed are the packages production uses, not their sub-packages (J7r-2)")
+        .hasMessageContaining("TransportHiddenCryptoFixture.sentrySha1")
+        .hasMessageContaining("io.sentry.util.StringUtils.calculateStringHash")
+        .hasMessageContaining("TransportHiddenCryptoFixture.log4jMd5")
+        .hasMessageContaining("org.apache.logging.log4j.core.util.NameUtil.md5")
         .satisfies(
             e ->
                 assertThat(e.getMessage())
@@ -2009,7 +2618,41 @@ class BoundedContextArchitectureTest {
     assertThatThrownBy(() -> javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("TransportHiddenCryptoFixture.md5Uuid")
-        .hasMessageContaining("java.util.UUID.nameUUIDFromBytes");
+        .hasMessageContaining("java.util.UUID.nameUUIDFromBytes")
+        .hasMessageContaining("TransportHiddenCryptoFixture.secureRandomByUuid")
+        .hasMessageContaining("java.util.UUID.randomUUID");
+  }
+
+  /**
+   * Review round 1 pass 2 (J7r-1): the JDK areas that call code by name fail the contexts' JDK
+   * allow-list as well as the reflection rule — two independent locks on the same door.
+   */
+  @Test
+  void libraryWhitelist_rejectsJdkAreasProductionDoesNotUse() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(TransportCodeByNameFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> contextsUseTheLibrariesTheyUseToday().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportCodeByNameFixture.beansCipher")
+        .hasMessageContaining("java.beans.Expression")
+        .hasMessageContaining("TransportCodeByNameFixture.beansAead")
+        .hasMessageContaining("java.beans.EventHandler")
+        .hasMessageContaining("javax.script.ScriptEngineManager")
+        .hasMessageContaining("java.lang.instrument.Instrumentation")
+        .hasMessageContaining("javax.management.MBeanServer")
+        .hasMessageContaining("java.rmi.Naming")
+        .hasMessageContaining("javax.naming.InitialContext")
+        .hasMessageContaining("jdk.net.ExtendedSocketOptions")
+        .hasMessageContaining("com.sun.management.OperatingSystemMXBean")
+        .hasMessageContaining("TransportCodeByNameFixture.prefs")
+        .hasMessageContaining("java.util.prefs.Preferences")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("com.sun.net.httpserver is listed, and Peer uses what production uses")
+                    .doesNotContain("allowedHttpServer")
+                    .doesNotContain("Peer."));
   }
 
   @Test
@@ -2034,7 +2677,8 @@ class BoundedContextArchitectureTest {
                 TransportHiddenCryptoFixture.OwnAead.class,
                 TransportHiddenCryptoFixture.OwnKdf.class,
                 TransportHiddenCryptoFixture.Pair.class,
-                PeerInHandshake.class);
+                PeerInHandshake.class,
+                WireRegistry.class);
 
     assertThatThrownBy(() -> reflectionIsConfinedToTheWireRegistry().check(offender))
         .isInstanceOf(AssertionError.class)
@@ -2047,18 +2691,89 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.lang.ClassLoader.loadClass")
         .hasMessageContaining("TransportHiddenCryptoFixture.cipherByHandle")
         .hasMessageContaining("java.lang.invoke.MethodHandles.lookup")
+        .as("java.lang.reflect.Type is closed like the rest of the package (round 1 pass 2)")
+        .hasMessageContaining("TransportHiddenCryptoFixture.typeToken")
         .satisfies(
             e ->
                 assertThat(e.getMessage())
-                    .as("compiler-generated invokedynamic and Gson's Type token are no reflection")
+                    .as("compiler-generated invokedynamic is no reflection, WireRegistry is home")
                     .doesNotContain("allowedInvokedynamic")
                     .doesNotContain("Pair")
                     .doesNotContain("PeerInHandshake")
-                    .doesNotContain("allowedTypeToken"));
+                    .doesNotContain("<im.redpanda.core.WireRegistry."));
     assertThatThrownBy(() -> portsAreImplementedInTheAdapterPackageOnly().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(TransportHiddenCryptoFixture.class.getName() + "$OwnAead")
         .hasMessageContaining(TransportHiddenCryptoFixture.class.getName() + "$OwnKdf");
+  }
+
+  /**
+   * Review round 1 pass 2 (J7r-1): {@code java.beans} reached {@code javax.crypto.Cipher} by name
+   * and built an {@code Aead} without a class file, and none of it named {@code java.lang.reflect}.
+   * The whole family is closed, and so are the reflective members of {@code Class}; the updater's
+   * {@code com.sun.net.httpserver} stays open.
+   */
+  @Test
+  void reflectionRule_rejectsEveryJdkAreaThatCallsCodeByName() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(TransportCodeByNameFixture.class, WireRegistry.class, Peer.class);
+
+    assertThatThrownBy(() -> reflectionIsConfinedToTheWireRegistry().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportCodeByNameFixture.beansCipher")
+        .hasMessageContaining("java.beans.Expression")
+        .hasMessageContaining("java.beans.Statement")
+        .hasMessageContaining("TransportCodeByNameFixture.beansAead")
+        .hasMessageContaining("java.beans.EventHandler")
+        .hasMessageContaining("TransportCodeByNameFixture.script")
+        .hasMessageContaining("TransportCodeByNameFixture.instrumentation")
+        .hasMessageContaining("TransportCodeByNameFixture.jmx")
+        .hasMessageContaining("TransportCodeByNameFixture.rmi")
+        .hasMessageContaining("TransportCodeByNameFixture.jndi")
+        .hasMessageContaining("TransportCodeByNameFixture.jdkInternal")
+        .hasMessageContaining("TransportCodeByNameFixture.vendor")
+        .hasMessageContaining("TransportCodeByNameFixture.methodByName")
+        .hasMessageContaining("java.lang.Class.getMethod")
+        .hasMessageContaining("TransportCodeByNameFixture.constructorByName")
+        .hasMessageContaining("java.lang.Class.getDeclaredConstructor")
+        .hasMessageContaining("TransportCodeByNameFixture.newInstance")
+        .hasMessageContaining("java.lang.Class.newInstance")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the updater's HTTP server, the real home and a real context class")
+                    .doesNotContain("allowedHttpServer")
+                    .doesNotContain("<im.redpanda.core.WireRegistry.")
+                    .doesNotContain("<im.redpanda.transport.Peer."));
+  }
+
+  /**
+   * The reflection home itself gets what {@code WireRegistry} uses: {@code getDeclaredFields},
+   * reading a {@code Field}, {@code Modifier}. Opening or writing a field and reaching for methods
+   * are closed there too. The fixture stands in for the home.
+   */
+  @Test
+  void reflectionRule_givesTheHomeWhatWireRegistryReadsAndNothingElse() {
+    // Peer: a class outside the home, so that every part of the rule has a subject
+    JavaClasses home =
+        new ClassFileImporter().importClasses(ReflectionHomeFixture.class, Peer.class);
+
+    assertThatThrownBy(
+            () ->
+                reflectionIsConfinedTo(ReflectionHomeFixture.class.getName().replace(".", "\\."))
+                    .check(home))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("ReflectionHomeFixture.openAndWrite")
+        .hasMessageContaining("java.lang.reflect.Field.setAccessible")
+        .hasMessageContaining("java.lang.reflect.Field.setByte")
+        .hasMessageContaining("ReflectionHomeFixture.methods")
+        .hasMessageContaining("java.lang.Class.getDeclaredMethods")
+        .hasMessageContaining("java.lang.reflect.Method")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .doesNotContain("ReflectionHomeFixture.allowedConstants"));
   }
 
   @Test
@@ -2140,6 +2855,54 @@ class BoundedContextArchitectureTest {
                     .doesNotContain("EntryPointSuiteFixture.ownSuite")
                     .doesNotContain("EntryPointSuiteFixture.linkSuite")
                     .doesNotContain("EntryPointSuiteFixture.seal"));
+  }
+
+  @Test
+  void suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly_andTheListIsExact() {
+    suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly().check(productionClasses());
+    assertThat(suiteOrPortDeclarationsOutside(productionClasses()))
+        .as(
+            "open declarations outside the crypto core whose signature involves a suite or a port:"
+                + " a new one is a new way to hand a suite on and goes on"
+                + " SUITE_OR_PORT_DECLARATIONS_OUTSIDE on purpose; a missing one means the list is"
+                + " stale")
+        .containsExactlyElementsOf(SUITE_OR_PORT_DECLARATIONS_OUTSIDE);
+  }
+
+  /**
+   * Review round 1 pass 2 (J7r-4): the three ways the review handed out {@code PeerInHandshake}'s
+   * suite without the entry point returning it — a callback, a global holder of another class, a
+   * setter — and their relatives. {@code linkSuiteAsObject()} passes: an {@code Object} is no suite
+   * type (see the "cannot see" block).
+   */
+  @Test
+  void suiteHandOverRule_rejectsACallbackAHolderAndASetter() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(SuiteHandOverFixture.class, Peer.class);
+
+    assertThatThrownBy(
+            () -> suitesAndPortsAreHandedOnThroughThePinnedDeclarationsOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteHandOverFixture.withLinkSuite(java.util.function.Consumer)")
+        .hasMessageContaining("Field <im.redpanda.transport.SuiteHandOverFixture.holder>")
+        .hasMessageContaining("Field <im.redpanda.transport.SuiteHandOverFixture.aeadReference>")
+        .hasMessageContaining("SuiteHandOverFixture.setHolder(im.redpanda.crypto.suite.LinkSuite)")
+        .hasMessageContaining("SuiteHandOverFixture.<init>(im.redpanda.crypto.suite.OnionSuite)")
+        .hasMessageContaining("SuiteHandOverFixture.signers()")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("private members and lambdas are allowed; an Object cannot be seen")
+                    .doesNotContain("ownSuite")
+                    .doesNotContain("privateUse")
+                    .doesNotContain("lambda$")
+                    .doesNotContain("linkSuiteAsObject"));
+    assertThat(suiteOrPortDeclarationsOutside(offender))
+        .as("the key format of the list")
+        .contains(
+            "im.redpanda.transport.SuiteHandOverFixture.holder",
+            "im.redpanda.transport.SuiteHandOverFixture.<init>(OnionSuite)",
+            "im.redpanda.transport.SuiteHandOverFixture.withLinkSuite(Consumer)");
   }
 
   @Test

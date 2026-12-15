@@ -64,9 +64,28 @@ public final class TransportHiddenCryptoFixture {
     return new JsonObject().size();
   }
 
-  /** Allowed: Gson's type tokens hand out {@code java.lang.reflect.Type}, a marker interface. */
-  public static String allowedTypeToken(Type type) {
+  /**
+   * {@code java.lang.reflect.Type}: production does not name it any more (round 1 pass 2), so it is
+   * closed like the rest of {@code java.lang.reflect}; a {@code Type} is a cast away from a {@code
+   * Class}.
+   */
+  public static String typeToken(Type type) {
     return type.getTypeName();
+  }
+
+  /** SecureRandom output behind a java.util name. */
+  public static String secureRandomByUuid() {
+    return UUID.randomUUID().toString();
+  }
+
+  /** SHA-1 in a sub-package of a listed library (io.sentry is listed, io.sentry.util is not). */
+  public static String sentrySha1(String text) {
+    return io.sentry.util.StringUtils.calculateStringHash(text, io.sentry.NoOpLogger.getInstance());
+  }
+
+  /** MD5 in log4j-core (org.apache.logging.log4j is listed, its core.util is not). */
+  public static String log4jMd5(String text) {
+    return org.apache.logging.log4j.core.util.NameUtil.md5(text);
   }
 
   /** Allowed: all of this is invokedynamic with a java.lang.invoke bootstrap, none of it named. */
