@@ -1,0 +1,22 @@
+# Golden values of im.redpanda.golden — do not edit by hand.
+# How to regenerate, and when that is legitimate: see GoldenFile.java.
+accept.activate-encryption.bob = 03d8a15f6826575b9724a37b1d92799f1c577bf7e564b1eccbb5fdfaae9330e70b
+accept.request-public-key.bob = 01
+coalesced.activate-encryption.bob = 039b31cdd3d12bed27f73eaa3a924b248b365090baebbb214ffdb9f4d73003601e
+coalesced.first-ping.bob = 0000001d00000000000000000000000000540f81c4e91eeeb75dff9a0127deaad9
+coalesced.request-public-key.bob = 01
+non-canonical-all-ff.import = rejected
+non-canonical-all-ff.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:4bd32d56a09e016a3a6e04da9d52f6200ab2f98b
+non-canonical-y-p.import = rejected
+non-canonical-y-p.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:4bd32d56a09e016a3a6e04da9d52f6200ab2f98b
+other-identity.import = accepted:386493d240c016c5a1989818da5d8cb15f314e0b
+other-identity.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:4bd32d56a09e016a3a6e04da9d52f6200ab2f98b
+separate.activate-encryption.bob = 03dadbe782cff3ef3a3f8026c22a327fca9fb83c88494be68aee7c3e68860a1265
+separate.first-ping.bob = 0000001d000000000000000000000000eeece57043dcfa9bf82f20c207028f8880
+separate.request-public-key.bob = 01
+small-order-8-own-hello.import = rejected
+small-order-8-own-hello.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:1381231a2021f331f1b9b69d2f5ff04a2cc77582
+small-order-8.import = rejected
+small-order-8.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:4bd32d56a09e016a3a6e04da9d52f6200ab2f98b
+small-order-identity.import = rejected
+small-order-identity.outcome = status=2 channel-open=false key-valid=false in-handshake=true random-bytes=0 bob-wrote=-+eof node-id=id-only:4bd32d56a09e016a3a6e04da9d52f6200ab2f98b
