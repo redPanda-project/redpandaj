@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.CryptoUtils;
 import java.lang.reflect.Method;
@@ -114,7 +115,8 @@ class ConnectionHandlerCoalescedHandshakeTest {
     // initiatedByUs == false server-side: the server sends with serverKey and receives with
     // clientKey (see PeerInHandshake#calculateSharedSecretV23) - we mirror that from the other
     // end.
-    GcmFramedStreams clientStreams = new GcmFramedStreams(clientKey, serverKey);
+    GcmFramedStreams clientStreams =
+        new GcmFramedStreams(Protocol23Suites.link().aead(), clientKey, serverKey);
 
     // build ACTIVATE_ENCRYPTION (+ our ephemeral key) and our first encrypted frame (PING,
     // counter 0) back to back, and write them in a *single* write() call - exactly what lets the
@@ -124,7 +126,8 @@ class ConnectionHandlerCoalescedHandshakeTest {
     activate.put(clientEphemeral.generatePublicKey().getEncoded());
     activate.flip();
 
-    ByteBuffer firstFrame = ByteBuffer.allocate(1 + GcmFramedStreams.FRAME_OVERHEAD);
+    ByteBuffer firstFrame =
+        ByteBuffer.allocate(1 + GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()));
     clientStreams.encrypt(ByteBuffer.wrap(new byte[] {Command.PING}), firstFrame);
     firstFrame.flip();
 

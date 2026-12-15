@@ -1,33 +1,32 @@
 package im.redpanda.transport;
 
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.KeyPair;
+import im.redpanda.crypto.suite.LinkSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
-import java.security.InvalidKeyException;
-import java.security.SecureRandom;
-import java.util.Arrays;
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 
 /**
  * Connection state during the TCP handshake (protocol v23, MS03): 64-byte NodeId public key
  * exchange (Ed25519 verify key + X25519 encryption key), ephemeral X25519 key exchange, HKDF-SHA256
  * session keys, framed AES-256-GCM ({@link GcmFramedStreams}). The v22 transition path
  * (brainpool/AES-CTR) was removed in sdd02 phase 2.
+ *
+ * <p>The algorithms are those of the connection's {@link LinkSuite}; this class holds the handshake
+ * state and delegates the key schedule to {@link LinkKeySchedule} and the framing to {@link
+ * GcmFramedStreams}, each of which takes the suite as a parameter.
  */
 public class PeerInHandshake {
 
   /** v23: HKDF info strings for the per-direction session keys. */
-  public static final byte[] HKDF_INFO_TCP_CLIENT = "tcp-client".getBytes();
+  public static final byte[] HKDF_INFO_TCP_CLIENT = LinkKeySchedule.INFO_TCP_CLIENT;
 
-  public static final byte[] HKDF_INFO_TCP_SERVER = "tcp-server".getBytes();
-
-  private static final SecureRandom EPHEMERAL_RANDOM = new SecureRandom();
+  public static final byte[] HKDF_INFO_TCP_SERVER = LinkKeySchedule.INFO_TCP_SERVER;
 
   String ip;
   int port = 0;
@@ -47,8 +46,11 @@ public class PeerInHandshake {
   boolean awaitingEncryption = false;
   boolean encryptionActive = false;
 
+  /** The link suite of this connection; every algorithm and length below comes from it. */
+  private final LinkSuite linkSuite;
+
   // ---- v23 state ----
-  private X25519PrivateKeyParameters ephemeralKeyFromUs;
+  private KeyPair ephemeralKeyFromUs;
   private byte[] ephemeralPublicFromThem;
   private byte[] sendKey;
   private byte[] receiveKey;
@@ -69,19 +71,37 @@ public class PeerInHandshake {
 
   /** Incoming connection (accepted by our ServerSocketChannel). */
   public PeerInHandshake(String ip, SocketChannel socketChannel) {
-    this.ip = ip;
-    this.socketChannel = socketChannel;
-    this.initiatedByUs = false;
-    createdAt = System.currentTimeMillis();
+    this(ip, null, socketChannel, false, protocol23LinkSuite());
   }
 
   /** Outgoing connection (initiated by us). */
   public PeerInHandshake(String ip, Peer peer, SocketChannel socketChannel) {
+    this(ip, peer, socketChannel, true, protocol23LinkSuite());
+  }
+
+  /**
+   * A handshake over the given link suite. The public constructors pass the protocol-23 suite;
+   * tests run the same handshake over other registry rows (MS-CA §8.2).
+   *
+   * @param initiatedByUs true for an outgoing connection (we are the TCP client)
+   */
+  PeerInHandshake(
+      String ip, Peer peer, SocketChannel socketChannel, boolean initiatedByUs, LinkSuite suite) {
     this.ip = ip;
     this.peer = peer;
     this.socketChannel = socketChannel;
-    this.initiatedByUs = true;
+    this.initiatedByUs = initiatedByUs;
+    this.linkSuite = suite;
     createdAt = System.currentTimeMillis();
+  }
+
+  /**
+   * The link suite of a protocol-23 connection. Protocol 23 negotiates nothing, so this is a
+   * constant; it is the one place where the transport context asks {@link Protocol23Suites}, and
+   * the place where MS-CA phase 2 (protocol 24) puts the negotiated suite instead.
+   */
+  private static LinkSuite protocol23LinkSuite() {
+    return Protocol23Suites.link();
   }
 
   /**
@@ -300,12 +320,23 @@ public class PeerInHandshake {
   // v23: ephemeral X25519 key exchange + HKDF key schedule
   // -------------------------------------------------------------------------------------------
 
-  /** Our 32-byte ephemeral X25519 public key (the keypair is generated on first call). */
+  /**
+   * Our encoded ephemeral public key of the link suite's key agreement (32 bytes X25519 in protocol
+   * 23). The key pair is generated on the first call, not earlier.
+   */
   public byte[] getEphemeralPublicFromUs() {
     if (ephemeralKeyFromUs == null) {
-      ephemeralKeyFromUs = new X25519PrivateKeyParameters(EPHEMERAL_RANDOM);
+      ephemeralKeyFromUs = linkSuite.keyAgreement().generateKeyPair();
     }
-    return ephemeralKeyFromUs.generatePublicKey().getEncoded();
+    return ephemeralKeyFromUs.publicKey().bytes();
+  }
+
+  /**
+   * Length of an encoded ephemeral public key on this connection, i.e. of the payload of
+   * ACTIVATE_ENCRYPTION — read from the link suite's key agreement.
+   */
+  int ephemeralPublicKeyLength() {
+    return linkSuite.keyAgreement().publicKeyLength();
   }
 
   public void setEphemeralPublicFromThem(byte[] ephemeralPublicFromThem) {
@@ -314,13 +345,13 @@ public class PeerInHandshake {
 
   /**
    * Derives the session keys for this connection: X25519(ephemeralA, ephemeralB) + HKDF-SHA256 with
-   * the sorted verify keys as salt (v23).
+   * the sorted verify keys as salt (v23). This method only resolves the inputs from the handshake
+   * state; the schedule itself is {@link LinkKeySchedule#derive}.
    *
    * @throws PeerProtocolException if the peer's ephemeral key is a degenerate X25519 point (RFC
-   *     7748 contributory-behaviour check, see {@link CryptoUtils#x25519}). A conforming client
-   *     derives its ephemeral public key from a random scalar and can never produce one, so this
-   *     only ever fires for a broken or hostile peer: drop the handshake quietly, like every other
-   *     protocol violation on this path.
+   *     7748 contributory-behaviour check). A conforming client derives its ephemeral public key
+   *     from a random scalar and can never produce one, so this only ever fires for a broken or
+   *     hostile peer: drop the handshake quietly, like every other protocol violation on this path.
    */
   public void calculateSharedSecret(ServerContext serverContext) throws PeerProtocolException {
     NodeId peerNodeId = resolvePeerNodeId();
@@ -331,39 +362,16 @@ public class PeerInHandshake {
       throw new RuntimeException("calculateSharedSecret: ephemeral keys not exchanged yet");
     }
 
-    byte[] shared;
-    try {
-      shared =
-          CryptoUtils.x25519(
-              ephemeralKeyFromUs, new X25519PublicKeyParameters(ephemeralPublicFromThem, 0));
-    } catch (InvalidKeyException e) {
-      throw new PeerProtocolException(
-          "degenerate ephemeral X25519 key from peer: " + e.getMessage());
-    }
-
-    byte[] ourVerifyKey = serverContext.getNodeId().getVerifyKeyBytes();
-    byte[] theirVerifyKey = peerNodeId.getVerifyKeyBytes();
-
-    byte[] minKey =
-        compareUnsigned(ourVerifyKey, theirVerifyKey) <= 0 ? ourVerifyKey : theirVerifyKey;
-    byte[] maxKey = minKey == ourVerifyKey ? theirVerifyKey : ourVerifyKey;
-
-    byte[] clientKey =
-        CryptoUtils.hkdfSha256(shared, minKey, HKDF_INFO_TCP_CLIENT, CryptoUtils.AES_KEY_LEN);
-    byte[] serverKey =
-        CryptoUtils.hkdfSha256(shared, maxKey, HKDF_INFO_TCP_SERVER, CryptoUtils.AES_KEY_LEN);
-
-    if (initiatedByUs) {
-      sendKey = clientKey;
-      receiveKey = serverKey;
-    } else {
-      sendKey = serverKey;
-      receiveKey = clientKey;
-    }
-  }
-
-  private static int compareUnsigned(byte[] a, byte[] b) {
-    return Arrays.compareUnsigned(a, b);
+    LinkKeySchedule.SessionKeys sessionKeys =
+        LinkKeySchedule.derive(
+            linkSuite,
+            ephemeralKeyFromUs.privateKey(),
+            ephemeralPublicFromThem,
+            serverContext.getNodeId().getVerifyKeyBytes(),
+            peerNodeId.getVerifyKeyBytes(),
+            initiatedByUs);
+    sendKey = sessionKeys.sendKey();
+    receiveKey = sessionKeys.receiveKey();
   }
 
   public boolean isWeSendOurRandom() {
@@ -405,7 +413,7 @@ public class PeerInHandshake {
     if (sendKey == null || receiveKey == null) {
       throw new IllegalStateException("activateEncryption: session keys not derived yet");
     }
-    peerChiperStreams = new GcmFramedStreams(sendKey, receiveKey);
+    peerChiperStreams = new GcmFramedStreams(linkSuite.aead(), sendKey, receiveKey);
   }
 
   public PeerChiperStreams getPeerChiperStreams() {

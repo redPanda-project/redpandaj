@@ -853,13 +853,14 @@ public class ConnectionHandler extends Thread {
       } else if (command == Command.ACTIVATE_ENCRYPTION) {
 
         /**
-         * We received the byte to activate the encryption; the payload is the 32-byte ephemeral
-         * X25519 public key of the peer (v23).
+         * We received the byte to activate the encryption; the payload is the ephemeral public key
+         * of the peer, as long as the link suite's key agreement says (v23: 32-byte X25519).
          */
-        if (buffer.remaining() < 32) {
+        int ephemeralKeyLength = peerInHandshake.ephemeralPublicKeyLength();
+        if (buffer.remaining() < ephemeralKeyLength) {
           return carryOverIncompleteCommand(peerInHandshake, buffer);
         }
-        byte[] ephemeralFromThem = new byte[32];
+        byte[] ephemeralFromThem = new byte[ephemeralKeyLength];
         buffer.get(ephemeralFromThem);
         peerInHandshake.setEphemeralPublicFromThem(ephemeralFromThem);
 
