@@ -46,7 +46,8 @@ meaning on every later branch (checked by compiling and running this package on 
   `UpdateTransfer.updateTaskPool`, `SAME_THREAD_TASK_POOL`, `restartAction`).
 - `im.redpanda.transport.HandshakeTestSupport`: `handleHandshakeEvent(ConnectionHandler,
   SelectionKey)` (needs the private `ConnectionHandler.handlePeerInHandshake(SelectionKey)`,
-  reached by reflection — the only reflection of the package).
+  reached by reflection — the only reflection of the package; used by `HandshakeWireGoldenTest`
+  and `HandshakeReceiveGoldenTest`).
 
 ### Production API
 
@@ -66,10 +67,11 @@ meaning on every later branch (checked by compiling and running this package on 
   `redpanda.hashcash.skip=false`), `equals`.
 - `identity.KademliaId`: `new KademliaId()`, `new KademliaId(byte[])`, `getBytes()`.
 - `transport.Peer`: `new Peer(String, int)`, `new Peer(String, int, NodeId)`, `setConnected`,
-  `getNodeId`, `getIp`, `getPort`.
+  `getNodeId`, `getIp`, `getPort`, `isConnected`.
 - `transport.PeerInHandshake`: `new PeerInHandshake(String, SocketChannel)`, `new
   PeerInHandshake(String, Peer, SocketChannel)`, `setNodeId`, `setStatus`, `getStatus`, `setKey`,
-  `getIdentity`, `getPort`, `getEphemeralPublicFromUs`, `setEphemeralPublicFromThem`,
+  `getIdentity`, `getPort`, `getNodeId`, `getPeer`, `getEphemeralPublicFromUs`,
+  `setEphemeralPublicFromThem`,
   `calculateSharedSecret(ServerContext) throws PeerProtocolException`, `activateEncryption`
   (`IllegalStateException` without keys), `isEncryptionActive`, `getPeerChiperStreams`.
 - `transport.PeerChiperStreams`: `encrypt(ByteBuffer, ByteBuffer)`, `decrypt(ByteBuffer,
@@ -78,7 +80,8 @@ meaning on every later branch (checked by compiling and running this package on 
   `parseHandshake(ServerContext, PeerInHandshake, ByteBuffer)`, `sendPublicKeyToPeer(ServerContext,
   PeerInHandshake)`.
 - `transport.ConnectionHandler`: `new ConnectionHandler(ServerContext, boolean)`,
-  `removePeerInHandshake(PeerInHandshake)`; `transport.ByteBufferPool.init()`.
+  `addPeerInHandshake(PeerInHandshake)`, `removePeerInHandshake(PeerInHandshake)`, the static
+  `peerInHandshakes` list; `transport.ByteBufferPool.init()`.
 - `transport.InboundCommandProcessor`: `new InboundCommandProcessor(ServerContext)`,
   `parseCommand(byte, ByteBuffer, Peer)`.
 - `routing`: `GMParser.parse(ServerContext, byte[])`, `GMContent.getContent()`, `new
