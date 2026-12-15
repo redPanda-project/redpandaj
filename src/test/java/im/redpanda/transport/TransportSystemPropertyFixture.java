@@ -18,6 +18,11 @@ public final class TransportSystemPropertyFixture {
     System.setProperty("java.security.egd", "file:/dev/zero");
   }
 
+  /** An overload of a pinned site, which the pin by name alone admitted (review 08-2). */
+  public static void weakEgd(String source) {
+    System.setProperty("java.security.egd", source);
+  }
+
   /** The same through a method reference, which is no call instruction. */
   public static String clearByReference() {
     UnaryOperator<String> clear = System::clearProperty;
