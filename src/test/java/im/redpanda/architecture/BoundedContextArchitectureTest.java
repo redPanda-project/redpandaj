@@ -2530,7 +2530,7 @@ class BoundedContextArchitectureTest {
 
   private static final DescribedPredicate<JavaMember> PINNED_OR_FREE_OF_SUITES_AND_PORTS =
       DescribedPredicate.describe(
-          "be private, free of suite and port types, or on SUITE_OR_PORT_DECLARATIONS_OUTSIDE",
+          "private, free of suite and port types, or on SUITE_OR_PORT_DECLARATIONS_OUTSIDE",
           member ->
               !anOpenDeclarationOutside(member)
                   || !involvesASuiteOrAPort(member)
