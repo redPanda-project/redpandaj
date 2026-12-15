@@ -7,6 +7,7 @@ import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPac
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.tngtech.archunit.base.DescribedPredicate;
@@ -30,6 +31,7 @@ import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.transport.Peer;
+import im.redpanda.transport.TransportAdapterFixture;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.util.ArrayList;
@@ -332,6 +334,44 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterContextFixture.class.getName())
         .hasMessageContaining(Peer.class.getName());
+  }
+
+  /**
+   * TD320: the adapter package is named in exactly one place outside itself, the composition root
+   * ({@code im.redpanda.App} installs the BouncyCastle provider through {@code
+   * BcProviderRegistration}). Everybody else gets port implementations through the {@code
+   * AlgorithmProvider} SPI, so swapping or adding a provider touches the root and nothing else.
+   */
+  static ArchRule onlyTheCompositionRootKnowsTheAdapters() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackages("im.redpanda", "im.redpanda.crypto.provider.bc..")
+        .should()
+        .dependOnClassesThat()
+        .resideInAPackage("im.redpanda.crypto.provider.bc..")
+        .because(
+            "the adapters are wired in the composition root and nowhere else (MS-CA §8.1, TD320);"
+                + " a context that names an adapter has bypassed the ports");
+  }
+
+  @Test
+  void theAdaptersAreKnownToTheCompositionRootOnly() {
+    onlyTheCompositionRootKnowsTheAdapters().check(productionClasses);
+  }
+
+  @Test
+  void adapterRule_rejectsAContextClassThatNamesAnAdapter() {
+    // Peer: a class outside the root that names no adapter, so the rule has a clean subject too
+    JavaClasses context =
+        new ClassFileImporter()
+            .importClasses(
+                TransportAdapterFixture.class, BcAlgorithmProvider.class, AlgId.class, Peer.class);
+
+    assertThatThrownBy(() -> onlyTheCompositionRootKnowsTheAdapters().check(context))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportAdapterFixture.adapter")
+        .hasMessageContaining(BcAlgorithmProvider.class.getName())
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
   }
 
   @Test
