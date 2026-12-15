@@ -320,6 +320,21 @@ class CryptoRegistryTest {
     assertThat(known).isSorted().doesNotHaveDuplicates();
   }
 
+  /**
+   * The registry formats and orders ids itself, from the u16 the codec writes, so {@code
+   * toString()} (a log format) can change without changing the files. Sign bit and both ends of the
+   * range included.
+   */
+  @Test
+  void theRegistryFormatsIdsFromTheirEncodingNotFromToString() {
+    for (int value : new int[] {0x0000, 0x0181, 0x7FFF, 0x8000, 0xFF01, 0xFFFF}) {
+      String expected = String.format("0x%04X", value);
+      assertThat(RegistryAlgorithms.hex(AlgId.of(value))).isEqualTo(expected);
+      assertThat(RegistryAlgorithms.hex(SuiteId.of(value))).isEqualTo(expected);
+      assertThat(RegistryAlgorithms.u16(AlgId.of(value))).isEqualTo(value);
+    }
+  }
+
   /** The JSON is written by hand, so its string escaping is pinned here. */
   @Test
   void jsonStringsSurviveQuotesBackslashesControlAndNonAsciiCharacters() {
