@@ -20,7 +20,15 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -153,6 +161,67 @@ class ConnectionHandlerHalfOpenCapTest {
         .isEqualTo("the source 192.0.2.1, cap 32 half-open handshakes per IPv4 address");
     assertThat(handler.describeHalfOpenCap(InetAddress.getByName("2001:db8:1:2::1")))
         .isEqualTo("the /48 2001:db8:1::/48, cap 48 half-open handshakes per /48");
+  }
+
+  @Test
+  void evictionsAreSummarisedInOneLineWithCountKeyAndCapAndNoStackTrace() throws Exception {
+    String loggerName = ConnectionHandler.class.getName();
+    List<LogEvent> events = new CopyOnWriteArrayList<>();
+    LoggerContext context = (LoggerContext) LogManager.getContext(false);
+    AbstractAppender appender =
+        new AbstractAppender("HalfOpenCapEvictionLog", null, null, true, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            events.add(event.toImmutable());
+          }
+        };
+    appender.start();
+    LoggerConfig loggerConfig = new LoggerConfig(loggerName, Level.ALL, false);
+    loggerConfig.addAppender(appender, Level.ALL, null);
+    context.getConfiguration().addLogger(loggerName, loggerConfig);
+    context.updateLoggers();
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      ConnectionHandler handler = handler(1, 1);
+      for (int i = 0; i < 4; i++) {
+        acceptOne(handler, serverChannel);
+      }
+      assertThat(handler.getHalfOpenHandshakeCap().evictedTotal()).isEqualTo(3);
+    } finally {
+      context.getConfiguration().removeLogger(loggerName);
+      context.updateLoggers();
+      appender.stop();
+    }
+    List<LogEvent> summaries =
+        events.stream()
+            .filter(e -> e.getMessage().getFormattedMessage().contains("half-open handshake cap"))
+            .toList();
+    // the first eviction is reported right away, the next two wait for the interval to pass
+    assertThat(summaries).hasSize(1);
+    assertThat(summaries.getFirst().getLevel()).isEqualTo(Level.WARN);
+    assertThat(summaries.getFirst().getThrown()).isNull();
+    assertThat(summaries.getFirst().getMessage().getFormattedMessage())
+        .contains("closed 1 ")
+        .contains("the source 127.0.0.1")
+        .contains("cap 1 half-open handshakes per IPv4 address");
+  }
+
+  @Test
+  void aConnectionToOurselvesGivesTheSlotBack() throws Exception {
+    runHandshakeEnd(
+        (peerInHandshake, identity, client) -> {
+          // the 30-byte handshake announces our own identity
+          peerInHandshake.setStatus(0);
+          peerInHandshake.setIdentity(null);
+          ByteBuffer handshake = ByteBuffer.allocate(30);
+          handshake.put("3m3w".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+          handshake.put((byte) im.redpanda.core.Server.VERSION);
+          handshake.put((byte) 0);
+          handshake.put(serverContext.getOwnNodeId().getBytes());
+          handshake.putInt(0);
+          handshake.flip();
+          client.write(handshake);
+        });
   }
 
   // ---------------------------------------------------------------------------------------------
