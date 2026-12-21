@@ -55,8 +55,9 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .contains("(format version 2)")
         .endsWith(
-            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: none"
-                + " yet\n- anchorSets: none yet\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
+            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: S-C"
+                + " [`0x0201`], S-H [`0x0201` `0x0203`]\n- anchorSets: anchor-node-v1 [`0x0201`"
+                + " `0x0203` `0x0210`]\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
                 + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`\n");
   }
 
@@ -123,9 +124,17 @@ class CryptoRegistryTest {
     assertThat(root.getAsJsonObject("values").keySet())
         .containsExactly("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
     JsonObject values = root.getAsJsonObject("values");
-    for (String section : List.of("limits", "lifetimes", "signatureSets", "anchorSets")) {
+    for (String section : List.of("limits", "lifetimes")) {
       assertThat(values.getAsJsonObject(section).keySet()).isEmpty();
     }
+    JsonObject signatureSets = values.getAsJsonObject("signatureSets");
+    assertThat(signatureSets.keySet()).containsExactly("S-C", "S-H");
+    assertThat(signatureSets.get("S-C").toString()).isEqualTo("[\"0x0201\"]");
+    assertThat(signatureSets.get("S-H").toString()).isEqualTo("[\"0x0201\",\"0x0203\"]");
+    JsonObject anchorSets = values.getAsJsonObject("anchorSets");
+    assertThat(anchorSets.keySet()).containsExactly("anchor-node-v1");
+    assertThat(anchorSets.get("anchor-node-v1").toString())
+        .isEqualTo("[\"0x0201\",\"0x0203\",\"0x0210\"]");
     JsonObject fixedPurpose = values.getAsJsonObject("fixedPurpose");
     assertThat(fixedPurpose.keySet())
         .containsExactly("fingerprint", "proofOfWork", "negativeCache", "updateDigest");
@@ -144,7 +153,8 @@ class CryptoRegistryTest {
 
     JsonArray algorithms = root.getAsJsonArray("algorithms");
     assertThat(ids(algorithms))
-        .containsExactly("0x0181", "0x0201", "0x0301", "0x0401", "0x0501", "0x0502");
+        .containsExactly(
+            "0x0181", "0x0201", "0x0203", "0x0210", "0x0301", "0x0401", "0x0501", "0x0502");
     LinkSuite link = Protocol23Suites.link();
     JsonObject x25519 = algorithms.get(0).getAsJsonObject();
     assertThat(x25519.get("role").getAsString()).isEqualTo("DH");
@@ -171,7 +181,12 @@ class CryptoRegistryTest {
         standard.signature().signer().seedLength(),
         "signature",
         standard.signature().signer().signatureLength());
-    JsonObject aes = algorithms.get(2).getAsJsonObject();
+    for (int i = 2; i <= 3; i++) {
+      JsonObject postQuantum = algorithms.get(i).getAsJsonObject();
+      assertThat(postQuantum.get("role").getAsString()).isEqualTo("SIG");
+      assertThat(postQuantum.get("name").getAsString()).containsAnyOf("ML-DSA-87", "SLH-DSA");
+    }
+    JsonObject aes = algorithms.get(4).getAsJsonObject();
     assertThat(aes.get("role").getAsString()).isEqualTo("AEAD");
     assertLengths(
         aes,
@@ -181,12 +196,12 @@ class CryptoRegistryTest {
         link.aead().nonceLength(),
         "tag",
         link.aead().tagLength());
-    JsonObject hkdf = algorithms.get(3).getAsJsonObject();
+    JsonObject hkdf = algorithms.get(5).getAsJsonObject();
     assertThat(hkdf.get("role").getAsString()).isEqualTo("KDF");
     assertLengths(hkdf, "hash", link.kdf().hashLength(), "maxExpand", link.kdf().maxExpandLength());
     String[] fixedPurposes = {"fingerprint", "updateDigest"};
     for (int i = 0; i < fixedPurposes.length; i++) {
-      JsonObject digest = algorithms.get(4 + i).getAsJsonObject();
+      JsonObject digest = algorithms.get(6 + i).getAsJsonObject();
       assertThat(digest.get("role").getAsString()).isEqualTo("HASH");
       assertLengths(
           digest, "hash", standard.fixedPurposeDigest(fixedPurposes[i]).orElseThrow().length());
@@ -264,7 +279,12 @@ class CryptoRegistryTest {
         .contains("limits, lifetimes, signatureSets, anchorSets, fixedPurpose")
         .contains("A mirror compares values exactly and fails on an unknown key")
         .contains("does not raise formatVersion but needs a mirror sync");
-    assertThat(notes).hasSize(11);
+    assertThat(notes.get(11))
+        .startsWith("values.signatureSets (protocol 24, SPEC-crypto-agility 2.3)")
+        .contains(
+            "\"rp-sig-v1\" || u8(len(context)) || context || u16(n) || u16(alg_id_1) ..."
+                + " u16(alg_id_n) || message");
+    assertThat(notes).hasSize(12);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
@@ -401,6 +421,16 @@ class CryptoRegistryTest {
           .getAsJsonObject()
           .getAsJsonArray("algorithms")
           .forEach(id -> assertThat(known).contains(id.getAsString()));
+    }
+    for (String section : List.of("signatureSets", "anchorSets")) {
+      root.getAsJsonObject("values")
+          .getAsJsonObject(section)
+          .entrySet()
+          .forEach(
+              set ->
+                  set.getValue()
+                      .getAsJsonArray()
+                      .forEach(id -> assertThat(known).contains(id.getAsString())));
     }
     assertThat(known).isSorted().doesNotHaveDuplicates();
   }

@@ -60,7 +60,11 @@ class PublishedRowsTest {
             "suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
             "scheme S-C | algorithms=0x0201 encoding=raw",
             "alg HASH 0x0501 SHA-256 (FIPS 180-4) | hash=32",
-            "alg HASH 0x0502 SHA-512 (FIPS 180-4) | hash=64");
+            "alg HASH 0x0502 SHA-512 (FIPS 180-4) | hash=64",
+            "alg SIG 0x0203 ML-DSA-87 (FIPS 204) | publicKey=2592 privateKey=32 seed=32"
+                + " signature=4627",
+            "alg SIG 0x0210 SLH-DSA-SHA2-256s (FIPS 205) | publicKey=64 privateKey=96 seed=96"
+                + " signature=29792");
   }
 
   @Test
@@ -69,7 +73,11 @@ class PublishedRowsTest {
         .contains(
             "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
             "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16",
-            "scheme S-C | algorithms=0x0201 encoding=raw");
+            "scheme S-C | algorithms=0x0201 encoding=raw",
+            "alg SIG 0x0203 ML-DSA-87 (FIPS 204) | publicKey=2592 privateKey=32 seed=32"
+                + " signature=4627",
+            "alg SIG 0x0210 SLH-DSA-SHA2-256s (FIPS 205) | publicKey=64 privateKey=96 seed=96"
+                + " signature=29792");
   }
 
   /** Review pass 2, finding 2: the signature scheme's composition is compared exactly. */

@@ -16,8 +16,10 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.routing.FlaschenpostV2;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +28,8 @@ class StandardSuitesTest {
 
   private static final AlgId X25519_RAW = AlgId.of(0x0181);
   private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId ML_DSA_87 = AlgId.of(0x0203);
+  private static final AlgId SLH_DSA_SHA2_256S = AlgId.of(0x0210);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
   private static final AlgId SHA_256 = AlgId.of(0x0501);
@@ -112,6 +116,43 @@ class StandardSuitesTest {
 
     assertThat(rebuilt.suites()).isEqualTo(standard.suites());
     assertThat(rebuilt.signature()).isEqualTo(standard.signature());
+    for (String name : List.of("S-C", "S-H")) {
+      assertThat(rebuilt.signatureSet(name).orElseThrow().members())
+          .isEqualTo(standard.signatureSet(name).orElseThrow().members());
+    }
+    assertThat(rebuilt.anchorSet("anchor-node-v1").orElseThrow().members())
+        .isEqualTo(standard.anchorSet("anchor-node-v1").orElseThrow().members());
+  }
+
+  /**
+   * SPEC-crypto-agility §2.3 and §3.1 (b): the protocol-24 signature sets S-C and S-H and the one
+   * node anchor set at the flag day; the protocol-23 signature scheme S-C is unchanged next to
+   * them.
+   */
+  @Test
+  void signatureSetsAndTheNodeAnchorSetAreRegistered() {
+    assertThat(standard.signatureSet("S-C").orElseThrow().algIds()).containsExactly(ED25519);
+    assertThat(standard.signatureSet("S-H").orElseThrow().algIds())
+        .containsExactly(ED25519, ML_DSA_87);
+    assertThat(standard.anchorSet("anchor-node-v1").orElseThrow().algIds())
+        .containsExactly(ED25519, ML_DSA_87, SLH_DSA_SHA2_256S);
+    assertThat(standard.signatureSet("anchor-node-v1")).as("an anchor set is not a set").isEmpty();
+    assertThat(standard.anchorSet("S-H")).isEmpty();
+    assertThat(standard.signatureSet("S-R")).isEmpty();
+    assertThat(standard.signatureSets().keySet()).containsExactly("S-C", "S-H");
+    assertThat(standard.anchorSets().keySet()).containsExactly("anchor-node-v1");
+    assertThat(standard.algorithmName(ML_DSA_87)).contains("ML-DSA-87 (FIPS 204)");
+    assertThat(standard.algorithmName(SLH_DSA_SHA2_256S)).contains("SLH-DSA-SHA2-256s (FIPS 205)");
+    assertThat(standard.signature().algId()).isEqualTo(ED25519);
+  }
+
+  @Test
+  void aMissingPostQuantumSignatureAdapterIsAClearStartupError() {
+    StubProvider complete = complete();
+    for (AlgId missing : List.of(ML_DSA_87, SLH_DSA_SHA2_256S)) {
+      assertMissing(complete.without(missing, true), "SIG (signer)", missing.toString());
+      assertMissing(complete.without(missing, false), "SIG (verifier)", missing.toString());
+    }
   }
 
   @Test
@@ -300,7 +341,10 @@ class StandardSuitesTest {
 
   /**
    * Answers every lookup of a role with the one port it was given, or with nothing; digests are
-   * answered by the requested id, {@code sha256} for 0x0501 and {@code sha512} for 0x0502.
+   * answered by the requested id, {@code sha256} for 0x0501 and {@code sha512} for 0x0502. Signer
+   * and verifier lookups for 0x0201 get {@code signer} / {@code verifier}; other signature ids are
+   * answered from {@code otherSigners} / {@code otherVerifiers} (by default the post-quantum ports
+   * of the standard registry).
    */
   private record StubProvider(
       DiffieHellman dh,
@@ -309,8 +353,51 @@ class StandardSuitesTest {
       Signer signer,
       Verifier verifier,
       Digest sha256,
-      Digest sha512)
+      Digest sha512,
+      Map<AlgId, Signer> otherSigners,
+      Map<AlgId, Verifier> otherVerifiers)
       implements AlgorithmProvider {
+
+    StubProvider(
+        DiffieHellman dh,
+        Aead aead,
+        Kdf kdf,
+        Signer signer,
+        Verifier verifier,
+        Digest sha256,
+        Digest sha512) {
+      this(dh, aead, kdf, signer, verifier, sha256, sha512, pqSigners(), pqVerifiers());
+    }
+
+    /** This provider without the signer (or the verifier) of one algorithm other than 0x0201. */
+    StubProvider without(AlgId algId, boolean signerHalf) {
+      Map<AlgId, Signer> signers = new HashMap<>(otherSigners);
+      Map<AlgId, Verifier> verifiers = new HashMap<>(otherVerifiers);
+      if (signerHalf) {
+        signers.remove(algId);
+      } else {
+        verifiers.remove(algId);
+      }
+      return new StubProvider(dh, aead, kdf, signer, verifier, sha256, sha512, signers, verifiers);
+    }
+
+    private static Map<AlgId, Signer> pqSigners() {
+      Map<AlgId, Signer> signers = new HashMap<>();
+      anchorMembers().forEach(member -> signers.put(member.algId(), member.signer()));
+      signers.remove(ED25519);
+      return signers;
+    }
+
+    private static Map<AlgId, Verifier> pqVerifiers() {
+      Map<AlgId, Verifier> verifiers = new HashMap<>();
+      anchorMembers().forEach(member -> verifiers.put(member.algId(), member.verifier()));
+      verifiers.remove(ED25519);
+      return verifiers;
+    }
+
+    private static List<SignatureSet.Member> anchorMembers() {
+      return TestSuites.standardRegistry().anchorSet("anchor-node-v1").orElseThrow().members();
+    }
 
     @Override
     public Optional<Kem> kem(AlgId algId) {
@@ -324,12 +411,12 @@ class StandardSuitesTest {
 
     @Override
     public Optional<Signer> signer(AlgId algId) {
-      return Optional.ofNullable(signer);
+      return Optional.ofNullable(algId.equals(ED25519) ? signer : otherSigners.get(algId));
     }
 
     @Override
     public Optional<Verifier> verifier(AlgId algId) {
-      return Optional.ofNullable(verifier);
+      return Optional.ofNullable(algId.equals(ED25519) ? verifier : otherVerifiers.get(algId));
     }
 
     @Override

@@ -9,6 +9,7 @@ import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -37,6 +38,12 @@ import java.util.function.Function;
  * never redefined; {@code crypto-registry-published.txt} keeps every published row. O-C1 and E-C1
  * keep raw X25519 as their composition and are listed as specified.
  *
+ * <p><b>Registered for protocol 24, not yet used</b> (T216): the signature sets S-C (Ed25519) and
+ * S-H (Ed25519 + ML-DSA-87 {@code 0x0203}) of §2.3 and the node anchor set {@value
+ * #ANCHOR_SET_NODE_V1} (Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-256s {@code 0x0210}, §3.1 rule (b)), all
+ * signing with the composite encoding {@code rp-sig-v1} of §2.4 ({@link SignatureSet}). The
+ * protocol-23 signature scheme S-C above stays as it is.
+ *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
  * shared with the light client. Post-quantum rows arrive with their phases.
  *
@@ -55,8 +62,16 @@ final class StandardSuites {
   /** Name of the signature set of §2.3 that today's single Ed25519 scheme stands in for. */
   static final String SIGNATURE_SET_S_C = "S-C";
 
+  /** Name of the signature set S-H of §2.3 (node identities under protocol 24). */
+  static final String SIGNATURE_SET_S_H = "S-H";
+
+  /** Name of the one node anchor set at the flag day (§3.1 rule (b)); never renamed. */
+  static final String ANCHOR_SET_NODE_V1 = "anchor-node-v1";
+
   private static final AlgId X25519_RAW = AlgId.of(0x0181);
   private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId ML_DSA_87 = AlgId.of(0x0203);
+  private static final AlgId SLH_DSA_SHA2_256S = AlgId.of(0x0210);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
   private static final AlgId SHA_256 = AlgId.of(0x0501);
@@ -96,12 +111,38 @@ final class StandardSuites {
         require(provider.signer(ED25519), Signer::algId, "SIG (signer)", ED25519, provider);
     Verifier ed25519Verifier =
         require(provider.verifier(ED25519), Verifier::algId, "SIG (verifier)", ED25519, provider);
+    SignatureSet.Member ed25519 = new SignatureSet.Member(ed25519Signer, ed25519Verifier);
+    SignatureSet.Member mlDsa87 =
+        new SignatureSet.Member(
+            require(provider.signer(ML_DSA_87), Signer::algId, "SIG (signer)", ML_DSA_87, provider),
+            require(
+                provider.verifier(ML_DSA_87),
+                Verifier::algId,
+                "SIG (verifier)",
+                ML_DSA_87,
+                provider));
+    SignatureSet.Member slhDsa =
+        new SignatureSet.Member(
+            require(
+                provider.signer(SLH_DSA_SHA2_256S),
+                Signer::algId,
+                "SIG (signer)",
+                SLH_DSA_SHA2_256S,
+                provider),
+            require(
+                provider.verifier(SLH_DSA_SHA2_256S),
+                Verifier::algId,
+                "SIG (verifier)",
+                SLH_DSA_SHA2_256S,
+                provider));
     Digest sha256 = require(provider.digest(SHA_256), Digest::algId, "HASH", SHA_256, provider);
     Digest sha512 = require(provider.digest(SHA_512), Digest::algId, "HASH", SHA_512, provider);
 
     return SuiteRegistry.builder()
         .algorithm(X25519_RAW, "X25519 Diffie-Hellman (raw, RFC 7748)")
         .algorithm(ED25519, "Ed25519 (RFC 8032)")
+        .algorithm(ML_DSA_87, "ML-DSA-87 (FIPS 204)")
+        .algorithm(SLH_DSA_SHA2_256S, "SLH-DSA-SHA2-256s (FIPS 205)")
         .algorithm(AES_256_GCM, "AES-256-GCM")
         .algorithm(HKDF_SHA_256, "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)")
         .algorithm(SHA_256, "SHA-256 (FIPS 180-4)")
@@ -139,6 +180,9 @@ final class StandardSuites {
                     + " auth, group members and channel auth keys (clients), update signature."
                     + " With protocol 24 node identities move to S-H and the update signature to"
                     + " the root profile (spec section 7)"))
+        .signatureSet(new SignatureSet(SIGNATURE_SET_S_C, List.of(ed25519)))
+        .signatureSet(new SignatureSet(SIGNATURE_SET_S_H, List.of(ed25519, mlDsa87)))
+        .anchorSet(new SignatureSet(ANCHOR_SET_NODE_V1, List.of(ed25519, mlDsa87, slhDsa)))
         .build();
   }
 

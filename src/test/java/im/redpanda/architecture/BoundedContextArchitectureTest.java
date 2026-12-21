@@ -78,6 +78,7 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol23Suites$DollarFixture;
 import im.redpanda.crypto.suite.SignatureScheme;
+import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteDependencyFixture;
 import im.redpanda.crypto.suite.SuiteEnvironmentFixture;
@@ -1660,7 +1661,9 @@ class BoundedContextArchitectureTest {
                 .or(constructorOf(LinkSuite.class))
                 .or(constructorOf(OnionSuite.class))
                 .or(constructorOf(E2eSuite.class))
-                .or(constructorOf(SignatureScheme.class)))
+                .or(constructorOf(SignatureScheme.class))
+                .or(constructorOf(SignatureSet.class))
+                .or(constructorOf(SignatureSet.Member.class)))
         .orShould()
         .dependOnClassesThat()
         .areAssignableTo(SuiteRegistry.Builder.class)
@@ -1703,6 +1706,7 @@ class BoundedContextArchitectureTest {
             member(SuiteId.class, "layer", "isTestOnly")
                 .or(member(Suite.class, "layer", "name", "id"))
                 .or(member(SignatureScheme.class, "name"))
+                .or(member(SignatureSet.class, "name", "algIds"))
                 .or(member(SuiteRegistry.class, "algorithmName", "shipped"))
                 .or(ALG_ID_OF_A_CRYPTO_TYPE))
         .because(
@@ -3614,7 +3618,8 @@ class BoundedContextArchitectureTest {
                           LinkSuite.class,
                           OnionSuite.class,
                           E2eSuite.class,
-                          SignatureScheme.class),
+                          SignatureScheme.class,
+                          SignatureSet.class),
                       PORTS.stream())
                   .anyMatch(javaClass::isAssignableTo));
 

@@ -120,6 +120,12 @@ final class RegistryAlgorithms {
       add(rows, row(kdfOf(suite)));
     }
     add(rows, row(registry.signature().signer()));
+    for (SignatureSet set : registry.signatureSets().values()) {
+      set.members().forEach(member -> add(rows, row(member.signer())));
+    }
+    for (SignatureSet set : registry.anchorSets().values()) {
+      set.members().forEach(member -> add(rows, row(member.signer())));
+    }
     registry.fixedPurposeDigests().values().forEach(digest -> add(rows, row(digest)));
     List<Row> sorted = new ArrayList<>(rows.values());
     sorted.sort(Comparator.comparingInt((Row row) -> u16(row.id())).thenComparing(Row::role));

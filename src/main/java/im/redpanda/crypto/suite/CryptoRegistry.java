@@ -44,7 +44,9 @@ import java.util.stream.IntStream;
  * anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or seconds,
  * algorithm ids are {@code 0xNNNN} strings. A mirror compares {@code values} exactly and fails on a
  * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
- * needs a mirror sync. All five are empty until later steps fill them.
+ * needs a mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of
+ * its algorithm ids (ascending); {@code limits} and {@code lifetimes} are empty until later steps
+ * fill them.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -153,17 +155,21 @@ public final class CryptoRegistry {
     return List.of(
         "MS-CA phase "
             + PHASE
-            + " (crypto core): this registry lists exactly what the node ships today under"
-            + " protocol 23. Drill and post-quantum rows arrive with their phases.",
+            + " (crypto core): the suites and the signature scheme are exactly what the node"
+            + " ships today under protocol 23. The protocol-24 signature sets and the anchor sets"
+            + " in values are registered but not yet used; the algorithms they need are rows of"
+            + " the algorithm table. Further post-quantum and drill rows arrive with their"
+            + " phases.",
         keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
             + registry.signature().name()
             + " is one algorithm producing "
             + SIGNATURE_ENCODING_RAW
-            + " signatures over the message as given. The composite signature prefix"
-            + " \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is not applied in phase "
-            + PHASE
-            + ".",
+            + " signatures over the message as given (protocol 23). The composite signature"
+            + " prefix \""
+            + SignatureSet.ENCODING
+            + "\" of SPEC-crypto-agility 2.4 is not applied to it; the signature sets and anchor"
+            + " sets in values use it.",
         "The node does not run end-to-end crypto itself; "
             + e2eRows
             + " is listed because the registry is shared with the clients.",
@@ -196,7 +202,16 @@ public final class CryptoRegistry {
             + String.join(", ", VALUE_SECTIONS)
             + ". Keys are lower camel case, integers are bytes or seconds, algorithm ids are"
             + " 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a"
-            + " new key inside values does not raise formatVersion but needs a mirror sync.");
+            + " new key inside values does not raise formatVersion but needs a mirror sync.",
+        "values.signatureSets (protocol 24, SPEC-crypto-agility 2.3) and values.anchorSets"
+            + " (3.1) map a set name to its algorithm ids, ascending. Every member signs with the"
+            + " encoding "
+            + SignatureSet.ENCODING
+            + " of SPEC-crypto-agility 2.4: \""
+            + SignatureSet.ENCODING
+            + "\" || u8(len(context)) || context || u16(n) || u16(alg_id_1) ... u16(alg_id_n) ||"
+            + " message, with the set's complete id list; a signature block holds exactly one"
+            + " signature per member.");
   }
 
   /**
@@ -354,9 +369,14 @@ public final class CryptoRegistry {
 
     sb.append("\n## Values\n\n");
     for (String section : VALUE_SECTIONS) {
-      Map<String, String> entries = valueSection(registry, section);
+      Map<String, List<String>> entries = valueSection(registry, section);
       StringJoiner text = new StringJoiner(", ");
-      entries.forEach((name, value) -> text.add(name + " `" + value + "`"));
+      entries.forEach(
+          (name, ids) -> {
+            StringJoiner idText = new StringJoiner(" ");
+            ids.forEach(id -> idText.add("`" + id + "`"));
+            text.add(name + " " + (isListSection(section) ? "[" + idText + "]" : idText));
+          });
       sb.append("- ")
           .append(section)
           .append(": ")
@@ -451,7 +471,15 @@ public final class CryptoRegistry {
     for (String section : VALUE_SECTIONS) {
       StringJoiner entries = new StringJoiner(", ", "{", "}");
       valueSection(registry, section)
-          .forEach((name, value) -> entries.add(quote(name) + ": " + quote(value)));
+          .forEach(
+              (name, ids) -> {
+                StringJoiner idList = new StringJoiner(", ", "[", "]");
+                ids.forEach(id -> idList.add(quote(id)));
+                entries.add(
+                    quote(name)
+                        + ": "
+                        + (isListSection(section) ? idList.toString() : quote(ids.get(0))));
+              });
       values.add(quote(section) + ": " + entries);
     }
     sb.append("  \"values\": ").append(values).append("\n");
@@ -463,14 +491,29 @@ public final class CryptoRegistry {
    * The entries of one object of the {@code values} section, in file order; only {@code
    * fixedPurpose} has entries so far (purpose to algorithm id).
    */
-  private static Map<String, String> valueSection(SuiteRegistry registry, String section) {
-    Map<String, String> entries = new LinkedHashMap<>();
-    if (section.equals("fixedPurpose")) {
-      registry
-          .fixedPurposeDigests()
-          .forEach((purpose, digest) -> entries.put(purpose, hex(digest.algId())));
+  private static Map<String, List<String>> valueSection(SuiteRegistry registry, String section) {
+    Map<String, List<String>> entries = new LinkedHashMap<>();
+    switch (section) {
+      case "fixedPurpose" ->
+          registry
+              .fixedPurposeDigests()
+              .forEach((purpose, digest) -> entries.put(purpose, List.of(hex(digest.algId()))));
+      case "signatureSets" ->
+          registry.signatureSets().forEach((name, set) -> entries.put(name, hexList(set)));
+      case "anchorSets" ->
+          registry.anchorSets().forEach((name, set) -> entries.put(name, hexList(set)));
+      default -> {}
     }
     return entries;
+  }
+
+  /** Sections whose values are lists of algorithm ids rather than one id. */
+  private static boolean isListSection(String section) {
+    return section.equals("signatureSets") || section.equals("anchorSets");
+  }
+
+  private static List<String> hexList(SignatureSet set) {
+    return set.algIds().stream().map(RegistryAlgorithms::hex).toList();
   }
 
   private static String nameOf(SuiteRegistry registry, AlgId algId) {

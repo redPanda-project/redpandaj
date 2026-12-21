@@ -13,8 +13,8 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * The registry rows a build ships: suites per layer, the signature scheme, and the names of the
- * algorithms they use. Immutable and safe for concurrent use.
+ * The registry rows a build ships: suites per layer, the signature scheme, the named signature sets
+ * and anchor sets, and the names of the algorithms they use. Immutable and safe for concurrent use.
  *
  * <p><b>Unknown ids.</b> The lookups return an empty {@link Optional} instead of throwing. A suite
  * id that reaches a lookup comes from the wire — a peer's offer, a suite-tagged object — so "this
@@ -33,6 +33,8 @@ public final class SuiteRegistry {
   private final Map<SuiteId, OnionSuite> onion;
   private final Map<SuiteId, E2eSuite> e2e;
   private final SignatureScheme signature;
+  private final Map<String, SignatureSet> signatureSets;
+  private final Map<String, SignatureSet> anchorSets;
   private final Map<AlgId, String> algorithmNames;
   private final Map<String, Digest> fixedPurpose;
   private final List<Suite> suites;
@@ -42,6 +44,8 @@ public final class SuiteRegistry {
     this.onion = Collections.unmodifiableMap(new LinkedHashMap<>(builder.onion));
     this.e2e = Collections.unmodifiableMap(new LinkedHashMap<>(builder.e2e));
     this.signature = builder.signature;
+    this.signatureSets = Collections.unmodifiableMap(new LinkedHashMap<>(builder.signatureSets));
+    this.anchorSets = Collections.unmodifiableMap(new LinkedHashMap<>(builder.anchorSets));
     this.algorithmNames = Collections.unmodifiableMap(new LinkedHashMap<>(builder.algorithmNames));
     this.fixedPurpose = Collections.unmodifiableMap(new LinkedHashMap<>(builder.fixedPurpose));
     List<Suite> all = new ArrayList<>();
@@ -83,6 +87,32 @@ public final class SuiteRegistry {
   }
 
   /**
+   * The signature set of SPEC-crypto-agility §2.3 with this name ({@code S-C}, {@code S-H}), or
+   * empty if this registry does not ship it.
+   */
+  public Optional<SignatureSet> signatureSet(String name) {
+    return Optional.ofNullable(signatureSets.get(Objects.requireNonNull(name, "name")));
+  }
+
+  /**
+   * The anchor set of SPEC-crypto-agility §3.1 with this name, or empty if this registry does not
+   * ship it.
+   */
+  public Optional<SignatureSet> anchorSet(String name) {
+    return Optional.ofNullable(anchorSets.get(Objects.requireNonNull(name, "name")));
+  }
+
+  /** Every signature set, in registry order; for the generated registry files. */
+  Map<String, SignatureSet> signatureSets() {
+    return signatureSets;
+  }
+
+  /** Every anchor set, in registry order; for the generated registry files. */
+  Map<String, SignatureSet> anchorSets() {
+    return anchorSets;
+  }
+
+  /**
    * The digest of a fixed purpose (SPEC-crypto-agility §8.2: {@code fingerprint}, {@code
    * proofOfWork}, {@code negativeCache}, {@code updateDigest}), or empty for a purpose this
    * registry does not define.
@@ -119,16 +149,20 @@ public final class SuiteRegistry {
     private final Map<SuiteId, E2eSuite> e2e = new LinkedHashMap<>();
     private final Map<AlgId, String> algorithmNames = new LinkedHashMap<>();
     private final Map<String, Digest> fixedPurpose = new LinkedHashMap<>();
+    private final Map<String, SignatureSet> signatureSets = new LinkedHashMap<>();
+    private final Map<String, SignatureSet> anchorSets = new LinkedHashMap<>();
     private SignatureScheme signature;
     private boolean testOnlySuitesAllowed;
 
     private Builder() {}
 
     /**
-     * Takes over every row, the signature scheme, the fixed-purpose digests and the algorithm names
-     * of another registry.
+     * Takes over every row, the signature scheme, the signature and anchor sets, the fixed-purpose
+     * digests and the algorithm names of another registry.
      */
     public Builder from(SuiteRegistry registry) {
+      registry.signatureSets.values().forEach(this::signatureSet);
+      registry.anchorSets.values().forEach(this::anchorSet);
       registry.link.values().forEach(this::link);
       registry.onion.values().forEach(this::onion);
       registry.e2e.values().forEach(this::e2e);
@@ -167,6 +201,36 @@ public final class SuiteRegistry {
     /** Sets the signature scheme; a registry has exactly one in phase 1. */
     public Builder signature(SignatureScheme scheme) {
       this.signature = Objects.requireNonNull(scheme, "scheme");
+      return this;
+    }
+
+    /**
+     * Adds a signature set (SPEC-crypto-agility §2.3); sets keep the order in which they were
+     * added.
+     *
+     * @throws IllegalArgumentException if a signature or anchor set of this name already exists
+     */
+    public Builder signatureSet(SignatureSet set) {
+      return addSet(signatureSets, set);
+    }
+
+    /**
+     * Adds an anchor set (SPEC-crypto-agility §3.1 rule (b)): an algorithm set a node anchor may
+     * have.
+     *
+     * @throws IllegalArgumentException if a signature or anchor set of this name already exists
+     */
+    public Builder anchorSet(SignatureSet set) {
+      return addSet(anchorSets, set);
+    }
+
+    private Builder addSet(Map<String, SignatureSet> sets, SignatureSet set) {
+      Objects.requireNonNull(set, "set");
+      if (signatureSets.containsKey(set.name()) || anchorSets.containsKey(set.name())) {
+        throw new IllegalArgumentException(
+            "crypto registry: a signature or anchor set named " + set.name() + " already exists");
+      }
+      sets.put(set.name(), set);
       return this;
     }
 
