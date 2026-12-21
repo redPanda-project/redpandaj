@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
 import java.io.IOException;
@@ -43,7 +44,7 @@ public class PeerJobs extends Thread {
     while (!Server.isShuttingDown()) {
 
       try {
-        sleep(1000 + Server.secureRandom.nextInt(4000));
+        sleep(1000 + SecureRandoms.nextInt(4000));
       } catch (InterruptedException ex) {
         logger.debug("interrupted between two peer maintenance rounds", ex);
       }

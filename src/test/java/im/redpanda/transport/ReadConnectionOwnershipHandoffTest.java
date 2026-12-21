@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -73,7 +74,7 @@ class ReadConnectionOwnershipHandoffTest {
     // Same 32-byte key for both directions so the peer's receive stream decrypts frames encrypted
     // by its own send stream (loopback test trick, see PeerTest).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
     return peer;
   }
 

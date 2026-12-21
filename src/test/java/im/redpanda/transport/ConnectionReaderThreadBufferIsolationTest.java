@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -90,7 +91,7 @@ class ConnectionReaderThreadBufferIsolationTest {
     // whole point here is that two DIFFERENT peers must never decrypt under each other's keys.
     byte[] key = new byte[32];
     new java.security.SecureRandom().nextBytes(key);
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
 
     return new PeerFixture(peer, remoteSide);
   }

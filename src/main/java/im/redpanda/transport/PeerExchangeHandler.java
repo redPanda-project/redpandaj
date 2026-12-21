@@ -99,7 +99,7 @@ class PeerExchangeHandler {
                 .build());
         // MS04: explicit X25519 key so light clients can pick garlic hops directly
         peerBuilder.setEncryptionPublicKey(
-            copyFrom(peerToCheck.getNodeId().getEncryptionPubKey().getEncoded()));
+            copyFrom(peerToCheck.getNodeId().getEncryptionPublicKeyBytes()));
       }
       builder.addPeers(peerBuilder.build());
     }
