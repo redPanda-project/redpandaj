@@ -78,7 +78,10 @@ public final class TransportHiddenCryptoFixture {
     return UUID.randomUUID().toString();
   }
 
-  /** SHA-1 in a sub-package of a listed library (io.sentry is listed, io.sentry.util is not). */
+  /**
+   * SHA-1 in a sub-package of a listed library (io.sentry is listed by class, io.sentry.util not at
+   * all).
+   */
   public static String sentrySha1(String text) {
     return io.sentry.util.StringUtils.calculateStringHash(text, io.sentry.NoOpLogger.getInstance());
   }
