@@ -7,6 +7,10 @@ import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.KdfContract;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Random;
+import org.bouncycastle.crypto.digests.SHA256Digest;
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
+import org.bouncycastle.crypto.params.HKDFParameters;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -102,5 +106,65 @@ class BcHkdfSha256Test extends KdfContract {
       bytes[i] = (byte) (from + i);
     }
     return HEX.formatHex(bytes);
+  }
+
+  /**
+   * Independent expectation: the two port steps together are the one-shot HKDF of the library, for
+   * every spelling of "no salt" and "no info" and for lengths from nothing to the maximum. This is
+   * the call protocol 23 made before the ports existed ({@code hkdf(ikm, salt, info, length)} —
+   * note the argument order of {@code extract(salt, ikm)}).
+   */
+  @Test
+  void expandOfExtract_equalsTheOneShotHkdfOfTheLibrary_forEverySpellingOfSaltAndInfo() {
+    Random random = new Random(0x4D53_4341L); // fixed seed: test data, not key material
+    byte[][] salts = {
+      null,
+      new byte[0],
+      new byte[32],
+      bytes(random, 1),
+      bytes(random, 13),
+      bytes(random, 32),
+      bytes(random, 100)
+    };
+    byte[][] infos = {
+      null,
+      new byte[0],
+      "redpanda".getBytes(StandardCharsets.UTF_8),
+      bytes(random, 1),
+      bytes(random, 200)
+    };
+    int[] lengths = {0, 1, 12, 16, 31, 32, 33, 44, 64, 76, 100, 255 * 32};
+    byte[][] ikms = {
+      new byte[0], bytes(random, 1), bytes(random, 32), bytes(random, 64), bytes(random, 500)
+    };
+
+    for (byte[] ikm : ikms) {
+      for (byte[] salt : salts) {
+        for (byte[] info : infos) {
+          for (int length : lengths) {
+            HKDFBytesGenerator library = new HKDFBytesGenerator(new SHA256Digest());
+            library.init(new HKDFParameters(ikm, salt, info));
+            byte[] expected = new byte[length];
+            library.generateBytes(expected, 0, length);
+
+            assertThat(hkdf.expand(hkdf.extract(salt, ikm), info, length))
+                .as(
+                    "ikm %d bytes, salt %s, info %s, length %d",
+                    ikm.length, describe(salt), describe(info), length)
+                .isEqualTo(expected);
+          }
+        }
+      }
+    }
+  }
+
+  private static byte[] bytes(Random random, int length) {
+    byte[] bytes = new byte[length];
+    random.nextBytes(bytes);
+    return bytes;
+  }
+
+  private static String describe(byte[] bytes) {
+    return bytes == null ? "null" : bytes.length + " bytes";
   }
 }

@@ -16,4 +16,13 @@ public final class AdapterDependencyFixture {
   public static String describe() {
     return Protocol23Suites.class.getName();
   }
+
+  /** Of the JDK an adapter gets the pure part and its crypto, not files or the environment. */
+  public static byte[] keyFromFile(java.nio.file.Path path) throws java.io.IOException {
+    return java.nio.file.Files.readAllBytes(path);
+  }
+
+  public static String keyFromEnvironment() {
+    return System.getenv("RP_KEY");
+  }
 }

@@ -7,13 +7,10 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.suite.Protocol23Suites;
-import im.redpanda.identity.crypt.CryptoUtils;
 import im.redpanda.identity.crypt.Sha256Hash;
 import java.nio.ByteBuffer;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 
 /**
  * MS03 node identity: a dual keypair with strict key separation.
@@ -180,7 +177,21 @@ public class NodeId {
    */
   public boolean checkValid() {
     Sha256Hash sha256Hash = Sha256Hash.createDouble(verifyKey.bytes());
-    return CryptoUtils.countLeadingZeroBits(sha256Hash.getBytes()) >= POW_MIN_LEADING_ZERO_BITS;
+    return countLeadingZeroBits(sha256Hash.getBytes()) >= POW_MIN_LEADING_ZERO_BITS;
+  }
+
+  /** Counts the leading zero bits of the given bytes (HashCash proof-of-work metric). */
+  static int countLeadingZeroBits(byte[] bytes) {
+    int bits = 0;
+    for (byte b : bytes) {
+      if (b == 0) {
+        bits += 8;
+        continue;
+      }
+      bits += Integer.numberOfLeadingZeros(b & 0xFF) - 24;
+      break;
+    }
+    return bits;
   }
 
   public boolean hasPrivate() {
@@ -337,28 +348,6 @@ public class NodeId {
    */
   public byte[] getEncryptionPublicKeyBytes() {
     return encryptionPubKey.bytes();
-  }
-
-  /**
-   * BouncyCastle view of {@link #encryptionPublicKey()}, built on demand.
-   *
-   * @deprecated use {@link #encryptionPublicKey()} or {@link #getEncryptionPublicKeyBytes()}
-   */
-  @Deprecated
-  public X25519PublicKeyParameters getEncryptionPubKey() { // bridge until T189 step 07
-    return encryptionPubKey == null
-        ? null
-        : new X25519PublicKeyParameters(encryptionPubKey.bytes(), 0);
-  }
-
-  /**
-   * BouncyCastle view of {@link #encryptionPrivateKey()}, built on demand.
-   *
-   * @deprecated use {@link #encryptionPrivateKey()}
-   */
-  @Deprecated
-  public X25519PrivateKeyParameters getEncryptionKey() { // bridge until T189 step 07
-    return encryptionKey == null ? null : new X25519PrivateKeyParameters(encryptionKey.bytes(), 0);
   }
 
   /**

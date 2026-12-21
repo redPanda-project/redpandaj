@@ -1,19 +1,20 @@
 package im.redpanda.routing;
 
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
-import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import javax.crypto.Cipher;
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 
 /**
  * Deliberate offender for {@code BoundedContextArchitectureTest}: a {@code routing} class that
- * reaches past the crypto ports in every way the rule {@code contextUsesCryptoOnlyThroughPorts}
- * forbids. Test source only, so it never reaches the production class set the real rule checks.
+ * reaches past the crypto ports — libraries, randomness and hashing of its own, an adapter — and
+ * that picks its suite itself although it is not one of the pinned entry points. Test source only,
+ * so it never reaches the production class set the real rules check.
  */
-@SuppressWarnings("deprecation")
 public final class RoutingCryptoFixture {
 
   private RoutingCryptoFixture() {}
@@ -30,12 +31,17 @@ public final class RoutingCryptoFixture {
     return Cipher.getInstance("AES/GCM/NoPadding").getAlgorithm();
   }
 
-  /** Both BouncyCastle bridges of {@code NodeId}, and with them BouncyCastle types. */
-  public static byte[] legacyAgreement(NodeId own, NodeId peer) throws Exception {
-    return CryptoUtils.x25519(own.getEncryptionKey(), peer.getEncryptionPubKey());
+  /** A library key object, as the deleted BouncyCastle views of {@code NodeId} handed out. */
+  public static byte[] libraryKey(byte[] encoded) {
+    return new X25519PublicKeyParameters(encoded, 0).getEncoded();
   }
 
   public static String adapter() {
     return new BcAlgorithmProvider().toString();
+  }
+
+  /** A codec that looks up the suite itself instead of receiving it as a parameter. */
+  public static OnionSuite suiteOfItsOwn() {
+    return Protocol23Suites.onion();
   }
 }

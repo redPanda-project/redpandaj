@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import im.redpanda.core.Command;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
+import im.redpanda.testutil.ReferenceCrypto;
 import im.redpanda.testutil.TestNodeProcess;
 import im.redpanda.transport.GcmFramedStreams;
 import im.redpanda.transport.PeerInHandshake;
@@ -346,7 +346,7 @@ public class HandshakeVersionsE2EIT {
       X25519PrivateKeyParameters ephemeral = new X25519PrivateKeyParameters(RANDOM);
       byte[] shared;
       try {
-        shared = CryptoUtils.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
+        shared = ReferenceCrypto.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
       } catch (InvalidKeyException e) {
         // the node under test always sends an honestly generated ephemeral key
         throw new IOException("node sent a degenerate ephemeral X25519 key", e);
@@ -356,9 +356,9 @@ public class HandshakeVersionsE2EIT {
       byte[] minKey = Arrays.compareUnsigned(ourVerify, nodeVerify) <= 0 ? ourVerify : nodeVerify;
       byte[] maxKey = minKey == ourVerify ? nodeVerify : ourVerify;
       byte[] clientKey =
-          CryptoUtils.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
+          ReferenceCrypto.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
       byte[] serverKey =
-          CryptoUtils.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
+          ReferenceCrypto.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
       streams = new GcmFramedStreams(Protocol23Suites.link().aead(), clientKey, serverKey);
 
       // now build ACTIVATE_ENCRYPTION(+ our ephemeral key) and our first encrypted frame
@@ -404,7 +404,7 @@ public class HandshakeVersionsE2EIT {
       // key schedule (we initiated the connection -> client role)
       byte[] shared;
       try {
-        shared = CryptoUtils.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
+        shared = ReferenceCrypto.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
       } catch (InvalidKeyException e) {
         // the node under test always sends an honestly generated ephemeral key
         throw new IOException("node sent a degenerate ephemeral X25519 key", e);
@@ -414,9 +414,9 @@ public class HandshakeVersionsE2EIT {
       byte[] minKey = Arrays.compareUnsigned(ourVerify, nodeVerify) <= 0 ? ourVerify : nodeVerify;
       byte[] maxKey = minKey == ourVerify ? nodeVerify : ourVerify;
       byte[] clientKey =
-          CryptoUtils.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
+          ReferenceCrypto.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
       byte[] serverKey =
-          CryptoUtils.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
+          ReferenceCrypto.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
       streams = new GcmFramedStreams(Protocol23Suites.link().aead(), clientKey, serverKey);
     }
 

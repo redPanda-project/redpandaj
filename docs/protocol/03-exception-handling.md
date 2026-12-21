@@ -5,9 +5,10 @@ Summary
 
 Behavior
 - Removed ShortBufferException from catch lists where buffer-based update/doFinal is not used.
-- CryptoUtils encryptGcm/decryptGcm propagate GeneralSecurityException; a failed GCM
-  authentication surfaces as AEADBadTagException.
-- GarlicMessage v2 catches AEADBadTagException during parseContent and drops the packet.
+- The AEAD port (`im.redpanda.crypto.Aead` seal/open, MS-CA phase 1; formerly CryptoUtils
+  encryptGcm/decryptGcm) propagates GeneralSecurityException; a failed GCM authentication
+  surfaces as AeadAuthenticationException (the adapter wraps the JCA's AEADBadTagException).
+- GarlicMessage v2 catches AeadAuthenticationException during parseContent and drops the packet.
 - GcmFramedStreams maps authentication/framing failures to PeerProtocolException, which
   disconnects the peer.
 

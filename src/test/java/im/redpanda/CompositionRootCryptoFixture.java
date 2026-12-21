@@ -4,10 +4,11 @@ import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import java.security.SecureRandom;
 
 /**
- * Fixture for {@code BoundedContextArchitectureTest}: a class in the composition-root package that
- * does the one thing the root is allowed to do with the adapter package (install the provider) and
- * one thing it is not (randomness of its own). Test source only, so it never reaches the production
- * class set the real rules check.
+ * Deliberate offender for {@code BoundedContextArchitectureTest}: a class in the composition-root
+ * package that is not the root. It does what only {@code App} may do with the adapter package
+ * (install the provider) and what nobody outside the two homes may do (randomness of its own); the
+ * package alone exempts it from neither. Test source only, so it never reaches the production class
+ * set the real rules check.
  */
 public final class CompositionRootCryptoFixture {
 

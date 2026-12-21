@@ -7,7 +7,7 @@ import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
+import im.redpanda.testutil.ReferenceCrypto;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -99,7 +99,7 @@ class ConnectionHandlerCoalescedHandshakeTest {
 
     X25519PrivateKeyParameters clientEphemeral = new X25519PrivateKeyParameters(new SecureRandom());
     byte[] shared =
-        CryptoUtils.x25519(
+        ReferenceCrypto.x25519(
             clientEphemeral, new X25519PublicKeyParameters(serverEphemeralPublic, 0));
 
     byte[] serverVerify = serverContext.getNodeId().getVerifyKeyBytes();
@@ -108,9 +108,9 @@ class ConnectionHandlerCoalescedHandshakeTest {
         Arrays.compareUnsigned(clientVerify, serverVerify) <= 0 ? clientVerify : serverVerify;
     byte[] maxKey = minKey == clientVerify ? serverVerify : clientVerify;
     byte[] clientKey =
-        CryptoUtils.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
+        ReferenceCrypto.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
     byte[] serverKey =
-        CryptoUtils.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
+        ReferenceCrypto.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
     // this PeerInHandshake was built via the "accepted incoming connection" constructor, so
     // initiatedByUs == false server-side: the server sends with serverKey and receives with
     // clientKey (see PeerInHandshake#calculateSharedSecretV23) - we mirror that from the other

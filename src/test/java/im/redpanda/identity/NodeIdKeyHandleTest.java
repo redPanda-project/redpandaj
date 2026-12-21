@@ -7,11 +7,13 @@ import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import java.util.Arrays;
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.junit.jupiter.api.Test;
 
 /**
- * The handle accessors for the X25519 identity encryption key (T189 step 03) and the deprecated
- * BouncyCastle bridges that stay until step 07.
+ * The handle accessors for the X25519 identity encryption key (T189 step 03); the BouncyCastle
+ * views they replaced are gone since step 07.
  */
 class NodeIdKeyHandleTest {
 
@@ -79,22 +81,30 @@ class NodeIdKeyHandleTest {
     assertThat(privateKey).isEqualTo(full.encryptionPrivateKey());
   }
 
+  /**
+   * Independent of the ports: the handles hold exactly the encodings BouncyCastle uses for the same
+   * keys (what the deleted {@code getEncryptionPubKey()}/{@code getEncryptionKey()} views handed
+   * out), and a NodeId without the key has no handle rather than an empty one.
+   */
   @Test
-  @SuppressWarnings("deprecation") // the bridges are the subject of this test
-  void deprecatedBridges_exposeTheSameKeysAsBouncyCastleObjects() {
+  void handles_holdTheSameKeysAsBouncyCastleObjectsBuiltFromTheirBytes() {
     NodeId full = NodeId.generateWithSimpleKey();
     NodeId publicOnly = NodeId.importPublic(full.exportPublic());
     NodeId idOnly = new NodeId(full.getKademliaId());
 
-    assertThat(full.getEncryptionPubKey().getEncoded())
+    X25519PrivateKeyParameters privateKey =
+        new X25519PrivateKeyParameters(full.encryptionPrivateKey().bytes(), 0);
+    X25519PublicKeyParameters publicKey =
+        new X25519PublicKeyParameters(full.encryptionPublicKey().bytes(), 0);
+
+    assertThat(publicKey.getEncoded()).isEqualTo(full.getEncryptionPublicKeyBytes());
+    assertThat(privateKey.getEncoded()).isEqualTo(full.encryptionPrivateKey().bytes());
+    assertThat(privateKey.generatePublicKey().getEncoded())
         .isEqualTo(full.getEncryptionPublicKeyBytes());
-    assertThat(full.getEncryptionKey().getEncoded()).isEqualTo(full.encryptionPrivateKey().bytes());
-    assertThat(full.getEncryptionKey().generatePublicKey().getEncoded())
+    assertThat(publicOnly.encryptionPublicKey().bytes())
         .isEqualTo(full.getEncryptionPublicKeyBytes());
-    assertThat(publicOnly.getEncryptionPubKey().getEncoded())
-        .isEqualTo(full.getEncryptionPublicKeyBytes());
-    assertThat(publicOnly.getEncryptionKey()).isNull();
-    assertThat(idOnly.getEncryptionPubKey()).isNull();
-    assertThat(idOnly.getEncryptionKey()).isNull();
+    assertThat(publicOnly.encryptionPrivateKey()).isNull();
+    assertThat(idOnly.encryptionPublicKey()).isNull();
+    assertThat(idOnly.encryptionPrivateKey()).isNull();
   }
 }
