@@ -32,6 +32,13 @@
 
         <!-- Default empty argLine so @{argLine} resolves even when Jacoco is inactive -->
         <argLine></argLine>
+
+        <!-- Kill a hung test fork instead of letting it block CI until the job timeout. Read by
+             surefire/failsafe as forkedProcessTimeoutInSeconds; with reuseForks the clock runs
+             from the fork's first test class to its last, so this bounds the whole test phase.
+             Local unit run: ~40 s on 8 cores. Override with -Dsurefire.timeout=... -->
+        <surefire.timeout>600</surefire.timeout>
+        <failsafe.timeout>1800</failsafe.timeout>
     </properties>
 
     <dependencyManagement>

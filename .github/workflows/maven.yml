@@ -16,6 +16,12 @@ on:
         type: boolean
         default: false
 
+env:
+  # Maven 3.9's native HTTP transport already retries 429/503 from Maven Central (3 times by
+  # default); a few more attempts ride out the rate limiting we saw while resolving plugins.
+  # MAVEN_ARGS is read by Maven 3.9+ and appended to every mvn call of this workflow.
+  MAVEN_ARGS: -Daether.connector.http.retryHandler.count=6
+
 jobs:
   build:
 
@@ -114,6 +120,11 @@ jobs:
         echo "Either the scanner is broken or sonarcloud.io was unreachable (rerun case)."
         exit 1
 
+    - name: Show test fork dumps
+      # Surefire writes the thread dump of a killed (timed-out) fork into target/surefire-reports/.
+      if: failure()
+      run: cat target/surefire-reports/*.dump target/surefire-reports/*.dumpstream 2>/dev/null || true
+
   e2e:
     name: E2E Integration Tests
     runs-on: ubuntu-latest
@@ -127,17 +138,41 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
-      - name: Cache Maven packages
-        uses: actions/cache@v4
+      - name: Restore Maven packages
+        id: m2-e2e
+        uses: actions/cache/restore@v4
         with:
           path: ~/.m2
-          key: ${{ runner.os }}-m2-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
+          # Own key: with the build job's key this step always got an exact hit, and an exact
+          # hit is never saved again, so the e2e-only plugins (maven-failsafe-plugin) never
+          # reached the cache and were fetched from Maven Central on every run (HTTP 429 seen).
+          # First run on a new key starts from the build job's cache, then saves its own.
+          key: ${{ runner.os }}-m2e2e-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
-            ${{ runner.os }}-m2-${{ github.ref_name }}-
+            ${{ runner.os }}-m2-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
+            ${{ runner.os }}-m2e2e-${{ github.ref_name }}-
+            ${{ runner.os }}-m2e2e-
             ${{ runner.os }}-m2-
       - name: Run E2E ITs (Failsafe)
-        run: mvn -B -Pe2e verify
+        run: |
+          mvn -v
+          mvn -B -Pe2e verify
+      - name: Show test fork dumps
+        if: failure()
+        run: cat target/failsafe-reports/*.dump target/failsafe-reports/*.dumpstream 2>/dev/null || true
+      - name: Save Maven packages
+        # Also after a failed (e.g. flaky) E2E run: the plugins are resolved by then.
+        if: always() && steps.m2-e2e.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2
+          key: ${{ steps.m2-e2e.outputs.cache-primary-key }}
 
+  # publish deliberately waits for build AND e2e: only a commit that passed the E2E suite becomes
+  # the `latest` release. If an E2E flake or a Maven Central error blocks it, use "Re-run failed
+  # jobs" on this workflow run (see README, "CI and the latest release"): the re-run checks out
+  # the same commit, and publish then runs as usual. Do not drop e2e from `needs` to get a
+  # release out.
   publish:
     name: Publish JAR to Release
     runs-on: ubuntu-latest
@@ -152,10 +187,20 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+      - name: Restore Maven packages
+        # Read-only: the e2e job of this run already saved everything -Pe2e verify needs.
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2
+          key: ${{ runner.os }}-m2e2e-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-m2e2e-${{ github.ref_name }}-
+            ${{ runner.os }}-m2-
       - name: Build JAR and check the crypto provider in exactly that JAR
         # The published redpanda.jar is the one FatJarCryptoProviderIT ran against: package builds
-        # it, failsafe opens it, nothing rebuilds it before the upload.
-        run: mvn -B -Pe2e clean verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dit.test=FatJarCryptoProviderIT
+        # it, failsafe opens it, nothing rebuilds it before the upload. The e2e profile already
+        # skips surefire; coverage and SpotBugs ran in the build job and add nothing to the JAR.
+        run: mvn -B -Pe2e clean verify -Dit.test=FatJarCryptoProviderIT -Djacoco.skip=true -Dspotbugs.skip=true
       - name: Release JAR
         run: |
           # Delete existing 'latest' release and tag so the date is refreshed on each publish.
