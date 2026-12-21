@@ -18,11 +18,8 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
-import java.security.SecureRandom;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Deque;
 import java.util.HexFormat;
 import java.util.List;
 import org.bouncycastle.crypto.kems.MLKEMExtractor;
@@ -497,39 +494,5 @@ class BcMlKem1024Test extends KemContract {
     byte[] seed = new byte[64];
     Arrays.fill(seed, (byte) value);
     return seed;
-  }
-
-  /**
-   * Hands out the given byte strings, one per {@code nextBytes} call, and fails a draw of another
-   * size: a known-answer test then also proves how the adapter draws.
-   */
-  private static final class FixedDraws extends SecureRandom {
-
-    private static final long serialVersionUID = 1L;
-
-    private final transient Deque<byte[]> draws = new ArrayDeque<>();
-
-    FixedDraws(byte[]... draws) {
-      for (byte[] draw : draws) {
-        this.draws.add(draw.clone());
-      }
-    }
-
-    @Override
-    public synchronized void nextBytes(byte[] bytes) {
-      byte[] next = draws.poll();
-      if (next == null || next.length != bytes.length) {
-        throw new AssertionError(
-            "unexpected draw of "
-                + bytes.length
-                + " bytes, expected "
-                + (next == null ? "none" : next.length));
-      }
-      System.arraycopy(next, 0, bytes, 0, next.length);
-    }
-
-    synchronized boolean exhausted() {
-      return draws.isEmpty();
-    }
   }
 }

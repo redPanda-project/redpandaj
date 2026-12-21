@@ -17,6 +17,7 @@ class BcAlgorithmProviderTest {
 
   private static final AlgId X25519_DHKEM = AlgId.of(0x0101);
   private static final AlgId ML_KEM_1024 = AlgId.of(0x0103);
+  private static final AlgId ML_KEM_1024_X25519 = AlgId.of(0x0120);
   private static final AlgId X25519 = AlgId.of(0x0181);
   private static final AlgId ED25519 = AlgId.of(0x0201);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
@@ -43,6 +44,7 @@ class BcAlgorithmProviderTest {
   void handsOutEachAlgorithmInItsRoleOnly() {
     assertThat(provider.diffieHellman(X25519)).containsInstanceOf(BcX25519.class);
     assertThat(provider.kem(ML_KEM_1024)).containsInstanceOf(BcMlKem1024.class);
+    assertThat(provider.kem(ML_KEM_1024_X25519)).containsInstanceOf(BcMlKem1024X25519.class);
     assertThat(provider.signer(ED25519)).containsInstanceOf(BcEd25519.class);
     assertThat(provider.verifier(ED25519)).containsInstanceOf(BcEd25519.class);
     assertThat(provider.aead(AES_256_GCM)).containsInstanceOf(BcAes256Gcm.class);
@@ -52,6 +54,7 @@ class BcAlgorithmProviderTest {
     assertThat(provider.digest(SHA_256)).containsInstanceOf(BcSha256.class);
     assertThat(provider.digest(SHA_512)).containsInstanceOf(BcSha512.class);
 
+    List<AlgId> kems = List.of(ML_KEM_1024, ML_KEM_1024_X25519);
     List<AlgId> aeads = List.of(AES_256_GCM, CHACHA20_POLY1305);
     List<AlgId> kdfs = List.of(HKDF_SHA_256, HKDF_SHA_512);
     List<AlgId> digests = List.of(SHA_256, SHA_512);
@@ -59,6 +62,7 @@ class BcAlgorithmProviderTest {
         new AlgId[] {
           X25519,
           ML_KEM_1024,
+          ML_KEM_1024_X25519,
           ED25519,
           AES_256_GCM,
           CHACHA20_POLY1305,
@@ -67,7 +71,7 @@ class BcAlgorithmProviderTest {
           SHA_256,
           SHA_512
         }) {
-      assertThat(provider.kem(algId).isPresent()).isEqualTo(algId.equals(ML_KEM_1024));
+      assertThat(provider.kem(algId).isPresent()).isEqualTo(kems.contains(algId));
       assertThat(provider.diffieHellman(algId).isPresent()).isEqualTo(algId.equals(X25519));
       assertThat(provider.signer(algId).isPresent()).isEqualTo(algId.equals(ED25519));
       assertThat(provider.verifier(algId).isPresent()).isEqualTo(algId.equals(ED25519));
@@ -81,6 +85,8 @@ class BcAlgorithmProviderTest {
   void everyPortReportsTheAlgIdItWasLookedUpWith() {
     assertThat(provider.diffieHellman(X25519).orElseThrow().algId()).isEqualTo(X25519);
     assertThat(provider.kem(ML_KEM_1024).orElseThrow().algId()).isEqualTo(ML_KEM_1024);
+    assertThat(provider.kem(ML_KEM_1024_X25519).orElseThrow().algId())
+        .isEqualTo(ML_KEM_1024_X25519);
     assertThat(provider.signer(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
     assertThat(provider.verifier(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
     assertThat(provider.aead(AES_256_GCM).orElseThrow().algId()).isEqualTo(AES_256_GCM);
@@ -92,9 +98,9 @@ class BcAlgorithmProviderTest {
   }
 
   /**
-   * The provider does not offer DHKEM or ML-DSA-87 yet; raw X25519 is not a KEM, ML-KEM-1024 not a
-   * Diffie-Hellman. ChaCha20-Poly1305, HKDF-SHA-512 and ML-KEM-1024 are offered (above) although no
-   * suite row uses them yet.
+   * The provider does not offer DHKEM or ML-DSA-87 yet; raw X25519 is not a KEM, ML-KEM-1024 and
+   * RP-MLKEM1024-X25519 are no Diffie-Hellman. ChaCha20-Poly1305, HKDF-SHA-512, ML-KEM-1024 and
+   * RP-MLKEM1024-X25519 are offered (above) although no suite row uses them yet.
    */
   @Test
   void doesNotKnowWhatItDoesNotShip() {
@@ -102,7 +108,8 @@ class BcAlgorithmProviderTest {
     assertThat(provider.kem(X25519)).isEmpty();
     assertThat(provider.diffieHellman(X25519_DHKEM)).isEmpty();
     assertThat(provider.diffieHellman(ML_KEM_1024)).isEmpty();
-    assertThat(provider.kem(AlgId.of(0x0120))).isEmpty();
+    assertThat(provider.diffieHellman(ML_KEM_1024_X25519)).isEmpty();
+    assertThat(provider.kem(AlgId.of(0x0121))).isEmpty();
     assertThat(provider.signer(AlgId.of(0x0203))).isEmpty();
     assertThat(provider.aead(AlgId.of(0x0303))).isEmpty();
     assertThat(provider.kdf(AlgId.of(0x0403))).isEmpty();

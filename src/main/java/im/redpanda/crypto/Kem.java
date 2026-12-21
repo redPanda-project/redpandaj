@@ -6,8 +6,9 @@ import java.security.InvalidKeyException;
 /**
  * Port for a key encapsulation mechanism.
  *
- * <p>The ML-KEM-1024 adapter implements this port; protocol 23 still runs raw X25519 through {@link
- * DiffieHellman}. Every implementation (ML-KEM, DHKEM, hybrid) must pass the same contract test.
+ * <p>The ML-KEM-1024 and RP-MLKEM1024-X25519 adapters implement this port; protocol 23 still runs
+ * raw X25519 through {@link DiffieHellman}. Every implementation (ML-KEM, DHKEM, hybrid) must pass
+ * the same contract test.
  *
  * <p>Implementations are stateless and safe for concurrent use.
  */

@@ -932,7 +932,9 @@ class BoundedContextArchitectureTest {
           "org.bouncycastle.crypto.SecretWithEncapsulation", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.agreement.X25519Agreement",
           "org.bouncycastle.crypto.digests.SHA256Digest",
+          "org.bouncycastle.crypto.digests.SHA3Digest", // RP-MLKEM1024-X25519 (2026-12-21)
           "org.bouncycastle.crypto.digests.SHA512Digest", // HKDF-SHA-512 (2026-12-21)
+          "org.bouncycastle.crypto.digests.SHAKEDigest", // RP-MLKEM1024-X25519 (2026-12-21)
           "org.bouncycastle.crypto.generators.HKDFBytesGenerator",
           "org.bouncycastle.crypto.kems.MLKEMExtractor", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.kems.MLKEMGenerator", // ML-KEM-1024 (2026-12-21)
