@@ -111,6 +111,9 @@ import im.redpanda.transport.TransportIdLeakFixture;
 import im.redpanda.transport.TransportIdParameterFixture;
 import im.redpanda.transport.TransportNativeFixture;
 import im.redpanda.transport.TransportOpaqueIdFixture;
+import im.redpanda.transport.TransportSentryIdFixture;
+import im.redpanda.transport.TransportSentryRandomFixture;
+import im.redpanda.transport.TransportSystemPropertyFixture;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
@@ -118,6 +121,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.SortedSet;
@@ -433,7 +437,10 @@ class BoundedContextArchitectureTest {
   //  §8.1 "crypto packages ... only in crypto.provider.bc", for libraries that wrap crypto
   //         -> contextsUseTheLibrariesTheyUseToday() (allow-lists of exact packages: the JDK
   //            areas and the libraries production uses; Guava's hashing, io.sentry.util and
-  //            log4j-core are not on it)
+  //            log4j-core are not on it; io.sentry by class, SENTRY_CLASSES_OF_THE_CONTEXTS, so
+  //            not its randomness SentryUUID/SpanId, step 08), and sentryIsUsedThroughThePinned-
+  //            MembersOnly() (of io.sentry only the members of SENTRY_MEMBERS_OF_THE_CONTEXTS, so
+  //            not getLastEventId or an unused capture* overload; review 08-1)
   //  §8.1 table, "JDK" for crypto and crypto.suite, narrowed
   //         -> cryptoPackagesFollowTheirDependencyTable() over PURE_JDK_CLASSES (a class
   //            allow-list) and cryptoPackagesCallNoBannedJdkMethod() over IMPURE_JDK_MEMBERS
@@ -470,9 +477,15 @@ class BoundedContextArchitectureTest {
   //         -> weakRandomnessStaysAwayFromTheCryptoCore() against WEAK_RANDOMNESS_USERS
   //  code that is no class file of this module
   //         -> noNativeCode() (no native method, no System/Runtime.load/loadLibrary)
+  //  the JDK's crypto configured from outside the crypto packages (java.security.egd, step 08)
+  //         -> systemPropertiesAreWrittenAtThePinnedSitesOnly() (System.setProperty/clearProperty/
+  //            setProperties, called or referenced, at the sites of SYSTEM_PROPERTY_WRITERS only —
+  //            none today; the crypto packages through IMPURE_JDK_MEMBERS)
   //  every allow-list is exact in both directions: a stale entry fails as well as a missing one
   //         -> theJdkAndLibraryListsAreExact() (JDK_OF_THE_CONTEXTS, LIBRARIES_OF_THE_CONTEXTS,
-  //            PURE_JDK_CLASSES, ADAPTER_LIBRARY_CLASSES, REGISTRY_GENERATOR_IO_CLASSES) and the
+  //            SENTRY_CLASSES_OF_THE_CONTEXTS, PURE_JDK_CLASSES, ADAPTER_LIBRARY_CLASSES,
+  //            REGISTRY_GENERATOR_IO_CLASSES), SENTRY_MEMBERS_OF_THE_CONTEXTS and
+  //            SYSTEM_PROPERTY_WRITERS in their own tests, and the
   //            "...ListIsExact"/"...PinIsExact" tests of the other lists
   //
   // Every home exemption (App, WireRegistry, Protocol23Suites, CryptoRegistry, Sha256Hash/Utils,
@@ -570,7 +583,25 @@ class BoundedContextArchitectureTest {
   //    with their sub-packages: pass 1 listed io.sentry.. and org.apache.logging.log4j.., which
   //    admitted io.sentry.util.StringUtils.calculateStringHash (SHA-1) and log4j-core's
   //    NameUtil.md5. What would pass is crypto offered in a listed package itself; a scan of the
-  //    listed packages (round 1 pass 2, see LIBRARIES_OF_THE_CONTEXTS) found none.
+  //    listed packages (round 1 pass 2, see LIBRARIES_OF_THE_CONTEXTS) found none. io.sentry
+  //    itself offers weak randomness (SentryUUID.generateSentryId/generateSpanId, new SpanId()),
+  //    so it is listed by class (SENTRY_CLASSES_OF_THE_CONTEXTS, step 08) and by member
+  //    (SENTRY_MEMBERS_OF_THE_CONTEXTS, review 08-1: a return type is no dependency to ArchUnit, so
+  //    the class list alone let Sentry.getLastEventId() and IScope.getLastEventId() hand out a
+  //    random io.sentry.protocol.SentryId as an Object). What stays unseen is the return value of
+  //    the two pinned members that return one: Sentry.captureException(Throwable) and
+  //    Sentry.captureMessage(String) return the SentryId of the event, 128 bits of
+  //    SentryUUID.generateSentryId() from io.sentry.util.UUIDGenerator, a java.util.Random (the
+  //    empty id while Sentry is off). Production drops it (App.reportToSentry, ops.Log), but
+  //    `Object id = Sentry.captureMessage("x"); id.toString().getBytes()` in any class outside the
+  //    crypto core passes every rule here: neither the local variable nor toString() through
+  //    Object names SentryId. What a listed member does inside stays unseen too:
+  //    SentryOptions.setDsn hashes the DSN with SHA-1 for getCacheDirPath(), which no pinned
+  //    member reads.
+  //  - a system property changed without System.setProperty/clearProperty/setProperties
+  //    (systemPropertiesAreWrittenAtThePinnedSitesOnly()): System.getProperties() hands out the
+  //    live Properties object, and its put/setProperty/remove name Properties or Hashtable, not
+  //    System; a -D flag or JAVA_TOOL_OPTIONS of the start script is no class file at all.
   //  - the JDK's own hashing and randomness outside java.security: UUID.nameUUIDFromBytes (MD5)
   //    and UUID.randomUUID (SecureRandom) are closed like MessageDigest and SecureRandom
   //    (javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()). java.util.Random and the other
@@ -2519,7 +2550,9 @@ class BoundedContextArchitectureTest {
    * ..}: a library's sub-packages are other APIs. Two of them hash: {@code
    * io.sentry.util.StringUtils.calculateStringHash} (SHA-1) and {@code
    * org.apache.logging.log4j.core.util.NameUtil.md5}; production uses only {@code io.sentry} and
-   * {@code org.apache.logging.log4j} themselves, so neither is listed. The listed packages were
+   * {@code org.apache.logging.log4j} themselves, so neither is listed. {@code io.sentry} itself is
+   * not listed either but held to its classes ({@link #SENTRY_CLASSES_OF_THE_CONTEXTS}): the
+   * package hands out randomness ({@code SentryUUID}, {@code SpanId}). The listed packages were
    * scanned (jdeps for {@code MessageDigest}, {@code SecureRandom}, {@code javax.crypto}, Guava's
    * hash, BouncyCastle; javap for public methods named like md5/sha/hmac/digest/cipher/crc): none
    * offers crypto; {@code org.mapdb} uses a {@code SecureRandom} internally for the seed of its
@@ -2547,7 +2580,6 @@ class BoundedContextArchitectureTest {
     "org.apache.commons.pool2.impl", // its GenericObjectPool
     "org.apache.logging.log4j", // logging (log4j-api)
     "org.slf4j", // logging
-    "io.sentry", // error reporting: Sentry, SentryOptions — not io.sentry.util
     "org.jgrapht", // routing.graph
     "org.jgrapht.alg.shortestpath",
     "org.jgrapht.graph",
@@ -2558,6 +2590,42 @@ class BoundedContextArchitectureTest {
     "lombok", // @lombok.Generated (CLASS retention) on the accessors and loggers lombok generates
     "org.jetbrains.annotations", // @Nullable/@NotNull (CLASS retention): PeerList, GraphAdjacent..
   };
+
+  /** The one library package the contexts are held to class by class. */
+  private static final String SENTRY_PACKAGE = "io.sentry";
+
+  /**
+   * The classes of {@code io.sentry} production outside {@code im.redpanda.crypto..} uses today,
+   * read off the compiled classes with ArchUnit (2026-12-15, step 08), each exactly; a nested class
+   * is a class of its own. The functional interfaces App implements with lambdas ({@code
+   * Sentry.OptionsConfiguration}, {@code ScopeCallback}) are no dependency to ArchUnit (the lambda
+   * is an {@code invokedynamic}), so they are not listed; jdeps also counts {@code
+   * io.sentry.protocol.SentryId}, the return type of {@code capture*}, which ArchUnit does not. The
+   * package is not on {@link #LIBRARIES_OF_THE_CONTEXTS}: besides error reporting it hands out
+   * non-cryptographic randomness ({@code SentryUUID.generateSentryId()/generateSpanId()} and {@code
+   * new SpanId()}, from {@code io.sentry.util.UUIDGenerator}, a {@code Random}), a key or nonce a
+   * context could take without naming {@code java.util.Random}. The listed classes hand out such
+   * ids as well ({@code Sentry.getLastEventId()}), which the class list cannot see (a return type
+   * is no dependency), so their members are pinned too ({@link #SENTRY_MEMBERS_OF_THE_CONTEXTS}).
+   * Exact in both directions ({@link #theJdkAndLibraryListsAreExact()}): a class production starts
+   * to use goes on here on purpose, one it no longer uses fails as stale. What a listed class does
+   * inside stays unseen ({@code SentryOptions.setDsn} hashes the DSN with SHA-1 into the cache
+   * path, see the "cannot see" block).
+   */
+  private static final Set<String> SENTRY_CLASSES_OF_THE_CONTEXTS =
+      Set.of(
+          "io.sentry.Breadcrumb", // transport: ByteBufferPool, ConnectionReaderThread
+          "io.sentry.IScope", // App: Sentry.configureScope(scope -> ..)
+          "io.sentry.Sentry", // App, ops.Log, transport: init/capture*/addBreadcrumb/flush
+          "io.sentry.SentryLevel", // transport: the breadcrumb level
+          "io.sentry.SentryOptions"); // App: setDsn/setRelease in Sentry.init
+
+  /** One of {@link #SENTRY_CLASSES_OF_THE_CONTEXTS} (an array counts as its component type). */
+  private static final DescribedPredicate<JavaClass> A_SENTRY_CLASS_OF_THE_CONTEXTS =
+      DescribedPredicate.describe(
+          "one of SENTRY_CLASSES_OF_THE_CONTEXTS",
+          javaClass ->
+              SENTRY_CLASSES_OF_THE_CONTEXTS.contains(javaClass.getBaseComponentType().getName()));
 
   /**
    * The JDK packages production outside {@code im.redpanda.crypto..} uses today (same reading as
@@ -2609,7 +2677,8 @@ class BoundedContextArchitectureTest {
    * the compile class path through mapdb, and {@code Hashing.hmacSha256(key).hashBytes(data)} in
    * transport would be a MAC of its own without any pom.xml change. So the classes outside the
    * crypto core get an allow-list like the crypto packages have one: {@code im.redpanda..}, {@link
-   * #JDK_OF_THE_CONTEXTS} and {@link #LIBRARIES_OF_THE_CONTEXTS}, every package named exactly.
+   * #JDK_OF_THE_CONTEXTS} and {@link #LIBRARIES_OF_THE_CONTEXTS}, every package named exactly, and
+   * of {@code io.sentry} the classes of {@link #SENTRY_CLASSES_OF_THE_CONTEXTS}.
    */
   static ArchRule contextsUseTheLibrariesTheyUseToday() {
     return classes()
@@ -2619,19 +2688,22 @@ class BoundedContextArchitectureTest {
         .onlyDependOnClassesThat(
             resideInAPackage("im.redpanda..")
                 .or(resideInAnyPackage(JDK_OF_THE_CONTEXTS))
-                .or(resideInAnyPackage(LIBRARIES_OF_THE_CONTEXTS)))
+                .or(resideInAnyPackage(LIBRARIES_OF_THE_CONTEXTS))
+                .or(A_SENTRY_CLASS_OF_THE_CONTEXTS))
         .because(
             "crypto is reached through the ports (MS-CA §8.1), and a library or a JDK area can"
                 + " wrap crypto or reflect (Guava's com.google.common.hash is there through"
                 + " mapdb, java.beans calls methods by name); a package production starts to use"
                 + " goes on JDK_OF_THE_CONTEXTS or LIBRARIES_OF_THE_CONTEXTS on purpose, a crypto"
-                + " library never");
+                + " library never; io.sentry hands out randomness (SentryUUID, SpanId), so only"
+                + " the classes of SENTRY_CLASSES_OF_THE_CONTEXTS");
   }
 
   /**
    * The packages, outside {@code im.redpanda..}, that the classes outside the crypto core depend
    * on, as {@link #contextsUseTheLibrariesTheyUseToday()} sees them (arrays count as their
-   * component type).
+   * component type). {@code io.sentry} itself is not among them: it is counted class by class
+   * ({@link #sentryClassesOfTheContexts(JavaClasses)}); its sub-packages are.
    */
   static SortedSet<String> packagesOfTheContexts(JavaClasses classes) {
     SortedSet<String> result = new TreeSet<>();
@@ -2640,7 +2712,108 @@ class BoundedContextArchitectureTest {
         result.addAll(
             foreignDependencies(javaClass).stream()
                 .map(JavaClass::getPackageName)
+                .filter(name -> !name.equals(SENTRY_PACKAGE))
                 .collect(Collectors.toSet()));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The classes of the package {@code io.sentry} (not of its sub-packages) that the classes outside
+   * the crypto core depend on: what {@link #SENTRY_CLASSES_OF_THE_CONTEXTS} must be.
+   */
+  static SortedSet<String> sentryClassesOfTheContexts(JavaClasses classes) {
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      if (!resideInAPackage(CRYPTO_CORE).test(javaClass)) {
+        foreignDependencies(javaClass).stream()
+            .filter(target -> target.getPackageName().equals(SENTRY_PACKAGE))
+            .map(JavaClass::getName)
+            .forEach(result::add);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The members of {@code io.sentry} production outside {@code im.redpanda.crypto..} accesses
+   * today, as {@link #memberKey} gives them (owner as the call site names it, member, parameter
+   * types), read off the compiled classes with ArchUnit (2026-12-15, review 08-1). Review 08-1:
+   * ArchUnit counts no return type as a dependency, so {@link #SENTRY_CLASSES_OF_THE_CONTEXTS}
+   * alone let {@code Object id = Sentry.getLastEventId()} take a random {@code
+   * io.sentry.protocol.SentryId} (128 bits of a {@code java.util.Random}) as key material. With the
+   * members pinned, {@code getLastEventId}, {@code getGlobalScope}, {@code startTransaction}, every
+   * getter of {@code IScope} and every {@code capture*} overload production does not call fail on
+   * first use. The two pinned {@code capture*} members return the {@code SentryId} of their event;
+   * that value cannot be policed here (see the "cannot see" block). Exact in both directions
+   * ({@link #sentryIsUsedThroughThePinnedMembersOnly_andTheListIsExact()}).
+   */
+  private static final SortedSet<String> SENTRY_MEMBERS_OF_THE_CONTEXTS =
+      Collections.unmodifiableSortedSet(
+          new TreeSet<>(
+              List.of(
+                  // transport: ByteBufferPool, ConnectionReaderThread
+                  "io.sentry.Breadcrumb.<init>()",
+                  "io.sentry.Breadcrumb.setCategory(String)",
+                  "io.sentry.Breadcrumb.setLevel(SentryLevel)",
+                  "io.sentry.Breadcrumb.setMessage(String)",
+                  "io.sentry.SentryLevel.WARNING",
+                  "io.sentry.Sentry.addBreadcrumb(Breadcrumb)",
+                  // App: start, scope, the report of a fatal failure
+                  "io.sentry.Sentry.init(OptionsConfiguration)",
+                  "io.sentry.SentryOptions.setDsn(String)",
+                  "io.sentry.SentryOptions.setRelease(String)",
+                  "io.sentry.Sentry.configureScope(ScopeCallback)",
+                  "io.sentry.IScope.setContexts(String, String)",
+                  "io.sentry.Sentry.flush(long)",
+                  // App.reportToSentry, ops.Log: return a random SentryId ("cannot see" block)
+                  "io.sentry.Sentry.captureException(Throwable)",
+                  "io.sentry.Sentry.captureMessage(String)")));
+
+  /**
+   * An access to a member of {@code io.sentry} (the package itself): the owner the access names is
+   * there, or the member it resolves to is declared there.
+   */
+  private static boolean targetsSentry(JavaAccess<?> access) {
+    AccessTarget target = access.getTarget();
+    return target.getOwner().getPackageName().equals(SENTRY_PACKAGE)
+        || target
+            .resolveMember()
+            .map(m -> m.getOwner().getPackageName().equals(SENTRY_PACKAGE))
+            .orElse(false);
+  }
+
+  /**
+   * Review 08-1: outside {@code im.redpanda.crypto..} a class accesses of {@code io.sentry} the
+   * members of {@code members} and no other (call, method reference, field access, constructor).
+   */
+  static ArchRule sentryIsUsedThroughThePinnedMembersOnly(Set<String> members) {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "a member of io.sentry that is not on SENTRY_MEMBERS_OF_THE_CONTEXTS",
+                access ->
+                    targetsSentry(access) && !members.contains(memberKey(access.getTarget()))))
+        .because(
+            "io.sentry hands out non-cryptographic randomness, also as the return value of a"
+                + " listed class (Sentry.getLastEventId(), a SentryId of a java.util.Random); the"
+                + " contexts use the members of SENTRY_MEMBERS_OF_THE_CONTEXTS, and a new one"
+                + " goes on that list on purpose");
+  }
+
+  /** The members of {@code io.sentry} the classes outside the crypto core access. */
+  static SortedSet<String> sentryMembersOfTheContexts(JavaClasses classes) {
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      if (!resideInAPackage(CRYPTO_CORE).test(javaClass)) {
+        javaClass.getAccessesFromSelf().stream()
+            .filter(BoundedContextArchitectureTest::targetsSentry)
+            .map(access -> memberKey(access.getTarget()))
+            .forEach(result::add);
       }
     }
     return result;
@@ -2781,6 +2954,74 @@ class BoundedContextArchitectureTest {
                     .or(member(Runtime.class, "load", "loadLibrary")))
             .because(why);
     return CompositeArchRule.of(noNativeMethod).and(noLoading);
+  }
+
+  /**
+   * Writing the system properties: {@code System.setProperty}, {@code clearProperty} and {@code
+   * setProperties}, called or referenced ({@code System::clearProperty}).
+   */
+  private static final DescribedPredicate<JavaAccess<?>> SYSTEM_PROPERTY_WRITE =
+      member(System.class, "setProperty", "clearProperty", "setProperties");
+
+  /**
+   * The call sites outside {@code im.redpanda.crypto..} that may write a system property, each the
+   * full signature of the method or constructor ({@code im.redpanda.X.init(java.lang.String)}), so
+   * a pinned site admits no other overload (review 08-2). Empty: production writes none (ArchUnit
+   * over the production classes, 2026-12-15, step 08). Unmodifiable; exact in both directions
+   * ({@link #systemPropertiesAreWrittenAtThePinnedSitesOnly()}). A lambda body counts to the method
+   * that encloses it (ArchUnit's origin), so a pinned site admits its lambdas too.
+   */
+  private static final SortedSet<String> SYSTEM_PROPERTY_WRITERS =
+      Collections.unmodifiableSortedSet(new TreeSet<>(List.<String>of()));
+
+  /**
+   * The site of an access: the full signature of the method or constructor it is made from ({@code
+   * im.redpanda.X.init(java.lang.String)}, a constructor is {@code X.<init>(..)}).
+   */
+  private static String site(JavaAccess<?> access) {
+    return access.getOrigin().getFullName();
+  }
+
+  /**
+   * Step 08: the process-wide properties are an input of the JDK's crypto ({@code
+   * java.security.egd} and {@code securerandom.source} pick the seed source of {@code
+   * SecureRandom}, {@code jdk.tls.*}, {@code java.security.properties}), and of whatever library
+   * reads them. The crypto packages may not touch them at all ({@link #IMPURE_JDK_MEMBERS}, which
+   * names all three); everywhere else a write is allowed at the sites of {@code writers} only.
+   * {@code Security.setProperty} is closed with the rest of {@code java.security} ({@link
+   * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()}).
+   */
+  static ArchRule systemPropertiesAreWrittenAt(Set<String> writers) {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackage(CRYPTO_CORE)
+        .should()
+        .accessTargetWhere(
+            SYSTEM_PROPERTY_WRITE.and(
+                DescribedPredicate.describe(
+                    "from a site not on SYSTEM_PROPERTY_WRITERS",
+                    access -> !writers.contains(site(access)))))
+        .because(
+            "system properties configure the JDK's crypto (java.security.egd picks the seed of"
+                + " SecureRandom); production writes them at the sites of SYSTEM_PROPERTY_WRITERS"
+                + " only, the crypto packages never (MS-CA §8.1)");
+  }
+
+  /**
+   * The sites outside the crypto core that write a system property ({@link
+   * #SYSTEM_PROPERTY_WRITE}): what {@link #SYSTEM_PROPERTY_WRITERS} must be.
+   */
+  static SortedSet<String> systemPropertyWriters(JavaClasses classes) {
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      if (!resideInAPackage(CRYPTO_CORE).test(javaClass)) {
+        javaClass.getAccessesFromSelf().stream()
+            .filter(SYSTEM_PROPERTY_WRITE)
+            .map(BoundedContextArchitectureTest::site)
+            .forEach(result::add);
+      }
+    }
+    return result;
   }
 
   /** The crypto packages that may name the {@code AlgorithmProvider} SPI. */
@@ -3976,6 +4217,9 @@ class BoundedContextArchitectureTest {
                 .filter(name -> !name.startsWith("java.") && !name.startsWith("javax.")))
         .as("library packages, the same for LIBRARIES_OF_THE_CONTEXTS")
         .containsExactlyInAnyOrder(LIBRARIES_OF_THE_CONTEXTS);
+    assertThat(sentryClassesOfTheContexts(productionClasses()))
+        .as("classes of io.sentry, the same for SENTRY_CLASSES_OF_THE_CONTEXTS")
+        .containsExactlyInAnyOrderElementsOf(SENTRY_CLASSES_OF_THE_CONTEXTS);
     CryptoDependencies crypto = cryptoDependencies(productionClasses());
     assertThat(crypto.pure())
         .as("JDK classes of the crypto packages: PURE_JDK_CLASSES is exact")
@@ -4244,6 +4488,137 @@ class BoundedContextArchitectureTest {
         .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<im.redpanda.ops.JobScheduler"));
     assertThat(weakRandomnessUsers(offender))
         .containsExactly("im.redpanda.ops.JobScheduler", RoutingWeakNonceFixture.class.getName());
+  }
+
+  @Test
+  void systemPropertiesAreWrittenAtThePinnedSitesOnly() {
+    systemPropertiesAreWrittenAt(SYSTEM_PROPERTY_WRITERS).check(productionClasses());
+    assertThat(systemPropertyWriters(productionClasses()))
+        .as(
+            "sites outside the crypto core that call System.setProperty/clearProperty/"
+                + "setProperties: a new one goes on SYSTEM_PROPERTY_WRITERS on purpose, a missing"
+                + " one is stale")
+        .containsExactlyElementsOf(SYSTEM_PROPERTY_WRITERS);
+  }
+
+  /** Step 08: the egd switch, a method reference to clearProperty and setProperties. */
+  @Test
+  void systemPropertyRule_rejectsAWriteOutsideThePinnedSites() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(TransportSystemPropertyFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> systemPropertiesAreWrittenAt(Set.of()).check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportSystemPropertyFixture.weakEgd")
+        .hasMessageContaining("java.lang.System.setProperty(")
+        .hasMessageContaining("TransportSystemPropertyFixture.clearByReference")
+        .hasMessageContaining("java.lang.System.clearProperty(")
+        .hasMessageContaining("TransportSystemPropertyFixture.replaceAll")
+        .hasMessageContaining("java.lang.System.setProperties(")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("reading a property is another rule's business")
+                    .doesNotContain("TransportSystemPropertyFixture.allowedRead"));
+    String fixture = TransportSystemPropertyFixture.class.getName();
+    String pinned = fixture + ".weakEgd()";
+    assertThatThrownBy(() -> systemPropertiesAreWrittenAt(Set.of(pinned)).check(offender))
+        .isInstanceOf(AssertionError.class)
+        .as("a pinned site passes, the others stay red, its overload too (review 08-2)")
+        .hasMessageContaining("TransportSystemPropertyFixture.clearByReference")
+        .hasMessageContaining("TransportSystemPropertyFixture.weakEgd(java.lang.String)")
+        .satisfies(e -> assertThat(e.getMessage()).doesNotContain(pinned));
+    assertThat(systemPropertyWriters(offender))
+        .containsExactly(
+            fixture + ".clearByReference()",
+            fixture + ".replaceAll(java.util.Properties)",
+            pinned,
+            fixture + ".weakEgd(java.lang.String)");
+    assertThatThrownBy(() -> SYSTEM_PROPERTY_WRITERS.add(pinned))
+        .as("the pinned sites are fixed in the source")
+        .isInstanceOf(UnsupportedOperationException.class);
+  }
+
+  /**
+   * Step 08: randomness of io.sentry ({@code SentryUUID}, {@code SpanId}) as a key, and a class of
+   * io.sentry beyond the list; the listed classes pass.
+   */
+  @Test
+  void libraryWhitelist_rejectsTheRandomnessOfSentry() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(TransportSentryRandomFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> contextsUseTheLibrariesTheyUseToday().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportSentryRandomFixture.keyFromSentryId")
+        .hasMessageContaining("io.sentry.SentryUUID.generateSentryId()")
+        .hasMessageContaining("TransportSentryRandomFixture.keyFromSpanId")
+        .hasMessageContaining("io.sentry.SentryUUID.generateSpanId()")
+        .hasMessageContaining("TransportSentryRandomFixture.keyFromSpanIdObject")
+        .hasMessageContaining("io.sentry.SpanId.<init>()")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the classes production uses are fine")
+                    .doesNotContain("TransportSentryRandomFixture.allowedSentry"));
+    assertThat(sentryClassesOfTheContexts(offender))
+        .as("a new class of io.sentry is reported, so the list comparison fails")
+        .contains("io.sentry.SentryUUID", "io.sentry.SpanId", "io.sentry.Breadcrumb")
+        .as("a listed class the fixture does not use is missing, so a stale entry fails")
+        .doesNotContain("io.sentry.SentryOptions", "io.sentry.IScope");
+    assertThat(packagesOfTheContexts(offender))
+        .as("io.sentry is counted by class, not as a package")
+        .doesNotContain("io.sentry");
+  }
+
+  @Test
+  void sentryIsUsedThroughThePinnedMembersOnly_andTheListIsExact() {
+    sentryIsUsedThroughThePinnedMembersOnly(SENTRY_MEMBERS_OF_THE_CONTEXTS)
+        .check(productionClasses());
+    assertThat(sentryMembersOfTheContexts(productionClasses()))
+        .as(
+            "members of io.sentry the classes outside the crypto core access: a new one goes on"
+                + " SENTRY_MEMBERS_OF_THE_CONTEXTS on purpose, a missing one is stale")
+        .containsExactlyElementsOf(SENTRY_MEMBERS_OF_THE_CONTEXTS);
+  }
+
+  /**
+   * Review 08-1: a listed class of io.sentry hands out a random {@code SentryId} through its return
+   * value ({@code getLastEventId}), and an overload production does not call ({@code
+   * captureMessage(String, SentryLevel)}) is no pinned member; the pinned members pass — {@code
+   * captureMessage(String)} too, whose returned {@code SentryId} the rule cannot see ("cannot see"
+   * block).
+   */
+  @Test
+  void sentryMemberRule_rejectsAMemberOffTheList() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(TransportSentryIdFixture.class, Peer.class);
+
+    assertThatThrownBy(
+            () ->
+                sentryIsUsedThroughThePinnedMembersOnly(SENTRY_MEMBERS_OF_THE_CONTEXTS)
+                    .check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TransportSentryIdFixture.keyFromLastEventId")
+        .hasMessageContaining("io.sentry.Sentry.getLastEventId()")
+        .hasMessageContaining("TransportSentryIdFixture.keyFromScope")
+        .hasMessageContaining("io.sentry.IScope.getLastEventId()")
+        .hasMessageContaining("TransportSentryIdFixture.unusedCaptureOverload")
+        .hasMessageContaining(
+            "io.sentry.Sentry.captureMessage(java.lang.String, io.sentry.SentryLevel)")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the pinned members are fine, a dropped capture* return value included")
+                    .doesNotContain("TransportSentryIdFixture.allowed"));
+    assertThat(sentryMembersOfTheContexts(offender))
+        .as("the key format of the list, for a pinned and an unpinned member")
+        .contains(
+            "io.sentry.Sentry.addBreadcrumb(Breadcrumb)",
+            "io.sentry.Sentry.getLastEventId()",
+            "io.sentry.Sentry.captureMessage(String, SentryLevel)")
+        .as("a pinned member the fixture does not use is missing, so a stale entry fails")
+        .doesNotContain("io.sentry.Sentry.flush(long)");
   }
 
   @Test
