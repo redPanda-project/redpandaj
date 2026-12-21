@@ -45,8 +45,8 @@ class GarlicNestedContentBoundsTest {
       "garlic message with malformed nested content, dropping packet...";
   private static final String TOO_DEEP_LINE = "garlic message nested too deep, dropping packet...";
 
-  /** Number of garlic layers addressed to us that are still parsed; see GarlicMessage. */
-  private static final int NESTING_LIMIT = 8;
+  /** Deepest garlic layer of a received packet that is still handled; see GarlicMessage. */
+  private static final int NESTING_LIMIT = 4;
 
   private final List<LogEvent> events = new CopyOnWriteArrayList<>();
   private volatile long testThreadId;
@@ -134,6 +134,17 @@ class GarlicNestedContentBoundsTest {
     // one valid entry, but the count claims two
     byte[] ack = new GMAck(7).getContent();
     assertRejected(plaintext(2, ack));
+  }
+
+  @Test
+  void rejectsMalformedNestedContentWithCountMaxValue() throws Exception {
+    // [count][one empty entry]: far more entries claimed than the remaining bytes could hold
+    assertRejected(ByteBuffer.allocate(8).putInt(Integer.MAX_VALUE).putInt(0).array());
+  }
+
+  @Test
+  void rejectsMalformedNestedContentWithCountOneMillion() throws Exception {
+    assertRejected(ByteBuffer.allocate(8).putInt(1_000_000).putInt(0).array());
   }
 
   @Test
@@ -262,7 +273,73 @@ class GarlicNestedContentBoundsTest {
     assertDroppedQuietly(TOO_DEEP_LINE);
   }
 
+  @Test
+  void boundsNestingDepthDoesNotStoreALayerBeyondTheLimit() {
+    List<Integer> calls = new CopyOnWriteArrayList<>();
+    registerJob(new RecordingJob(us, calls, 1), 747474);
+    List<GarlicMessage> chain = buildChainToUs(NESTING_LIMIT + 1, 747474);
+    byte[] innermost = chain.get(0).getContent().clone();
+
+    parseWithoutThrowing(chain.get(chain.size() - 1).getContent().clone());
+    assertThat(calls).isEmpty();
+
+    // the dropped copy did not mark the layer as seen, so the same layer arriving on its own is
+    // still handled
+    events.clear();
+    GMContent parsed = parseWithoutThrowing(innermost);
+
+    assertThat(parsed).isInstanceOf(GarlicMessage.class);
+    assertThat(calls).containsExactly(1);
+    assertThat(loudEvents()).isEmpty();
+  }
+
+  @Test
+  void forwardsALayerForAnotherNodeNestedInALayerToUs() throws Exception {
+    assertForeignLayerHandledAtDepth(2);
+  }
+
+  @Test
+  void forwardsALayerForAnotherNodeNestedAtTheLimit() throws Exception {
+    assertForeignLayerHandledAtDepth(NESTING_LIMIT);
+  }
+
   // ---------------------------------------------------------------- helpers
+
+  /**
+   * A layer for another node at {@code depth}, inside {@code depth - 1} layers addressed to us, is
+   * returned as nested content and stored in the dedup store as before.
+   */
+  private void assertForeignLayerHandledAtDepth(int depth) throws GeneralSecurityException {
+    GarlicMessage foreign = new GarlicMessage(us, new NodeId());
+    foreign.addGMContent(new GMAck(757575));
+    byte[] foreignBytes = foreign.getContent().clone();
+
+    byte[] wire = foreignBytes;
+    for (int i = 1; i < depth; i++) {
+      wire = sealedToUs(plaintext(1, wire));
+    }
+
+    GMContent parsed = parseWithoutThrowing(wire);
+
+    GMContent found = parsed;
+    for (int i = 1; i < depth; i++) {
+      assertThat(found).isInstanceOf(GarlicMessage.class);
+      assertThat(((GarlicMessage) found).isTargetedToUs()).isTrue();
+      List<GMContent> nested = ((GarlicMessage) found).getGMContent();
+      assertThat(nested).hasSize(1);
+      found = nested.get(0);
+    }
+    assertThat(found).isInstanceOf(GarlicMessage.class);
+    assertThat(((GarlicMessage) found).isTargetedToUs()).isFalse();
+    assertThat(((GarlicMessage) found).getDestination()).isEqualTo(foreign.getDestination());
+    assertThat(GMStoreManager.put(new GarlicMessage(us, foreignBytes)))
+        .as("the forwarded layer is in the dedup store")
+        .isTrue();
+    assertThat(events)
+        .extracting(event -> event.getMessage().getFormattedMessage())
+        .doesNotContain(TOO_DEEP_LINE, MALFORMED_LINE);
+    assertThat(loudEvents()).isEmpty();
+  }
 
   /**
    * {@link GMParser#parse(ServerContext, byte[])}, failing the test on any {@link Throwable}.
@@ -358,6 +435,15 @@ class GarlicNestedContentBoundsTest {
 
   /** {@code layers} garlic layers, all addressed to us, the innermost carrying an ack. */
   private byte[] chainToUs(int layers, int ackId) {
+    List<GarlicMessage> chain = buildChainToUs(layers, ackId);
+    return chain.get(chain.size() - 1).getContent().clone();
+  }
+
+  /**
+   * {@code layers} garlic layers, all addressed to us, innermost first; the innermost carries an
+   * ack. Every layer's content is already computed.
+   */
+  private List<GarlicMessage> buildChainToUs(int layers, int ackId) {
     List<GarlicMessage> chain = new ArrayList<>();
     GarlicMessage current = new GarlicMessage(us, self());
     current.addGMContent(new GMAck(ackId));
@@ -372,7 +458,7 @@ class GarlicNestedContentBoundsTest {
     for (GarlicMessage layer : chain) {
       layer.getContent();
     }
-    return current.getContent().clone();
+    return chain;
   }
 
   private void registerJob(Job job, int jobId) {

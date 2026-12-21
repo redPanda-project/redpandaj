@@ -131,8 +131,8 @@ public class GMParser {
 
   /**
    * Parses {@code content} found at {@code nestingDepth} inside a received packet (1 for a packet
-   * as received); a garlic layer deeper than {@link GarlicMessage#MAX_NESTING_DEPTH} is not
-   * decrypted.
+   * as received). A garlic layer deeper than {@link GarlicMessage#MAX_NESTING_DEPTH} is dropped
+   * before it is stored in the {@link GMStoreManager}, decrypted or forwarded.
    */
   static GMContent parse(ServerContext serverContext, byte[] content, int nestingDepth) {
 
@@ -145,6 +145,11 @@ public class GMParser {
     byte type = buffer.get();
 
     if (type == GMType.GARLIC_MESSAGE.getId()) {
+
+      if (nestingDepth > GarlicMessage.MAX_NESTING_DEPTH) {
+        Log.put("garlic message nested too deep, dropping packet...", 50);
+        return null;
+      }
 
       // v2 (MS03): authenticity is checked by the GCM tag at decryption time — only the
       // recipient can verify it; intermediate nodes just deduplicate and forward.
