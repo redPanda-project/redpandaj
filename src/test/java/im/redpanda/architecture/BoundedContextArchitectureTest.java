@@ -48,6 +48,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.KeyPair;
@@ -62,6 +63,7 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
@@ -413,6 +415,20 @@ class BoundedContextArchitectureTest {
   //         -> identityDependsOnlyOnTheCryptoCore() (further up, next to the other context rules)
   //  §8.2 "SuiteId and AlgId are opaque types that offer only writeTo/readFrom to codecs"
   //         -> idsAreNamedByNumberInTheCryptoCoreOnly(), idsAreNotOnTheWireInPhaseOne()
+  //  §8.1 "idsAreNamedByNumberInTheCryptoCoreOnly: narrowed from crypto.. to crypto, crypto.suite
+  //       and crypto.provider.bc" (T216)
+  //         -> idsAreNamedByNumberInTheCryptoCoreOnly() over ID_NAMING_PACKAGES (exact packages;
+  //            crypto.policy, crypto.identity, crypto.proto and any further crypto.* package name
+  //            no id by number), PolicyIdByNumberFixture
+  //  §3.3 "the seed expansion per algorithm fixed in the registry", §8.2 "Fixed-purpose
+  //       algorithms (...) are named registry values that crypto.suite hands out" (T216)
+  //         -> NodeId.fromSeed takes the registry value fixedPurpose.nodeSeedExpansion through
+  //            Protocol23Suites.nodeSeedExpansion() and Digest.hash(byte[]), both on
+  //            CRYPTO_MEMBERS_USED_OUTSIDE (theCryptoCoreIsUsedThroughThePinnedMembersOnly());
+  //            NodeId was an entry point already (PROTOCOL_23_ENTRY_POINTS unchanged). Its other
+  //            hashes (KademliaId, HashCash) still go through identity.crypt.Sha256Hash, which is
+  //            why identityCryptTakesDigestAndRandomOfJavaSecurityOnly() is unchanged: it governs
+  //            what identity.crypt takes of java.security, and that did not move
   //  §8.2 "access to StandardSuites and to algorithm id constants is forbidden outside
   //       crypto.suite and the composition root"
   //         -> suitesAndRegistriesAreComposedInCryptoSuiteOnly(), isPackagePrivate(StandardSuites)
@@ -694,10 +710,10 @@ class BoundedContextArchitectureTest {
       Set.of(
           "java.lang.Class",
           "java.lang.Enum",
+          "java.lang.Error", // provider discovery diagnostics (2026-12-21)
           "java.lang.IllegalArgumentException",
           "java.lang.IllegalStateException",
           "java.lang.Integer",
-          "java.lang.LinkageError",
           "java.lang.MatchException",
           "java.lang.Object",
           "java.lang.Record",
@@ -705,6 +721,7 @@ class BoundedContextArchitectureTest {
           "java.lang.String",
           "java.lang.StringBuilder",
           "java.lang.Throwable",
+          "java.lang.VirtualMachineError", // provider discovery diagnostics (2026-12-21)
           "java.nio.ByteBuffer",
           "java.nio.charset.StandardCharsets",
           "java.security.GeneralSecurityException",
@@ -723,8 +740,8 @@ class BoundedContextArchitectureTest {
           "java.util.Map",
           "java.util.Objects",
           "java.util.Optional",
-          "java.util.ServiceConfigurationError",
           "java.util.ServiceLoader",
+          "java.util.ServiceLoader$Provider", // provider discovery diagnostics (2026-12-21)
           "java.util.Set",
           "java.util.SortedMap",
           "java.util.StringJoiner",
@@ -1449,19 +1466,33 @@ class BoundedContextArchitectureTest {
                       .anyMatch(resideInAPackage(CRYPTO_CORE)));
 
   /**
-   * §8.2: an id is a token. Only the registry, the adapters and the ports package itself turn a
-   * number into an {@code AlgId} or a {@code SuiteId}.
+   * The packages that may turn a number into an id (SPEC-crypto-agility §8.1 "narrowed from {@code
+   * crypto..} to {@code crypto}, {@code crypto.suite} and {@code crypto.provider.bc}"): exact
+   * packages, no sub-packages.
+   */
+  private static final String[] ID_NAMING_PACKAGES = {
+    "im.redpanda.crypto", "im.redpanda.crypto.suite", "im.redpanda.crypto.provider.bc"
+  };
+
+  /**
+   * §8.2: an id is a token. Only the registry ({@code crypto.suite}), the adapters ({@code
+   * crypto.provider.bc}, each names its own id) and the ports package itself turn a number into an
+   * {@code AlgId} or a {@code SuiteId}. The other crypto packages of phase 2 ({@code
+   * crypto.policy}, {@code crypto.identity}, {@code crypto.proto}) get their ids from the registry
+   * or a codec, never from a literal (§8.1, T216).
    */
   static ArchRule idsAreNamedByNumberInTheCryptoCoreOnly() {
     return noClasses()
         .that()
-        .resideOutsideOfPackage(CRYPTO_CORE)
+        .resideOutsideOfPackages(ID_NAMING_PACKAGES)
         .should()
         .accessTargetWhere(member(AlgId.class, "of").or(member(SuiteId.class, "of")))
         .because(
             "AlgId and SuiteId are opaque (MS-CA §8.2): protocol code gets a typed suite and never"
                 + " names an algorithm or a suite by number — a new algorithm is one adapter and"
-                + " one registry row. Calls and method references are both covered");
+                + " one registry row. Only im.redpanda.crypto, im.redpanda.crypto.suite and"
+                + " im.redpanda.crypto.provider.bc name an id by number (§8.1, narrowed). Calls"
+                + " and method references are both covered");
   }
 
   /**
@@ -2468,6 +2499,38 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * The rule is narrowed to three exact packages (§8.1): a class of another crypto package — {@code
+   * crypto.policy} here — that names an id by number fails, while the ports package ({@code
+   * AlgId.of} itself), the registry ({@code StandardSuites}) and an adapter ({@code BcSha256}) do
+   * not.
+   */
+  @Test
+  void idNamingRule_rejectsACryptoPackageOutsideTheThreeThatMayNameIds() throws Exception {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(
+                PolicyIdByNumberFixture.class,
+                AlgId.class,
+                SuiteId.class,
+                Class.forName(STANDARD_SUITES),
+                Class.forName("im.redpanda.crypto.provider.bc.BcSha256"));
+
+    assertThatThrownBy(() -> idsAreNamedByNumberInTheCryptoCoreOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyIdByNumberFixture.algIdByNumber")
+        .hasMessageContaining("PolicyIdByNumberFixture.suiteIdByNumber")
+        .as("a method reference is not a call, and still an access")
+        .hasMessageContaining("PolicyIdByNumberFixture.suiteIdByMethodReference")
+        .as("the ports package, the registry and the adapter name their ids and pass")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage().lines().filter(line -> line.contains("> ")))
+                    .hasSize(3)
+                    .allMatch(
+                        line -> line.contains("<" + PolicyIdByNumberFixture.class.getName())));
+  }
+
+  /**
    * The offender publishes ids from the ports package and a transport class takes them — without
    * {@code AlgId.of}, {@code readFrom} or any accessor the rules by name know.
    */
@@ -3431,11 +3494,16 @@ class BoundedContextArchitectureTest {
     return CompositeArchRule.of(noCodeByName).and(theHomeReadsFieldsOnly).and(noClassByName);
   }
 
-  /** The ports of {@code im.redpanda.crypto} and the SPI that hands them out. */
+  /**
+   * The ports of {@code im.redpanda.crypto} and the SPI that hands them out. {@code Digest} joined
+   * when {@code NodeId} started to take one (T216): like any port it is implemented in the adapters
+   * only and handed on outside the crypto core through the pinned declarations only.
+   */
   private static final List<Class<?>> PORTS =
       List.of(
           Aead.class,
           Kdf.class,
+          Digest.class,
           DiffieHellman.class,
           Signer.class,
           Verifier.class,
@@ -3472,19 +3540,27 @@ class BoundedContextArchitectureTest {
    * receiver, {@code LinkSuite.aead()} rather than the component it implements). Read off the
    * compiled classes (2026-12-15) and kept exact in both directions: {@link
    * #theCryptoCoreIsUsedThroughThePinnedMembersOnly()} rejects a member that is not on it, the
-   * production test a member on it that nobody uses any more. Today: the three protocol-23
-   * accessors, the ports and sizes a suite carries, the operations of the ports and the key
-   * handles, and the provider registration of the composition root. {@code
-   * AeadAuthenticationException} is only caught, which is no member access. A member goes on the
-   * list with its first use, on purpose; never one that yields an id or tells what a suite is
-   * ({@link #idsDoNotLeaveTheCryptoCore()}, {@link #protocolCodeDoesNotAskASuiteWhatItIs()} hold
-   * for the list as for everything else).
+   * production test a member on it that nobody uses any more. Today: the protocol-23 accessors (the
+   * suites, the signature scheme and the node seed expansion with {@code Digest.hash}), the ports
+   * and sizes a suite carries, the operations of the ports and the key handles, and the provider
+   * registration of the composition root. {@code AeadAuthenticationException} is only caught, which
+   * is no member access. A member goes on the list with its first use, on purpose; never one that
+   * yields an id or tells what a suite is ({@link #idsDoNotLeaveTheCryptoCore()}, {@link
+   * #protocolCodeDoesNotAskASuiteWhatItIs()} hold for the list as for everything else).
    */
   private static final SortedSet<String> CRYPTO_MEMBERS_USED_OUTSIDE =
       Stream.of(
               // e2e(), E2eSuite and Kdf.hash: the start self test im.redpanda.CryptoSelfTest
               // (review 06-1) runs a known-answer vector through every port of every suite
-              members(Protocol23Suites.class, "link()", "onion()", "e2e()", "signature()"),
+              // nodeSeedExpansion() and Digest.hash: NodeId.fromSeed expands its seed through the
+              // registry's fixed purpose instead of naming SHA-256 in identity (T216)
+              members(
+                  Protocol23Suites.class,
+                  "link()",
+                  "onion()",
+                  "e2e()",
+                  "signature()",
+                  "nodeSeedExpansion()"),
               members(LinkSuite.class, "keyAgreement()", "aead()", "kdf()"),
               members(E2eSuite.class, "keyAgreement()", "aead()", "kdf()"),
               members(OnionSuite.class, "keyAgreement()", "aead()", "kdf()", "cellSize()"),
@@ -3521,6 +3597,7 @@ class BoundedContextArchitectureTest {
                   "publicKeyLength()",
                   "signatureLength()",
                   "verify(PublicKey, byte[], byte[])"),
+              members(Digest.class, "hash(byte[])"),
               members(KeyPair.class, "publicKey()", "privateKey()"),
               members(PublicKey.class, "bytes()"),
               members(PrivateKey.class, "bytes()"),

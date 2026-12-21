@@ -41,6 +41,17 @@ class Protocol23SuitesTest {
     assertThat(Protocol23Suites.signature().name()).isEqualTo("S-C");
   }
 
+  /** §3.3: the node seed expansion is the registry's fixed purpose, SHA-256 under protocol 23. */
+  @Test
+  void theNodeSeedExpansionIsTheRegistryValue() {
+    Digest expansion = Protocol23Suites.nodeSeedExpansion();
+
+    assertThat(Protocol23Suites.registry().fixedPurposeDigest(StandardSuites.NODE_SEED_EXPANSION))
+        .containsSame(expansion);
+    assertThat(expansion.algId()).isEqualTo(AlgId.of(0x0501));
+    assertThat(expansion.length()).isEqualTo(32);
+  }
+
   @Test
   void everyThreadSeesTheSameInstances() {
     Set<Integer> identities =

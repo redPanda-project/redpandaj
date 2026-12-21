@@ -217,7 +217,7 @@ class AppCryptoStartCheckTest {
             .map(name -> "Protocol23Suites." + name + "()")
             .toList();
 
-    assertThat(accessors).hasSize(4);
+    assertThat(accessors).hasSize(5);
     assertThat(CryptoSelfTest.run()).containsExactlyInAnyOrderElementsOf(accessors);
   }
 

@@ -114,8 +114,8 @@ public final class SuiteRegistry {
 
   /**
    * The digest of a fixed purpose (SPEC-crypto-agility §8.2: {@code fingerprint}, {@code
-   * proofOfWork}, {@code negativeCache}, {@code updateDigest}), or empty for a purpose this
-   * registry does not define.
+   * proofOfWork}, {@code negativeCache}, {@code updateDigest}; §3.3: {@code nodeSeedExpansion}), or
+   * empty for a purpose this registry does not define.
    */
   public Optional<Digest> fixedPurposeDigest(String purpose) {
     return Optional.ofNullable(fixedPurpose.get(Objects.requireNonNull(purpose, "purpose")));

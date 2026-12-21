@@ -53,4 +53,4 @@
 - lifetimes: none yet
 - signatureSets: S-C [`0x0201`], S-H [`0x0201` `0x0203`]
 - anchorSets: anchor-node-v1 [`0x0201` `0x0203` `0x0210`]
-- fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`
+- fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion `0x0501`
