@@ -1,6 +1,7 @@
 package im.redpanda.crypto.provider.bc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -25,14 +26,21 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.bouncycastle.crypto.digests.SHA3Digest;
 import org.bouncycastle.crypto.digests.SHAKEDigest;
+import org.bouncycastle.math.ec.rfc7748.X25519;
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMGenerator;
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters;
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -83,6 +91,17 @@ class CrossLanguageVectorsTest {
 
   private static final int CT_BAD_X_MASK = 0x01;
   private static final int GENERATED_KEM_VECTORS = 3;
+  private static final int KEM_LENGTH = 1600;
+  private static final int X25519_LENGTH = 32;
+
+  /** A point of order 8 on Curve25519 (RFC 7748 §6.1 small-order list): X25519 gives zero. */
+  private static final String X25519_ORDER_8 =
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800";
+
+  /** The KEM vector whose {@code seed}, {@code ek} and {@code ct} the error cases modify. */
+  private static final int KEM_ERROR_BASE = 0;
+
+  private static final int ML_KEM_Q = 3329;
 
   private static final int ED25519 = 0x0201;
   private static final int ML_DSA_87 = 0x0203;
@@ -112,7 +131,7 @@ class CrossLanguageVectorsTest {
     for (String file : List.of(KEM_FILE, SIG_S_H_FILE, SIG_S_C_FILE)) {
       total += resource(file).getBytes(StandardCharsets.UTF_8).length;
     }
-    assertThat(total).isLessThan(300 * 1024);
+    assertThat(total).isLessThan(350 * 1024);
   }
 
   // ================================================================ independent verification: KEM
@@ -140,7 +159,7 @@ class CrossLanguageVectorsTest {
       if (i < s1.size()) {
         JsonObject original = s1.get(i);
         assertThat(v.get("source").getAsString()).isEqualTo("S1");
-        for (String field : List.of("seed", "m", "sk_e", "ek", "ct", "ss", "ct_bad", "ss_bad")) {
+        for (String field : original.keySet()) {
           assertThat(v.get(field).getAsString())
               .as(id + " " + field + " is the S1 value")
               .isEqualTo(original.get(field).getAsString());
@@ -152,6 +171,17 @@ class CrossLanguageVectorsTest {
         assertThat(hex(v, "m")).isEqualTo(derive(KEM_FILE, "m", index, 32));
         assertThat(hex(v, "sk_e")).isEqualTo(derive(KEM_FILE, "sk_e", index, 32));
       }
+
+      // The intermediates, each stage independently of the adapter (BouncyCastle directly).
+      assertThat(hex(v, "e")).as(id + " e").isEqualTo(shake256(seed, 96));
+      byte[] ekX = Arrays.copyOfRange(ek, ML_KEM_CT_LENGTH, KEM_LENGTH);
+      byte[] ctX = Arrays.copyOfRange(ct, ML_KEM_CT_LENGTH, KEM_LENGTH);
+      assertThat(hex(v, "ek_x")).as(id + " ek_x").isEqualTo(ekX);
+      assertThat(hex(v, "ek_x")).isEqualTo(x25519Base(Arrays.copyOfRange(hex(v, "e"), 64, 96)));
+      assertThat(hex(v, "ss_m")).as(id + " ss_m").isEqualTo(mlKemSecret(ek, hex(v, "m")));
+      assertThat(hex(v, "ss_x")).as(id + " ss_x").isEqualTo(x25519(hex(v, "sk_e"), ekX));
+      assertThat(x25519Base(hex(v, "sk_e"))).as(id + " ct_x").isEqualTo(ctX);
+      assertThat(combine(hex(v, "ss_m"), hex(v, "ss_x"), ct, ek)).as(id + " ss").isEqualTo(ss);
 
       KeyPair keys = kem.deriveKeyPair(seed, NO_LABEL);
       assertThat(keys.publicKey().bytes()).as(id + " ek").isEqualTo(ek);
@@ -176,6 +206,80 @@ class CrossLanguageVectorsTest {
     }
   }
 
+  @Test
+  void kemFile_everyErrorCaseIsRejectedByTheAdapter() throws Exception {
+    JsonObject root = parse(KEM_FILE);
+    JsonArray vectors = root.getAsJsonArray("vectors");
+    BcMlKem1024X25519 kem = new BcMlKem1024X25519();
+    int encapsulate = 0;
+    int decapsulate = 0;
+    for (JsonElement element : root.getAsJsonArray("errors")) {
+      JsonObject c = element.getAsJsonObject();
+      String id = "error case " + c.get("name").getAsString();
+      assertThat(c.get("expect").getAsString()).as(id).isEqualTo("error");
+      JsonObject base = vectors.get(c.get("vector").getAsInt()).getAsJsonObject();
+      String field = c.get("field").getAsString();
+      byte[] input =
+          patch(
+              hex(base, field),
+              c.get("offset").getAsInt(),
+              hex(c, "replace"),
+              c.get("length").getAsInt());
+      String reason = c.get("reason").getAsString();
+      switch (c.get("operation").getAsString()) {
+        case "encapsulate" -> {
+          assertThat(field).isEqualTo("ek");
+          encapsulate++;
+          checkKemErrorReason(id, reason, input);
+          FixedDraws draws = new FixedDraws(hex(base, "m"), hex(base, "sk_e"));
+          assertThatThrownBy(
+                  () -> new BcMlKem1024X25519(draws).encapsulate(new PublicKey(kem.algId(), input)))
+              .as(id)
+              .isInstanceOf(InvalidKeyException.class);
+          if (input.length != KEM_LENGTH || reason.startsWith("ek_M")) {
+            assertThatThrownBy(() -> kem.publicKey(input))
+                .as(id)
+                .isInstanceOf(InvalidKeyException.class);
+          }
+        }
+        case "decapsulate" -> {
+          assertThat(field).isEqualTo("ct");
+          decapsulate++;
+          checkKemErrorReason(id, reason, input);
+          PrivateKey key = kem.deriveKeyPair(hex(base, "seed"), NO_LABEL).privateKey();
+          assertThatThrownBy(() -> kem.decapsulate(key, input))
+              .as(id)
+              .isInstanceOf(GeneralSecurityException.class);
+        }
+        default -> throw new AssertionError(id + ": unknown operation");
+      }
+    }
+    assertThat(encapsulate).isEqualTo(5);
+    assertThat(decapsulate).isEqualTo(4);
+  }
+
+  /** The stated reason holds for the input, independently of the adapter. */
+  private static void checkKemErrorReason(String id, String reason, byte[] input) {
+    if (reason.startsWith("length")) {
+      assertThat(input.length).as(id).isNotEqualTo(KEM_LENGTH);
+      return;
+    }
+    assertThat(input).as(id).hasSize(KEM_LENGTH);
+    if (reason.startsWith("ek_M")) {
+      int coefficient = (input[0] & 0xFF) | (input[1] & 0x0F) << 8;
+      assertThat(coefficient).as(id + " coefficient 0").isEqualTo(ML_KEM_Q);
+      return;
+    }
+    // ek_X / ct_X a small-order point: X25519 with any scalar gives 32 zero bytes.
+    assertThat(reason).as(id).containsAnyOf("ek_X", "ct_X");
+    byte[] point = Arrays.copyOfRange(input, ML_KEM_CT_LENGTH, KEM_LENGTH);
+    for (int i = 0; i < 4; i++) {
+      byte[] shared = new byte[X25519_LENGTH];
+      X25519.scalarMult(derive("test", "scalar", i, 32), 0, point, 0, shared, 0);
+      assertThat(shared).as(id + " X25519 output").isEqualTo(new byte[X25519_LENGTH]);
+    }
+  }
+
   // ================================================================ independent verification: sets
 
   @Test
@@ -189,6 +293,7 @@ class CrossLanguageVectorsTest {
 
       int positive = 0;
       int negative = 0;
+      int malformed = 0;
       for (JsonElement element : root.getAsJsonArray("cases")) {
         JsonObject c = element.getAsJsonObject();
         String id = file + " " + c.get("name").getAsString();
@@ -213,25 +318,123 @@ class CrossLanguageVectorsTest {
               new SignatureBlock.Entry(
                   id(entry.get("algId").getAsString()), hex(entry, "signature")));
         }
-        SignatureBlock block = new SignatureBlock(entries);
         boolean valid = c.get("valid").getAsBoolean();
-        assertThat(set.verify(publicKeys, context, message, block)).as(id).isEqualTo(valid);
-        if (valid) {
-          positive++;
-          for (SignatureBlock.Entry entry : block.entries()) {
-            assertThat(
-                    adapter(entry.algId())
-                        .verify(publicKeys.get(entry.algId()), signedBytes, entry.signature()))
-                .as(id + " component " + entry.algId() + " over signedBytes")
-                .isTrue();
-          }
+        String expect = c.get("expect").getAsString();
+        if (expect.equals("malformed")) {
+          assertThat(valid).as(id).isFalse();
+          assertThatThrownBy(() -> new SignatureBlock(entries))
+              .as(id + " raw entry list")
+              .isInstanceOf(IllegalArgumentException.class);
+          malformed++;
         } else {
-          negative++;
+          assertThat(expect).as(id).isEqualTo(valid ? "valid" : "invalid");
+          SignatureBlock block = new SignatureBlock(entries);
+          assertThat(set.verify(publicKeys, context, message, block)).as(id).isEqualTo(valid);
+          if (valid) {
+            positive++;
+          } else {
+            negative++;
+          }
         }
+        checkCaseReason(id, c, set, publicKeys, signedBytes, entries);
       }
-      assertThat(positive).as(file).isGreaterThanOrEqualTo(2);
-      assertThat(negative).as(file).isGreaterThanOrEqualTo(4);
+      assertThat(positive).as(file).isEqualTo(3);
+      assertThat(negative).as(file).isGreaterThanOrEqualTo(5);
+      assertThat(malformed).as(file).isEqualTo(set.algIds().size());
     }
+  }
+
+  /** The case's {@code reason} holds: each entry is (in)valid where the case says it is. */
+  private static void checkCaseReason(
+      String id,
+      JsonObject c,
+      SignatureSet set,
+      Map<AlgId, PublicKey> publicKeys,
+      byte[] signedBytes,
+      List<SignatureBlock.Entry> entries) {
+    String name = c.get("name").getAsString();
+    List<AlgId> listed = entries.stream().map(SignatureBlock.Entry::algId).toList();
+    List<AlgId> members = set.algIds();
+    // Entries of set members that the case does not single out must verify over signedBytes.
+    AlgId singled = null;
+    switch (name.replaceAll("-0[0-9a-f]{3}$", "")) {
+      case "valid-empty", "valid-context-and-message", "valid-max-context" ->
+          assertThat(listed).as(id).isEqualTo(members);
+      case "missing-entry" ->
+          assertThat(listed).as(id).isEqualTo(members.subList(0, members.size() - 1));
+      case "extra-foreign-entry" -> {
+        assertThat(listed.subList(0, members.size())).as(id).isEqualTo(members);
+        assertThat(listed).as(id).hasSize(members.size() + 1);
+        assertThat(members).as(id).doesNotContain(listed.get(members.size()));
+      }
+      case "swapped-context" -> {
+        byte[] signedContext = hex(c, "signedContext");
+        assertThat(signedContext).as(id).isNotEqualTo(hex(c, "context"));
+        byte[] actuallySigned = signedBytes(members, signedContext, hex(c, "message"));
+        for (SignatureBlock.Entry entry : entries) {
+          assertThat(verifies(publicKeys, entry, actuallySigned)).as(id).isTrue();
+          assertThat(verifies(publicKeys, entry, signedBytes)).as(id).isFalse();
+        }
+        return;
+      }
+      case "tampered" -> {
+        singled = id(name.substring(name.length() - 4));
+        assertThat(listed).as(id).isEqualTo(members);
+        SignatureBlock.Entry tampered = entries.get(members.indexOf(singled));
+        assertThat(verifies(publicKeys, tampered, signedBytes)).as(id).isFalse();
+        SignatureBlock.Entry restored =
+            new SignatureBlock.Entry(singled, flip(tampered.signature(), 0, 0x01));
+        assertThat(verifies(publicKeys, restored, signedBytes)).as(id + " untampered").isTrue();
+      }
+      case "cross-set-component" -> {
+        singled = AlgId.of(ED25519);
+        List<AlgId> otherIds =
+            set.name().equals("S-H")
+                ? List.of(AlgId.of(ED25519))
+                : List.of(AlgId.of(ED25519), AlgId.of(ML_DSA_87));
+        byte[] otherSignedBytes = signedBytes(otherIds, hex(c, "context"), hex(c, "message"));
+        assertThat(hex(c, "otherSignedBytes")).as(id).isEqualTo(otherSignedBytes);
+        SignatureBlock.Entry foreign = entries.get(0);
+        assertThat(verifies(publicKeys, foreign, otherSignedBytes)).as(id).isTrue();
+        assertThat(verifies(publicKeys, foreign, signedBytes)).as(id).isFalse();
+      }
+      case "duplicate-entry" -> {
+        assertThat(listed).as(id).hasSize(members.size() + 1);
+        assertThat(listed.get(0)).as(id).isEqualTo(listed.get(1)).isEqualTo(AlgId.of(ED25519));
+        assertThat(listed.stream().distinct().toList()).as(id).isEqualTo(members);
+      }
+      case "unsorted-entries" -> {
+        List<AlgId> descending = new ArrayList<>(members);
+        Collections.reverse(descending);
+        assertThat(listed).as(id).isEqualTo(descending);
+      }
+      case "wrong-length" -> {
+        singled = id(name.substring(name.length() - 4));
+        assertThat(listed).as(id).isEqualTo(members);
+        SignatureBlock.Entry wrong = entries.get(members.indexOf(singled));
+        int length = adapter(singled).signer().signatureLength();
+        assertThat(wrong.signature()).as(id).hasSize(length + 1);
+        assertThat(wrong.signature()[length]).as(id).isZero();
+        assertThat(verifies(publicKeys, wrong, signedBytes)).as(id).isFalse();
+        SignatureBlock.Entry trimmed =
+            new SignatureBlock.Entry(singled, Arrays.copyOf(wrong.signature(), length));
+        assertThat(verifies(publicKeys, trimmed, signedBytes)).as(id + " trimmed").isTrue();
+      }
+      default -> throw new AssertionError(id + ": no reason check for this case");
+    }
+    for (SignatureBlock.Entry entry : entries) {
+      if (members.contains(entry.algId()) && !entry.algId().equals(singled)) {
+        assertThat(verifies(publicKeys, entry, signedBytes))
+            .as(id + " entry " + entry.algId() + " over signedBytes")
+            .isTrue();
+      }
+    }
+  }
+
+  private static boolean verifies(
+      Map<AlgId, PublicKey> publicKeys, SignatureBlock.Entry entry, byte[] signedBytes) {
+    return adapter(entry.algId())
+        .verify(publicKeys.get(entry.algId()), signedBytes, entry.signature());
   }
 
   // ================================================================ generator
@@ -268,7 +471,131 @@ class CrossLanguageVectorsTest {
               derive(KEM_FILE, "sk_e", i, 32)));
     }
     root.add("vectors", vectors);
+    root.addProperty(
+        "errors_input",
+        "vectors[vector][field][0:offset] ‖ replace ‖ vectors[vector][field][offset +"
+            + " len(replace):], truncated to length bytes");
+    root.add("errors", kemErrors(vectors.get(KEM_ERROR_BASE).getAsJsonObject()));
     return root;
+  }
+
+  /** The must-fail cases: each modifies {@code ek} or {@code ct} of vector KEM_ERROR_BASE. */
+  private static JsonArray kemErrors(JsonObject base) {
+    byte[] zero = new byte[X25519_LENGTH];
+    byte[] order8 = HEX.parseHex(X25519_ORDER_8);
+    byte[] ek = hex(base, "ek");
+    // Coefficient 0 of ek_M's first polynomial (ByteEncode_12: byte 0 and the low nibble of byte
+    // 1) set to q = 3329 = 0xd01, the high nibble of byte 1 (coefficient 1) kept.
+    byte[] coefficientQ = {0x01, (byte) ((ek[1] & 0xF0) | 0x0D)};
+    JsonArray errors = new JsonArray();
+    errors.add(
+        kemError(
+            "encaps-ek-x-zero",
+            "encapsulate",
+            "ek",
+            ML_KEM_CT_LENGTH,
+            zero,
+            KEM_LENGTH,
+            "ek_X is the all-zero point (small order): ss_X = X25519(sk_E, ek_X) is all zero,"
+                + " encapsulation must abort"));
+    errors.add(
+        kemError(
+            "encaps-ek-x-order-8",
+            "encapsulate",
+            "ek",
+            ML_KEM_CT_LENGTH,
+            order8,
+            KEM_LENGTH,
+            "ek_X is a point of order 8: ss_X = X25519(sk_E, ek_X) is all zero,"
+                + " encapsulation must abort"));
+    errors.add(
+        kemError(
+            "encaps-ek-m-coefficient-q",
+            "encapsulate",
+            "ek",
+            0,
+            coefficientQ,
+            KEM_LENGTH,
+            "ek_M fails the FIPS 203 §7.2 modulus check: coefficient 0 of its first polynomial is"
+                + " q = 3329 (ByteEncode_12, little-endian 12 bits), encapsulation must abort"));
+    errors.add(
+        kemError(
+            "encaps-ek-1599",
+            "encapsulate",
+            "ek",
+            0,
+            new byte[0],
+            KEM_LENGTH - 1,
+            "length: ek is 1599 bytes, not 1600"));
+    errors.add(
+        kemError(
+            "encaps-ek-1601",
+            "encapsulate",
+            "ek",
+            KEM_LENGTH,
+            new byte[1],
+            KEM_LENGTH + 1,
+            "length: ek is 1601 bytes (one 00 byte appended), not 1600"));
+    errors.add(
+        kemError(
+            "decaps-ct-x-zero",
+            "decapsulate",
+            "ct",
+            ML_KEM_CT_LENGTH,
+            zero,
+            KEM_LENGTH,
+            "ct_X is the all-zero point (small order): ss_X = X25519(sk_X, ct_X) is all zero,"
+                + " decapsulation must abort"));
+    errors.add(
+        kemError(
+            "decaps-ct-x-order-8",
+            "decapsulate",
+            "ct",
+            ML_KEM_CT_LENGTH,
+            order8,
+            KEM_LENGTH,
+            "ct_X is a point of order 8: ss_X = X25519(sk_X, ct_X) is all zero,"
+                + " decapsulation must abort"));
+    errors.add(
+        kemError(
+            "decaps-ct-1599",
+            "decapsulate",
+            "ct",
+            0,
+            new byte[0],
+            KEM_LENGTH - 1,
+            "length: ct is 1599 bytes, not 1600"));
+    errors.add(
+        kemError(
+            "decaps-ct-1601",
+            "decapsulate",
+            "ct",
+            KEM_LENGTH,
+            new byte[1],
+            KEM_LENGTH + 1,
+            "length: ct is 1601 bytes (one 00 byte appended), not 1600"));
+    return errors;
+  }
+
+  private static JsonObject kemError(
+      String name,
+      String operation,
+      String field,
+      int offset,
+      byte[] replace,
+      int length,
+      String reason) {
+    JsonObject c = new JsonObject();
+    c.addProperty("name", name);
+    c.addProperty("operation", operation);
+    c.addProperty("vector", KEM_ERROR_BASE);
+    c.addProperty("field", field);
+    c.addProperty("offset", offset);
+    c.addProperty("replace", HEX.formatHex(replace));
+    c.addProperty("length", length);
+    c.addProperty("expect", "error");
+    c.addProperty("reason", reason);
+    return c;
   }
 
   private static JsonObject flipDescription(int index, int mask) {
@@ -292,13 +619,20 @@ class CrossLanguageVectorsTest {
     byte[] ctBad = flip(ct, CT_BAD_INDEX, CT_BAD_MASK);
     byte[] ctBadX = flip(ct, CT_BAD_X_INDEX, CT_BAD_X_MASK);
 
+    byte[] ek = keys.publicKey().bytes();
+    byte[] ekX = Arrays.copyOfRange(ek, ML_KEM_CT_LENGTH, KEM_LENGTH);
+
     JsonObject v = new JsonObject();
     v.addProperty("source", source);
     v.addProperty("seed", HEX.formatHex(seed));
+    v.addProperty("e", HEX.formatHex(shake256(seed, 96)));
     v.addProperty("m", HEX.formatHex(m));
     v.addProperty("sk_e", HEX.formatHex(skE));
-    v.addProperty("ek", HEX.formatHex(keys.publicKey().bytes()));
+    v.addProperty("ek", HEX.formatHex(ek));
+    v.addProperty("ek_x", HEX.formatHex(ekX));
     v.addProperty("ct", HEX.formatHex(ct));
+    v.addProperty("ss_m", HEX.formatHex(mlKemSecret(ek, m)));
+    v.addProperty("ss_x", HEX.formatHex(x25519(skE, ekX)));
     v.addProperty("ss", HEX.formatHex(enc.sharedSecret()));
     v.addProperty("ct_bad", HEX.formatHex(ctBad));
     v.addProperty("ss_bad", HEX.formatHex(kem.decapsulate(keys.privateKey(), ctBad)));
@@ -374,7 +708,10 @@ class CrossLanguageVectorsTest {
     root.addProperty("derivation", DERIVATION);
     root.addProperty(
         "signing",
-        "Ed25519 RFC 8032 (deterministic); ML-DSA-87 FIPS 204 pure, empty ctx, rnd = 0^32");
+        setName.equals("S-H")
+            ? "Ed25519 RFC 8032 (deterministic); ML-DSA-87 FIPS 204 pure ML-DSA.Sign, empty ctx"
+                + " (M' = 00 ‖ 00 ‖ signedBytes), rnd = 0^32"
+            : "Ed25519 RFC 8032 (deterministic)");
     JsonArray cases = new JsonArray();
     int index = 0;
 
@@ -397,7 +734,8 @@ class CrossLanguageVectorsTest {
               set,
               "missing-entry",
               false,
-              "the entry of the highest member AlgId is missing",
+              "the entry of the highest member AlgId is missing; every remaining entry is valid"
+                  + " over signedBytes",
               party,
               context,
               message,
@@ -419,7 +757,7 @@ class CrossLanguageVectorsTest {
               false,
               "all members signed validly, plus an entry for AlgId "
                   + String.format("%04x", foreign)
-                  + " outside the set",
+                  + " outside the set (64 derived bytes)",
               party,
               context,
               message,
@@ -433,18 +771,19 @@ class CrossLanguageVectorsTest {
       byte[] message = derive(file, "message", i, 64);
       List<SignatureBlock.Entry> entries =
           set.sign(party.privateKeys(), signedContext, message).entries();
-      cases.add(
+      JsonObject c =
           signatureCase(
               set,
               "swapped-context",
               false,
-              "the block was signed under the context "
-                  + HEX.formatHex(signedContext)
-                  + ", the case presents another one",
+              "every entry is valid over the signed bytes for signedContext, not over those for the"
+                  + " presented context",
               party,
               context,
               message,
-              entries));
+              entries);
+      c.addProperty("signedContext", HEX.formatHex(signedContext));
+      cases.add(c);
     }
     for (SignatureSet.Member member : set.members()) {
       int i = index++;
@@ -463,7 +802,9 @@ class CrossLanguageVectorsTest {
               set,
               "tampered-" + idHex(member.algId()),
               false,
-              "byte 0 of the " + idHex(member.algId()) + " signature XOR 01",
+              "byte 0 of the "
+                  + idHex(member.algId())
+                  + " signature XOR 01; every other entry is valid over signedBytes",
               party,
               context,
               message,
@@ -490,15 +831,95 @@ class CrossLanguageVectorsTest {
         entries.add(
             entry.algId().equals(AlgId.of(ED25519)) ? foreignBlock.entries().get(0) : entry);
       }
-      cases.add(
+      JsonObject c =
           signatureCase(
               set,
               "cross-set-component",
               false,
-              "the 0201 entry is a valid Ed25519 signature by the same key over the same context"
-                  + " and message, but from a "
+              "the 0201 entry is a valid Ed25519 signature by the same key over otherSignedBytes"
+                  + " (same context and message, the "
                   + other.name()
-                  + " block (another signed id list)",
+                  + " id list), not over signedBytes",
+              party,
+              context,
+              message,
+              entries);
+      c.addProperty(
+          "otherSignedBytes", HEX.formatHex(signedBytes(other.algIds(), context, message)));
+      cases.add(c);
+    }
+    {
+      // Structurally malformed blocks: every entry is a valid signature, the list itself is not.
+      int i = index++;
+      Party party = Party.of(file, setName, i);
+      byte[] context = derive(file, "context", i, 16);
+      byte[] message = derive(file, "message", i, 64);
+      List<SignatureBlock.Entry> entries =
+          new ArrayList<>(set.sign(party.privateKeys(), context, message).entries());
+      entries.add(1, entries.get(0));
+      JsonObject c =
+          signatureCase(
+              set,
+              "duplicate-entry",
+              false,
+              "two entries for AlgId 0201, both the same valid signature over signedBytes; a block"
+                  + " must name each AlgId at most once",
+              party,
+              context,
+              message,
+              entries);
+      c.addProperty("expect", "malformed");
+      cases.add(c);
+    }
+    if (set.members().size() > 1) {
+      int i = index++;
+      Party party = Party.of(file, setName, i);
+      byte[] context = derive(file, "context", i, 16);
+      byte[] message = derive(file, "message", i, 64);
+      List<SignatureBlock.Entry> entries =
+          new ArrayList<>(set.sign(party.privateKeys(), context, message).entries());
+      Collections.reverse(entries);
+      JsonObject c =
+          signatureCase(
+              set,
+              "unsorted-entries",
+              false,
+              "the entries are in descending AlgId order, each a valid signature over"
+                  + " signedBytes; a block must be strictly ascending",
+              party,
+              context,
+              message,
+              entries);
+      c.addProperty("expect", "malformed");
+      cases.add(c);
+    }
+    for (SignatureSet.Member member : set.members()) {
+      int i = index++;
+      Party party = Party.of(file, setName, i);
+      byte[] context = derive(file, "context", i, 16);
+      byte[] message = derive(file, "message", i, 64);
+      List<SignatureBlock.Entry> entries = new ArrayList<>();
+      for (SignatureBlock.Entry entry : set.sign(party.privateKeys(), context, message).entries()) {
+        entries.add(
+            entry.algId().equals(member.algId())
+                ? new SignatureBlock.Entry(
+                    entry.algId(), Arrays.copyOf(entry.signature(), entry.signature().length + 1))
+                : entry);
+      }
+      int length = member.signer().signatureLength();
+      cases.add(
+          signatureCase(
+              set,
+              "wrong-length-" + idHex(member.algId()),
+              false,
+              "the "
+                  + idHex(member.algId())
+                  + " signature is "
+                  + (length + 1)
+                  + " bytes, not "
+                  + length
+                  + ": the valid signature followed by one 00 byte; every other entry is valid"
+                  + " over signedBytes",
               party,
               context,
               message,
@@ -537,6 +958,7 @@ class CrossLanguageVectorsTest {
     JsonObject c = new JsonObject();
     c.addProperty("name", name);
     c.addProperty("valid", valid);
+    c.addProperty("expect", valid ? "valid" : "invalid");
     c.addProperty("reason", reason);
     c.addProperty("context", HEX.formatHex(context));
     c.addProperty("message", HEX.formatHex(message));
@@ -592,6 +1014,59 @@ class CrossLanguageVectorsTest {
       shake.doFinal(out, 0, length);
     }
     return out;
+  }
+
+  static byte[] shake256(byte[] input, int length) {
+    SHAKEDigest shake = new SHAKEDigest(256);
+    shake.update(input, 0, input.length);
+    byte[] out = new byte[length];
+    shake.doFinal(out, 0, length);
+    return out;
+  }
+
+  /** {@code ss_M}: BouncyCastle's ML-KEM-1024 encapsulation to {@code ek_M} with message m. */
+  private static byte[] mlKemSecret(byte[] ek, byte[] m) {
+    MLKEMPublicKeyParameters ekM =
+        new MLKEMPublicKeyParameters(
+            MLKEMParameters.ml_kem_1024, Arrays.copyOfRange(ek, 0, ML_KEM_CT_LENGTH));
+    return new MLKEMGenerator(new FixedDraws(m)).generateEncapsulated(ekM).getSecret();
+  }
+
+  /** Raw RFC 7748 X25519, no zero check. */
+  private static byte[] x25519(byte[] scalar, byte[] point) {
+    byte[] out = new byte[X25519_LENGTH];
+    X25519.scalarMult(scalar, 0, point, 0, out, 0);
+    return out;
+  }
+
+  private static byte[] x25519Base(byte[] scalar) {
+    byte[] out = new byte[X25519_LENGTH];
+    X25519.scalarMultBase(scalar, 0, out, 0);
+    return out;
+  }
+
+  /** {@code SHA3-256(ss_M ‖ ss_X ‖ ct ‖ ek ‖ Label)}, with ct = ct_M ‖ ct_X, ek = ek_M ‖ ek_X. */
+  private static byte[] combine(byte[] ssM, byte[] ssX, byte[] ct, byte[] ek) {
+    SHA3Digest sha3 = new SHA3Digest(256);
+    byte[] label = "rp-MLKEM1024-X25519-UG-v1".getBytes(StandardCharsets.US_ASCII);
+    for (byte[] part : new byte[][] {ssM, ssX, ct, ek, label}) {
+      sha3.update(part, 0, part.length);
+    }
+    byte[] out = new byte[32];
+    sha3.doFinal(out, 0);
+    return out;
+  }
+
+  /** {@code (base[0:offset] ‖ replace ‖ base[offset + len(replace):])[0:length]}. */
+  private static byte[] patch(byte[] base, int offset, byte[] replace, int length) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(base, 0, offset);
+    out.writeBytes(replace);
+    int rest = offset + replace.length;
+    if (rest < base.length) {
+      out.write(base, rest, base.length - rest);
+    }
+    return Arrays.copyOf(out.toByteArray(), length);
   }
 
   private static byte[] flip(byte[] bytes, int index, int mask) {
