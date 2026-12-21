@@ -20,16 +20,21 @@ import org.junit.jupiter.api.Test;
 /**
  * Guard for "a registry id is never redefined": every row of the production registry has its line
  * in the ledger {@code crypto-registry-published.txt}, and that line matches the row exactly — name
- * and composition (lengths of an algorithm; key agreement, AEAD, KDF and sizes of a suite). The
- * ledger never gives one (id, role) or suite id two lines, and holds no line twice. Ledger lines
- * without a row are fine — rows leave the registry (L-P23 at the flag day), their lines stay.
- * Whether a line was edited or deleted since an earlier release is not checked here.
+ * and composition (lengths of an algorithm; key agreement, AEAD, KDF and sizes of a suite;
+ * algorithms and encoding of the signature scheme). The ledger never gives one algorithm id (in any
+ * role), suite id or scheme name two lines, and holds no line twice: an algorithm id names one
+ * algorithm in one role, for good (SPEC §2.2 has one AlgId table). Ledger lines without a row are
+ * fine — rows leave the registry (L-P23 at the flag day), their lines stay. Whether a line was
+ * edited or deleted since an earlier release is not checked here.
  */
 class PublishedRowsTest {
 
   /** {@code <kind> <ROLE|LAYER> 0xNNNN <name> | <composition>}; the composition has no '|'. */
   private static final Pattern LINE =
       Pattern.compile("(alg|suite) ([A-Z0-9]+) (0x[0-9A-F]{4}) (.+) \\| ([^|]+)");
+
+  /** {@code scheme <name> | <composition>}; the name has no space. */
+  private static final Pattern SCHEME_LINE = Pattern.compile("scheme ([^ |]+) \\| ([^|]+)");
 
   private final SuiteRegistry standard = TestSuites.standardRegistry();
 
@@ -52,7 +57,8 @@ class PublishedRowsTest {
                 + " maxExpand=8160",
             "suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
             "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
-            "suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
+            "suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
+            "scheme S-C | algorithms=0x0201 encoding=raw");
   }
 
   @Test
@@ -60,7 +66,46 @@ class PublishedRowsTest {
     assertThat(rows(standard))
         .contains(
             "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
-            "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16");
+            "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16",
+            "scheme S-C | algorithms=0x0201 encoding=raw");
+  }
+
+  /** Review pass 2, finding 2: the signature scheme's composition is compared exactly. */
+  @Test
+  void aChangedSignatureSchemeIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>();
+    for (String line : ledger()) {
+      lines.add(line.replace("encoding=raw", "encoding=prefixed"));
+    }
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'scheme S-C | algorithms=0x0201"
+                + " encoding=raw', ledger 'scheme S-C | algorithms=0x0201 encoding=prefixed'");
+  }
+
+  @Test
+  void aRedefinedSignatureSchemeInTheLedgerIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("scheme S-C | algorithms=0x0201,0x0202 encoding=raw");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines scheme S-C: 'scheme S-C | algorithms=0x0201 encoding=raw' and"
+                + " 'scheme S-C | algorithms=0x0201,0x0202 encoding=raw'");
+  }
+
+  /** Review pass 2, finding 1: a retired algorithm id must not come back under another role. */
+  @Test
+  void anAlgorithmIdReusedUnderAnotherRoleIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("alg KEM 0x0181 X25519 DHKEM | publicKey=32 privateKey=32 ciphertext=32");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines alg 0x0181: 'alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748) |"
+                + " publicKey=32 privateKey=32 seed=32 sharedSecret=32' and 'alg KEM 0x0181 X25519"
+                + " DHKEM | publicKey=32 privateKey=32 ciphertext=32'");
   }
 
   @Test
@@ -143,8 +188,10 @@ class PublishedRowsTest {
             "ledger redefines suite 0x0100: 'suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301"
                 + " kdf=0x0401' and 'suite ONION 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301"
                 + " kdf=0x0401'",
-            "ledger redefines alg 0x0301 AEAD: 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12"
-                + " tag=16' and 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=8'");
+            "ledger redefines alg 0x0301: 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12"
+                + " tag=16' and 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=8'",
+            "ledger redefines alg 0x0301: 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12"
+                + " tag=16' and 'alg KDF 0x0301 AES-256-GCM as KDF | hash=32'");
   }
 
   @Test
@@ -194,15 +241,16 @@ class PublishedRowsTest {
   /**
    * What is wrong with a ledger for a registry, empty if nothing: malformed lines, repeated lines,
    * two lines for one key, and registry rows whose key has no line or whose line differs from the
-   * row. The key of an algorithm is (id, role), of a suite its id.
+   * row. The key of an algorithm is its id (whatever the role), of a suite its id, of a signature
+   * scheme its name.
    */
   private static List<String> problems(SuiteRegistry registry, List<String> ledger) {
     List<String> problems = new ArrayList<>();
     Map<String, String> byKey = new HashMap<>();
     Set<String> seenLines = new HashSet<>();
     for (String line : ledger) {
-      Matcher matcher = LINE.matcher(line);
-      if (!matcher.matches()) {
+      String key = key(line);
+      if (key == null) {
         problems.add("malformed ledger line: '" + line + "'");
         continue;
       }
@@ -210,18 +258,17 @@ class PublishedRowsTest {
         problems.add("ledger repeats a line: '" + line + "'");
         continue;
       }
-      String key = key(matcher.group(1), matcher.group(2), matcher.group(3));
       String previous = byKey.putIfAbsent(key, line);
       if (previous != null) {
         problems.add("ledger redefines " + key + ": '" + previous + "' and '" + line + "'");
       }
     }
     for (String row : rows(registry)) {
-      Matcher matcher = LINE.matcher(row);
-      if (!matcher.matches()) {
+      String key = key(row);
+      if (key == null) {
         throw new IllegalStateException("registry row renders as a malformed line: " + row);
       }
-      String line = byKey.get(key(matcher.group(1), matcher.group(2), matcher.group(3)));
+      String line = byKey.get(key);
       if (line == null) {
         problems.add("registry row not in the ledger: " + row);
       } else if (!line.equals(row)) {
@@ -236,9 +283,17 @@ class PublishedRowsTest {
     return problems;
   }
 
-  /** An algorithm is addressed by (id, role), a suite by its id alone. */
-  private static String key(String kind, String roleOrLayer, String id) {
-    return kind.equals("alg") ? "alg " + id + " " + roleOrLayer : "suite " + id;
+  /**
+   * The key of a line, null if the line is malformed: an algorithm by its id alone (an AlgId names
+   * one algorithm in one role, for good), a suite by its id, a signature scheme by its name.
+   */
+  private static String key(String line) {
+    Matcher matcher = LINE.matcher(line);
+    if (matcher.matches()) {
+      return matcher.group(1) + " " + matcher.group(3);
+    }
+    Matcher scheme = SCHEME_LINE.matcher(line);
+    return scheme.matches() ? "scheme " + scheme.group(1) : null;
   }
 
   /**
@@ -278,6 +333,14 @@ class PublishedRowsTest {
               + " | "
               + composition);
     }
+    SignatureScheme scheme = registry.signature();
+    rows.add(
+        "scheme "
+            + scheme.name()
+            + " | algorithms="
+            + hex(scheme.algId())
+            + " encoding="
+            + CryptoRegistry.SIGNATURE_ENCODING_RAW);
     return rows;
   }
 
