@@ -18,9 +18,9 @@ Same source and commit (`c719d09ba78c58c8a2083f0967c23fafb2e088bc`, downloaded 2
 in one file). Only groups with `"parameterSet": "ML-DSA-87"` or `"SLH-DSA-SHA2-256s"` were kept;
 for sigGen and sigVer only the groups with `"signatureInterface": "external"` and
 `"preHash": "pure"` (and `"externalMu": false` for ML-DSA), deterministic and hedged/randomized.
-To keep the repository small, only the listed test cases (`tcId`) of these groups were kept
-(always including every case with an empty context, the only one the adapters can sign or verify
-through the port); the cases themselves are unchanged. Filter: a short Python script equivalent to
+To keep the repository small, only the listed test cases (`tcId`) of these groups were kept,
+among them one case with an empty context per group (the adapters sign and verify with an empty
+context only); the cases themselves are unchanged. Filter: a short Python script equivalent to
 `jq '.testGroups |= map(select(.tgId == G) | .tests |= map(select(.tcId | IN(...))))'`, output
 re-indented with two spaces.
 
@@ -33,9 +33,21 @@ re-indented with two spaces.
 | `SLH-DSA-sigGen-FIPS205-SHA2-256s.json` | `SLH-DSA-sigGen-FIPS205` | `88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347` | tgId 23 deterministic: 195, 196 (2 of 7); tgId 59 randomized: 510, 513 (2 of 7) | `BcSlhDsaSha2256sTest` |
 | `SLH-DSA-sigVer-FIPS205-SHA2-256s.json` | `SLH-DSA-sigVer-FIPS205` | `fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0` | tgId 23: 309, 310, 311, 316 (4 of 14) | `BcSlhDsaSha2256sTest` |
 
-Which cases run through the adapter and which through BouncyCastle directly (ACVP sigGen/sigVer
-for ML-DSA give the expanded `sk` only; most cases have a non-empty context, which the adapters
-never use) is stated, with exact counts, in the javadoc of the two test classes.
+What runs through the adapters (exact counts in the javadoc of the two test classes):
+
+- **ML-DSA-87:** the adapter signs no ACVP sigGen case: sigGen gives only the expanded `sk`, never
+  the seed `ξ` the adapter holds. Every sigGen and sigVer case runs through BouncyCastle directly;
+  the adapter verifies only the one empty-context signature of each sigGen group (tcId 66, 247,
+  both valid) and the one empty-context sigVer case (tcId 72), which is **negative** (modified
+  signature; the only valid sigVer case, tcId 63, has a context and runs through BouncyCastle).
+  The adapter's signing is tied to NIST data indirectly: from the seeds of the 10 keyGen cases it
+  signs (deterministic and hedged), and each signature equals BouncyCastle's with NIST's expanded
+  `sk` of that keyGen case (`adapterSigningEqualsBouncyCastleWithTheNistExpandedKey`).
+- **SLH-DSA-SHA2-256s:** the adapter's key is the first 96 bytes of the ACVP `sk`, so it signs the
+  one empty-context case of each sigGen group (deterministic and randomized) and verifies it; the
+  cases with a context run through BouncyCastle. The one empty-context sigVer case (tcId 316,
+  modified R) is **negative**; the only valid sigVer case (tcId 309) has a context and runs through
+  BouncyCastle.
 
 ## Source and license
 

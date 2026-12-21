@@ -146,14 +146,19 @@ final class BcMlDsa87 implements Signer, Verifier {
       throw new InvalidKeyException("not an ML-DSA-87 private key (32-byte seed xi)");
     }
     Objects.requireNonNull(message, "message");
+    // BouncyCastle keeps the array it is handed by reference as the key's seed (MLDSAEngine
+    // returns it as sk[7], MLDSAPrivateKeyParameters stores it uncopied), so it gets a copy of its
+    // own that lives as long as its key object; only the adapter's own copy is zeroed. Zeroing the
+    // array BouncyCastle holds would leave its key object with xi = 0 (step 07 review, finding 2).
     byte[] seed = privateKey.bytes();
-    MLDSASigner signer = new MLDSASigner();
+    MLDSAPrivateKeyParameters key;
     try {
-      signer.init(
-          true, new ParametersWithRandom(new MLDSAPrivateKeyParameters(PARAMETERS, seed), random));
+      key = new MLDSAPrivateKeyParameters(PARAMETERS, seed.clone());
     } finally {
       Arrays.fill(seed, (byte) 0);
     }
+    MLDSASigner signer = new MLDSASigner();
+    signer.init(true, new ParametersWithRandom(key, random));
     signer.update(message, 0, message.length);
     try {
       return signer.generateSignature();

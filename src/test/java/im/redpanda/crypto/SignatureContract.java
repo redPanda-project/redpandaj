@@ -119,7 +119,15 @@ public abstract class SignatureContract {
     byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
 
     int[] positions = tamperedSignatureBytes(signature.length);
-    assertThat(positions).isNotEmpty();
+    assertThat(positions)
+        .as("the sample covers the first and the last signature byte")
+        .contains(0, signature.length - 1);
+    assertThat(IntStream.of(positions).allMatch(i -> i >= 0 && i < signature.length))
+        .as("the sample lies inside the signature")
+        .isTrue();
+    assertThat(IntStream.of(positions).distinct().count())
+        .as("the sample has at least min(length, 256) distinct positions")
+        .isGreaterThanOrEqualTo(Math.min(signature.length, 256));
     for (int i : positions) {
       byte[] modified = signature.clone();
       modified[i] ^= 0x01;
@@ -132,7 +140,9 @@ public abstract class SignatureContract {
   /**
    * The signature bytes {@link #contract_aModifiedSignatureDoesNotVerify()} flips a bit in: every
    * byte by default. An algorithm whose verification is too slow for one verification per byte of a
-   * large signature may return a documented sample instead.
+   * large signature may return a documented sample instead; it must contain the first and the last
+   * byte and at least {@code min(signatureLength, 256)} distinct positions (step 07 review, finding
+   * 3).
    */
   protected int[] tamperedSignatureBytes(int signatureLength) {
     return IntStream.range(0, signatureLength).toArray();

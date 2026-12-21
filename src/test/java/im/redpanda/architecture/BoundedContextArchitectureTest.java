@@ -66,6 +66,7 @@ import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
+import im.redpanda.crypto.provider.bc.AdapterRegistrarRandomFixture;
 import im.redpanda.crypto.provider.bc.AdapterWeakRandomFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -466,6 +467,9 @@ class BoundedContextArchitectureTest {
   //            getInstance*, seed, reseed, subclass, java.util.Random, shuffle, clock or identity
   //            hash), adapterRandomnessIsMadeInBcSecureRandomOnly() (new SecureRandom() in
   //            the adapters in BcSecureRandom only),
+  //            adapterRandomnessNeverFallsBackToBouncyCastlesDefault() (no new
+  //            ParametersWithRandom(key), no CryptoServicesRegistrar randomness; null arguments:
+  //            BcRegistrarRandomnessTest),
   // securityIsTouchedByTheProviderRegistrationOnly()
   //            (Security.getProvider/addProvider, from BcProviderRegistration only)
   //  PLAN §2.9 for the entry points, without a suite type in the signature
@@ -1226,6 +1230,65 @@ class BoundedContextArchitectureTest {
                 + " from the instance it is handed (MS-CA §8.1, PLAN §2.8)");
   }
 
+  private static final String BC_REGISTRAR = "org.bouncycastle.crypto.CryptoServicesRegistrar";
+
+  /**
+   * {@code new ParametersWithRandom(CipherParameters)}, the overload without a random source, and
+   * any member of {@code CryptoServicesRegistrar} that reads or replaces BouncyCastle's
+   * process-wide default randomness.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> BOUNCY_CASTLE_DEFAULT_RANDOMNESS =
+      DescribedPredicate.describe(
+          "new ParametersWithRandom(CipherParameters) or"
+              + " CryptoServicesRegistrar.getSecureRandom/setSecureRandom/setSecureRandomProvider",
+          access ->
+              access.getTarget() instanceof CodeUnitAccessTarget target
+                  && ((access
+                              .getTargetOwner()
+                              .getName()
+                              .equals("org.bouncycastle.crypto.params.ParametersWithRandom")
+                          && access.getName().equals(JavaConstructor.CONSTRUCTOR_NAME)
+                          && target.getRawParameterTypes().size() == 1)
+                      || (access.getTargetOwner().getName().equals(BC_REGISTRAR)
+                          && Set.of("getSecureRandom", "setSecureRandom", "setSecureRandomProvider")
+                              .contains(access.getName()))));
+
+  /**
+   * Step 07, review pass 1 (finding 1): {@link #ADAPTER_LIBRARY_CLASSES} is a class list, and some
+   * listed classes fall back to BouncyCastle's process-wide {@code
+   * CryptoServicesRegistrar.getSecureRandom()} when they get no random source: whoever calls {@code
+   * CryptoServicesRegistrar.setSecureRandom} anywhere in the process would then choose the
+   * adapter's signing randomness. This rule closes the forms visible in the bytecode: the
+   * one-argument {@code new ParametersWithRandom(key)} and the registrar's randomness members
+   * themselves. The registrar class is not on {@link #ADAPTER_LIBRARY_CLASSES} either, so {@link
+   * #cryptoPackagesFollowTheirDependencyTable()} rejects it already; this rule keeps it out even if
+   * the class is ever listed for another member.
+   *
+   * <p>Not visible here, and covered by {@code BcRegistrarRandomnessTest} instead (a recording
+   * default installed through the registrar, never drawn from by key generation, encapsulation or
+   * signing of ML-KEM-1024, RP-MLKEM1024-X25519, ML-DSA-87 and SLH-DSA-SHA2-256s): a {@code null}
+   * {@code SecureRandom} argument to {@code new ParametersWithRandom(key, random)}, {@code new
+   * SLHDSAKeyGenerationParameters(random, ..)}, {@code new MLKEMGenerator(random)} or any other
+   * BouncyCastle constructor that calls {@code CryptoServicesRegistrar.getSecureRandom(random)}.
+   * Leaving {@code ParametersWithRandom} out altogether makes ML-DSA/SLH-DSA signing silently
+   * deterministic, also invisible to ArchUnit; the {@code everySignatureDrawsExactly32Bytes} tests
+   * of both adapters and {@code BcRegistrarRandomnessTest} require one 32-byte draw from the
+   * adapter's own source per signature. Not covered by either: a future adapter without such a
+   * test.
+   */
+  static ArchRule adapterRandomnessNeverFallsBackToBouncyCastlesDefault() {
+    return noClasses()
+        .that()
+        .resideInAPackage(ADAPTERS)
+        .should()
+        .accessTargetWhere(BOUNCY_CASTLE_DEFAULT_RANDOMNESS)
+        .because(
+            "every random source an adapter hands BouncyCastle is its own (BcSecureRandom or the"
+                + " test source of its package-private constructor); BouncyCastle's process-wide"
+                + " default randomness can be replaced by anybody through"
+                + " CryptoServicesRegistrar.setSecureRandom (MS-CA §8.1, PLAN §2.8)");
+  }
+
   /** The two classes of {@code identity.crypt} that make a {@code MessageDigest}. */
   private static final DescribedPredicate<JavaClass> DIGEST_HOMES =
       classOrNestedIn(Sha256Hash.class, Utils.class);
@@ -1953,6 +2016,46 @@ class BoundedContextArchitectureTest {
     cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
     theRandomnessHomesUseTheDefaultInstancesOnly().check(cryptoClassesWith());
     adapterRandomnessIsMadeInBcSecureRandomOnly().check(cryptoClassesWith());
+    adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(cryptoClassesWith());
+  }
+
+  @Test
+  void adaptersNeverFallBackToBouncyCastlesDefaultRandomness() {
+    adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(productionClasses());
+  }
+
+  /**
+   * Step 07, review pass 1 (finding 1): the one-argument {@code ParametersWithRandom} and the
+   * registrar's randomness members are rejected in an adapter; {@code new ParametersWithRandom(key,
+   * random)} with the adapter's own source passes, and so does the registrar's non-random member.
+   */
+  @Test
+  void randomnessRule_rejectsBouncyCastlesDefaultRandomnessInAnAdapter() {
+    JavaClasses offender = cryptoClassesWith(AdapterRegistrarRandomFixture.class);
+
+    assertThatThrownBy(
+            () -> adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.withoutRandom(org.bouncycastle.crypto.CipherParameters)>"
+                + " calls constructor <org.bouncycastle.crypto.params.ParametersWithRandom.<init>"
+                + "(org.bouncycastle.crypto.CipherParameters)>")
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.registrarDefault()> calls method <"
+                + BC_REGISTRAR
+                + ".getSecureRandom()>")
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.registrarDefaultOr(java.security.SecureRandom)> calls"
+                + " method <"
+                + BC_REGISTRAR
+                + ".getSecureRandom(java.security.SecureRandom)>")
+        .hasMessageContaining(BC_REGISTRAR + ".setSecureRandom(java.security.SecureRandom)>")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the own source handed to BouncyCastle, and a non-random member")
+                    .doesNotContain("allowedWithRandom")
+                    .doesNotContain("allowedConstraints"));
   }
 
   /**
