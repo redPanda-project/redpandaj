@@ -11,7 +11,6 @@ import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.stream.Collectors;
 
 /**
  * Where protocol code gets its suites from while the node speaks protocol 23.
@@ -121,13 +120,11 @@ public final class Protocol23Suites {
     if (failures.isEmpty()) {
       throw new IllegalStateException(message);
     }
-    IllegalStateException error =
-        new IllegalStateException(
-            message
-                + "; "
-                + failures.stream()
-                    .map(Protocol23Suites::describe)
-                    .collect(Collectors.joining("; and ")));
+    StringJoiner causes = new StringJoiner("; and ");
+    for (Throwable failure : failures) {
+      causes.add(describe(failure));
+    }
+    IllegalStateException error = new IllegalStateException(message + "; " + causes);
     failures.forEach(error::addSuppressed);
     throw error;
   }
