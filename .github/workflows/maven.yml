@@ -19,7 +19,8 @@ on:
 env:
   # Maven 3.9's native HTTP transport already retries 429/503 from Maven Central (3 times by
   # default); a few more attempts ride out the rate limiting we saw while resolving plugins.
-  # MAVEN_ARGS is read by Maven 3.9+ and appended to every mvn call of this workflow.
+  # MAVEN_ARGS is read by Maven 3.9+ and added to every mvn call of this workflow (placed before
+  # the arguments given on the command line).
   MAVEN_ARGS: -Daether.connector.http.retryHandler.count=6
 
 jobs:
@@ -161,8 +162,11 @@ jobs:
         if: failure()
         run: cat target/failsafe-reports/*.dump target/failsafe-reports/*.dumpstream 2>/dev/null || true
       - name: Save Maven packages
-        # Also after a failed (e.g. flaky) E2E run: the plugins are resolved by then.
-        if: always() && steps.m2-e2e.outputs.cache-hit != 'true'
+        # Only after a green E2E run: the key is fixed per pom.xml, and an exact hit is never saved
+        # again, so a ~/.m2 stored by a run that died while resolving plugins (e.g. HTTP 429) or was
+        # cancelled would stay incomplete until the pom changes. A failed run saves nothing; the
+        # next run starts again from the build job's cache and saves once it passes.
+        if: success() && steps.m2-e2e.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.m2
@@ -171,8 +175,9 @@ jobs:
   # publish deliberately waits for build AND e2e: only a commit that passed the E2E suite becomes
   # the `latest` release. If an E2E flake or a Maven Central error blocks it, use "Re-run failed
   # jobs" on this workflow run (see README, "CI and the latest release"): the re-run checks out
-  # the same commit, and publish then runs as usual. Do not drop e2e from `needs` to get a
-  # release out.
+  # the same commit and publishes it only if that commit is still the tip of its branch; if a
+  # newer commit was pushed meanwhile, the re-run skips the release and the newer commit's own
+  # run publishes. Do not drop e2e from `needs` to get a release out.
   publish:
     name: Publish JAR to Release
     runs-on: ubuntu-latest
@@ -201,11 +206,32 @@ jobs:
         # it, failsafe opens it, nothing rebuilds it before the upload. The e2e profile already
         # skips surefire; coverage and SpotBugs ran in the build job and add nothing to the JAR.
         run: mvn -B -Pe2e clean verify -Dit.test=FatJarCryptoProviderIT -Djacoco.skip=true -Dspotbugs.skip=true
+      - name: Check that this commit is still the branch tip
+        id: tip
+        # A re-run of an older run must not replace a newer commit's release. git ls-remote needs
+        # no history (works on the shallow checkout) and uses the token actions/checkout stored.
+        # If the tip cannot be read, the job fails (visible, re-runnable) instead of guessing.
+        run: |
+          if ! remote=$(git ls-remote origin "$GITHUB_REF"); then
+            echo "::error::Could not read the current tip of $GITHUB_REF from origin; not publishing. Re-run this job."
+            exit 1
+          fi
+          tip=$(printf '%s\n' "$remote" | awk -v ref="$GITHUB_REF" '$2 == ref { print $1 }')
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "$GITHUB_SHA is the tip of $GITHUB_REF; publishing."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Not publishing: this run built $GITHUB_SHA, but $GITHUB_REF is now at ${tip:-<missing>}. The run of the newer commit publishes 'latest'."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Release JAR
+        if: steps.tip.outputs.publish == 'true'
         run: |
           # Delete existing 'latest' release and tag so the date is refreshed on each publish.
+          # --target: the tag points to the commit that was built and tested, not to the
+          # branch head at publish time.
           gh release delete latest --repo ${{ github.repository }} --cleanup-tag --yes || true
-          gh release create latest --title "Latest Backend Build" --notes "Auto-generated latest build of the RedPanda backend." --prerelease --repo ${{ github.repository }}
+          gh release create latest --target ${{ github.sha }} --title "Latest Backend Build" --notes "Auto-generated latest build of the RedPanda backend." --prerelease --repo ${{ github.repository }}
           gh release upload latest target/redpanda.jar --repo ${{ github.repository }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
