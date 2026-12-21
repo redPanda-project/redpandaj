@@ -172,19 +172,28 @@ public final class SignatureSet {
    * Checks a composite signature: the block must hold exactly one entry for every member and no
    * other, and every entry must verify.
    *
-   * <p>Never throws for anything a peer controls: a {@code null} block, a block with a foreign or a
-   * missing entry, a wrong-length or forged signature all yield {@code false}. A wrong public-key
-   * set (missing, extra, {@code null} or another algorithm's key) also yields {@code false}, as
-   * {@link Verifier#verify} does for a key of another algorithm.
+   * <p>Never throws for anything a peer controls: a {@code null} message, a {@code null} block, a
+   * block with a foreign or a missing entry, a wrong-length or forged signature all yield {@code
+   * false}, as {@link Verifier#verify} does for a {@code null} message. A wrong public-key set
+   * (missing, extra, {@code null} or another algorithm's key) also yields {@code false}, as {@link
+   * Verifier#verify} does for a key of another algorithm.
+   *
+   * <p>The context is not peer input: it is the caller's fixed domain separation, so a {@code null}
+   * or too long context is a programming error and throws.
    *
    * @param publicKeys exactly one public key per member, keyed by its algorithm
    * @param context the caller's context, at most {@value #MAX_CONTEXT_LENGTH} bytes
    * @param message the message as given
    * @param block the received block
+   * @throws NullPointerException if the context is {@code null} (a caller error, not peer input)
    * @throws IllegalArgumentException if the context is too long (a caller error, not peer input)
    */
   public boolean verify(
       Map<AlgId, PublicKey> publicKeys, byte[] context, byte[] message, SignatureBlock block) {
+    checkContext(context);
+    if (message == null) {
+      return false;
+    }
     byte[] signed = signedBytes(context, message);
     if (block == null || !algIds.equals(block.algIds())) {
       // A foreign or a missing entry: rejected before any verifier runs. Both lists are strictly
@@ -216,16 +225,8 @@ public final class SignatureSet {
    * @throws IllegalArgumentException if the context is longer than {@value #MAX_CONTEXT_LENGTH}
    */
   byte[] signedBytes(byte[] context, byte[] message) {
-    Objects.requireNonNull(context, "context");
+    checkContext(context);
     Objects.requireNonNull(message, "message");
-    if (context.length > MAX_CONTEXT_LENGTH) {
-      throw new IllegalArgumentException(
-          "signature context is "
-              + context.length
-              + " bytes, at most "
-              + MAX_CONTEXT_LENGTH
-              + " are allowed");
-    }
     ByteBuffer buffer =
         ByteBuffer.allocate(
             PREFIX.length
@@ -239,6 +240,22 @@ public final class SignatureSet {
     algIds.forEach(algId -> algId.writeTo(buffer));
     buffer.put(message);
     return buffer.array();
+  }
+
+  /**
+   * @throws NullPointerException if the context is {@code null}
+   * @throws IllegalArgumentException if the context is longer than {@value #MAX_CONTEXT_LENGTH}
+   */
+  private static void checkContext(byte[] context) {
+    Objects.requireNonNull(context, "context");
+    if (context.length > MAX_CONTEXT_LENGTH) {
+      throw new IllegalArgumentException(
+          "signature context is "
+              + context.length
+              + " bytes, at most "
+              + MAX_CONTEXT_LENGTH
+              + " are allowed");
+    }
   }
 
   @Override

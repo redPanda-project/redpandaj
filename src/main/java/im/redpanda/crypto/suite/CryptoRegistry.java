@@ -102,7 +102,11 @@ public final class CryptoRegistry {
   static final List<String> VALUE_SECTIONS =
       List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
 
-  /** The MS-CA phase whose content the standard registry holds. */
+  /**
+   * The registry phase: 1 while the suite rows are those protocol 23 runs (MS-CA phase 1), although
+   * the phase-2 signature sets, anchor sets and their algorithms are already registered; 2 once the
+   * protocol-24 suite rows arrive.
+   */
   private static final int PHASE = 1;
 
   /**
@@ -153,12 +157,13 @@ public final class CryptoRegistry {
       SuiteId.of(highByte << 8).layer().ifPresent(layer -> layers.add(prefix + layer.name()));
     }
     return List.of(
-        "MS-CA phase "
+        "Registry phase "
             + PHASE
-            + " (crypto core): the suites and the signature scheme are exactly what the node"
-            + " ships today under protocol 23. The protocol-24 signature sets and the anchor sets"
-            + " in values are registered but not yet used; the algorithms they need are rows of"
-            + " the algorithm table. Further post-quantum and drill rows arrive with their"
+            + ": the suites and the signature scheme are exactly what the node ships today under"
+            + " protocol 23 (MS-CA phase 1, crypto core); the phase becomes 2 when the protocol-24"
+            + " suite rows arrive. The protocol-24 signature sets and the anchor sets in values"
+            + " (MS-CA phase 2) are registered but not yet used; the algorithms they need are rows"
+            + " of the algorithm table. Further post-quantum and drill rows arrive with their"
             + " phases.",
         keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
@@ -211,7 +216,30 @@ public final class CryptoRegistry {
             + SignatureSet.ENCODING
             + "\" || u8(len(context)) || context || u16(n) || u16(alg_id_1) ... u16(alg_id_n) ||"
             + " message, with the set's complete id list; a signature block holds exactly one"
-            + " signature per member.");
+            + " signature per member. Set names are a namespace of their own, apart from the"
+            + " signature scheme"
+            + sharedSchemeNameExample(registry)
+            + ".");
+  }
+
+  /**
+   * The example for the set-name note: the scheme's name if a signature set has it too, else
+   * nothing.
+   */
+  private static String sharedSchemeNameExample(SuiteRegistry registry) {
+    String name = registry.signature().name();
+    if (registry.signatureSet(name).isEmpty()) {
+      return "";
+    }
+    return ": the signature set "
+        + name
+        + " ("
+        + SignatureSet.ENCODING
+        + ") is not the signature scheme "
+        + name
+        + " ("
+        + SIGNATURE_ENCODING_RAW
+        + ")";
   }
 
   /**

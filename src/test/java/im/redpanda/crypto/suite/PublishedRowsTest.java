@@ -21,11 +21,14 @@ import org.junit.jupiter.api.Test;
  * Guard for "a registry id is never redefined": every row of the production registry has its line
  * in the ledger {@code crypto-registry-published.txt}, and that line matches the row exactly — name
  * and composition (lengths of an algorithm; key agreement, AEAD, KDF and sizes of a suite;
- * algorithms and encoding of the signature scheme). The ledger never gives one algorithm id (in any
- * role), suite id or scheme name two lines, and holds no line twice: an algorithm id names one
- * algorithm in one role, for good (SPEC §2.2 has one AlgId table). Ledger lines without a row are
- * fine — rows leave the registry (L-P23 at the flag day), their lines stay. Whether a line was
- * edited or deleted since an earlier release is not checked here.
+ * algorithms and encoding of the signature scheme, of every signature set and of every anchor set).
+ * The ledger never gives one algorithm id (in any role), suite id, scheme name, signature set name
+ * or anchor set name two lines, and holds no line twice: an algorithm id names one algorithm in one
+ * role, for good (SPEC §2.2 has one AlgId table). Scheme, signature set and anchor set names are
+ * separate namespaces with their own keywords: the protocol-23 scheme S-C ({@code raw}) and the
+ * protocol-24 signature set S-C ({@code rp-sig-v1}) each have their line. Ledger lines without a
+ * row are fine — rows leave the registry (L-P23 at the flag day), their lines stay. Whether a line
+ * was edited or deleted since an earlier release is not checked here.
  */
 class PublishedRowsTest {
 
@@ -33,8 +36,12 @@ class PublishedRowsTest {
   private static final Pattern LINE =
       Pattern.compile("(alg|suite) ([A-Z0-9]+) (0x[0-9A-F]{4}) (.+) \\| ([^|]+)");
 
-  /** {@code scheme <name> | <composition>}; the name has no space. */
-  private static final Pattern SCHEME_LINE = Pattern.compile("scheme ([^ |]+) \\| ([^|]+)");
+  /**
+   * {@code scheme|sigset|anchorset <name> | <composition>}: the signature scheme, a signature set
+   * or an anchor set; the name has no space.
+   */
+  private static final Pattern NAMED_LINE =
+      Pattern.compile("(scheme|sigset|anchorset) ([^ |]+) \\| ([^|]+)");
 
   private final SuiteRegistry standard = TestSuites.standardRegistry();
 
@@ -64,7 +71,10 @@ class PublishedRowsTest {
             "alg SIG 0x0203 ML-DSA-87 (FIPS 204) | publicKey=2592 privateKey=32 seed=32"
                 + " signature=4627",
             "alg SIG 0x0210 SLH-DSA-SHA2-256s (FIPS 205) | publicKey=64 privateKey=96 seed=96"
-                + " signature=29792");
+                + " signature=29792",
+            "sigset S-C | algorithms=0x0201 encoding=rp-sig-v1",
+            "sigset S-H | algorithms=0x0201,0x0203 encoding=rp-sig-v1",
+            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
   }
 
   @Test
@@ -77,7 +87,82 @@ class PublishedRowsTest {
             "alg SIG 0x0203 ML-DSA-87 (FIPS 204) | publicKey=2592 privateKey=32 seed=32"
                 + " signature=4627",
             "alg SIG 0x0210 SLH-DSA-SHA2-256s (FIPS 205) | publicKey=64 privateKey=96 seed=96"
-                + " signature=29792");
+                + " signature=29792",
+            "sigset S-C | algorithms=0x0201 encoding=rp-sig-v1",
+            "sigset S-H | algorithms=0x0201,0x0203 encoding=rp-sig-v1",
+            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+  }
+
+  /**
+   * Review 08 finding 1: S-H changed under its name (here without ML-DSA-87) fails even if every
+   * hard-coded expectation elsewhere is changed with it.
+   */
+  @Test
+  void aSignatureSetWithAnotherCompositionUnderTheSameNameIsCaught() throws IOException {
+    SignatureSet sh = standard.signatureSet(StandardSuites.SIGNATURE_SET_S_H).orElseThrow();
+    SignatureSet edOnly = new SignatureSet(sh.name(), List.of(sh.members().get(0)));
+
+    assertThat(problems(withSet(edOnly), ledger()))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'sigset S-H |"
+                + " algorithms=0x0201 encoding=rp-sig-v1', ledger 'sigset S-H |"
+                + " algorithms=0x0201,0x0203 encoding=rp-sig-v1'");
+  }
+
+  /** Review 08 finding 1: anchor-node-v1 changed under its name (here without SLH-DSA). */
+  @Test
+  void anAnchorSetWithAnotherCompositionUnderTheSameNameIsCaught() throws IOException {
+    SignatureSet anchor = standard.anchorSet(StandardSuites.ANCHOR_SET_NODE_V1).orElseThrow();
+    SignatureSet withoutSlhDsa = new SignatureSet(anchor.name(), anchor.members().subList(0, 2));
+
+    assertThat(problems(withSet(withoutSlhDsa), ledger()))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'anchorset anchor-node-v1 |"
+                + " algorithms=0x0201,0x0203 encoding=rp-sig-v1', ledger 'anchorset"
+                + " anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1'");
+  }
+
+  /** A set without its line (a new set added without appending to the ledger) is caught. */
+  @Test
+  void aSetWithoutALedgerLineIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.remove("anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+    lines.remove("sigset S-C | algorithms=0x0201 encoding=rp-sig-v1");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "registry row not in the ledger: sigset S-C | algorithms=0x0201 encoding=rp-sig-v1",
+            "registry row not in the ledger: anchorset anchor-node-v1 |"
+                + " algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+  }
+
+  /**
+   * Review 08 finding 2: the keywords keep the namespaces apart. A second line per kind and name is
+   * a redefinition; the scheme S-C and the signature set S-C, and a signature set and an anchor set
+   * of one name, are not.
+   */
+  @Test
+  void aRedefinedSetInTheLedgerIsCaughtPerKind() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("sigset S-H | algorithms=0x0201,0x0210 encoding=rp-sig-v1");
+    lines.add("anchorset anchor-node-v1 | algorithms=0x0201,0x0203 encoding=rp-sig-v1");
+    lines.add("anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines sigset S-H: 'sigset S-H | algorithms=0x0201,0x0203"
+                + " encoding=rp-sig-v1' and 'sigset S-H | algorithms=0x0201,0x0210"
+                + " encoding=rp-sig-v1'",
+            "ledger redefines anchorset anchor-node-v1: 'anchorset anchor-node-v1 |"
+                + " algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1' and 'anchorset"
+                + " anchor-node-v1 | algorithms=0x0201,0x0203 encoding=rp-sig-v1'",
+            "ledger repeats a line: 'anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210"
+                + " encoding=rp-sig-v1'");
+
+    List<String> otherKinds = new ArrayList<>(ledger());
+    otherKinds.add("anchorset S-H | algorithms=0x0201 encoding=rp-sig-v1");
+    otherKinds.add("scheme S-H | algorithms=0x0203 encoding=raw");
+    assertThat(problems(standard, otherKinds)).isEmpty();
   }
 
   /** Review pass 2, finding 2: the signature scheme's composition is compared exactly. */
@@ -248,11 +333,43 @@ class PublishedRowsTest {
     return builder.onion(onion).signature(standard.signature()).build();
   }
 
+  /** The standard registry with the signature or anchor set of the replacement's name replaced. */
+  private SuiteRegistry withSet(SignatureSet replacement) {
+    SuiteRegistry.Builder builder = SuiteRegistry.builder();
+    for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(standard)) {
+      builder.algorithm(row.id(), standard.algorithmName(row.id()).orElseThrow());
+    }
+    standard.suites().stream()
+        .filter(suite -> suite instanceof LinkSuite)
+        .forEach(suite -> builder.link((LinkSuite) suite));
+    standard.suites().stream()
+        .filter(suite -> suite instanceof OnionSuite)
+        .forEach(suite -> builder.onion((OnionSuite) suite));
+    standard.suites().stream()
+        .filter(suite -> suite instanceof E2eSuite)
+        .forEach(suite -> builder.e2e((E2eSuite) suite));
+    assertThat(
+            standard.signatureSets().containsKey(replacement.name())
+                || standard.anchorSets().containsKey(replacement.name()))
+        .as("no set named %s to replace", replacement.name())
+        .isTrue();
+    standard
+        .signatureSets()
+        .forEach(
+            (name, set) ->
+                builder.signatureSet(name.equals(replacement.name()) ? replacement : set));
+    standard
+        .anchorSets()
+        .forEach(
+            (name, set) -> builder.anchorSet(name.equals(replacement.name()) ? replacement : set));
+    return builder.signature(standard.signature()).build();
+  }
+
   /**
    * What is wrong with a ledger for a registry, empty if nothing: malformed lines, repeated lines,
    * two lines for one key, and registry rows whose key has no line or whose line differs from the
    * row. The key of an algorithm is its id (whatever the role), of a suite its id, of a signature
-   * scheme its name.
+   * scheme, signature set or anchor set its keyword and name.
    */
   private static List<String> problems(SuiteRegistry registry, List<String> ledger) {
     List<String> problems = new ArrayList<>();
@@ -295,15 +412,16 @@ class PublishedRowsTest {
 
   /**
    * The key of a line, null if the line is malformed: an algorithm by its id alone (an AlgId names
-   * one algorithm in one role, for good), a suite by its id, a signature scheme by its name.
+   * one algorithm in one role, for good), a suite by its id, a signature scheme, signature set or
+   * anchor set by its keyword and name (three namespaces).
    */
   private static String key(String line) {
     Matcher matcher = LINE.matcher(line);
     if (matcher.matches()) {
       return matcher.group(1) + " " + matcher.group(3);
     }
-    Matcher scheme = SCHEME_LINE.matcher(line);
-    return scheme.matches() ? "scheme " + scheme.group(1) : null;
+    Matcher named = NAMED_LINE.matcher(line);
+    return named.matches() ? named.group(1) + " " + named.group(2) : null;
   }
 
   /**
@@ -351,7 +469,22 @@ class PublishedRowsTest {
             + hex(scheme.algId())
             + " encoding="
             + CryptoRegistry.SIGNATURE_ENCODING_RAW);
+    registry.signatureSets().values().forEach(set -> rows.add(setRow("sigset", set)));
+    registry.anchorSets().values().forEach(set -> rows.add(setRow("anchorset", set)));
     return rows;
+  }
+
+  /** {@code <keyword> <name> | algorithms=0xNNNN[,0xNNNN ...] encoding=rp-sig-v1}, ascending. */
+  private static String setRow(String keyword, SignatureSet set) {
+    StringJoiner algorithms = new StringJoiner(",");
+    set.algIds().forEach(algId -> algorithms.add(hex(algId)));
+    return keyword
+        + " "
+        + set.name()
+        + " | algorithms="
+        + algorithms
+        + " encoding="
+        + SignatureSet.ENCODING;
   }
 
   /** {@code key=value} pairs in the map's order, separated by single spaces. */

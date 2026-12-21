@@ -23,7 +23,10 @@ import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
-/** {@link StandardSuites}: what phase 1 ships, and how a provider that cannot serve it fails. */
+/**
+ * {@link StandardSuites}: what the standard registry ships, and how a provider that cannot serve it
+ * fails.
+ */
 class StandardSuitesTest {
 
   private static final AlgId X25519_RAW = AlgId.of(0x0181);

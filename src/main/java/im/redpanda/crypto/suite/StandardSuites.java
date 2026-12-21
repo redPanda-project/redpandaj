@@ -19,7 +19,8 @@ import java.util.function.Function;
  * and every suite row is written down here and nowhere else. {@code crypto-registry.md} and {@code
  * crypto-registry.json} are rendered from it ({@link CryptoRegistry}).
  *
- * <p><b>Phase 1 of MS-CA</b> ships exactly what protocol 23 runs today:
+ * <p><b>What protocol 23 runs today</b> (the content of MS-CA phase 1; the registry stays at phase
+ * 1 until the protocol-24 suite rows land):
  *
  * <ul>
  *   <li>{@code 0x0100} L-P23, {@code 0x0201} O-C1, {@code 0x0301} E-C1 — key agreement <b>raw</b>
@@ -38,14 +39,18 @@ import java.util.function.Function;
  * never redefined; {@code crypto-registry-published.txt} keeps every published row. O-C1 and E-C1
  * keep raw X25519 as their composition and are listed as specified.
  *
- * <p><b>Registered for protocol 24, not yet used</b> (T216): the signature sets S-C (Ed25519) and
- * S-H (Ed25519 + ML-DSA-87 {@code 0x0203}) of §2.3 and the node anchor set {@value
- * #ANCHOR_SET_NODE_V1} (Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-256s {@code 0x0210}, §3.1 rule (b)), all
- * signing with the composite encoding {@code rp-sig-v1} of §2.4 ({@link SignatureSet}). The
- * protocol-23 signature scheme S-C above stays as it is.
+ * <p><b>Registered for protocol 24, not yet used</b> (MS-CA phase 2, T216): the post-quantum
+ * signature algorithms ML-DSA-87 ({@code 0x0203}, FIPS 204) and SLH-DSA-SHA2-256s ({@code 0x0210},
+ * FIPS 205) as rows of the algorithm table, the signature sets S-C (Ed25519) and S-H (Ed25519 +
+ * ML-DSA-87) of §2.3 and the node anchor set {@value #ANCHOR_SET_NODE_V1} (Ed25519 + ML-DSA-87 +
+ * SLH-DSA-SHA2-256s, §3.1 rule (b)), all signing with the composite encoding {@code rp-sig-v1} of
+ * §2.4 ({@link SignatureSet}). The protocol-23 signature scheme S-C above stays as it is; the set
+ * S-C is a different entry of the same name (sets and the scheme are separate namespaces). A set's
+ * composition is fixed for good under its name ({@code crypto-registry-published.txt}).
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
- * shared with the light client. Post-quantum rows arrive with their phases.
+ * shared with the light client. The protocol-24 suite rows (hybrid KEM, L-H1, L-H2) and the further
+ * post-quantum and drill rows arrive with their phases.
  *
  * <p>Access is restricted (§8.2): protocol code never calls this class and never names an id — it
  * goes through {@link Protocol23Suites}. The class is package-private, so the compiler enforces

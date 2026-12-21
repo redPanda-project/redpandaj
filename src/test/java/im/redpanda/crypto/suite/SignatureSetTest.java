@@ -3,10 +3,16 @@ package im.redpanda.crypto.suite;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.tngtech.archunit.core.domain.JavaClass;
+import com.tngtech.archunit.core.domain.JavaModifier;
+import com.tngtech.archunit.core.importer.ClassFileImporter;
+import com.tngtech.archunit.core.importer.ImportOption;
 import im.redpanda.crypto.AlgId;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -79,5 +85,53 @@ class SignatureSetTest {
         .hasMessageContaining("S-C");
     assertThatThrownBy(() -> SuiteRegistry.builder().signatureSet(sc).signatureSet(sc))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /**
+   * Review 08 finding 4: every signature set and every anchor set of the production registry runs
+   * {@link SignatureSetContract} (SPEC-crypto-agility §8.2, round trips over every registry row).
+   * The contract classes are found on the test classpath, not listed here, so a new set without a
+   * contract class turns this red.
+   */
+  @Test
+  void everyRegisteredSetHasAContractTest() throws ReflectiveOperationException {
+    Set<String> registered = new TreeSet<>();
+    standard.signatureSets().keySet().forEach(name -> registered.add("signature set " + name));
+    standard.anchorSets().keySet().forEach(name -> registered.add("anchor set " + name));
+
+    Set<String> covered = new TreeSet<>();
+    for (JavaClass javaClass :
+        new ClassFileImporter()
+            .withImportOption(ImportOption.Predefined.ONLY_INCLUDE_TESTS)
+            .importPackagesOf(SignatureSetContract.class)) {
+      if (!javaClass.isAssignableTo(SignatureSetContract.class)
+          || javaClass.getModifiers().contains(JavaModifier.ABSTRACT)) {
+        continue;
+      }
+      SignatureSetContract contract =
+          (SignatureSetContract) javaClass.reflect().getDeclaredConstructor().newInstance();
+      SignatureSet set = contract.set();
+      String kind;
+      SignatureSet registeredSet;
+      if (standard.signatureSets().containsKey(set.name())) {
+        kind = "signature set ";
+        registeredSet = standard.signatureSets().get(set.name());
+      } else {
+        kind = "anchor set ";
+        registeredSet = standard.anchorSets().get(set.name());
+      }
+      assertThat(registeredSet)
+          .as("%s tests %s, which is not a set of the production registry", javaClass, set)
+          .isNotNull();
+      assertThat(set.algIds()).as("%s", javaClass).isEqualTo(registeredSet.algIds());
+      assertThat(covered.add(kind + set.name()))
+          .as("two contract classes for %s", set.name())
+          .isTrue();
+    }
+
+    assertThat(covered)
+        .as("add a SignatureSetContract subclass for every registered set")
+        .isEqualTo(registered)
+        .isNotEmpty();
   }
 }

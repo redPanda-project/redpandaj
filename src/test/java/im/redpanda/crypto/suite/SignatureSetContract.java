@@ -231,6 +231,24 @@ abstract class SignatureSetContract {
     }
   }
 
+  /**
+   * Review 08 finding 7: a {@code null} message is peer input and yields {@code false} (no verifier
+   * runs); a {@code null} context is the caller's own error and throws.
+   */
+  @Test
+  void aNullMessageYieldsFalseAndANullContextThrows() {
+    AtomicInteger calls = new AtomicInteger();
+    SignatureSet counting = countingTwin(calls);
+
+    assertThat(counting.verify(publicKeys(keys), CONTEXT, null, block)).isFalse();
+    assertThat(counting.verify(publicKeys(keys), CONTEXT, null, null)).isFalse();
+    assertThat(calls).hasValue(0);
+    assertThatThrownBy(() -> set().verify(publicKeys(keys), null, MESSAGE, block))
+        .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> set().verify(publicKeys(keys), null, null, block))
+        .isInstanceOf(NullPointerException.class);
+  }
+
   @Test
   void aContextOf256BytesIsRejected() {
     byte[] tooLong = new byte[SignatureSet.MAX_CONTEXT_LENGTH + 1];

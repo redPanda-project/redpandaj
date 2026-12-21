@@ -279,11 +279,17 @@ class CryptoRegistryTest {
         .contains("limits, lifetimes, signatureSets, anchorSets, fixedPurpose")
         .contains("A mirror compares values exactly and fails on an unknown key")
         .contains("does not raise formatVersion but needs a mirror sync");
+    assertThat(notes.get(0))
+        .startsWith("Registry phase 1: the suites and the signature scheme are exactly what")
+        .contains("the phase becomes 2 when the protocol-24 suite rows arrive");
     assertThat(notes.get(11))
         .startsWith("values.signatureSets (protocol 24, SPEC-crypto-agility 2.3)")
         .contains(
             "\"rp-sig-v1\" || u8(len(context)) || context || u16(n) || u16(alg_id_1) ..."
-                + " u16(alg_id_n) || message");
+                + " u16(alg_id_n) || message")
+        .endsWith(
+            "Set names are a namespace of their own, apart from the signature scheme: the"
+                + " signature set S-C (rp-sig-v1) is not the signature scheme S-C (raw).");
     assertThat(notes).hasSize(12);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
