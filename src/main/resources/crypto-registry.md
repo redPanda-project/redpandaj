@@ -7,7 +7,7 @@
 
 ## Notes
 
-- MS-CA phase 1 (crypto core): this registry lists exactly what the node ships today under protocol 23. Reserved, drill and post-quantum rows arrive with their phases.
+- MS-CA phase 1 (crypto core): this registry lists exactly what the node ships today under protocol 23. Drill and post-quantum rows arrive with their phases.
 - Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC 7748). No suite uses a KEM yet (format 2 has the role KEM for the protocol-24 rows); in particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.
 - The signature scheme S-C is one algorithm producing raw signatures over the message as given. The composite signature prefix "rp-sig-v1" of SPEC-crypto-agility 2.4 is not applied in phase 1.
 - The node does not run end-to-end crypto itself; E-C1 is listed because the registry is shared with the clients.
@@ -17,7 +17,7 @@
 - The LINK row 0x0100 L-P23 is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the flag day. L-C1 (0x0101) and L-C2 (0x0102) are reserved ids in SPEC-crypto-agility 2.3 and are not shipped; protocol 24 uses L-H1 (0x0111) and L-H2 (0x0112) over the named hybrid KEM RP-MLKEM1024-X25519 (algorithm 0x0120), which arrive with phase 2. A registry id is never redefined.
 - Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite ids are separate namespaces, so one number can name both: 0x0201 is Ed25519 (RFC 8032) in the algorithm table and O-C1 in the suite table.
 - The prose fields notes, purpose and usedFor are informative; a mirror of this registry must not compare them.
-- Values (JSON values, format 2) hold registry values that are not rows: limits, lifetimes, anchorSets, fixedPurpose. Keys are lower camel case, integers are bytes or seconds, algorithm ids are 0xNNNN strings; a mirror ignores unknown keys inside values.
+- Values (JSON values, format 2) hold registry values that are not rows: limits, lifetimes, signatureSets, anchorSets, fixedPurpose. Keys are lower camel case, integers are bytes or seconds, algorithm ids are 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a new key inside values does not raise formatVersion but needs a mirror sync.
 
 ## Algorithms
 
@@ -46,5 +46,6 @@
 
 - limits: none yet
 - lifetimes: none yet
+- signatureSets: none yet
 - anchorSets: none yet
 - fixedPurpose: none yet

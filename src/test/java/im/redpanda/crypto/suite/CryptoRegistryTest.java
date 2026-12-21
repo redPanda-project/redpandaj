@@ -55,8 +55,8 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .contains("(format version 2)")
         .endsWith(
-            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- anchorSets: none yet\n"
-                + "- fixedPurpose: none yet\n");
+            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: none"
+                + " yet\n- anchorSets: none yet\n- fixedPurpose: none yet\n");
   }
 
   /**
@@ -120,7 +120,7 @@ class CryptoRegistryTest {
             "values");
     assertThat(root.get("formatVersion").getAsInt()).isEqualTo(2);
     assertThat(root.getAsJsonObject("values").keySet())
-        .containsExactly("limits", "lifetimes", "anchorSets", "fixedPurpose");
+        .containsExactly("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
     root.getAsJsonObject("values")
         .entrySet()
         .forEach(entry -> assertThat(entry.getValue().getAsJsonObject().keySet()).isEmpty());
@@ -244,8 +244,9 @@ class CryptoRegistryTest {
                 + " Ed25519 (RFC 8032) in the algorithm table and O-C1 in the suite table.");
     assertThat(notes.get(9)).contains("notes, purpose and usedFor are informative");
     assertThat(notes.get(10))
-        .contains("limits, lifetimes, anchorSets, fixedPurpose")
-        .contains("a mirror ignores unknown keys inside values");
+        .contains("limits, lifetimes, signatureSets, anchorSets, fixedPurpose")
+        .contains("A mirror compares values exactly and fails on an unknown key")
+        .contains("does not raise formatVersion but needs a mirror sync");
     assertThat(notes).hasSize(11);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());

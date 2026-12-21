@@ -8,21 +8,34 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 /**
  * Guard for "a registry id is never redefined": every row of the production registry has its line
- * in the append-only ledger {@code crypto-registry-published.txt}, with the same role or layer and
- * the same name, and the ledger never gives one id two meanings. Ledger lines without a row are
- * fine — rows leave the registry (L-P23 at the flag day), their lines stay.
+ * in the ledger {@code crypto-registry-published.txt}, and that line matches the row exactly — name
+ * and composition (lengths of an algorithm; key agreement, AEAD, KDF and sizes of a suite). The
+ * ledger never gives one (id, role) or suite id two lines, and holds no line twice. Ledger lines
+ * without a row are fine — rows leave the registry (L-P23 at the flag day), their lines stay.
+ * Whether a line was edited or deleted since an earlier release is not checked here.
  */
 class PublishedRowsTest {
 
+  /** {@code <kind> <ROLE|LAYER> 0xNNNN <name> | <composition>}; the composition has no '|'. */
+  private static final Pattern LINE =
+      Pattern.compile("(alg|suite) ([A-Z0-9]+) (0x[0-9A-F]{4}) (.+) \\| ([^|]+)");
+
+  private final SuiteRegistry standard = TestSuites.standardRegistry();
+
   @Test
   void everyRowOfTheRegistryIsInTheLedgerAndTheLedgerIsConsistent() throws IOException {
-    assertThat(problems(TestSuites.standardRegistry(), ledger()))
+    assertThat(problems(standard, ledger()))
         .as("fix the registry or APPEND to " + CryptoRegistry.PUBLISHED_PATH)
         .isEmpty();
   }
@@ -31,13 +44,23 @@ class PublishedRowsTest {
   void theLedgerHoldsTodaysRows() throws IOException {
     assertThat(ledger())
         .containsExactly(
-            "alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748)",
-            "alg SIG 0x0201 Ed25519 (RFC 8032)",
-            "alg AEAD 0x0301 AES-256-GCM",
-            "alg KDF 0x0401 HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)",
-            "suite LINK 0x0100 L-P23",
-            "suite ONION 0x0201 O-C1",
-            "suite E2E 0x0301 E-C1");
+            "alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748) | publicKey=32 privateKey=32"
+                + " seed=32 sharedSecret=32",
+            "alg SIG 0x0201 Ed25519 (RFC 8032) | publicKey=32 privateKey=32 seed=32 signature=64",
+            "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16",
+            "alg KDF 0x0401 HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash) | hash=32"
+                + " maxExpand=8160",
+            "suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
+            "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
+            "suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
+  }
+
+  @Test
+  void theExpectedLinesAreDerivedFromTheRegistry() {
+    assertThat(rows(standard))
+        .contains(
+            "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
+            "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16");
   }
 
   @Test
@@ -45,74 +68,183 @@ class PublishedRowsTest {
     List<String> renamedSuite = new ArrayList<>();
     List<String> renamedAlgorithm = new ArrayList<>();
     for (String line : ledger()) {
-      renamedSuite.add(line.replace("suite LINK 0x0100 L-P23", "suite LINK 0x0100 L-OLD"));
-      renamedAlgorithm.add(line.replace("alg AEAD 0x0301 AES-256-GCM", "alg AEAD 0x0301 AES-GCM"));
+      renamedSuite.add(line.replace("suite LINK 0x0100 L-P23 |", "suite LINK 0x0100 L-OLD |"));
+      renamedAlgorithm.add(
+          line.replace("alg AEAD 0x0301 AES-256-GCM |", "alg AEAD 0x0301 AES-GCM |"));
     }
 
-    assertThat(problems(TestSuites.standardRegistry(), renamedSuite))
-        .containsExactly("registry row not in the ledger: suite LINK 0x0100 L-P23");
-    assertThat(problems(TestSuites.standardRegistry(), renamedAlgorithm))
-        .containsExactly("registry row not in the ledger: alg AEAD 0x0301 AES-256-GCM");
+    assertThat(problems(standard, renamedSuite))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'suite LINK 0x0100 L-P23 |"
+                + " ka=DH:0x0181 aead=0x0301 kdf=0x0401', ledger 'suite LINK 0x0100 L-OLD |"
+                + " ka=DH:0x0181 aead=0x0301 kdf=0x0401'");
+    assertThat(problems(standard, renamedAlgorithm))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'alg AEAD 0x0301 AES-256-GCM |"
+                + " key=32 nonce=12 tag=16', ledger 'alg AEAD 0x0301 AES-GCM | key=32 nonce=12"
+                + " tag=16'");
+  }
+
+  /** Review finding 1: the same name with another composition is a redefinition. */
+  @Test
+  void aRowRedefinedUnderTheSameNameIsCaught() throws IOException {
+    OnionSuite oC1 = standard.onion(StandardSuites.O_C1).orElseThrow();
+    OnionSuite biggerCell =
+        new OnionSuite(
+            oC1.id(), oC1.name(), oC1.keyAgreement(), oC1.aead(), oC1.kdf(), 4096, oC1.purpose());
+    OnionSuite otherAead =
+        new OnionSuite(
+            oC1.id(),
+            oC1.name(),
+            oC1.keyAgreement(),
+            TestSuites.FAKE_AEAD,
+            oC1.kdf(),
+            oC1.cellSize(),
+            oC1.purpose());
+
+    assertThat(problems(withOnion(biggerCell), ledger()))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'suite ONION 0x0201 O-C1 |"
+                + " ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=4096', ledger 'suite ONION 0x0201"
+                + " O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048'");
+    assertThat(problems(withOnion(otherAead), ledger()))
+        .contains(
+            "registry row differs from its ledger line: registry 'suite ONION 0x0201 O-C1 |"
+                + " ka=DH:0x0181 aead=0xFF31 kdf=0x0401 cellSize=2048', ledger 'suite ONION 0x0201"
+                + " O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048'");
+  }
+
+  @Test
+  void aChangedLengthOfAnAlgorithmIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>();
+    for (String line : ledger()) {
+      lines.add(line.replace("AES-256-GCM | key=32 nonce=12 tag=16", "AES-256-GCM | key=32"));
+    }
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'alg AEAD 0x0301 AES-256-GCM |"
+                + " key=32 nonce=12 tag=16', ledger 'alg AEAD 0x0301 AES-256-GCM | key=32'");
   }
 
   @Test
   void aRedefinedIdInTheLedgerIsCaught() throws IOException {
     List<String> lines = new ArrayList<>(ledger());
-    lines.add("suite LINK 0x0100 L-NEW");
-    lines.add("suite ONION 0x0100 L-P23");
-    lines.add("alg AEAD 0x0301 Another AEAD");
-    lines.add("alg KDF 0x0301 AES-256-GCM as KDF");
+    lines.add("suite LINK 0x0100 L-NEW | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
+    lines.add("suite ONION 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
+    lines.add("alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=8");
+    lines.add("alg KDF 0x0301 AES-256-GCM as KDF | hash=32");
 
-    assertThat(problems(TestSuites.standardRegistry(), lines))
+    assertThat(problems(standard, lines))
         .containsExactly(
-            "ledger redefines suite 0x0100: 'suite LINK 0x0100 L-P23' and 'suite LINK 0x0100"
-                + " L-NEW'",
-            "ledger redefines suite 0x0100: 'suite LINK 0x0100 L-P23' and 'suite ONION 0x0100"
-                + " L-P23'",
-            "ledger redefines alg 0x0301 AEAD: 'alg AEAD 0x0301 AES-256-GCM' and 'alg AEAD 0x0301"
-                + " Another AEAD'");
+            "ledger redefines suite 0x0100: 'suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301"
+                + " kdf=0x0401' and 'suite LINK 0x0100 L-NEW | ka=DH:0x0181 aead=0x0301"
+                + " kdf=0x0401'",
+            "ledger redefines suite 0x0100: 'suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301"
+                + " kdf=0x0401' and 'suite ONION 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301"
+                + " kdf=0x0401'",
+            "ledger redefines alg 0x0301 AEAD: 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12"
+                + " tag=16' and 'alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=8'");
+  }
+
+  @Test
+  void aDuplicateLineIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger repeats a line: 'suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301"
+                + " kdf=0x0401'");
+  }
+
+  @Test
+  void aLineWithoutCompositionIsMalformed() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("suite LINK 0x0199 L-RETIRED");
+
+    assertThat(problems(standard, lines))
+        .containsExactly("malformed ledger line: 'suite LINK 0x0199 L-RETIRED'");
   }
 
   @Test
   void aLedgerLineWithoutARowIsAllowed() throws IOException {
     List<String> lines = new ArrayList<>(ledger());
-    lines.add("suite LINK 0x0199 L-RETIRED");
+    lines.add("suite LINK 0x0199 L-RETIRED | ka=DH:0x0181 aead=0x0301 kdf=0x0401");
 
-    assertThat(problems(TestSuites.standardRegistry(), lines)).isEmpty();
+    assertThat(problems(standard, lines)).isEmpty();
+  }
+
+  /** The standard registry with its ONION row replaced. */
+  private SuiteRegistry withOnion(OnionSuite onion) {
+    SuiteRegistry.Builder builder = SuiteRegistry.builder();
+    for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(standard)) {
+      builder.algorithm(row.id(), standard.algorithmName(row.id()).orElseThrow());
+    }
+    builder.algorithm(TestSuites.FAKE_AEAD.algId(), "Fake AEAD (test-only)");
+    standard.suites().stream()
+        .filter(suite -> suite instanceof LinkSuite)
+        .forEach(suite -> builder.link((LinkSuite) suite));
+    standard.suites().stream()
+        .filter(suite -> suite instanceof E2eSuite)
+        .forEach(suite -> builder.e2e((E2eSuite) suite));
+    return builder.onion(onion).signature(standard.signature()).build();
   }
 
   /**
-   * What is wrong with a ledger for a registry, empty if nothing. Line format: {@code alg <ROLE>
-   * 0xNNNN <name>} or {@code suite <LAYER> 0xNNNN <name>}.
+   * What is wrong with a ledger for a registry, empty if nothing: malformed lines, repeated lines,
+   * two lines for one key, and registry rows whose key has no line or whose line differs from the
+   * row. The key of an algorithm is (id, role), of a suite its id.
    */
   private static List<String> problems(SuiteRegistry registry, List<String> ledger) {
     List<String> problems = new ArrayList<>();
     Map<String, String> byKey = new HashMap<>();
+    Set<String> seenLines = new HashSet<>();
     for (String line : ledger) {
-      String[] parts = line.split(" ", 4);
-      if (parts.length != 4
-          || !(parts[0].equals("alg") || parts[0].equals("suite"))
-          || !parts[2].matches("0x[0-9A-F]{4}")) {
+      Matcher matcher = LINE.matcher(line);
+      if (!matcher.matches()) {
         problems.add("malformed ledger line: '" + line + "'");
         continue;
       }
-      // An algorithm is addressed by (id, role), a suite by its id alone.
-      String key =
-          parts[0].equals("alg") ? "alg " + parts[2] + " " + parts[1] : "suite " + parts[2];
+      if (!seenLines.add(line)) {
+        problems.add("ledger repeats a line: '" + line + "'");
+        continue;
+      }
+      String key = key(matcher.group(1), matcher.group(2), matcher.group(3));
       String previous = byKey.putIfAbsent(key, line);
-      if (previous != null && !previous.equals(line)) {
+      if (previous != null) {
         problems.add("ledger redefines " + key + ": '" + previous + "' and '" + line + "'");
       }
     }
     for (String row : rows(registry)) {
-      if (!ledger.contains(row)) {
+      Matcher matcher = LINE.matcher(row);
+      if (!matcher.matches()) {
+        throw new IllegalStateException("registry row renders as a malformed line: " + row);
+      }
+      String line = byKey.get(key(matcher.group(1), matcher.group(2), matcher.group(3)));
+      if (line == null) {
         problems.add("registry row not in the ledger: " + row);
+      } else if (!line.equals(row)) {
+        problems.add(
+            "registry row differs from its ledger line: registry '"
+                + row
+                + "', ledger '"
+                + line
+                + "'");
       }
     }
     return problems;
   }
 
-  /** The rows of a registry as ledger lines. */
+  /** An algorithm is addressed by (id, role), a suite by its id alone. */
+  private static String key(String kind, String roleOrLayer, String id) {
+    return kind.equals("alg") ? "alg " + id + " " + roleOrLayer : "suite " + id;
+  }
+
+  /**
+   * The rows of a registry as ledger lines, built from the same {@link RegistryAlgorithms} views
+   * the JSON and Markdown renderers use.
+   */
   private static List<String> rows(SuiteRegistry registry) {
     List<String> rows = new ArrayList<>();
     for (RegistryAlgorithms.Row row : RegistryAlgorithms.of(registry)) {
@@ -122,18 +254,44 @@ class PublishedRowsTest {
               + " "
               + hex(row.id())
               + " "
-              + registry.algorithmName(row.id()).orElseThrow());
+              + registry.algorithmName(row.id()).orElseThrow()
+              + " | "
+              + keyValues(row.lengths()));
     }
     for (Suite suite : registry.suites()) {
-      rows.add("suite " + suite.layer().name() + " " + hex(suite.id()) + " " + suite.name());
+      RegistryAlgorithms.Row keyAgreement = RegistryAlgorithms.keyAgreementRowOf(suite);
+      StringJoiner composition = new StringJoiner(" ");
+      composition.add("ka=" + keyAgreement.role() + ":" + hex(keyAgreement.id()));
+      composition.add("aead=" + hex(RegistryAlgorithms.aeadOf(suite).algId()));
+      composition.add("kdf=" + hex(RegistryAlgorithms.kdfOf(suite).algId()));
+      String sizes = keyValues(RegistryAlgorithms.sizesOf(suite));
+      if (!sizes.isEmpty()) {
+        composition.add(sizes);
+      }
+      rows.add(
+          "suite "
+              + suite.layer().name()
+              + " "
+              + hex(suite.id())
+              + " "
+              + suite.name()
+              + " | "
+              + composition);
     }
     return rows;
+  }
+
+  /** {@code key=value} pairs in the map's order, separated by single spaces. */
+  private static String keyValues(Map<String, Integer> values) {
+    StringJoiner joiner = new StringJoiner(" ");
+    values.forEach((name, value) -> joiner.add(name + "=" + value));
+    return joiner.toString();
   }
 
   private static List<String> ledger() throws IOException {
     try (InputStream in =
         PublishedRowsTest.class.getResourceAsStream(CryptoRegistry.PUBLISHED_RESOURCE)) {
-      assertThat(in).as(CryptoRegistry.PUBLISHED_RESOURCE).isNotNull();
+      assertThat(in).as("ledger " + CryptoRegistry.PUBLISHED_RESOURCE).isNotNull();
       return new String(in.readAllBytes(), StandardCharsets.UTF_8)
           .lines()
           .filter(line -> !line.isBlank() && !line.startsWith("#"))

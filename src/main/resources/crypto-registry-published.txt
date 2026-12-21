@@ -1,17 +1,23 @@
 # Redpanda crypto registry - ledger of published rows. Maintained BY HAND, not generated.
 #
 # Append-only: one line per row that a released registry (crypto-registry.md/.json) ever
-# published. Never edit or delete a line; an id is never redefined. A row that leaves the
-# registry (L-P23 at the flag day) keeps its line here. Add the line in the same change that
-# adds the row to im.redpanda.crypto.suite.StandardSuites.
+# published, with the row's composition. Never edit or delete a line; an id is never redefined.
+# A row that leaves the registry (L-P23 at the flag day) keeps its line here. Add the line in
+# the same change that adds the row to im.redpanda.crypto.suite.StandardSuites.
 #
-# Format:  alg <ROLE> 0xNNNN <name>      (algorithms, addressed by id and role)
-#          suite <LAYER> 0xNNNN <name>   (suites, addressed by id)
-# Verified by: im.redpanda.crypto.suite.PublishedRowsTest
-alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748)
-alg SIG 0x0201 Ed25519 (RFC 8032)
-alg AEAD 0x0301 AES-256-GCM
-alg KDF 0x0401 HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)
-suite LINK 0x0100 L-P23
-suite ONION 0x0201 O-C1
-suite E2E 0x0301 E-C1
+# Format (the name may contain spaces; " | " ends it, the composition never contains "|"):
+#   alg <ROLE> 0xNNNN <name> | <length>=<bytes> ...          (registry order of the lengths)
+#   suite <LAYER> 0xNNNN <name> | ka=<ROLE>:0xNNNN aead=0xNNNN kdf=0xNNNN [<size>=<bytes> ...]
+# An algorithm is addressed by (id, role), a suite by its id.
+#
+# Verified by im.redpanda.crypto.suite.PublishedRowsTest: every row of today's registry has a
+# line for its (id, role) or suite id that matches it exactly (name and composition); no line
+# appears twice; no (id, role) or suite id has two different lines.
+# Not checked: that no line was edited or deleted since an earlier release (needs that release).
+alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748) | publicKey=32 privateKey=32 seed=32 sharedSecret=32
+alg SIG 0x0201 Ed25519 (RFC 8032) | publicKey=32 privateKey=32 seed=32 signature=64
+alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16
+alg KDF 0x0401 HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash) | hash=32 maxExpand=8160
+suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301 kdf=0x0401
+suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048
+suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401

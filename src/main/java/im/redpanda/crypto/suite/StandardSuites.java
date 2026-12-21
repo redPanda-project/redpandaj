@@ -35,7 +35,7 @@ import java.util.function.Function;
  * keep raw X25519 as their composition and are listed as specified.
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
- * shared with the light client. Reserved and post-quantum rows arrive with their phases.
+ * shared with the light client. Post-quantum rows arrive with their phases.
  *
  * <p>Access is restricted (§8.2): protocol code never calls this class and never names an id — it
  * goes through {@link Protocol23Suites}. The class is package-private, so the compiler enforces

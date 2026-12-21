@@ -38,16 +38,22 @@ import java.util.stream.IntStream;
  * RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
  *
  * <p><b>Values</b> (format version 2): the top-level {@code values} object holds the registry
- * values that are not rows, in four objects in a fixed order: {@code limits}, {@code lifetimes},
- * {@code anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or
- * seconds, algorithm ids are {@code 0xNNNN} strings. A mirror ignores keys inside {@code values} it
- * does not know. All four are empty until later steps fill them.
+ * values that are not rows (SPEC-crypto-agility §8, {@code fixedPurpose} from §8.2), in five
+ * objects in a fixed order: {@code limits}, {@code lifetimes}, {@code signatureSets}, {@code
+ * anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or seconds,
+ * algorithm ids are {@code 0xNNNN} strings. A mirror compares {@code values} exactly and fails on a
+ * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
+ * needs a mirror sync. All five are empty until later steps fill them.
  *
- * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained, append-only
- * ledger {@value #PUBLISHED_PATH} lists every row a released registry ever published; {@code
- * PublishedRowsTest} fails if a row of the registry is missing from it or differs from its line, so
- * reusing a retired id or renaming a row cannot go unnoticed. Rows may leave the registry; their
- * lines stay.
+ * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
+ * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
+ * name and lengths; for a suite layer, id, name, key agreement (role and id), AEAD, KDF and sizes.
+ * {@code PublishedRowsTest} fails if a row of the registry has no line for its (id, role) or suite
+ * id, if that line differs from the row in any of these fields, or if the ledger holds a line twice
+ * or two lines for one (id, role) or suite id. So a row of this registry cannot change its name or
+ * composition under a published id. Whether a line was edited or deleted relative to an earlier
+ * release is not checked (that needs the previous release's ledger); rows may leave the registry,
+ * their lines stay.
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
@@ -91,7 +97,7 @@ public final class CryptoRegistry {
 
   /** The objects of the top-level {@code values} section, in file order. */
   static final List<String> VALUE_SECTIONS =
-      List.of("limits", "lifetimes", "anchorSets", "fixedPurpose");
+      List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
 
   /** The MS-CA phase whose content the standard registry holds. */
   private static final int PHASE = 1;
@@ -116,12 +122,14 @@ public final class CryptoRegistry {
    * rewritten.
    */
   static List<String> notes(SuiteRegistry registry) {
-    StringJoiner keyAgreements = new StringJoiner(", ");
-    Set<AlgId> seen = new LinkedHashSet<>();
+    StringJoiner dhAlgorithms = new StringJoiner(", ");
+    StringJoiner kemAlgorithms = new StringJoiner(", ");
+    Set<String> seen = new LinkedHashSet<>();
     for (Suite suite : registry.suites()) {
-      AlgId algId = RegistryAlgorithms.keyAgreementRowOf(suite).id();
-      if (seen.add(algId)) {
-        keyAgreements.add(hex(algId) + " " + nameOf(registry, algId));
+      RegistryAlgorithms.Row row = RegistryAlgorithms.keyAgreementRowOf(suite);
+      if (seen.add(row.role() + " " + hex(row.id()))) {
+        String entry = hex(row.id()) + " " + nameOf(registry, row.id());
+        (row.role().equals(RegistryAlgorithms.ROLE_KEM) ? kemAlgorithms : dhAlgorithms).add(entry);
       }
     }
     StringJoiner e2eRows = new StringJoiner(", ");
@@ -145,12 +153,8 @@ public final class CryptoRegistry {
         "MS-CA phase "
             + PHASE
             + " (crypto core): this registry lists exactly what the node ships today under"
-            + " protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
-        "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
-            + " through the suite's KDF: algorithm "
-            + keyAgreements
-            + ". No suite uses a KEM yet (format 2 has the role KEM for the protocol-24 rows); in"
-            + " particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.",
+            + " protocol 23. Drill and post-quantum rows arrive with their phases.",
+        keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
             + registry.signature().name()
             + " is one algorithm producing "
@@ -190,7 +194,32 @@ public final class CryptoRegistry {
         "Values (JSON values, format 2) hold registry values that are not rows: "
             + String.join(", ", VALUE_SECTIONS)
             + ". Keys are lower camel case, integers are bytes or seconds, algorithm ids are"
-            + " 0xNNNN strings; a mirror ignores unknown keys inside values.");
+            + " 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a"
+            + " new key inside values does not raise formatVersion but needs a mirror sync.");
+  }
+
+  /**
+   * The key agreement note, split by role: the DH algorithms of the DH rows and, only if a row uses
+   * a KEM, the KEM algorithms of the KEM rows.
+   */
+  private static String keyAgreementNote(StringJoiner dhAlgorithms, StringJoiner kemAlgorithms) {
+    if (kemAlgorithms.length() == 0) {
+      return "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
+          + " through the suite's KDF: algorithm "
+          + dhAlgorithms
+          + ". No suite uses a KEM yet (format 2 has the role KEM for the protocol-24 rows); in"
+          + " particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
+    }
+    String kemSentence =
+        "Key agreement of every KEM row is a KEM: algorithm " + kemAlgorithms + ".";
+    if (dhAlgorithms.length() == 0) {
+      return kemSentence;
+    }
+    return "Key agreement of every DH row is a raw Diffie-Hellman whose shared secret always goes"
+        + " through the suite's KDF: algorithm "
+        + dhAlgorithms
+        + ". "
+        + kemSentence;
   }
 
   /** The first suite whose number is also an algorithm's number, as an example clause, or "". */

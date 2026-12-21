@@ -14,7 +14,9 @@ import java.util.Objects;
  * <p>A LINK row carries exactly one key agreement (SPEC-crypto-agility §8): either a raw {@link
  * DiffieHellman} (only L-P23, protocol 23 runs raw X25519 and feeds the shared secret to the KDF;
  * deleted at the flag day) or a {@link Kem} (every protocol-24 row). {@link #usesKem()} tells
- * which; the accessor of the other one throws.
+ * which; the accessor of the other one throws. Record patterns and reflective calls of every
+ * component accessor are therefore not supported: {@link #keyAgreement()} or {@link #kem()} throws
+ * for the other variant ({@code equals}, {@code hashCode} and {@code toString} are safe).
  *
  * @param id registry id
  * @param name short registry name
@@ -47,7 +49,14 @@ public record LinkSuite(
   /** A row over a raw Diffie-Hellman (protocol 23). */
   public LinkSuite(
       SuiteId id, String name, DiffieHellman keyAgreement, Aead aead, Kdf kdf, String purpose) {
-    this(id, name, Objects.requireNonNull(keyAgreement, "keyAgreement"), null, aead, kdf, purpose);
+    this(id, name, checkedDh(id, name, purpose, keyAgreement), null, aead, kdf, purpose);
+  }
+
+  /** Keeps the protocol-23 check order: id and name first, then the Diffie-Hellman. */
+  private static DiffieHellman checkedDh(
+      SuiteId id, String name, String purpose, DiffieHellman keyAgreement) {
+    SuiteChecks.idAndName(id, name, purpose, Layer.LINK);
+    return Objects.requireNonNull(keyAgreement, "keyAgreement");
   }
 
   /** A row over a KEM (protocol 24). */

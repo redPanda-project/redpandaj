@@ -119,6 +119,23 @@ class LinkSuiteKemTest {
     assertThat(suite.getAsJsonObject("keyAgreement").get("role").getAsString()).isEqualTo("KEM");
     assertThat(suite.getAsJsonObject("keyAgreement").getAsJsonArray("algorithms").toString())
         .isEqualTo("[\"0xFF82\"]");
-    assertThat(CryptoRegistry.notes(registry).get(1)).contains("0xFF82 Fake KEM (test-only)");
+    assertThat(CryptoRegistry.notes(registry).get(1))
+        .isEqualTo(
+            "Key agreement of every DH row is a raw Diffie-Hellman whose shared secret always"
+                + " goes through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC"
+                + " 7748), 0xFF81 Fake DH (test-only). Key agreement of every KEM row is a KEM:"
+                + " algorithm 0xFF82 Fake KEM (test-only).");
+  }
+
+  /** Without a KEM row the key agreement note says so; with one it never does. */
+  @Test
+  void theKeyAgreementNoteNamesAKemOnlyWhenARowUsesOne() {
+    assertThat(CryptoRegistry.notes(TestSuites.standardRegistry()).get(1))
+        .isEqualTo(
+            "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
+                + " through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC"
+                + " 7748). No suite uses a KEM yet (format 2 has the role KEM for the protocol-24"
+                + " rows); in particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is"
+                + " not shipped.");
   }
 }
