@@ -927,9 +927,11 @@ class BoundedContextArchitectureTest {
           "javax.crypto.AEADBadTagException",
           "javax.crypto.Cipher",
           "javax.crypto.spec.GCMParameterSpec",
+          "javax.crypto.spec.IvParameterSpec", // ChaCha20-Poly1305 nonce (2026-12-21)
           "javax.crypto.spec.SecretKeySpec",
           "org.bouncycastle.crypto.agreement.X25519Agreement",
           "org.bouncycastle.crypto.digests.SHA256Digest",
+          "org.bouncycastle.crypto.digests.SHA512Digest", // HKDF-SHA-512 (2026-12-21)
           "org.bouncycastle.crypto.generators.HKDFBytesGenerator",
           "org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.Ed25519PublicKeyParameters",
