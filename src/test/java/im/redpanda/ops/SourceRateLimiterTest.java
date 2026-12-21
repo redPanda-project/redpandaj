@@ -250,6 +250,196 @@ class SourceRateLimiterTest {
     assertThat(limiter.rejectedTotal()).isGreaterThanOrEqualTo(threads * callsPerThread - capacity);
   }
 
+  private SourceRateLimiter limiter(
+      double capacity,
+      double refillPerSecond,
+      double aggregateCapacity,
+      double aggregateRefillPerSecond,
+      int maxTracked) {
+    return new SourceRateLimiter(
+        capacity,
+        refillPerSecond,
+        aggregateCapacity,
+        aggregateRefillPerSecond,
+        maxTracked,
+        clock::get);
+  }
+
+  @Test
+  void rotatingThroughTheSlash64sOfOneSlash48IsLimitedByTheAggregate() throws Exception {
+    SourceRateLimiter limiter = limiter(4, 1, 10, 2, 4096);
+
+    int granted = 0;
+    for (int i = 0; i < 5000; i++) {
+      if (limiter.tryAcquire(ip("2001:db8:1:" + Integer.toHexString(i) + "::1"))) {
+        granted++;
+      }
+    }
+    assertThat(granted).isEqualTo(10);
+
+    // the aggregate refills at its own rate, whatever /64 asks
+    clock.addAndGet(SECOND);
+    granted = 0;
+    for (int i = 0; i < 100; i++) {
+      if (limiter.tryAcquire(ip("2001:db8:1:" + Integer.toHexString(7000 + i) + "::1"))) {
+        granted++;
+      }
+    }
+    assertThat(granted).isEqualTo(2);
+
+    // another /48 has an aggregate of its own
+    assertThat(limiter.tryAcquire(ip("2001:db8:2::1"))).isTrue();
+  }
+
+  @Test
+  void rotationKeepsWorkingWhenTheTableOfSlash64sOverflows() throws Exception {
+    SourceRateLimiter limiter = limiter(4, 1, 10, 0.001, 64);
+
+    int granted = 0;
+    for (int i = 0; i < 20_000; i++) {
+      if (limiter.tryAcquire(ip("2001:db8:1:" + Integer.toHexString(i % 0x10000) + "::1"))) {
+        granted++;
+      }
+    }
+
+    assertThat(granted).isEqualTo(10);
+    assertThat(limiter.trackedSources()).isLessThanOrEqualTo(64);
+  }
+
+  @Test
+  void aSlash64OverItsLimitDoesNotChargeTheAggregate() throws Exception {
+    SourceRateLimiter limiter = limiter(2, 1, 4, 1, 16);
+    InetAddress busy = ip("2001:db8:1:1::1");
+
+    assertThat(acquireUntilRejected(limiter, busy)).isEqualTo(2);
+    assertThat(limiter.tryAcquire(busy)).isFalse();
+
+    // the two refused calls cost the /48 nothing: two tokens are left for its other /64s
+    assertThat(limiter.tryAcquire(ip("2001:db8:1:2::1"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2001:db8:1:3::1"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2001:db8:1:4::1"))).isFalse();
+  }
+
+  @Test
+  void aSlash64RefusedByTheAggregateKeepsItsOwnTokens() throws Exception {
+    // the /64 refills slowly, the /48 fast
+    SourceRateLimiter limiter = limiter(3, 0.001, 3, 10, 16);
+    InetAddress quiet = ip("2001:db8:1:1::1");
+    assertThat(limiter.tryAcquire(quiet)).isTrue();
+    assertThat(limiter.tryAcquire(ip("2001:db8:1:2::1"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2001:db8:1:3::1"))).isTrue();
+    // the /48 is empty; these refusals must not cost the quiet /64 its two remaining tokens
+    assertThat(limiter.tryAcquire(quiet)).isFalse();
+    assertThat(limiter.tryAcquire(quiet)).isFalse();
+
+    clock.addAndGet(SECOND); // the /48 is full again
+
+    assertThat(limiter.tryAcquire(quiet)).isTrue();
+    assertThat(limiter.tryAcquire(quiet)).isTrue();
+    assertThat(limiter.tryAcquire(quiet)).isFalse();
+  }
+
+  @Test
+  void ipv4SourcesAreNotLimitedByAnAggregate() throws Exception {
+    SourceRateLimiter limiter = limiter(3, 1, 1, 0.001, 16);
+
+    // 192.0.2.0/24 and 192.0.0.0/16 are no aggregate: each address has its full burst
+    for (int i = 1; i <= 50; i++) {
+      assertThat(acquireUntilRejected(limiter, ip("192.0.2." + i)))
+          .as("192.0.2.%d", i)
+          .isEqualTo(3);
+    }
+  }
+
+  @Test
+  void theFourArgumentConstructorGivesTheAggregateFourTimesTheBurstAndRate() throws Exception {
+    SourceRateLimiter limiter = limiter(5, 1, 4096);
+
+    int granted = 0;
+    for (int i = 0; i < 1000; i++) {
+      if (limiter.tryAcquire(ip("2001:db8:1:" + Integer.toHexString(i) + "::1"))) {
+        granted++;
+      }
+    }
+    assertThat(granted).isEqualTo(20);
+
+    clock.addAndGet(SECOND);
+    granted = 0;
+    for (int i = 1000; i < 1100; i++) {
+      if (limiter.tryAcquire(ip("2001:db8:1:" + Integer.toHexString(i) + "::1"))) {
+        granted++;
+      }
+    }
+    assertThat(granted).isEqualTo(4);
+  }
+
+  @Test
+  void a6to4AddressIsTheIpv4AddressItCarries() throws Exception {
+    assertThat(SourceRateLimiter.sourceOf(ip("2002:c000:0207:1234::1")))
+        .isEqualTo(SourceRateLimiter.sourceOf(ip("192.0.2.7")));
+    assertThat(SourceRateLimiter.sourceOf(ip("2002:c000:0207:ffff:1:2:3:4")))
+        .hasToString("192.0.2.7");
+
+    SourceRateLimiter limiter = limiter(3, 1, 16);
+    assertThat(limiter.tryAcquire(ip("192.0.2.7"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2002:c000:207:1::1"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2002:c000:207:2::1"))).isTrue();
+    assertThat(limiter.tryAcquire(ip("2002:c000:207:3::1"))).isFalse();
+    assertThat(limiter.tryAcquire(ip("192.0.2.7"))).isFalse();
+    assertThat(limiter.trackedSources()).isEqualTo(1);
+  }
+
+  @Test
+  void aTeredoAddressIsTheClientIpv4AddressItCarries() throws Exception {
+    // server 192.0.2.1, flags 0x8000, port 0xfffe^0xffff, client 198.51.100.9 ^ 0xffffffff
+    assertThat(SourceRateLimiter.sourceOf(ip("2001:0:c000:201:8000:fffe:39cc:9bf6")))
+        .isEqualTo(SourceRateLimiter.sourceOf(ip("198.51.100.9")));
+    // another server, other flags and port: still the same client
+    assertThat(SourceRateLimiter.sourceOf(ip("2001:0:cb00:7101:0:1234:39cc:9bf6")))
+        .hasToString("198.51.100.9");
+    // two clients behind one server are two sources
+    assertThat(SourceRateLimiter.sourceOf(ip("2001:0:c000:201:8000:fffe:39cc:9bf5")))
+        .hasToString("198.51.100.10");
+    // 2001:db8::/32 is no Teredo prefix
+    assertThat(SourceRateLimiter.sourceOf(ip("2001:db8:0:0:0:0:39cc:9bf6")))
+        .hasToString("2001:db8:0:0::/64");
+  }
+
+  @Test
+  void theAggregatesStayBoundedToo() throws Exception {
+    SourceRateLimiter limiter = limiter(3, 1, 8);
+
+    for (int i = 0; i < 1000; i++) {
+      limiter.tryAcquire(ip("2001:db8:" + Integer.toHexString(i) + "::1"));
+      assertThat(limiter.trackedSources()).isLessThanOrEqualTo(8);
+      assertThat(limiter.trackedAggregates()).isLessThanOrEqualTo(8);
+    }
+  }
+
+  @Test
+  void aFullTableWithoutFullBucketsDropsTheFullestSixteenthAtOnce() throws Exception {
+    SourceRateLimiter limiter = limiter(100, 0.001, 32);
+    // 32 sources, source i spends i + 1 tokens: 192.0.2.0 is the fullest
+    for (int i = 0; i < 32; i++) {
+      InetAddress source = ip("192.0.2." + i);
+      for (int k = 0; k <= i; k++) {
+        limiter.tryAcquire(source);
+      }
+    }
+    assertThat(limiter.trackedSources()).isEqualTo(32);
+
+    limiter.tryAcquire(ip("198.51.100.1"));
+
+    // two of 32 dropped at once, the two fullest; the next new source finds room without a scan
+    assertThat(limiter.trackedSources()).isEqualTo(31);
+    limiter.tryAcquire(ip("198.51.100.2"));
+    assertThat(limiter.trackedSources()).isEqualTo(32);
+    // the third fullest still has its 97 tokens, the fullest two come back with a full bucket
+    assertThat(acquireUntilRejected(limiter, ip("192.0.2.2"))).isEqualTo(97);
+    assertThat(acquireUntilRejected(limiter, ip("192.0.2.0"))).isEqualTo(100);
+    assertThat(acquireUntilRejected(limiter, ip("192.0.2.1"))).isEqualTo(100);
+  }
+
   @Test
   void invalidParametersAreRejected() {
     assertThatThrownBy(() -> limiter(0.5, 1, 1)).isInstanceOf(IllegalArgumentException.class);
@@ -259,5 +449,9 @@ class SourceRateLimiterTest {
     assertThatThrownBy(() -> limiter(1, 1, 0)).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new SourceRateLimiter(1, 1, 1, null))
         .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> limiter(1, 1, 0.5, 1, 1)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> limiter(1, 1, 1, 0, 1)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> limiter(1, 1, 1, Double.POSITIVE_INFINITY, 1))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }
