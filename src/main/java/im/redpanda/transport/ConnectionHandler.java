@@ -94,16 +94,30 @@ public class ConnectionHandler extends Thread {
   /**
    * Burst of the per-/48 aggregate of the per-source limit on inbound connections (T211): all IPv6
    * /64s of one /48 together may open this many connections at once, each still within its own
-   * {@link #INBOUND_HANDSHAKE_BURST}. A /48 is a typical assignment to one site, so it covers four
-   * full /64 bursts; IPv4 sources have no aggregate. See {@link SourceRateLimiter}.
+   * {@link #INBOUND_HANDSHAKE_BURST}; IPv4 sources have no aggregate. See {@link
+   * SourceRateLimiter}.
+   *
+   * <p>Below {@link Settings#MAX_INBOUND_CONNECTIONS} (200) like the burst of a single source: a
+   * /48 is easy to get (a tunnel broker hands one out for free), so one /48 alone must not be able
+   * to take the whole global socket budget either. Two full /64 bursts at once.
    */
-  static final int INBOUND_HANDSHAKE_AGGREGATE_BURST = 256;
+  static final int INBOUND_HANDSHAKE_AGGREGATE_BURST = 128;
 
   /**
    * Sustained rate of the per-/48 aggregate (T211), in connections per second for all /64s of one
-   * /48 together: four times {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND}.
+   * /48 together: eight times {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND}.
+   *
+   * <p>A trade-off between the bound on one /48 and the room left to the other /64s that share it
+   * (homes with a /56 each, or a mobile pool with a /64 per device, put many unrelated users into
+   * one /48). A higher rate lets more of one /48 through, a lower one lets a single user who
+   * rotates through the /64s of the /48 crowd out the others. 16 per second is about 960 a minute:
+   * enough for several hundred apps in one /48 that each reconnect every 10 to 30 seconds, and a
+   * neighbour still gets through while someone else in the same /48 keeps 8 connections a second
+   * going. The remaining risk is accepted: whoever sends more than this rate from one /48 does
+   * crowd out the others of that /48, and whoever holds many /48s (a /44 or larger) gets this burst
+   * and rate once per /48, which no limit per source can prevent.
    */
-  static final double INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND = 8;
+  static final double INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND = 16;
 
   /**
    * How many sources the per-source limit on inbound connections keeps track of (T211). Far above
@@ -573,9 +587,12 @@ public class ConnectionHandler extends Thread {
       // the channel is closed by the finally below: nothing is written, no handshake state exists.
       // A null address (the peer already reset the connection) is handled further down.
       InetAddress source = socketChannel.socket().getInetAddress();
-      if (source != null && !inboundHandshakeLimiter.tryAcquire(source)) {
-        noteInboundRejectedBySourceLimit(source);
-        return;
+      if (source != null) {
+        SourceRateLimiter.Decision decision = inboundHandshakeLimiter.acquire(source);
+        if (decision != SourceRateLimiter.Decision.GRANTED) {
+          noteInboundRejectedBySourceLimit(source, decision);
+          return;
+        }
       }
 
       socketChannel.configureBlocking(false);
@@ -626,7 +643,8 @@ public class ConnectionHandler extends Thread {
    * #INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first rejection right away, later ones with the
    * next rejection after the interval has passed.
    */
-  private void noteInboundRejectedBySourceLimit(InetAddress source) {
+  private void noteInboundRejectedBySourceLimit(
+      InetAddress source, SourceRateLimiter.Decision decision) {
     rejectedInboundSinceLastLog++;
     long now = System.nanoTime();
     if (inboundRejectLogged
@@ -636,14 +654,32 @@ public class ConnectionHandler extends Thread {
     }
     logger.warn(
         "per-source inbound connection limit: closed {} connection(s) since the last report"
-            + " (latest source {}, limit {} at once and {}/s per source)",
+            + " (latest refused by {})",
         rejectedInboundSinceLastLog,
-        SourceRateLimiter.sourceOf(source),
-        INBOUND_HANDSHAKE_BURST,
-        INBOUND_HANDSHAKE_REFILL_PER_SECOND);
+        describeRefusal(source, decision));
     rejectedInboundSinceLastLog = 0;
     lastInboundRejectLogNanos = now;
     inboundRejectLogged = true;
+  }
+
+  /** Which level of the per-source limit refused {@code source}, with that level's limits. */
+  static String describeRefusal(InetAddress source, SourceRateLimiter.Decision decision) {
+    if (decision == SourceRateLimiter.Decision.REFUSED_AGGREGATE) {
+      return "the /48 aggregate "
+          + SourceRateLimiter.aggregateOf(source)
+          + ", limit "
+          + INBOUND_HANDSHAKE_AGGREGATE_BURST
+          + " at once and "
+          + INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND
+          + "/s per /48";
+    }
+    return "the source "
+        + SourceRateLimiter.sourceOf(source)
+        + ", limit "
+        + INBOUND_HANDSHAKE_BURST
+        + " at once and "
+        + INBOUND_HANDSHAKE_REFILL_PER_SECOND
+        + "/s per source";
   }
 
   public void addPeerInHandshake(PeerInHandshake peerInHandshake) {
