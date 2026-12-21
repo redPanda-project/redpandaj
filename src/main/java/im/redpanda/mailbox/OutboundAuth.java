@@ -70,12 +70,9 @@ public final class OutboundAuth {
    * Throttle slots by (exception class, cause class); at most {@link #MAX_THROTTLED_ERROR_CLASSES}
    * entries. Guarded by {@link #errorThrottlesLock}.
    */
-  private final Map<ErrorKind, ErrorLineThrottle> errorThrottles = new HashMap<>();
+  private final Map<String, ErrorLineThrottle> errorThrottles = new HashMap<>();
 
   private final Object errorThrottlesLock = new Object();
-
-  /** The class of a caught exception and the class of its cause ({@code null} without one). */
-  private record ErrorKind(Class<?> type, Class<?> cause) {}
 
   /** The slot of every exception class beyond {@link #MAX_THROTTLED_ERROR_CLASSES}. */
   private final ErrorLineThrottle sharedErrorThrottle;
@@ -269,8 +266,10 @@ public final class OutboundAuth {
   private void logVerificationError(Exception e) {
     long now = throttleClockMs.getAsLong();
     Throwable cause = e.getCause();
-    ErrorLineThrottle slot =
-        errorThrottleFor(new ErrorKind(e.getClass(), cause == null ? null : cause.getClass()), now);
+    // the slot key: exception class and cause class
+    String kind =
+        e.getClass().getName() + (cause == null ? "" : " / " + cause.getClass().getName());
+    ErrorLineThrottle slot = errorThrottleFor(kind, now);
     long last = slot.lastLogMs.get();
     if (now - last >= ERROR_LOG_INTERVAL_MS && slot.lastLogMs.compareAndSet(last, now)) {
       String line =
@@ -288,11 +287,11 @@ public final class OutboundAuth {
   }
 
   /**
-   * The slot of {@code kind}: its own while fewer than {@link #MAX_THROTTLED_ERROR_CLASSES} pairs
-   * have one, otherwise the shared slot. Lookup and insertion run under one lock, so the bound is
-   * exact; only the catch-all path takes it.
+   * The slot of {@code kind} (exception class and cause class): its own while fewer than {@link
+   * #MAX_THROTTLED_ERROR_CLASSES} pairs have one, otherwise the shared slot. Lookup and insertion
+   * run under one lock, so the bound is exact; only the catch-all path takes it.
    */
-  private ErrorLineThrottle errorThrottleFor(ErrorKind kind, long nowMs) {
+  private ErrorLineThrottle errorThrottleFor(String kind, long nowMs) {
     synchronized (errorThrottlesLock) {
       ErrorLineThrottle slot = errorThrottles.get(kind);
       if (slot == null) {
