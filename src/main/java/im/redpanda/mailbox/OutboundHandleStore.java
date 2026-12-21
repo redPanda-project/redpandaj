@@ -44,10 +44,14 @@ public class OutboundHandleStore {
   private int handleCount;
 
   /**
-   * T211: the source each handle was created from, for the handles {@link #putWithinCap} created
-   * since this store was opened (persisted key → creating source). Handles that already existed on
-   * open, or that {@link #put} stored, have no entry. In memory only, so the stored handle record
-   * is unchanged and the attribution starts empty after a restart. An entry is removed together
+   * T211: the source each handle is attributed to (persisted key → source). {@link #putWithinCap}
+   * attributes a handle it creates to the creating source, and a handle that has no attribution yet
+   * to the first source that renews it through {@link #putWithinCap}. Handles that already existed
+   * on open, or that {@link #put} stored, have no entry until such a renewal. In memory only, so
+   * the stored handle record is unchanged and the attribution starts empty after a restart; because
+   * a client renews its handles well within their TTL, the renewals re-attribute every handle that
+   * is kept alive within one TTL after a restart, so a restart does not hand a source a fresh share
+   * for long. An existing attribution is never changed by a renewal. An entry is removed together
    * with its handle ({@link #remove}) and dropped by {@link #recount()} when a rollback undid the
    * creation, so the map never holds more entries than there are handles: at most the cap passed to
    * {@link #putWithinCap}. Guarded by the store lock.
@@ -169,9 +173,15 @@ public class OutboundHandleStore {
 
   /**
    * T211: like {@link #putWithinCap(OhId, HandleRecord, int)}, and a new handle is in addition only
-   * created while fewer than {@code maxPerCreator} of the handles created since open came from
-   * {@code creator}; the new handle is then attributed to {@code creator} until it is removed.
-   * Renewing an existing handle is never refused and does not change its attribution.
+   * created while fewer than {@code maxPerCreator} handles are attributed to {@code creator}; the
+   * new handle is then attributed to {@code creator} until it is removed.
+   *
+   * <p>Renewing an existing handle is never refused, neither by {@code maxHandles} nor by {@code
+   * maxPerCreator}. A renewal does not change an existing attribution; a handle that has none (it
+   * existed before the store was opened, or {@link #put} stored it) is attributed to {@code
+   * creator} by the renewal, even when that takes {@code creator} to or past {@code maxPerCreator}.
+   * So after a restart a source that keeps its handles alive gets its share back through its
+   * renewals and is then refused new handles again; only its renewals keep succeeding.
    *
    * @param creator the source the register came from, or {@code null} for no attribution
    */
@@ -182,6 +192,9 @@ public class OutboundHandleStore {
         () -> {
           if (handles.containsKey(handleKey)) {
             handles.put(handleKey, record);
+            if (creator != null && !creatorByKey.containsKey(handleKey)) {
+              attribute(handleKey, creator);
+            }
             owner.markDirty();
             return PutOutcome.RENEWED;
           }
@@ -194,8 +207,7 @@ public class OutboundHandleStore {
           handles.put(handleKey, record);
           handleCount++;
           if (creator != null) {
-            creatorByKey.put(handleKey, creator);
-            createdBySource.merge(creator, 1, Integer::sum);
+            attribute(handleKey, creator);
           }
           owner.markDirty();
           return PutOutcome.CREATED;
@@ -203,8 +215,8 @@ public class OutboundHandleStore {
   }
 
   /**
-   * T211: number of stored handles created from {@code source} since this store was opened, see
-   * {@link #creatorByKey}.
+   * T211: number of stored handles attributed to {@code source} (created by it, or renewed by it
+   * while unattributed), see {@link #creatorByKey}.
    */
   public int createdBy(Source source) {
     return owner.read(() -> createdBySource.getOrDefault(source, 0));
@@ -309,6 +321,14 @@ public class OutboundHandleStore {
             owner.markDirty();
           }
         });
+  }
+
+  /**
+   * Attributes a handle that has no attribution yet to {@code creator}, see {@link #creatorByKey}.
+   */
+  private void attribute(String handleKey, Source creator) {
+    creatorByKey.put(handleKey, creator);
+    createdBySource.merge(creator, 1, Integer::sum);
   }
 
   /** Drops the attribution of a removed handle, see {@link #creatorByKey}. */

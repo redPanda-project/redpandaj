@@ -263,21 +263,124 @@ class OutboundServiceLimitsTest {
   }
 
   @Test
-  void handlesStoredWithoutACreatorAreNotAttributed() {
+  void aRenewalAttributesAHandleStoredWithoutACreatorToTheRenewingSource() {
     OutboundHandleStore handles = store.handles();
     Source source = SourceRateLimiter.sourceOf(literal("10.0.9.1"));
-    OhId unattributed = newOhId();
-    handles.put(unattributed, record(60_000)); // e.g. read from the store on start
-    assertThat(handles.putWithinCap(unattributed, record(120_000), 10, source, 1))
-        .isEqualTo(PutOutcome.RENEWED);
+    Source other = SourceRateLimiter.sourceOf(literal("10.0.9.2"));
+    OhId first = newOhId();
+    OhId second = newOhId();
+    handles.put(first, record(60_000)); // e.g. read from the store on start
+    handles.put(second, record(60_000));
     assertThat(handles.createdBy(source)).isZero();
-    assertThat(handles.putWithinCap(newOhId(), record(60_000), 10, source, 1))
-        .isEqualTo(PutOutcome.CREATED);
+
+    assertThat(handles.putWithinCap(first, record(120_000), 10, source, 1))
+        .isEqualTo(PutOutcome.RENEWED);
+    assertThat(handles.createdBy(source)).isEqualTo(1);
+    // The share is full now: a renewal still succeeds and attributes, a new handle is refused.
+    assertThat(handles.putWithinCap(second, record(120_000), 10, source, 1))
+        .isEqualTo(PutOutcome.RENEWED);
+    assertThat(handles.createdBy(source)).isEqualTo(2);
     assertThat(handles.putWithinCap(newOhId(), record(60_000), 10, source, 1))
         .isEqualTo(PutOutcome.REFUSED_SOURCE_SHARE);
-    store.removeHandle(unattributed);
+    // A renewal never moves an existing attribution.
+    assertThat(handles.putWithinCap(first, record(120_000), 10, other, 1))
+        .isEqualTo(PutOutcome.RENEWED);
+    assertThat(handles.createdBy(source)).isEqualTo(2);
+    assertThat(handles.createdBy(other)).isZero();
+    assertThat(handles.putWithinCap(newOhId(), record(60_000), 10, other, 1))
+        .isEqualTo(PutOutcome.CREATED);
+
+    store.removeHandle(first);
     assertThat(handles.createdBy(source)).isEqualTo(1);
-    assertThat(handles.count()).isEqualTo(1);
+    assertThat(handles.count()).isEqualTo(2);
+  }
+
+  @Test
+  void afterAReopenRenewalsGiveASourceItsShareBack(@TempDir Path dir) {
+    String path = dir.resolve("outbound_v2_share.mapdb").toString();
+    int share = 3;
+    Source crowded = SourceRateLimiter.sourceOf(literal("10.0.6.1"));
+    Source other = SourceRateLimiter.sourceOf(literal("10.0.6.2"));
+    List<OhId> held = new ArrayList<>();
+    OutboundStore first = OutboundStore.fileBacked(path);
+    try {
+      for (int i = 0; i < share; i++) {
+        OhId oh = newOhId();
+        held.add(oh);
+        assertThat(first.handles().putWithinCap(oh, record(60_000), 100, crowded, share))
+            .isEqualTo(PutOutcome.CREATED);
+      }
+      assertThat(first.handles().putWithinCap(newOhId(), record(60_000), 100, crowded, share))
+          .isEqualTo(PutOutcome.REFUSED_SOURCE_SHARE);
+    } finally {
+      first.close();
+    }
+
+    OutboundStore reopened = OutboundStore.fileBacked(path);
+    try {
+      OutboundHandleStore handles = reopened.handles();
+      assertThat(handles.count()).isEqualTo(share);
+      assertThat(handles.createdBy(crowded)).isZero(); // the attribution is not persisted
+      for (OhId oh : held) {
+        assertThat(handles.putWithinCap(oh, record(120_000), 100, crowded, share))
+            .isEqualTo(PutOutcome.RENEWED);
+      }
+      assertThat(handles.createdBy(crowded)).isEqualTo(share);
+      assertThat(handles.putWithinCap(newOhId(), record(60_000), 100, crowded, share))
+          .isEqualTo(PutOutcome.REFUSED_SOURCE_SHARE);
+      for (OhId oh : held) {
+        assertThat(handles.putWithinCap(oh, record(180_000), 100, crowded, share))
+            .isEqualTo(PutOutcome.RENEWED);
+      }
+      assertThat(handles.createdBy(crowded)).isEqualTo(share);
+      assertThat(handles.putWithinCap(newOhId(), record(60_000), 100, other, share))
+          .isEqualTo(PutOutcome.CREATED);
+      assertThat(handles.createdBy(other)).isEqualTo(1);
+      assertThat(handles.count()).isEqualTo(share + 1);
+    } finally {
+      reopened.close();
+    }
+  }
+
+  @Test
+  void renewalsOverThePerSourceShareAfterARestartAreNeverRefusedButBlockNewMailboxes()
+      throws Exception {
+    Client client = new Client();
+    Source crowded = SourceRateLimiter.sourceOf(literal("100.64.1.1"));
+    // Handles that existed on start: stored without a creator.
+    List<OhId> held = new ArrayList<>();
+    for (int i = 0; i < MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 1; i++) {
+      OhId oh = newOhId();
+      held.add(oh);
+      store.handles().put(oh, record(60_000));
+    }
+    OhId ownA = newOhId();
+    OhId ownB = newOhId();
+    store.handles().put(ownA, record(60_000));
+    store.handles().put(ownB, record(60_000));
+    for (OhId oh : held) {
+      assertThat(
+              store
+                  .handles()
+                  .putWithinCap(
+                      oh,
+                      record(120_000),
+                      MailboxLimits.MAX_MAILBOXES,
+                      crowded,
+                      MailboxLimits.MAX_MAILBOXES_PER_SOURCE))
+          .isEqualTo(PutOutcome.RENEWED);
+    }
+    assertThat(registerResponse(connect("100.64.1.1"), client, ownA, 3_600_000).getStatus())
+        .isEqualTo(Status.OK);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    // At the share: one more renewal still succeeds (and is attributed), a new mailbox does not.
+    assertThat(registerResponse(connect("100.64.1.1"), client, ownB, 3_600_000).getStatus())
+        .isEqualTo(Status.OK);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE + 1);
+    assertThat(register(connect("100.64.1.1"), client, newOhId())).isEqualTo(Status.RATE_LIMIT);
+    assertThat(register(connect("100.64.1.2"), client, newOhId())).isEqualTo(Status.OK);
   }
 
   @Test
@@ -326,6 +429,60 @@ class OutboundServiceLimitsTest {
       attributed += handles.createdBy(SourceRateLimiter.sourceOf(literal("10.0.8." + (t + 1))));
     }
     assertThat(attributed).isEqualTo(cap - 1);
+  }
+
+  @Test
+  void putWithinCapNeverExceedsThePerSourceShareUnderConcurrentCreates() throws Exception {
+    OutboundHandleStore handles = store.handles();
+    int cap = 1_000;
+    int share = 25;
+    Source[] sources = {
+      SourceRateLimiter.sourceOf(literal("10.0.5.1")),
+      SourceRateLimiter.sourceOf(literal("10.0.5.2"))
+    };
+    int threadsPerSource = 4;
+    int perThread = 40;
+    ExecutorService pool = Executors.newFixedThreadPool(sources.length * threadsPerSource);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger created = new AtomicInteger();
+    AtomicInteger refusedShare = new AtomicInteger();
+    AtomicInteger other = new AtomicInteger();
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (Source source : sources) {
+        for (int t = 0; t < threadsPerSource; t++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    for (int i = 0; i < perThread; i++) {
+                      PutOutcome outcome =
+                          handles.putWithinCap(newOhId(), record(60_000), cap, source, share);
+                      switch (outcome) {
+                        case CREATED -> created.incrementAndGet();
+                        case REFUSED_SOURCE_SHARE -> refusedShare.incrementAndGet();
+                        default -> other.incrementAndGet();
+                      }
+                    }
+                    return null;
+                  }));
+        }
+      }
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    int attempts = sources.length * threadsPerSource * perThread;
+    assertThat(other.get()).isZero();
+    assertThat(created.get()).isEqualTo(sources.length * share);
+    assertThat(refusedShare.get()).isEqualTo(attempts - sources.length * share);
+    for (Source source : sources) {
+      assertThat(handles.createdBy(source)).isEqualTo(share);
+    }
+    assertThat(handles.count()).isEqualTo(sources.length * share);
   }
 
   @Test

@@ -273,8 +273,9 @@ public class OutboundService {
     HandleRecord handleRecord =
         new HandleRecord(req.getOhAuthPublicKey().toByteArray(), now, validExpiresAt);
 
-    // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and this source
-    // created fewer than MAX_MAILBOXES_PER_SOURCE of them; a renewal always.
+    // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and fewer than
+    // MAX_MAILBOXES_PER_SOURCE are attributed to this source; a renewal always (and attributes an
+    // unattributed handle to this source, so the share survives a restart).
     PutOutcome outcome =
         handleStore.putWithinCap(
             ohId,

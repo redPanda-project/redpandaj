@@ -22,9 +22,11 @@ package im.redpanda.mailbox;
  * source stays bounded transitively.
  *
  * <p>Every limit answers an exceeded request with {@code Status.RATE_LIMIT} in the response of that
- * request type and keeps the connection open. The light client treats {@code RATE_LIMIT} as "try
- * again later" and retries on its normal poll cadence (5 s while active, 30 s when idle), so a
- * refusal never turns into a tight retry loop.
+ * request type and keeps the connection open. For fetch, ack, subscribe and the re-register of a
+ * mailbox the node lost, the light client treats {@code RATE_LIMIT} as "try again later" and
+ * retries on its normal poll cadence (5 s while active, 30 s when idle), so a refusal never turns
+ * into a tight retry loop. A refused register of a <em>new</em> mailbox is not retried at all: the
+ * app falls back instead (see {@link #MAX_MAILBOXES}).
  */
 final class MailboxLimits {
 
@@ -62,8 +64,9 @@ final class MailboxLimits {
   /**
    * Registers per minute a source gets back, see {@link #REGISTER_PER_SOURCE_BURST}. 20 per minute
    * lets four connections behind one address register at their per-connection maximum (5 per
-   * minute) indefinitely; a client refused here retries on its poll cadence and gets through within
-   * a few ticks.
+   * minute) indefinitely. A re-register of a lost mailbox refused here is retried on the poll
+   * cadence and gets through within a few ticks; a refused new mailbox is not retried (the app
+   * falls back, see {@link #MAX_MAILBOXES}).
    */
   static final double REGISTER_PER_SOURCE_REFILL_PER_MINUTE = 20;
 
@@ -74,11 +77,14 @@ final class MailboxLimits {
    * cleanup job removes them (every 10 minutes); they are not removed on the register path, because
    * finding them means walking the whole persisted handle map under the store lock.
    *
-   * <p>For a light client a refusal looks the same on both paths that create a handle: a new
-   * mailbox ({@code registerOutboundHandle}) and a mailbox this node lost, which the client
-   * registers again through a renewal with the same oh_id. In both cases the client tries again on
-   * its next poll tick, so the retries are paced by the poll cadence (5 s while active, 30 s when
-   * idle) and by the register limits above, never a tight loop.
+   * <p>For a light client the two paths that create a handle react differently to a refusal. A new
+   * mailbox ({@code registerOutboundHandle}) fails with a {@code RateLimitException}; the app does
+   * not retry it but falls back (it shares a v1 QR code instead of a mailbox), and failover and
+   * redundancy only try again in their next cycle. A mailbox this node lost (a fetch or subscribe
+   * answered {@code NOT_FOUND}) is registered again through a renewal with the same oh_id, and only
+   * that re-register is retried on the next poll tick, so those retries are paced by the poll
+   * cadence (5 s while active, 30 s when idle) and by the register limits above, never a tight
+   * loop.
    *
    * <p>Why 100 000: the lab runs 6 mailboxes, a device holds about 3 per 1:1 channel, so this is
    * room for tens of thousands of devices. It bounds the storage a node can be made to hold: every
@@ -93,22 +99,25 @@ final class MailboxLimits {
 
   /**
    * Share of {@link #MAX_MAILBOXES} one source may hold: a register that would create a new handle
-   * is refused with {@code RATE_LIMIT} while the handles created from that source (IPv4 /32, IPv6
-   * /64, see {@link im.redpanda.ops.SourceRateLimiter#sourceOf}) number this many. Renewing an
-   * existing handle is never refused, and the share of a source shrinks again when one of its
-   * handles is revoked, expires or its creation is rolled back. So no single source can fill the
-   * node-wide cap on its own; it takes at least 20 sources.
+   * is refused with {@code RATE_LIMIT} while the handles attributed to that source (IPv4 /32, IPv6
+   * /64, see {@link im.redpanda.ops.SourceRateLimiter#sourceOf}) number this many. A handle is
+   * attributed to the source that created it. Renewing an existing handle is never refused, and the
+   * share of a source shrinks again when one of its handles is revoked, expires or its creation is
+   * rolled back. So no single source can fill the node-wide cap on its own; it takes at least 20
+   * sources.
    *
    * <p>Why 5 000: the lab creates 6 mailboxes per run, a device holds about 3 per 1:1 channel and 1
    * per group, so a heavy device holds a few dozen; 5 000 is room for several hundred devices
    * behind one carrier NAT address.
    *
-   * <p>The creating source is kept in memory only ({@link OutboundHandleStore}): it is not part of
-   * the persisted handle record, so the stored format is unchanged. Consequently the share starts
-   * from zero after a restart, and handles that already existed when the node started are not
-   * attributed to any source (they count against {@link #MAX_MAILBOXES}, not against a share).
-   * Persisting the creator with the handle would make the share survive a restart, at the cost of a
-   * change to the stored handle record.
+   * <p>The attribution is kept in memory only ({@link OutboundHandleStore}): it is not part of the
+   * persisted handle record, so the stored format is unchanged, and it is empty after a restart. To
+   * keep a restart from handing every source a fresh share, a renewal of a handle that has no
+   * attribution attributes it to the renewing source, also when that fills or overfills the share
+   * of that source; the renewal itself is still never refused. A handle that is kept alive is
+   * renewed within its TTL, so within one TTL after a restart the share of a source again counts
+   * every handle it keeps alive, and from then on it is refused new handles once that count reaches
+   * this value. Until a handle is renewed it counts against {@link #MAX_MAILBOXES} only.
    */
   static final int MAX_MAILBOXES_PER_SOURCE = 5_000;
 
