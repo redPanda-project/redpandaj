@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.core.ServerContext;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.SourceRateLimiter;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
@@ -101,13 +102,43 @@ class ConnectionHandlerSourceLimitTest {
   }
 
   @Test
+  void theDefaultBurstIsBelowTheGlobalInboundBudget() {
+    // one source alone cannot fill the global socket budget
+    assertThat(ConnectionHandler.INBOUND_HANDSHAKE_BURST).isLessThan(originalMaxInbound);
+    assertThat(ConnectionHandler.INBOUND_HANDSHAKE_AGGREGATE_BURST)
+        .isGreaterThan(ConnectionHandler.INBOUND_HANDSHAKE_BURST);
+    assertThat(ConnectionHandler.INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND)
+        .isGreaterThan(ConnectionHandler.INBOUND_HANDSHAKE_REFILL_PER_SECOND);
+  }
+
+  @Test
+  void theDefaultLimitNeverRefusesALabRestartStormFollowedByLabTraffic() throws Exception {
+    // the e2e tests and the local lab connect every node and light client from 127.0.0.1: a restart
+    // brings back all of them at once, then each node sees at most about 6 accepts a minute
+    SourceRateLimiter limiter = ConnectionHandler.newInboundHandshakeLimiter(clock::get);
+    InetAddress lab = InetAddress.getByName("127.0.0.1");
+    for (int restart = 0; restart < 3; restart++) {
+      for (int i = 0; i < 40; i++) {
+        assertThat(limiter.tryAcquire(lab)).as("restart %d, connection %d", restart, i).isTrue();
+      }
+      for (int minute = 0; minute < 60; minute++) {
+        for (int i = 0; i < 6; i++) {
+          clock.addAndGet(10_000_000_000L);
+          assertThat(limiter.tryAcquire(lab)).as("minute %d", minute).isTrue();
+        }
+      }
+    }
+    assertThat(limiter.rejectedTotal()).isZero();
+  }
+
+  @Test
   void theDefaultLimitLetsALabFullOfLocalConnectionsThrough() throws Exception {
-    // the e2e tests and the local lab connect every node and light client from 127.0.0.1
+    // the same storm through the real accept path with the production clock
     ConnectionHandler defaults =
         new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
-      for (int i = 0; i < 64; i++) {
+      for (int i = 0; i < 40; i++) {
         clients.add(SocketChannel.open(serverChannel.getLocalAddress()));
         SocketChannel accepted = serverChannel.accept();
         int before = ConnectionHandler.peerInHandshakes.size();
@@ -116,8 +147,24 @@ class ConnectionHandlerSourceLimitTest {
         created.add(ConnectionHandler.peerInHandshakes.get(before));
       }
     }
-    // a reconnect storm from one address meets the global socket budget before this limit
-    assertThat(ConnectionHandler.INBOUND_HANDSHAKE_BURST).isGreaterThan(originalMaxInbound);
+  }
+
+  @Test
+  void aConnectionRefusedByTheGlobalBudgetCostsTheSourceNoToken() throws Exception {
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      Settings.MAX_INBOUND_CONNECTIONS = 0;
+      for (int i = 0; i < 5; i++) {
+        assertThat(acceptOne(serverChannel).isOpen()).isFalse();
+      }
+
+      Settings.MAX_INBOUND_CONNECTIONS = Integer.MAX_VALUE;
+
+      // both tokens of the burst are still there
+      assertThat(acceptOne(serverChannel).isOpen()).isTrue();
+      assertThat(acceptOne(serverChannel).isOpen()).isTrue();
+      assertThat(acceptOne(serverChannel).isOpen()).isFalse();
+    }
   }
 
   /** Connects one client, hands the accepted channel to the handler and returns that channel. */

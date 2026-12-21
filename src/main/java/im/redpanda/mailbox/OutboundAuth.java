@@ -4,6 +4,7 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.crypt.Utils;
+import java.security.InvalidKeyException;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,20 +49,38 @@ public final class OutboundAuth {
   private static final int GLOBAL_SAFETY_LIMIT = 100_000;
 
   /**
-   * Minimum time between two "Signature verification error" lines (T211). Checks that end in the
-   * catch-all in between are counted, and the next emitted line reports the count. Package-private
-   * for tests.
+   * Minimum time between two "Signature verification error" lines of the same exception class
+   * (T211). Checks of that class that end in the catch-all in between are counted, and the next
+   * emitted line of that class reports the count. Package-private for tests.
    */
   static final long ERROR_LOG_INTERVAL_MS = 10_000L;
+
+  /**
+   * Number of exception classes that get a throttle slot of their own; all further classes share
+   * one slot, so the bookkeeping stays bounded. Package-private for tests.
+   */
+  static final int MAX_THROTTLED_ERROR_CLASSES = 16;
 
   /** Monotonic millisecond clock of the error-line throttle; injectable for tests. */
   private final LongSupplier throttleClockMs;
 
-  /** Throttle clock value at the last emitted error line. */
-  private final AtomicLong lastErrorLogMs;
+  /** Throttle slots by exception class; at most {@link #MAX_THROTTLED_ERROR_CLASSES} entries. */
+  private final ConcurrentHashMap<Class<?>, ErrorLineThrottle> errorThrottles =
+      new ConcurrentHashMap<>();
 
-  /** Error lines left out since the last emitted one. */
-  private final AtomicInteger suppressedErrorLogs = new AtomicInteger();
+  /** The slot of every exception class beyond {@link #MAX_THROTTLED_ERROR_CLASSES}. */
+  private final ErrorLineThrottle sharedErrorThrottle;
+
+  /** One throttle slot: time of its last emitted line and the lines left out since then. */
+  private static final class ErrorLineThrottle {
+    private final AtomicLong lastLogMs;
+    private final AtomicInteger suppressed = new AtomicInteger();
+
+    private ErrorLineThrottle(long nowMs) {
+      // the first line of a slot is never held back
+      this.lastLogMs = new AtomicLong(nowMs - ERROR_LOG_INTERVAL_MS);
+    }
+  }
 
   // Replay cache: (ohIdHex + "_" + nonceHex) -> command timestamp
   private final ConcurrentHashMap<String, Long> replayCache = new ConcurrentHashMap<>();
@@ -99,8 +118,7 @@ public final class OutboundAuth {
   private OutboundAuth(Verifier verifier, LongSupplier throttleClockMs) {
     this.verifier = Objects.requireNonNull(verifier, "verifier");
     this.throttleClockMs = Objects.requireNonNull(throttleClockMs, "throttleClockMs");
-    // the first error line is never held back
-    this.lastErrorLogMs = new AtomicLong(throttleClockMs.getAsLong() - ERROR_LOG_INTERVAL_MS);
+    this.sharedErrorThrottle = new ErrorLineThrottle(throttleClockMs.getAsLong());
   }
 
   public enum AuthResult {
@@ -230,21 +248,58 @@ public final class OutboundAuth {
   }
 
   /**
-   * Logs the catch-all case of {@link #verifySignature} without a stack trace (exception class and
-   * message only) and at most once per {@link #ERROR_LOG_INTERVAL_MS}; lines left out in between
-   * are counted and reported with the next emitted line. Lines are only ever dropped, never
-   * delayed, and the outcome of the check does not depend on the throttle.
+   * Logs the catch-all case of {@link #verifySignature}: the exception class and message, at most
+   * once per {@link #ERROR_LOG_INTERVAL_MS} per exception class; lines left out in between are
+   * counted and reported with the next emitted line of that class. The expected input errors (a key
+   * that does not decode, a missing key or missing signing bytes) are logged without a stack trace;
+   * any other class carries its stack trace. Lines are only ever dropped, never delayed, and the
+   * outcome of the check does not depend on the throttle.
    */
   private void logVerificationError(Exception e) {
     long now = throttleClockMs.getAsLong();
-    long last = lastErrorLogMs.get();
-    if (now - last >= ERROR_LOG_INTERVAL_MS && lastErrorLogMs.compareAndSet(last, now)) {
-      logger.warn(
-          "OutboundAuth: Signature verification error: {} ({} suppressed since the previous line)",
-          String.valueOf(e),
-          suppressedErrorLogs.getAndSet(0));
+    ErrorLineThrottle slot = errorThrottleFor(e.getClass(), now);
+    long last = slot.lastLogMs.get();
+    if (now - last >= ERROR_LOG_INTERVAL_MS && slot.lastLogMs.compareAndSet(last, now)) {
+      String line =
+          "OutboundAuth: Signature verification error: {} ({} suppressed since the previous line)";
+      int suppressed = slot.suppressed.getAndSet(0);
+      if (isExpectedInputError(e)) {
+        logger.warn(line, String.valueOf(e), suppressed);
+      } else {
+        logger.warn(line, String.valueOf(e), suppressed, e);
+      }
     } else {
-      suppressedErrorLogs.incrementAndGet();
+      slot.suppressed.incrementAndGet();
     }
+  }
+
+  /**
+   * The slot of {@code type}: its own while fewer than {@link #MAX_THROTTLED_ERROR_CLASSES} classes
+   * have one, otherwise the shared slot. New slots are added under a lock so the bound is exact.
+   */
+  private ErrorLineThrottle errorThrottleFor(Class<?> type, long nowMs) {
+    ErrorLineThrottle slot = errorThrottles.get(type);
+    if (slot != null) {
+      return slot;
+    }
+    synchronized (errorThrottles) {
+      slot = errorThrottles.get(type);
+      if (slot == null) {
+        if (errorThrottles.size() >= MAX_THROTTLED_ERROR_CLASSES) {
+          return sharedErrorThrottle;
+        }
+        slot = new ErrorLineThrottle(nowMs);
+        errorThrottles.put(type, slot);
+      }
+      return slot;
+    }
+  }
+
+  /**
+   * The classes the catch-all sees for bad input: {@link InvalidKeyException} from a key that does
+   * not decode, {@link NullPointerException} from a missing key or missing signing bytes.
+   */
+  private static boolean isExpectedInputError(Exception e) {
+    return e instanceof InvalidKeyException || e instanceof NullPointerException;
   }
 }
