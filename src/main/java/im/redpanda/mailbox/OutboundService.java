@@ -77,6 +77,20 @@ public class OutboundService {
   private static final int MIN_NONCE_BYTES = 8;
   private static final int MAX_NONCE_BYTES = 64;
 
+  /**
+   * Server-side maximum for {@code FetchRequest.limit} (T211). A larger requested limit is clamped
+   * to this value after the signature check (the signature covers the client's original limit, the
+   * signed byte layout is unchanged); a limit of 0 or below is passed through unchanged and yields
+   * no items.
+   *
+   * <p>Why 250: the light client asks for 50 items per fetch (fixed in {@code
+   * RedPandaLightClient.fetchMessages}), so 250 is five times its request and never affects it. It
+   * is half of {@link OutboundMailboxStore#MAX_ITEMS_PER_MAILBOX} (500), so a full mailbox is still
+   * delivered in two fetches by a client that follows {@code next_cursor}; {@code next_cursor} is
+   * the last returned item, so a clamped fetch continues seamlessly on the next request.
+   */
+  static final int MAX_FETCH_LIMIT = 250;
+
   // MS02b: register rate limit per connection (handle-store exhaustion defense).
   // Counted per RegisterOhRequest before signature verification, sliding window.
   static final int REGISTER_LIMIT_PER_WINDOW = 5;
@@ -241,8 +255,14 @@ public class OutboundService {
       cursor = 0;
     }
 
+    // T211: clamp the limit to the server maximum, also only after verification (the signature
+    // covers the client's original limit). next_cursor below is the last returned item, so a
+    // clamped client simply continues on its next fetch. A limit <= 0 passes through unchanged
+    // and returns no items.
+    int limit = Math.min(req.getLimit(), MAX_FETCH_LIMIT);
+
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
-    List<MailItem> items = mailboxStore.fetchMessages(ohId, req.getLimit(), cursor);
+    List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor);
     // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never the
     // raw request cursor — echoing the stale high value would defeat the heal above).
     long nextCursor = items.isEmpty() ? cursor : items.get(items.size() - 1).getSequenceId();
