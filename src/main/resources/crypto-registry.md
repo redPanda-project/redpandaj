@@ -27,6 +27,8 @@
 | `0x0201` | Ed25519 (RFC 8032) | SIG | publicKey 32, privateKey 32, seed 32, signature 64 |
 | `0x0301` | AES-256-GCM | AEAD | key 32, nonce 12, tag 16 |
 | `0x0401` | HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash) | KDF | hash 32, maxExpand 8160 |
+| `0x0501` | SHA-256 (FIPS 180-4) | HASH | hash 32 |
+| `0x0502` | SHA-512 (FIPS 180-4) | HASH | hash 64 |
 
 ## Suites
 
@@ -48,4 +50,4 @@
 - lifetimes: none yet
 - signatureSets: none yet
 - anchorSets: none yet
-- fixedPurpose: none yet
+- fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`

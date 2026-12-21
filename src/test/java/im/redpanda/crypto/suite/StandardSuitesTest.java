@@ -7,6 +7,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Layer;
@@ -14,6 +15,7 @@ import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.routing.FlaschenpostV2;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +28,25 @@ class StandardSuitesTest {
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
 
   private final SuiteRegistry standard = TestSuites.standardRegistry();
+
+  private static final List<Digest> STANDARD_DIGESTS =
+      List.of(
+          TestSuites.standardRegistry().fixedPurposeDigest("fingerprint").orElseThrow(),
+          TestSuites.standardRegistry().fixedPurposeDigest("updateDigest").orElseThrow());
+
+  @Test
+  void fixedPurposeDigestsAreNamedRegistryValues() {
+    assertThat(standard.fixedPurposeDigest("fingerprint").orElseThrow().algId())
+        .isEqualTo(AlgId.of(0x0501));
+    assertThat(standard.fixedPurposeDigest("proofOfWork").orElseThrow().algId())
+        .isEqualTo(AlgId.of(0x0501));
+    assertThat(standard.fixedPurposeDigest("negativeCache").orElseThrow().algId())
+        .isEqualTo(AlgId.of(0x0501));
+    assertThat(standard.fixedPurposeDigest("updateDigest").orElseThrow().algId())
+        .isEqualTo(AlgId.of(0x0502));
+    assertThat(standard.fixedPurposeDigest("sha3")).isEmpty();
+    assertThat(standard.algorithmName(AlgId.of(0x0502))).contains("SHA-512 (FIPS 180-4)");
+  }
 
   @Test
   void phaseOneShipsExactlyTodaysThreeSuitesAndOneSignatureScheme() {
@@ -174,6 +195,12 @@ class StandardSuitesTest {
     @Override
     public Optional<Kdf> kdf(AlgId algId) {
       return Optional.ofNullable(kdf);
+    }
+
+    /** The fixed-purpose digests are not under test here: those of the standard registry. */
+    @Override
+    public Optional<Digest> digest(AlgId algId) {
+      return STANDARD_DIGESTS.stream().filter(d -> d.algId().equals(algId)).findFirst();
     }
   }
 }

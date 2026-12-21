@@ -52,4 +52,7 @@ public interface AlgorithmProvider {
   Optional<Aead> aead(AlgId algId);
 
   Optional<Kdf> kdf(AlgId algId);
+
+  /** A fixed-purpose hash (SPEC-crypto-agility §8.2); role {@code HASH}. */
+  Optional<Digest> digest(AlgId algId);
 }

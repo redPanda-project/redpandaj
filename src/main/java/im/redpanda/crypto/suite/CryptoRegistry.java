@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -353,7 +354,14 @@ public final class CryptoRegistry {
 
     sb.append("\n## Values\n\n");
     for (String section : VALUE_SECTIONS) {
-      sb.append("- ").append(section).append(": none yet\n");
+      Map<String, String> entries = valueSection(registry, section);
+      StringJoiner text = new StringJoiner(", ");
+      entries.forEach((name, value) -> text.add(name + " `" + value + "`"));
+      sb.append("- ")
+          .append(section)
+          .append(": ")
+          .append(entries.isEmpty() ? "none yet" : text.toString())
+          .append("\n");
     }
     return sb.toString();
   }
@@ -440,10 +448,29 @@ public final class CryptoRegistry {
     sb.append("  ],\n");
 
     StringJoiner values = new StringJoiner(", ", "{", "}");
-    VALUE_SECTIONS.forEach(section -> values.add(quote(section) + ": {}"));
+    for (String section : VALUE_SECTIONS) {
+      StringJoiner entries = new StringJoiner(", ", "{", "}");
+      valueSection(registry, section)
+          .forEach((name, value) -> entries.add(quote(name) + ": " + quote(value)));
+      values.add(quote(section) + ": " + entries);
+    }
     sb.append("  \"values\": ").append(values).append("\n");
     sb.append("}\n");
     return sb.toString();
+  }
+
+  /**
+   * The entries of one object of the {@code values} section, in file order; only {@code
+   * fixedPurpose} has entries so far (purpose to algorithm id).
+   */
+  private static Map<String, String> valueSection(SuiteRegistry registry, String section) {
+    Map<String, String> entries = new LinkedHashMap<>();
+    if (section.equals("fixedPurpose")) {
+      registry
+          .fixedPurposeDigests()
+          .forEach((purpose, digest) -> entries.put(purpose, hex(digest.algId())));
+    }
+    return entries;
   }
 
   private static String nameOf(SuiteRegistry registry, AlgId algId) {

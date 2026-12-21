@@ -1,6 +1,7 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ public final class SuiteRegistry {
   private final Map<SuiteId, E2eSuite> e2e;
   private final SignatureScheme signature;
   private final Map<AlgId, String> algorithmNames;
+  private final Map<String, Digest> fixedPurpose;
   private final List<Suite> suites;
 
   private SuiteRegistry(Builder builder) {
@@ -41,6 +43,7 @@ public final class SuiteRegistry {
     this.e2e = Collections.unmodifiableMap(new LinkedHashMap<>(builder.e2e));
     this.signature = builder.signature;
     this.algorithmNames = Collections.unmodifiableMap(new LinkedHashMap<>(builder.algorithmNames));
+    this.fixedPurpose = Collections.unmodifiableMap(new LinkedHashMap<>(builder.fixedPurpose));
     List<Suite> all = new ArrayList<>();
     all.addAll(link.values());
     all.addAll(onion.values());
@@ -80,6 +83,20 @@ public final class SuiteRegistry {
   }
 
   /**
+   * The digest of a fixed purpose (SPEC-crypto-agility §8.2: {@code fingerprint}, {@code
+   * proofOfWork}, {@code negativeCache}, {@code updateDigest}), or empty for a purpose this
+   * registry does not define.
+   */
+  public Optional<Digest> fixedPurposeDigest(String purpose) {
+    return Optional.ofNullable(fixedPurpose.get(Objects.requireNonNull(purpose, "purpose")));
+  }
+
+  /** Every fixed purpose with its digest, in registry order; for the generated registry files. */
+  Map<String, Digest> fixedPurposeDigests() {
+    return fixedPurpose;
+  }
+
+  /**
    * The name this registry was given for an algorithm; empty for an id nobody named. Every
    * algorithm a row of this registry uses has a name ({@link Builder#build()} checks that); an
    * algorithm that was named without being used by a row is answered as well. Meant for the
@@ -101,17 +118,22 @@ public final class SuiteRegistry {
     private final Map<SuiteId, OnionSuite> onion = new LinkedHashMap<>();
     private final Map<SuiteId, E2eSuite> e2e = new LinkedHashMap<>();
     private final Map<AlgId, String> algorithmNames = new LinkedHashMap<>();
+    private final Map<String, Digest> fixedPurpose = new LinkedHashMap<>();
     private SignatureScheme signature;
     private boolean testOnlySuitesAllowed;
 
     private Builder() {}
 
-    /** Takes over every row, the signature scheme and the algorithm names of another registry. */
+    /**
+     * Takes over every row, the signature scheme, the fixed-purpose digests and the algorithm names
+     * of another registry.
+     */
     public Builder from(SuiteRegistry registry) {
       registry.link.values().forEach(this::link);
       registry.onion.values().forEach(this::onion);
       registry.e2e.values().forEach(this::e2e);
       registry.algorithmNames.forEach(this::algorithm);
+      registry.fixedPurpose.forEach(this::fixedPurpose);
       return signature(registry.signature);
     }
 
@@ -145,6 +167,28 @@ public final class SuiteRegistry {
     /** Sets the signature scheme; a registry has exactly one in phase 1. */
     public Builder signature(SignatureScheme scheme) {
       this.signature = Objects.requireNonNull(scheme, "scheme");
+      return this;
+    }
+
+    /**
+     * Sets the digest of a fixed purpose (SPEC-crypto-agility §8.2); purposes keep the order in
+     * which they were first set.
+     *
+     * @throws IllegalArgumentException if the purpose already has a digest of another algorithm
+     */
+    public Builder fixedPurpose(String purpose, Digest digest) {
+      Objects.requireNonNull(purpose, "purpose");
+      Objects.requireNonNull(digest, "digest");
+      Digest previous = fixedPurpose.putIfAbsent(purpose, digest);
+      if (previous != null && !previous.algId().equals(digest.algId())) {
+        throw new IllegalArgumentException(
+            "crypto registry: fixed purpose "
+                + purpose
+                + " already uses "
+                + previous.algId()
+                + ", not "
+                + digest.algId());
+      }
       return this;
     }
 

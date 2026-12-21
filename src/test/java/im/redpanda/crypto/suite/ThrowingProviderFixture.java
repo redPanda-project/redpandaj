@@ -4,6 +4,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Signer;
@@ -50,6 +51,11 @@ public final class ThrowingProviderFixture implements AlgorithmProvider {
 
   @Override
   public Optional<Kdf> kdf(AlgId algId) {
+    return Optional.empty();
+  }
+
+  @Override
+  public Optional<Digest> digest(AlgId algId) {
     return Optional.empty();
   }
 }

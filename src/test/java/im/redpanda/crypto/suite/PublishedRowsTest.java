@@ -58,7 +58,9 @@ class PublishedRowsTest {
             "suite LINK 0x0100 L-P23 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
             "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
             "suite E2E 0x0301 E-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401",
-            "scheme S-C | algorithms=0x0201 encoding=raw");
+            "scheme S-C | algorithms=0x0201 encoding=raw",
+            "alg HASH 0x0501 SHA-256 (FIPS 180-4) | hash=32",
+            "alg HASH 0x0502 SHA-512 (FIPS 180-4) | hash=64");
   }
 
   @Test

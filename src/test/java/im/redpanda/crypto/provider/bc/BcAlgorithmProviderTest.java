@@ -22,6 +22,8 @@ class BcAlgorithmProviderTest {
   private static final AlgId CHACHA20_POLY1305 = AlgId.of(0x0302);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
   private static final AlgId HKDF_SHA_512 = AlgId.of(0x0402);
+  private static final AlgId SHA_256 = AlgId.of(0x0501);
+  private static final AlgId SHA_512 = AlgId.of(0x0502);
 
   private final AlgorithmProvider provider = new BcAlgorithmProvider();
 
@@ -45,17 +47,30 @@ class BcAlgorithmProviderTest {
     assertThat(provider.kdf(HKDF_SHA_256)).containsInstanceOf(BcHkdfSha256.class);
     assertThat(provider.aead(CHACHA20_POLY1305)).containsInstanceOf(BcChaCha20Poly1305.class);
     assertThat(provider.kdf(HKDF_SHA_512)).containsInstanceOf(BcHkdfSha512.class);
+    assertThat(provider.digest(SHA_256)).containsInstanceOf(BcSha256.class);
+    assertThat(provider.digest(SHA_512)).containsInstanceOf(BcSha512.class);
 
     List<AlgId> aeads = List.of(AES_256_GCM, CHACHA20_POLY1305);
     List<AlgId> kdfs = List.of(HKDF_SHA_256, HKDF_SHA_512);
+    List<AlgId> digests = List.of(SHA_256, SHA_512);
     for (AlgId algId :
-        new AlgId[] {X25519, ED25519, AES_256_GCM, CHACHA20_POLY1305, HKDF_SHA_256, HKDF_SHA_512}) {
+        new AlgId[] {
+          X25519,
+          ED25519,
+          AES_256_GCM,
+          CHACHA20_POLY1305,
+          HKDF_SHA_256,
+          HKDF_SHA_512,
+          SHA_256,
+          SHA_512
+        }) {
       assertThat(provider.kem(algId)).isEmpty();
       assertThat(provider.diffieHellman(algId).isPresent()).isEqualTo(algId.equals(X25519));
       assertThat(provider.signer(algId).isPresent()).isEqualTo(algId.equals(ED25519));
       assertThat(provider.verifier(algId).isPresent()).isEqualTo(algId.equals(ED25519));
       assertThat(provider.aead(algId).isPresent()).isEqualTo(aeads.contains(algId));
       assertThat(provider.kdf(algId).isPresent()).isEqualTo(kdfs.contains(algId));
+      assertThat(provider.digest(algId).isPresent()).isEqualTo(digests.contains(algId));
     }
   }
 
@@ -68,6 +83,8 @@ class BcAlgorithmProviderTest {
     assertThat(provider.kdf(HKDF_SHA_256).orElseThrow().algId()).isEqualTo(HKDF_SHA_256);
     assertThat(provider.aead(CHACHA20_POLY1305).orElseThrow().algId()).isEqualTo(CHACHA20_POLY1305);
     assertThat(provider.kdf(HKDF_SHA_512).orElseThrow().algId()).isEqualTo(HKDF_SHA_512);
+    assertThat(provider.digest(SHA_256).orElseThrow().algId()).isEqualTo(SHA_256);
+    assertThat(provider.digest(SHA_512).orElseThrow().algId()).isEqualTo(SHA_512);
   }
 
   /**
@@ -82,6 +99,7 @@ class BcAlgorithmProviderTest {
     assertThat(provider.signer(AlgId.of(0x0203))).isEmpty();
     assertThat(provider.aead(AlgId.of(0x0303))).isEmpty();
     assertThat(provider.kdf(AlgId.of(0x0403))).isEmpty();
+    assertThat(provider.digest(AlgId.of(0x0503))).isEmpty();
   }
 
   @Test

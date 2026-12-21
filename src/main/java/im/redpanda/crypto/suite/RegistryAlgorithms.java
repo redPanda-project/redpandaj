@@ -3,6 +3,7 @@ package im.redpanda.crypto.suite;
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Signer;
@@ -36,6 +37,9 @@ final class RegistryAlgorithms {
   static final String ROLE_SIG = "SIG";
   static final String ROLE_AEAD = "AEAD";
   static final String ROLE_KDF = "KDF";
+
+  /** A fixed-purpose hash (SPEC-crypto-agility §8.2), not part of any suite. */
+  static final String ROLE_HASH = "HASH";
 
   /**
    * One algorithm in one role.
@@ -102,7 +106,8 @@ final class RegistryAlgorithms {
   }
 
   /**
-   * Every algorithm the rows of the registry use, once per role, ordered by id and role.
+   * Every algorithm the rows and the fixed purposes of the registry use, once per role, ordered by
+   * id and role.
    *
    * @throws IllegalStateException if two port instances of the same algorithm and role report
    *     different lengths — the registry could show only one of them
@@ -115,6 +120,7 @@ final class RegistryAlgorithms {
       add(rows, row(kdfOf(suite)));
     }
     add(rows, row(registry.signature().signer()));
+    registry.fixedPurposeDigests().values().forEach(digest -> add(rows, row(digest)));
     List<Row> sorted = new ArrayList<>(rows.values());
     sorted.sort(Comparator.comparingInt((Row row) -> u16(row.id())).thenComparing(Row::role));
     return List.copyOf(sorted);
@@ -205,5 +211,11 @@ final class RegistryAlgorithms {
     lengths.put("hash", kdf.hashLength());
     lengths.put("maxExpand", kdf.maxExpandLength());
     return new Row(kdf.algId(), ROLE_KDF, Collections.unmodifiableMap(lengths));
+  }
+
+  private static Row row(Digest digest) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("hash", digest.length());
+    return new Row(digest.algId(), ROLE_HASH, Collections.unmodifiableMap(lengths));
   }
 }

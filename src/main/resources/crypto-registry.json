@@ -20,7 +20,9 @@
     {"id": "0x0181", "name": "X25519 Diffie-Hellman (raw, RFC 7748)", "role": "DH", "lengths": {"publicKey": 32, "privateKey": 32, "seed": 32, "sharedSecret": 32}},
     {"id": "0x0201", "name": "Ed25519 (RFC 8032)", "role": "SIG", "lengths": {"publicKey": 32, "privateKey": 32, "seed": 32, "signature": 64}},
     {"id": "0x0301", "name": "AES-256-GCM", "role": "AEAD", "lengths": {"key": 32, "nonce": 12, "tag": 16}},
-    {"id": "0x0401", "name": "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)", "role": "KDF", "lengths": {"hash": 32, "maxExpand": 8160}}
+    {"id": "0x0401", "name": "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)", "role": "KDF", "lengths": {"hash": 32, "maxExpand": 8160}},
+    {"id": "0x0501", "name": "SHA-256 (FIPS 180-4)", "role": "HASH", "lengths": {"hash": 32}},
+    {"id": "0x0502", "name": "SHA-512 (FIPS 180-4)", "role": "HASH", "lengths": {"hash": 64}}
   ],
   "suites": [
     {"id": "0x0100", "name": "L-P23", "layer": "LINK", "keyAgreement": {"role": "DH", "algorithms": ["0x0181"]}, "aead": "0x0301", "kdf": "0x0401", "sizes": {}, "purpose": "Protocol 23 link; removed with protocol 23 at the flag day"},
@@ -30,5 +32,5 @@
   "signatureSchemes": [
     {"name": "S-C", "algorithms": ["0x0201"], "signatureEncoding": "raw", "usedFor": "Usage under protocol 23: node identity records, DHT record signers, mailbox auth, group members and channel auth keys (clients), update signature. With protocol 24 node identities move to S-H and the update signature to the root profile (spec section 7)"}
   ],
-  "values": {"limits": {}, "lifetimes": {}, "signatureSets": {}, "anchorSets": {}, "fixedPurpose": {}}
+  "values": {"limits": {}, "lifetimes": {}, "signatureSets": {}, "anchorSets": {}, "fixedPurpose": {"fingerprint": "0x0501", "proofOfWork": "0x0501", "negativeCache": "0x0501", "updateDigest": "0x0502"}}
 }
