@@ -10,7 +10,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.KeyPair;
-import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import java.io.IOException;
 import java.io.InputStream;
@@ -80,7 +79,9 @@ class CryptoRegistryTest {
     assertThat(markdown)
         .contains("| `0xFF31` | Fake AEAD (test-only) | AEAD | key 40, nonce 8, tag 20 |");
     assertThat(ids(JsonParser.parseString(json).getAsJsonObject().getAsJsonArray("suites")))
-        .containsExactly("0x0100", "0xFF01", "0x0201", "0xFF01", "0x0301", "0xFF01");
+        .containsExactly(
+            "0x0100", "0x0111", "0x0112", "0xFF01", "0x0201", "0x0202", "0xFF01", "0x0301",
+            "0xFF01");
   }
 
   @Test
@@ -145,7 +146,7 @@ class CryptoRegistryTest {
     assertThat(fixedPurpose.get("negativeCache").getAsString()).isEqualTo("0x0501");
     assertThat(fixedPurpose.get("updateDigest").getAsString()).isEqualTo("0x0502");
     assertThat(fixedPurpose.get("nodeSeedExpansion").getAsString()).isEqualTo("0x0501");
-    assertThat(root.get("phase").getAsInt()).isEqualTo(1);
+    assertThat(root.get("phase").getAsInt()).isEqualTo(CryptoRegistry.PHASE).isEqualTo(2);
     assertThat(root.get("generatedFrom").getAsString()).isEqualTo(StandardSuites.class.getName());
     assertThat(root.getAsJsonArray("notes").toString())
         .contains("algorithm 0x0181 X25519 Diffie-Hellman (raw", "rp-sig-v1");
@@ -157,9 +158,26 @@ class CryptoRegistryTest {
     JsonArray algorithms = root.getAsJsonArray("algorithms");
     assertThat(ids(algorithms))
         .containsExactly(
-            "0x0181", "0x0201", "0x0203", "0x0210", "0x0301", "0x0401", "0x0501", "0x0502");
+            "0x0120", "0x0181", "0x0201", "0x0203", "0x0210", "0x0301", "0x0302", "0x0401",
+            "0x0402", "0x0501", "0x0502");
     LinkSuite link = Protocol23Suites.link();
-    JsonObject x25519 = algorithms.get(0).getAsJsonObject();
+    LinkSuite lh2 = standard.link(StandardSuites.L_H2).orElseThrow();
+    JsonObject hybridKem = algorithms.get(0).getAsJsonObject();
+    assertThat(hybridKem.get("role").getAsString()).isEqualTo("KEM");
+    assertThat(hybridKem.get("name").getAsString()).startsWith("RP-MLKEM1024-X25519");
+    assertLengths(
+        hybridKem,
+        "publicKey",
+        lh2.kem().publicKeyLength(),
+        "privateKey",
+        lh2.kem().privateKeyLength(),
+        "seed",
+        lh2.kem().seedLength(),
+        "ciphertext",
+        lh2.kem().ciphertextLength(),
+        "sharedSecret",
+        lh2.kem().sharedSecretLength());
+    JsonObject x25519 = algorithms.get(1).getAsJsonObject();
     assertThat(x25519.get("role").getAsString()).isEqualTo("DH");
     assertThat(x25519.get("name").getAsString()).contains("X25519").contains("raw");
     assertLengths(
@@ -172,7 +190,7 @@ class CryptoRegistryTest {
         link.keyAgreement().seedLength(),
         "sharedSecret",
         link.keyAgreement().sharedSecretLength());
-    JsonObject ed25519 = algorithms.get(1).getAsJsonObject();
+    JsonObject ed25519 = algorithms.get(2).getAsJsonObject();
     assertThat(ed25519.get("role").getAsString()).isEqualTo("SIG");
     assertLengths(
         ed25519,
@@ -184,12 +202,12 @@ class CryptoRegistryTest {
         standard.signature().signer().seedLength(),
         "signature",
         standard.signature().signer().signatureLength());
-    for (int i = 2; i <= 3; i++) {
+    for (int i = 3; i <= 4; i++) {
       JsonObject postQuantum = algorithms.get(i).getAsJsonObject();
       assertThat(postQuantum.get("role").getAsString()).isEqualTo("SIG");
       assertThat(postQuantum.get("name").getAsString()).containsAnyOf("ML-DSA-87", "SLH-DSA");
     }
-    JsonObject aes = algorithms.get(4).getAsJsonObject();
+    JsonObject aes = algorithms.get(5).getAsJsonObject();
     assertThat(aes.get("role").getAsString()).isEqualTo("AEAD");
     assertLengths(
         aes,
@@ -199,21 +217,41 @@ class CryptoRegistryTest {
         link.aead().nonceLength(),
         "tag",
         link.aead().tagLength());
-    JsonObject hkdf = algorithms.get(5).getAsJsonObject();
+    JsonObject chaCha = algorithms.get(6).getAsJsonObject();
+    assertThat(chaCha.get("role").getAsString()).isEqualTo("AEAD");
+    assertLengths(
+        chaCha,
+        "key",
+        lh2.aead().keyLength(),
+        "nonce",
+        lh2.aead().nonceLength(),
+        "tag",
+        lh2.aead().tagLength());
+    JsonObject hkdf = algorithms.get(7).getAsJsonObject();
     assertThat(hkdf.get("role").getAsString()).isEqualTo("KDF");
     assertLengths(hkdf, "hash", link.kdf().hashLength(), "maxExpand", link.kdf().maxExpandLength());
+    JsonObject hkdfSha512 = algorithms.get(8).getAsJsonObject();
+    assertThat(hkdfSha512.get("role").getAsString()).isEqualTo("KDF");
+    assertLengths(
+        hkdfSha512, "hash", lh2.kdf().hashLength(), "maxExpand", lh2.kdf().maxExpandLength());
     String[] fixedPurposes = {"fingerprint", "updateDigest"};
     for (int i = 0; i < fixedPurposes.length; i++) {
-      JsonObject digest = algorithms.get(6 + i).getAsJsonObject();
+      JsonObject digest = algorithms.get(9 + i).getAsJsonObject();
       assertThat(digest.get("role").getAsString()).isEqualTo("HASH");
       assertLengths(
           digest, "hash", standard.fixedPurposeDigest(fixedPurposes[i]).orElseThrow().length());
     }
 
     JsonArray suites = root.getAsJsonArray("suites");
-    assertThat(ids(suites)).containsExactly("0x0100", "0x0201", "0x0301");
-    String[] names = {"L-P23", "O-C1", "E-C1"};
-    String[] layers = {"LINK", "ONION", "E2E"};
+    assertThat(ids(suites))
+        .containsExactly("0x0100", "0x0111", "0x0112", "0x0201", "0x0202", "0x0301");
+    String[] names = {"L-P23", "L-H1", "L-H2", "O-C1", "O-C2", "E-C1"};
+    String[] layers = {"LINK", "LINK", "LINK", "ONION", "ONION", "E2E"};
+    String[] roles = {"DH", "KEM", "KEM", "DH", "DH", "DH"};
+    String[] keyAgreements = {"0x0181", "0x0120", "0x0120", "0x0181", "0x0181", "0x0181"};
+    String[] aeads = {"0x0301", "0x0301", "0x0302", "0x0301", "0x0302", "0x0301"};
+    String[] kdfs = {"0x0401", "0x0402", "0x0402", "0x0401", "0x0402", "0x0401"};
+    int[] cellSizes = {0, 0, 0, 2048, 2048, 0};
     for (int i = 0; i < suites.size(); i++) {
       JsonObject suite = suites.get(i).getAsJsonObject();
       assertThat(suite.keySet())
@@ -222,17 +260,22 @@ class CryptoRegistryTest {
       assertThat(suite.get("name").getAsString()).isEqualTo(names[i]);
       assertThat(suite.get("layer").getAsString()).isEqualTo(layers[i]);
       JsonObject keyAgreement = suite.getAsJsonObject("keyAgreement");
-      assertThat(keyAgreement.get("role").getAsString()).isEqualTo("DH");
-      assertThat(keyAgreement.getAsJsonArray("algorithms").toString()).isEqualTo("[\"0x0181\"]");
-      assertThat(suite.get("aead").getAsString()).isEqualTo("0x0301");
-      assertThat(suite.get("kdf").getAsString()).isEqualTo("0x0401");
+      assertThat(keyAgreement.get("role").getAsString()).as(names[i]).isEqualTo(roles[i]);
+      assertThat(keyAgreement.getAsJsonArray("algorithms").toString())
+          .as(names[i])
+          .isEqualTo("[\"" + keyAgreements[i] + "\"]");
+      assertThat(suite.get("aead").getAsString()).as(names[i]).isEqualTo(aeads[i]);
+      assertThat(suite.get("kdf").getAsString()).as(names[i]).isEqualTo(kdfs[i]);
       assertThat(suite.get("purpose").getAsString()).isNotBlank();
+      JsonObject sizes = suite.getAsJsonObject("sizes");
+      if (cellSizes[i] == 0) {
+        assertThat(sizes.keySet()).as(names[i]).isEmpty();
+      } else {
+        assertThat(sizes.get("cellSize").getAsInt()).as(names[i]).isEqualTo(cellSizes[i]);
+      }
     }
-    assertThat(suites.get(0).getAsJsonObject().getAsJsonObject("sizes").keySet()).isEmpty();
-    assertThat(suites.get(1).getAsJsonObject().getAsJsonObject("sizes").get("cellSize").getAsInt())
-        .isEqualTo(Protocol23Suites.onion().cellSize())
-        .isEqualTo(2048);
-    assertThat(suites.get(2).getAsJsonObject().getAsJsonObject("sizes").keySet()).isEmpty();
+    assertThat(suites.get(3).getAsJsonObject().getAsJsonObject("sizes").get("cellSize").getAsInt())
+        .isEqualTo(Protocol23Suites.onion().cellSize());
 
     JsonArray schemes = root.getAsJsonArray("signatureSchemes");
     assertThat(schemes).hasSize(1);
@@ -262,7 +305,14 @@ class CryptoRegistryTest {
                 + " "
                 + standard.algorithmName(link.keyAgreement().algId()).orElseThrow()
                 + ".")
-        .contains("0x0181 X25519");
+        .contains("0x0181 X25519")
+        .startsWith("Key agreement of every DH row is a raw Diffie-Hellman")
+        .endsWith(
+            "Key agreement of every KEM row is a KEM whose shared secret always goes through the"
+                + " suite's KDF: algorithm 0x0120 RP-MLKEM1024-X25519 (named hybrid KEM,"
+                + " ML-KEM-1024 + raw X25519). The X25519 DHKEM (0x0101 in SPEC-crypto-agility"
+                + " 2.2) is not shipped.")
+        .doesNotContain("No suite uses a KEM");
     assertThat(notes.get(2)).contains("The signature scheme S-C is one algorithm producing raw");
     assertThat(notes.get(3)).contains("; E-C1 is listed");
     assertThat(notes.get(4)).contains("the layer: 0x01 LINK, 0x02 ONION, 0x03 E2E.");
@@ -270,8 +320,9 @@ class CryptoRegistryTest {
     assertThat(notes.get(7))
         .startsWith("The LINK row 0x0100 L-P23 is the link of protocol 23")
         .contains("L-C1 (0x0101) and L-C2 (0x0102) are reserved ids")
-        .contains("L-H1 (0x0111) and L-H2 (0x0112)")
-        .contains("RP-MLKEM1024-X25519 (algorithm 0x0120)");
+        .contains(
+            "protocol 24 uses 0x0111 L-H1, 0x0112 L-H2 over the KEM of the key agreement note,"
+                + " registered but unused until protocol 24.");
     assertThat(notes.get(8))
         .isEqualTo(
             "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and"
@@ -283,8 +334,13 @@ class CryptoRegistryTest {
         .contains("A mirror compares values exactly and fails on an unknown key")
         .contains("does not raise formatVersion but needs a mirror sync");
     assertThat(notes.get(0))
-        .startsWith("Registry phase 1: the suites and the signature scheme are exactly what")
-        .contains("the phase becomes 2 when the protocol-24 suite rows arrive");
+        .isEqualTo(
+            "Registry phase 2: the suites L-P23, O-C1, E-C1 and the signature scheme are what the"
+                + " node runs today under protocol 23 (MS-CA phase 1, crypto core). The"
+                + " protocol-24 suites L-H1, L-H2, O-C2, the protocol-24 signature sets and the"
+                + " anchor sets in values (MS-CA phase 2) are registered but unused until protocol"
+                + " 24; the algorithms they need are rows of the algorithm table. Further"
+                + " post-quantum and drill rows arrive with their phases.");
     assertThat(notes.get(11))
         .startsWith("values.signatureSets (protocol 24, SPEC-crypto-agility 2.3)")
         .contains(
@@ -303,23 +359,27 @@ class CryptoRegistryTest {
   }
 
   /**
-   * Review 02-7: the LINK note lists the LINK rows from the registry but calls all of them "the
-   * link of protocol 23 (raw X25519)" in fixed text. That claim is checked here: the LINK rows are
-   * exactly protocol 23's link, over raw X25519, and the note names exactly them. A phase-2 L-C1
-   * row turns this red until the note is rewritten.
+   * Review 02-7: the LINK note lists the LINK rows from the registry and says in fixed text that
+   * the DH rows are the link of protocol 23 (raw X25519) and the others the protocol-24 rows over a
+   * KEM, unused until protocol 24. Checked here: the DH LINK row is exactly protocol 23's link over
+   * raw X25519, every other LINK row is over a KEM and is not what protocol 23 uses, and the note
+   * names exactly them.
    */
   @Test
-  void theLinkNoteNamesExactlyTheLinkRows_whichAreProtocol23sLinkOverRawX25519() {
-    List<SuiteId> links =
+  void theLinkNoteNamesExactlyTheLinkRows_protocol23sDhLinkAndTheUnusedKemRows() {
+    List<LinkSuite> links =
         standard.suites().stream()
-            .filter(suite -> suite.layer() == Layer.LINK && !suite.id().isTestOnly())
-            .map(Suite::id)
+            .filter(suite -> suite instanceof LinkSuite && !suite.id().isTestOnly())
+            .map(LinkSuite.class::cast)
             .toList();
     LinkSuite protocol23 = Protocol23Suites.link();
 
-    assertThat(links)
-        .as("rewrite the LINK note of CryptoRegistry.notes when another LINK row arrives")
+    assertThat(links.stream().filter(link -> !link.usesKem()).map(LinkSuite::id))
+        .as("rewrite the LINK note of CryptoRegistry.notes when another DH LINK row arrives")
         .containsExactly(protocol23.id());
+    List<LinkSuite> kemLinks = links.stream().filter(LinkSuite::usesKem).toList();
+    assertThat(kemLinks).extracting(LinkSuite::name).containsExactly("L-H1", "L-H2");
+    assertThat(kemLinks).noneMatch(link -> StandardSuites.PROTOCOL_23_ROWS.contains(link.id()));
     assertThat(standard.algorithmName(protocol23.keyAgreement().algId()).orElseThrow())
         .contains("X25519")
         .contains("raw");
@@ -329,30 +389,39 @@ class CryptoRegistryTest {
                 + protocol23.id()
                 + " "
                 + protocol23.name()
-                + " is the link of protocol 23 (raw X25519)");
+                + " is the link of protocol 23 (raw X25519)")
+        .contains("protocol 24 uses 0x0111 L-H1, 0x0112 L-H2 over the KEM");
   }
 
   /**
-   * The statements of the notes that are not read from the registry: no suite uses a KEM, and the
-   * X25519 DHKEM {@code 0x0101} in particular is not among the shipped algorithms.
+   * The statements of the notes that are not read from the registry: the X25519 DHKEM {@code
+   * 0x0101} is not among the shipped algorithms, L-C1 and L-C2 are not shipped, and the only KEM is
+   * the one of the KEM LINK rows; every other suite is a DH row.
    */
   @Test
-  void noKemAndNoDhkemIsShippedAsTheNotesSay() {
+  void noDhkemIsShippedAndOnlyTheKemLinkRowsUseAKemAsTheNotesSay() {
     JsonObject root = JsonParser.parseString(CryptoRegistry.renderJson(standard)).getAsJsonObject();
 
     assertThat(CryptoRegistry.notes(standard).get(1))
-        .contains("No suite uses a KEM yet (format 2 has the role KEM")
-        .contains("X25519 DHKEM (0x0101");
+        .contains("X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped");
     assertThat(ids(root.getAsJsonArray("algorithms"))).doesNotContain("0x0101");
     assertThat(ids(root.getAsJsonArray("suites")))
         .as("L-C1 and L-C2 are reserved, not shipped")
         .doesNotContain("0x0101", "0x0102");
+    List<String> kemAlgorithms = new ArrayList<>();
     for (JsonElement algorithm : root.getAsJsonArray("algorithms")) {
-      assertThat(algorithm.getAsJsonObject().get("role").getAsString()).isNotEqualTo("KEM");
+      if (algorithm.getAsJsonObject().get("role").getAsString().equals("KEM")) {
+        kemAlgorithms.add(algorithm.getAsJsonObject().get("id").getAsString());
+      }
     }
-    for (JsonElement suite : root.getAsJsonArray("suites")) {
-      assertThat(suite.getAsJsonObject().getAsJsonObject("keyAgreement").get("role").getAsString())
-          .isEqualTo("DH");
+    assertThat(kemAlgorithms).containsExactly("0x0120");
+    for (JsonElement element : root.getAsJsonArray("suites")) {
+      JsonObject suite = element.getAsJsonObject();
+      String role = suite.getAsJsonObject("keyAgreement").get("role").getAsString();
+      boolean kemLink =
+          suite.get("layer").getAsString().equals("LINK")
+              && List.of("L-H1", "L-H2").contains(suite.get("name").getAsString());
+      assertThat(role).as(suite.get("name").getAsString()).isEqualTo(kemLink ? "KEM" : "DH");
     }
   }
 

@@ -4,9 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
+import im.redpanda.crypto.suite.LinkSuite;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Suite;
+import im.redpanda.crypto.suite.TestSuites;
 import java.security.Provider;
 import java.security.Security;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.stream.IntStream;
 import javax.crypto.Cipher;
@@ -135,6 +141,30 @@ class BcAlgorithmProviderTest {
     assertThat(provider.aead(AlgId.of(0x0303))).isEmpty();
     assertThat(provider.kdf(AlgId.of(0x0403))).isEmpty();
     assertThat(provider.digest(AlgId.of(0x0503))).isEmpty();
+  }
+
+  /**
+   * The protocol-24 rows of the standard registry (L-H1, L-H2, O-C2) are served by this provider:
+   * the hybrid KEM, ChaCha20-Poly1305 and HKDF-SHA-512 adapters, the same instances it hands out.
+   */
+  @Test
+  void servesTheProtocol24RowsOfTheStandardRegistry() {
+    Map<String, Suite> rows = new HashMap<>();
+    TestSuites.standardRegistry().suites().forEach(suite -> rows.put(suite.name(), suite));
+    LinkSuite lh1 = (LinkSuite) rows.get("L-H1");
+    LinkSuite lh2 = (LinkSuite) rows.get("L-H2");
+    OnionSuite oc2 = (OnionSuite) rows.get("O-C2");
+
+    assertThat(lh1.kem()).isSameAs(provider.kem(ML_KEM_1024_X25519).orElseThrow());
+    assertThat(lh2.kem()).isSameAs(lh1.kem());
+    assertThat(lh1.aead()).isSameAs(provider.aead(AES_256_GCM).orElseThrow());
+    assertThat(lh2.aead()).isSameAs(provider.aead(CHACHA20_POLY1305).orElseThrow());
+    assertThat(oc2.aead()).isSameAs(provider.aead(CHACHA20_POLY1305).orElseThrow());
+    for (Suite row : List.<Suite>of(lh1, lh2)) {
+      assertThat(((LinkSuite) row).kdf()).isSameAs(provider.kdf(HKDF_SHA_512).orElseThrow());
+    }
+    assertThat(oc2.kdf()).isSameAs(provider.kdf(HKDF_SHA_512).orElseThrow());
+    assertThat(oc2.keyAgreement()).isSameAs(provider.diffieHellman(X25519).orElseThrow());
   }
 
   @Test

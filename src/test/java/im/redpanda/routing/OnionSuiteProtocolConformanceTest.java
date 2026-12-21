@@ -86,10 +86,19 @@ class OnionSuiteProtocolConformanceTest {
 
   /** Guards the factory above against silently running over fewer rows than the registry has. */
   @Test
-  void theRunCoversTheStandardRowAndTheFakeSuite() {
+  void theRunCoversTheStandardRowsAndTheFakeSuite() {
     assertThat(onionRows())
         .extracting(OnionSuite::id)
-        .containsExactly(Protocol23Suites.onion().id(), TestSuites.FAKE_SUITE_ID);
+        .containsExactlyElementsOf(
+            Stream.concat(
+                    TestSuites.standardRegistry().shipped(Layer.ONION).stream(),
+                    Stream.of(TestSuites.FAKE_SUITE_ID))
+                .toList())
+        .contains(Protocol23Suites.onion().id());
+    assertThat(onionRows())
+        .as("O-C2 (protocol 24, unused) runs the protocol-23 onion codecs too")
+        .extracting(OnionSuite::name)
+        .containsExactly("O-C1", "O-C2", "O-FAKE");
 
     OnionSuite standard = Protocol23Suites.onion();
     OnionSuite fake = TestSuites.registry().onion(TestSuites.FAKE_SUITE_ID).orElseThrow();

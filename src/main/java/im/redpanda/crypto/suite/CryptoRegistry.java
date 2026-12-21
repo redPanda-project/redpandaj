@@ -103,11 +103,11 @@ public final class CryptoRegistry {
       List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
 
   /**
-   * The registry phase: 1 while the suite rows are those protocol 23 runs (MS-CA phase 1), although
-   * the phase-2 signature sets, anchor sets and their algorithms are already registered; 2 once the
-   * protocol-24 suite rows arrive.
+   * The registry phase: 1 while the suite rows were those protocol 23 runs (MS-CA phase 1); 2 since
+   * the protocol-24 suite rows L-H1, L-H2 and O-C2 are registered (MS-CA phase 2, T216), although
+   * nothing uses them before protocol 24.
    */
-  private static final int PHASE = 1;
+  static final int PHASE = 2;
 
   /**
    * How a signature of a {@link SignatureScheme} is encoded: the signer's output as it is, no
@@ -120,13 +120,14 @@ public final class CryptoRegistry {
   /**
    * The notes at the top of both files. Ids, names and lists of rows in the notes are read from the
    * registry (and from {@link SuiteId} for the id layout). The prose around them is fixed text, and
-   * some of it makes claims about the rows: the LINK note says that every LINK row it lists is the
-   * link of protocol 23 over raw X25519 and that the reserved L-C1 and L-C2 are not shipped. {@code
-   * CryptoRegistryTest} asserts each such claim against the registry (no KEM and no algorithm
-   * {@code 0x0101} in use, no suite {@code 0x0101} or {@code 0x0102}, the only LINK row is protocol
-   * 23's link over raw X25519, signatures are the signer's raw output, the test-only range is
-   * contiguous), so a row that falsifies a note (L-H1 in phase 2) fails that test until the note is
-   * rewritten.
+   * some of it makes claims about the rows: the LINK note says that the DH LINK rows it lists are
+   * the link of protocol 23 over raw X25519, that the KEM LINK rows are unused until protocol 24
+   * and that the reserved L-C1 and L-C2 are not shipped. {@code CryptoRegistryTest} asserts each
+   * such claim against the registry (no algorithm {@code 0x0101} in use, no suite {@code 0x0101} or
+   * {@code 0x0102}, the DH LINK rows are protocol 23's link over raw X25519, every other LINK row
+   * is over a KEM, the rows in use are exactly the ones {@link Protocol23Suites} answers,
+   * signatures are the signer's raw output, the test-only range is contiguous), so a row that
+   * falsifies a note fails that test until the note is rewritten.
    */
   static List<String> notes(SuiteRegistry registry) {
     StringJoiner dhAlgorithms = new StringJoiner(", ");
@@ -146,9 +147,17 @@ public final class CryptoRegistry {
       }
     }
     StringJoiner protocol23Links = new StringJoiner(", ");
+    StringJoiner kemLinks = new StringJoiner(", ");
     for (Suite suite : registry.suites()) {
-      if (suite.layer() == Layer.LINK && !suite.id().isTestOnly()) {
-        protocol23Links.add(hex(suite.id()) + " " + suite.name());
+      if (suite instanceof LinkSuite link && !suite.id().isTestOnly()) {
+        (link.usesKem() ? kemLinks : protocol23Links).add(hex(suite.id()) + " " + suite.name());
+      }
+    }
+    StringJoiner inUse = new StringJoiner(", ");
+    StringJoiner unused = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (!suite.id().isTestOnly()) {
+        (StandardSuites.PROTOCOL_23_ROWS.contains(suite.id()) ? inUse : unused).add(suite.name());
       }
     }
     StringJoiner layers = new StringJoiner(", ");
@@ -159,12 +168,14 @@ public final class CryptoRegistry {
     return List.of(
         "Registry phase "
             + PHASE
-            + ": the suites and the signature scheme are exactly what the node ships today under"
-            + " protocol 23 (MS-CA phase 1, crypto core); the phase becomes 2 when the protocol-24"
-            + " suite rows arrive. The protocol-24 signature sets and the anchor sets in values"
-            + " (MS-CA phase 2) are registered but not yet used; the algorithms they need are rows"
-            + " of the algorithm table. Further post-quantum and drill rows arrive with their"
-            + " phases.",
+            + ": the suites "
+            + inUse
+            + " and the signature scheme are what the node runs today under protocol 23 (MS-CA"
+            + " phase 1, crypto core). The protocol-24 suites "
+            + unused
+            + ", the protocol-24 signature sets and the anchor sets in values (MS-CA phase 2) are"
+            + " registered but unused until protocol 24; the algorithms they need are rows of the"
+            + " algorithm table. Further post-quantum and drill rows arrive with their phases.",
         keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
             + registry.signature().name()
@@ -194,9 +205,10 @@ public final class CryptoRegistry {
             + protocol23Links
             + " is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the"
             + " flag day. L-C1 (0x0101) and L-C2 (0x0102) are reserved ids in SPEC-crypto-agility"
-            + " 2.3 and are not shipped; protocol 24 uses L-H1 (0x0111) and L-H2 (0x0112) over"
-            + " the named hybrid KEM RP-MLKEM1024-X25519 (algorithm 0x0120), which arrive with"
-            + " phase 2. A registry id is never redefined.",
+            + " 2.3 and are not shipped; protocol 24 uses "
+            + kemLinks
+            + " over the KEM of the key agreement note, registered but unused until protocol 24."
+            + " A registry id is never redefined.",
         "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite"
             + " ids are separate namespaces"
             + sharedNumberExample(registry)
@@ -255,7 +267,10 @@ public final class CryptoRegistry {
           + " particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
     }
     String kemSentence =
-        "Key agreement of every KEM row is a KEM: algorithm " + kemAlgorithms + ".";
+        "Key agreement of every KEM row is a KEM whose shared secret always goes through the"
+            + " suite's KDF: algorithm "
+            + kemAlgorithms
+            + ". The X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
     if (dhAlgorithms.length() == 0) {
       return kemSentence;
     }

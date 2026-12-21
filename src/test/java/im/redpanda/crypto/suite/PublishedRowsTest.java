@@ -74,7 +74,15 @@ class PublishedRowsTest {
                 + " signature=29792",
             "sigset S-C | algorithms=0x0201 encoding=rp-sig-v1",
             "sigset S-H | algorithms=0x0201,0x0203 encoding=rp-sig-v1",
-            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1",
+            "alg KEM 0x0120 RP-MLKEM1024-X25519 (named hybrid KEM, ML-KEM-1024 + raw X25519) |"
+                + " publicKey=1600 privateKey=32 seed=32 ciphertext=1600 sharedSecret=32",
+            "alg AEAD 0x0302 ChaCha20-Poly1305 (RFC 8439) | key=32 nonce=12 tag=16",
+            "alg KDF 0x0402 HKDF-SHA-512 (RFC 5869; SHA-512 is the suite's hash) | hash=64"
+                + " maxExpand=16320",
+            "suite LINK 0x0111 L-H1 | ka=KEM:0x0120 aead=0x0301 kdf=0x0402",
+            "suite LINK 0x0112 L-H2 | ka=KEM:0x0120 aead=0x0302 kdf=0x0402",
+            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048");
   }
 
   @Test
@@ -90,7 +98,10 @@ class PublishedRowsTest {
                 + " signature=29792",
             "sigset S-C | algorithms=0x0201 encoding=rp-sig-v1",
             "sigset S-H | algorithms=0x0201,0x0203 encoding=rp-sig-v1",
-            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1");
+            "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1",
+            "suite LINK 0x0111 L-H1 | ka=KEM:0x0120 aead=0x0301 kdf=0x0402",
+            "suite LINK 0x0112 L-H2 | ka=KEM:0x0120 aead=0x0302 kdf=0x0402",
+            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048");
   }
 
   /**

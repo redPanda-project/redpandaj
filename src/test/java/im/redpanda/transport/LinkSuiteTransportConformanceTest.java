@@ -25,22 +25,42 @@ import org.junit.jupiter.api.TestFactory;
 /**
  * Protocol-level conformance of the transport context (SPEC-crypto-agility §8.2): the real key
  * schedule ({@link LinkKeySchedule}), the real frame codec ({@link GcmFramedStreams}) and the
- * handshake state object ({@link PeerInHandshake}) run over <b>every</b> LINK row of {@link
- * TestSuites#registry()} — the shipped rows and the test-only suite {@code 0xFF01}, whose key,
- * nonce, tag and public key lengths all differ from those of protocol 23. Nothing here names a
+ * handshake state object ({@link PeerInHandshake}) run over <b>every Diffie-Hellman</b> LINK row of
+ * {@link TestSuites#registry()} — the shipped L-P23 and the test-only suite {@code 0xFF01}, whose
+ * key, nonce, tag and public key lengths all differ from those of protocol 23. Nothing here names a
  * length: every expectation is computed from the suite, so a 32/12/16 left in the production code
  * fails on the fake row.
+ *
+ * <p>The protocol-23 handshake exchanges Diffie-Hellman public keys, so it is defined for DH rows
+ * only. The KEM rows of protocol 24 (L-H1, L-H2) are selected out explicitly ({@link
+ * LinkSuite#usesKem()}); their suite-level KEM round trip runs in {@code SuiteConformanceTest}, and
+ * their protocol-level checks arrive with the protocol-24 handshake.
  */
 class LinkSuiteTransportConformanceTest {
 
   private static final byte[] MESSAGE =
       "link conformance message, longer than one cipher block".getBytes(StandardCharsets.UTF_8);
 
-  private static List<LinkSuite> linkSuites() {
+  private static List<LinkSuite> allLinkSuites() {
     return TestSuites.registry().suites().stream()
         .filter(LinkSuite.class::isInstance)
         .map(LinkSuite.class::cast)
         .toList();
+  }
+
+  /** The LINK rows the protocol-23 handshake is defined for: those over a Diffie-Hellman. */
+  private static List<LinkSuite> linkSuites() {
+    return allLinkSuites().stream().filter(suite -> !suite.usesKem()).toList();
+  }
+
+  /** Guards the selection: DH rows are run, KEM rows are left out by name, nothing else. */
+  @Test
+  void theRunCoversEveryDhLinkRowAndLeavesOutExactlyTheKemRows() {
+    assertThat(linkSuites()).extracting(LinkSuite::name).containsExactly("L-P23", "L-FAKE");
+    assertThat(allLinkSuites())
+        .filteredOn(LinkSuite::usesKem)
+        .extracting(LinkSuite::name)
+        .containsExactly("L-H1", "L-H2");
   }
 
   @Test

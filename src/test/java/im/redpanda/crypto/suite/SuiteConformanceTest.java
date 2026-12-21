@@ -5,10 +5,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Encapsulation;
+import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
+import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
 import java.util.List;
@@ -38,8 +41,11 @@ class SuiteConformanceTest {
     assertThat(names)
         .containsExactly(
             "LINK 0x0100 L-P23",
+            "LINK 0x0111 L-H1",
+            "LINK 0x0112 L-H2",
             "LINK 0xFF01 L-FAKE",
             "ONION 0x0201 O-C1",
+            "ONION 0x0202 O-C2",
             "ONION 0xFF01 O-FAKE",
             "E2E 0x0301 E-C1",
             "E2E 0xFF01 E-FAKE",
@@ -50,6 +56,42 @@ class SuiteConformanceTest {
           .contains(TestSuites.FAKE_SUITE_ID);
     }
     assertThat(names).hasSize(TestSuites.registry().suites().size() + 1);
+  }
+
+  /**
+   * The KEM rows run the KEM round trip, not the DH one: L-H1 and L-H2 carry no DiffieHellman, so a
+   * run that called keyAgreement() on every LINK row would throw instead of passing.
+   */
+  @Test
+  void theProtocol24LinkRowsAreKemRowsAndPassTheKemRoundTrip() throws Exception {
+    List<LinkSuite> kemRows =
+        TestSuites.registry().suites().stream()
+            .filter(LinkSuite.class::isInstance)
+            .map(LinkSuite.class::cast)
+            .filter(LinkSuite::usesKem)
+            .toList();
+
+    assertThat(kemRows).extracting(LinkSuite::name).containsExactly("L-H1", "L-H2");
+    for (LinkSuite row : kemRows) {
+      assertThatThrownBy(row::keyAgreement).isInstanceOf(IllegalStateException.class);
+      SuiteConformance.check(row);
+    }
+  }
+
+  /** Self-check of the KEM path: a KEM whose two sides do not agree fails the run. */
+  @Test
+  void aKemRowWhoseSidesDoNotAgreeFailsTheRun() {
+    LinkSuite link =
+        LinkSuite.overKem(
+            TestSuites.FAKE_SUITE_ID,
+            "L-BROKEN-KEM",
+            new DisagreeingKem(
+                TestSuites.standardRegistry().link(StandardSuites.L_H1).orElseThrow().kem()),
+            TestSuites.FAKE_AEAD,
+            TestSuites.FAKE_KDF,
+            "broken");
+
+    assertThatThrownBy(() -> SuiteConformance.check(link)).isInstanceOf(AssertionError.class);
   }
 
   /** The fake suite really is different: a run that hard-coded today's lengths would not pass. */
@@ -108,7 +150,69 @@ class SuiteConformanceTest {
     for (Suite suite : List.of(link, onion, e2e)) {
       assertThatThrownBy(() -> SuiteConformance.check(suite))
           .as(suite.name())
-          .isInstanceOfAny(AssertionError.class, java.security.GeneralSecurityException.class);
+          .isInstanceOfAny(AssertionError.class, GeneralSecurityException.class);
+    }
+  }
+
+  /** Decapsulates to a secret that differs from the encapsulated one in its last byte. */
+  private record DisagreeingKem(Kem delegate) implements Kem {
+
+    @Override
+    public AlgId algId() {
+      return delegate.algId();
+    }
+
+    @Override
+    public int publicKeyLength() {
+      return delegate.publicKeyLength();
+    }
+
+    @Override
+    public int privateKeyLength() {
+      return delegate.privateKeyLength();
+    }
+
+    @Override
+    public int seedLength() {
+      return delegate.seedLength();
+    }
+
+    @Override
+    public int ciphertextLength() {
+      return delegate.ciphertextLength();
+    }
+
+    @Override
+    public int sharedSecretLength() {
+      return delegate.sharedSecretLength();
+    }
+
+    @Override
+    public KeyPair generateKeyPair() {
+      return delegate.generateKeyPair();
+    }
+
+    @Override
+    public KeyPair deriveKeyPair(byte[] seed, byte[] label) {
+      return delegate.deriveKeyPair(seed, label);
+    }
+
+    @Override
+    public PublicKey publicKey(byte[] encoded) throws InvalidKeyException {
+      return delegate.publicKey(encoded);
+    }
+
+    @Override
+    public Encapsulation encapsulate(PublicKey publicKey) throws InvalidKeyException {
+      return delegate.encapsulate(publicKey);
+    }
+
+    @Override
+    public byte[] decapsulate(PrivateKey privateKey, byte[] ciphertext)
+        throws GeneralSecurityException {
+      byte[] secret = delegate.decapsulate(privateKey, ciphertext);
+      secret[secret.length - 1] ^= 0x01;
+      return secret;
     }
   }
 

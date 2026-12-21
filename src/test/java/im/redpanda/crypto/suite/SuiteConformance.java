@@ -6,13 +6,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AeadAuthenticationException;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Encapsulation;
 import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.Verifier;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -22,8 +25,11 @@ import org.junit.jupiter.api.DynamicTest;
 /**
  * Conformance checks that every registry row must pass, whatever its algorithms
  * (SPEC-crypto-agility §8.2): per layer the round trip a layer performs — key agreement, key
- * derivation, AEAD — and for the signature scheme sign/verify. All lengths are taken from the suite
- * and its ports; nothing here knows a number of X25519, AES-GCM, HKDF or Ed25519.
+ * derivation, AEAD — and for the signature scheme sign/verify. A LINK row runs its own key
+ * agreement (§8): a Diffie-Hellman exchange for a DH row (L-P23), a KEM encapsulation and
+ * decapsulation for a KEM row (the protocol-24 rows L-H1 and L-H2). All lengths are taken from the
+ * suite and its ports; nothing here knows a number of X25519, ML-KEM, AES-GCM, ChaCha20-Poly1305,
+ * HKDF or Ed25519.
  *
  * <p>These are suite-level round trips, not today's wire formats: the key schedules below are
  * generic. The steps that migrate the real handshake and onion codecs onto suites add their
@@ -63,14 +69,21 @@ public final class SuiteConformance {
     }
   }
 
-  /**
-   * LINK: both sides contribute a fresh key pair, exchange the encoded public keys, derive one key
-   * per direction and talk both ways.
-   */
+  /** LINK: the row's key agreement (DH or KEM), then one key per direction and talk both ways. */
   public static void link(LinkSuite suite) throws Exception {
+    if (suite.usesKem()) {
+      kemLink(suite);
+    } else {
+      dhLink(suite);
+    }
+  }
+
+  /**
+   * LINK over a raw Diffie-Hellman: both sides contribute a fresh key pair and exchange the encoded
+   * public keys.
+   */
+  private static void dhLink(LinkSuite suite) throws Exception {
     DiffieHellman dh = suite.keyAgreement();
-    Kdf kdf = suite.kdf();
-    Aead aead = suite.aead();
     KeyPair dialer = dh.generateKeyPair();
     KeyPair listener = dh.generateKeyPair();
     byte[] dialerHello = dialer.publicKey().bytes();
@@ -81,7 +94,49 @@ public final class SuiteConformance {
     byte[] listenerSecret = dh.agree(listener.privateKey(), dh.publicKey(dialerHello));
     assertThat(dialerSecret).hasSize(dh.sharedSecretLength()).isEqualTo(listenerSecret);
 
-    byte[] salt = concat(dialerHello, listenerHello);
+    talkBothWays(suite, concat(dialerHello, listenerHello), dialerSecret, listenerSecret);
+  }
+
+  /**
+   * LINK over a KEM: the listener sends a fresh public key, the dialer encapsulates to it and sends
+   * the ciphertext, the listener decapsulates — both hold the same secret of the KEM's length. A
+   * modified ciphertext never yields the dialer's secret (an exception or, with implicit rejection,
+   * an unrelated secret).
+   */
+  private static void kemLink(LinkSuite suite) throws Exception {
+    Kem kem = suite.kem();
+    KeyPair listener = kem.generateKeyPair();
+    byte[] listenerHello = listener.publicKey().bytes();
+    assertThat(listenerHello).hasSize(kem.publicKeyLength());
+    assertThat(listener.privateKey().bytes()).hasSize(kem.privateKeyLength());
+
+    Encapsulation encapsulation = kem.encapsulate(kem.publicKey(listenerHello));
+    byte[] dialerHello = encapsulation.ciphertext();
+    byte[] dialerSecret = encapsulation.sharedSecret();
+    assertThat(dialerHello).hasSize(kem.ciphertextLength());
+    byte[] listenerSecret = kem.decapsulate(listener.privateKey(), dialerHello);
+    assertThat(dialerSecret).hasSize(kem.sharedSecretLength()).isEqualTo(listenerSecret);
+
+    byte[] modified = dialerHello.clone();
+    modified[modified.length / 2] ^= 0x01;
+    byte[] rejected;
+    try {
+      rejected = kem.decapsulate(listener.privateKey(), modified);
+    } catch (GeneralSecurityException expected) {
+      rejected = null;
+    }
+    assertThat(rejected)
+        .as("a modified ciphertext must not yield the secret")
+        .isNotEqualTo(dialerSecret);
+
+    talkBothWays(suite, concat(dialerHello, listenerHello), dialerSecret, listenerSecret);
+  }
+
+  /** Derives one key per direction from each side's secret and talks both ways. */
+  private static void talkBothWays(
+      LinkSuite suite, byte[] salt, byte[] dialerSecret, byte[] listenerSecret) throws Exception {
+    Kdf kdf = suite.kdf();
+    Aead aead = suite.aead();
     byte[][] dialerKeys = directionKeys(kdf, aead, salt, dialerSecret);
     byte[][] listenerKeys = directionKeys(kdf, aead, salt, listenerSecret);
     assertThat(dialerKeys[0]).isNotEqualTo(dialerKeys[1]);
