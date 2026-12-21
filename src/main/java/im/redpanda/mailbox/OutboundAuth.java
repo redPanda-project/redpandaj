@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -46,6 +47,22 @@ public final class OutboundAuth {
   /** Safety valve only (forces an early cleanup); not reached in normal operation. */
   private static final int GLOBAL_SAFETY_LIMIT = 100_000;
 
+  /**
+   * Minimum time between two "Signature verification error" lines (T211). Checks that end in the
+   * catch-all in between are counted, and the next emitted line reports the count. Package-private
+   * for tests.
+   */
+  static final long ERROR_LOG_INTERVAL_MS = 10_000L;
+
+  /** Monotonic millisecond clock of the error-line throttle; injectable for tests. */
+  private final LongSupplier throttleClockMs;
+
+  /** Throttle clock value at the last emitted error line. */
+  private final AtomicLong lastErrorLogMs;
+
+  /** Error lines left out since the last emitted one. */
+  private final AtomicInteger suppressedErrorLogs = new AtomicInteger();
+
   // Replay cache: (ohIdHex + "_" + nonceHex) -> command timestamp
   private final ConcurrentHashMap<String, Long> replayCache = new ConcurrentHashMap<>();
 
@@ -71,7 +88,19 @@ public final class OutboundAuth {
 
   /** For tests that run the check over another verifier. */
   OutboundAuth(Verifier verifier) {
+    this(verifier, () -> System.nanoTime() / 1_000_000L);
+  }
+
+  /** For tests that drive the error-line throttle with their own clock (milliseconds). */
+  OutboundAuth(LongSupplier throttleClockMs) {
+    this(Protocol23Suites.signature().verifier(), throttleClockMs);
+  }
+
+  private OutboundAuth(Verifier verifier, LongSupplier throttleClockMs) {
     this.verifier = Objects.requireNonNull(verifier, "verifier");
+    this.throttleClockMs = Objects.requireNonNull(throttleClockMs, "throttleClockMs");
+    // the first error line is never held back
+    this.lastErrorLogMs = new AtomicLong(throttleClockMs.getAsLong() - ERROR_LOG_INTERVAL_MS);
   }
 
   public enum AuthResult {
@@ -195,8 +224,27 @@ public final class OutboundAuth {
       logger.warn("OutboundAuth: unsupported public key length {} bytes", ohAuthPublicKey.length);
       return false;
     } catch (Exception e) {
-      logger.warn("OutboundAuth: Signature verification error", e);
+      logVerificationError(e);
       return false;
+    }
+  }
+
+  /**
+   * Logs the catch-all case of {@link #verifySignature} without a stack trace (exception class and
+   * message only) and at most once per {@link #ERROR_LOG_INTERVAL_MS}; lines left out in between
+   * are counted and reported with the next emitted line. Lines are only ever dropped, never
+   * delayed, and the outcome of the check does not depend on the throttle.
+   */
+  private void logVerificationError(Exception e) {
+    long now = throttleClockMs.getAsLong();
+    long last = lastErrorLogMs.get();
+    if (now - last >= ERROR_LOG_INTERVAL_MS && lastErrorLogMs.compareAndSet(last, now)) {
+      logger.warn(
+          "OutboundAuth: Signature verification error: {} ({} suppressed since the previous line)",
+          String.valueOf(e),
+          suppressedErrorLogs.getAndSet(0));
+    } else {
+      suppressedErrorLogs.incrementAndGet();
     }
   }
 }
