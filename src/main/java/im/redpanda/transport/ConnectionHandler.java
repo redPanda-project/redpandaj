@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import lombok.Getter;
@@ -66,36 +67,50 @@ public class ConnectionHandler extends Thread {
 
   /**
    * Burst of the per-source limit on inbound connections (T211): how many connections one source
-   * address may open at once before {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND} paces it.
+   * address may open at once before {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND} paces it. A source
+   * is an IPv4 address or an IPv6 /64, see {@link SourceRateLimiter}.
    *
-   * <p>Legitimate use must never notice this limit. Many apps and nodes share one address (home
-   * NAT, carrier-grade NAT; in the local lab and in the e2e tests every node and every light client
-   * connects from 127.0.0.1), and after a restart of this node all of them reconnect at once. The
-   * burst is therefore above {@link Settings#MAX_INBOUND_CONNECTIONS} (200): a reconnect storm from
-   * one address runs into the global socket budget before it runs into this limit, so the limit
-   * only ever bites on a source that keeps opening connections faster than the node could hold
-   * them. A source is an IPv4 address or an IPv6 /64, see {@link SourceRateLimiter}.
+   * <p>Below {@link Settings#MAX_INBOUND_CONNECTIONS} (200), so one source alone cannot take the
+   * whole global socket budget. Legitimate use must still never notice it. Measured demand: in the
+   * local lab (5 nodes and 2 apps, all connecting from 127.0.0.1) a node accepts at most 6
+   * connections a minute, about 20 a minute across the network; an app reconnects to a node about
+   * once every 10 to 30 seconds and backs off 2, 4, 8, 16, then 30 seconds after a closed socket. A
+   * restart of this node brings back everyone at once: the whole lab is a few dozen connections
+   * from 127.0.0.1, and a carrier NAT with about 20 devices behind one address that all reconnect
+   * together also stays well inside 64.
    */
-  static final int INBOUND_HANDSHAKE_BURST = 256;
+  static final int INBOUND_HANDSHAKE_BURST = 64;
 
   /**
    * Sustained rate of the per-source limit on inbound connections (T211), in connections per second
-   * per source; the bucket of a source that used its whole burst is full again after about 26
-   * seconds.
+   * per source; the bucket of a source that used its whole burst is full again after 32 seconds.
    *
-   * <p>A light client opens one connection and reconnects only after it lost it (its watchdog
-   * redials after tens of seconds), a node keeps one connection per peer. Ten per second is 600 a
-   * minute from one address: a NAT with a hundred clients that all reconnect every ten seconds
-   * stays below it, and the lab with all of its nodes and clients on 127.0.0.1 is far below it.
+   * <p>Two per second is 120 a minute from one address: 20 times the at most 6 a minute a node
+   * accepts in the local lab from 127.0.0.1, and enough for about 20 to 40 devices behind one NAT
+   * that each reconnect every 10 to 30 seconds (see {@link #INBOUND_HANDSHAKE_BURST}).
    */
-  static final double INBOUND_HANDSHAKE_REFILL_PER_SECOND = 10;
+  static final double INBOUND_HANDSHAKE_REFILL_PER_SECOND = 2;
+
+  /**
+   * Burst of the per-/48 aggregate of the per-source limit on inbound connections (T211): all IPv6
+   * /64s of one /48 together may open this many connections at once, each still within its own
+   * {@link #INBOUND_HANDSHAKE_BURST}. A /48 is a typical assignment to one site, so it covers four
+   * full /64 bursts; IPv4 sources have no aggregate. See {@link SourceRateLimiter}.
+   */
+  static final int INBOUND_HANDSHAKE_AGGREGATE_BURST = 256;
+
+  /**
+   * Sustained rate of the per-/48 aggregate (T211), in connections per second for all /64s of one
+   * /48 together: four times {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND}.
+   */
+  static final double INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND = 8;
 
   /**
    * How many sources the per-source limit on inbound connections keeps track of (T211). Far above
    * the number of sources that can hold a connection at the same time ({@link
    * Settings#MAX_INBOUND_CONNECTIONS}); a bucket is a few dozen bytes, so the table stays well
-   * below a megabyte. When it is full, the limiter drops full buckets and then the fullest one, see
-   * {@link SourceRateLimiter}.
+   * below a megabyte. The /48 aggregates are bounded by the same number. When a table is full, the
+   * limiter drops full buckets and then the fullest ones, see {@link SourceRateLimiter}.
    */
   static final int INBOUND_HANDSHAKE_MAX_TRACKED_SOURCES = 4096;
 
@@ -129,14 +144,18 @@ public class ConnectionHandler extends Thread {
   private boolean inboundRejectLogged;
 
   public ConnectionHandler(ServerContext serverContext, boolean startFurther) {
-    this(
-        serverContext,
-        startFurther,
-        new SourceRateLimiter(
-            INBOUND_HANDSHAKE_BURST,
-            INBOUND_HANDSHAKE_REFILL_PER_SECOND,
-            INBOUND_HANDSHAKE_MAX_TRACKED_SOURCES,
-            System::nanoTime));
+    this(serverContext, startFurther, newInboundHandshakeLimiter(System::nanoTime));
+  }
+
+  /** The per-source limit on inbound connections with the default numbers (T211). */
+  static SourceRateLimiter newInboundHandshakeLimiter(LongSupplier nanoClock) {
+    return new SourceRateLimiter(
+        INBOUND_HANDSHAKE_BURST,
+        INBOUND_HANDSHAKE_REFILL_PER_SECOND,
+        INBOUND_HANDSHAKE_AGGREGATE_BURST,
+        INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND,
+        INBOUND_HANDSHAKE_MAX_TRACKED_SOURCES,
+        nanoClock);
   }
 
   /** With the given per-source limit on inbound connections, for tests. */
@@ -527,15 +546,6 @@ public class ConnectionHandler extends Thread {
     PeerInHandshake peerInHandshake = null;
     boolean success = false;
     try {
-      // T211: per-source limit, before anything else is done for this connection. Over the limit
-      // the channel is closed by the finally below: nothing is written, no handshake state exists.
-      // A null address (the peer already reset the connection) is handled further down.
-      InetAddress source = socketChannel.socket().getInetAddress();
-      if (source != null && !inboundHandshakeLimiter.tryAcquire(source)) {
-        noteInboundRejectedBySourceLimit(source);
-        return;
-      }
-
       // T66: hard inbound budget. Light clients only identify themselves in the handshake, so an
       // accept-time check cannot special-case them — capping here at MAX_CONNECTIONS would turn
       // away legitimate mobile clients on a busy node (the reason redpandaj#278 added no such
@@ -555,6 +565,16 @@ public class ConnectionHandler extends Thread {
                 + Settings.MAX_INBOUND_CONNECTIONS
                 + ")",
             50);
+        return;
+      }
+
+      // T211: per-source limit, after the global budget (a connection refused there anyway costs
+      // its source no token) and before anything else is done for this connection. Over the limit
+      // the channel is closed by the finally below: nothing is written, no handshake state exists.
+      // A null address (the peer already reset the connection) is handled further down.
+      InetAddress source = socketChannel.socket().getInetAddress();
+      if (source != null && !inboundHandshakeLimiter.tryAcquire(source)) {
+        noteInboundRejectedBySourceLimit(source);
         return;
       }
 
