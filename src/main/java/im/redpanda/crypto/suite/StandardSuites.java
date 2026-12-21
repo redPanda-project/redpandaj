@@ -26,7 +26,9 @@ import java.util.function.Function;
  *       HKDF-SHA-256 ({@code 0x0401});
  *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures;
  *   <li>the fixed-purpose hashes of §8.2: SHA-256 ({@code 0x0501}) for fingerprint, proof of work
- *       and negative cache, SHA-512 ({@code 0x0502}) for the update digest.
+ *       and negative cache, SHA-512 ({@code 0x0502}) for the update digest; and SHA-256 for the
+ *       node seed expansion of §3.3 (the X25519 key of {@code NodeId.fromSeed} is SHA-256 of the
+ *       seed).
  * </ul>
  *
  * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3): {@code 0x0101} L-C1 and {@code 0x0102} L-C2
@@ -69,6 +71,13 @@ final class StandardSuites {
   static final String NEGATIVE_CACHE = "negativeCache";
   static final String UPDATE_DIGEST = "updateDigest";
 
+  /**
+   * SPEC-crypto-agility §3.3 "the seed expansion per algorithm fixed in the registry": the hash
+   * that turns a node seed into the private key of the key agreement (protocol 23: SHA-256 of the
+   * seed is the X25519 key; the signing key is the seed itself).
+   */
+  static final String NODE_SEED_EXPANSION = "nodeSeedExpansion";
+
   /** Size of one garlic packet on the wire under O-C1, in bytes. */
   private static final int O_C1_CELL_SIZE = 2048;
 
@@ -110,6 +119,7 @@ final class StandardSuites {
         .fixedPurpose(PROOF_OF_WORK, sha256)
         .fixedPurpose(NEGATIVE_CACHE, sha256)
         .fixedPurpose(UPDATE_DIGEST, sha512)
+        .fixedPurpose(NODE_SEED_EXPANSION, sha256)
         .link(
             new LinkSuite(
                 L_P23,

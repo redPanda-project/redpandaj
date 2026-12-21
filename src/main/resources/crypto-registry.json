@@ -32,5 +32,5 @@
   "signatureSchemes": [
     {"name": "S-C", "algorithms": ["0x0201"], "signatureEncoding": "raw", "usedFor": "Usage under protocol 23: node identity records, DHT record signers, mailbox auth, group members and channel auth keys (clients), update signature. With protocol 24 node identities move to S-H and the update signature to the root profile (spec section 7)"}
   ],
-  "values": {"limits": {}, "lifetimes": {}, "signatureSets": {}, "anchorSets": {}, "fixedPurpose": {"fingerprint": "0x0501", "proofOfWork": "0x0501", "negativeCache": "0x0501", "updateDigest": "0x0502"}}
+  "values": {"limits": {}, "lifetimes": {}, "signatureSets": {}, "anchorSets": {}, "fixedPurpose": {"fingerprint": "0x0501", "proofOfWork": "0x0501", "negativeCache": "0x0501", "updateDigest": "0x0502", "nodeSeedExpansion": "0x0501"}}
 }

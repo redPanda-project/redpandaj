@@ -1,6 +1,7 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgorithmProvider;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import java.util.ArrayList;
@@ -17,9 +18,9 @@ import java.util.StringJoiner;
  *
  * <p>Protocol 23 negotiates nothing: each layer has exactly one suite and there is one signature
  * scheme. So the answer to "which suite?" is a constant per layer, and this class is that answer —
- * callers ask for {@link #link()}, {@link #onion()}, {@link #e2e()} or {@link #signature()} and
- * read every algorithm and every length from what they get. They never need {@code StandardSuites},
- * a suite id or an algorithm id.
+ * callers ask for {@link #link()}, {@link #onion()}, {@link #e2e()} or {@link #signature()} (and
+ * {@code NodeId} for {@link #nodeSeedExpansion()}) and read every algorithm and every length from
+ * what they get. They never need {@code StandardSuites}, a suite id or an algorithm id.
  *
  * <p><b>Phase-1 stand-in.</b> Phase 2 of MS-CA (protocol 24) replaces this class with the {@code
  * SuiteSelector} and the policy: the suite then depends on the peer and on the policy epoch, and a
@@ -62,6 +63,16 @@ public final class Protocol23Suites {
     return Holder.get().registry.signature();
   }
 
+  /**
+   * The hash that expands a node seed into the private key of the onion key agreement (registry
+   * value {@code fixedPurpose.nodeSeedExpansion}, SPEC-crypto-agility §3.3): {@code
+   * NodeId.fromSeed} derives its encryption key pair from {@code nodeSeedExpansion().hash(seed)},
+   * so that the identity context does not name the hash itself. Protocol 23: SHA-256.
+   */
+  public static Digest nodeSeedExpansion() {
+    return Holder.get().nodeSeedExpansion;
+  }
+
   /** The standard registry itself, for the registry generator and tests of this package. */
   static SuiteRegistry registry() {
     return Holder.get().registry;
@@ -93,7 +104,12 @@ public final class Protocol23Suites {
   }
 
   /** The suites of protocol 23, resolved once. */
-  private record Resolved(SuiteRegistry registry, LinkSuite link, OnionSuite onion, E2eSuite e2e) {
+  private record Resolved(
+      SuiteRegistry registry,
+      LinkSuite link,
+      OnionSuite onion,
+      E2eSuite e2e,
+      Digest nodeSeedExpansion) {
 
     static Resolved load() {
       List<AlgorithmProvider> found = new ArrayList<>();
@@ -110,7 +126,14 @@ public final class Protocol23Suites {
               .orElseThrow(() -> missing(Layer.ONION, StandardSuites.O_C1)),
           registry
               .e2e(StandardSuites.E_C1)
-              .orElseThrow(() -> missing(Layer.E2E, StandardSuites.E_C1)));
+              .orElseThrow(() -> missing(Layer.E2E, StandardSuites.E_C1)),
+          registry
+              .fixedPurposeDigest(StandardSuites.NODE_SEED_EXPANSION)
+              .orElseThrow(
+                  () ->
+                      new IllegalStateException(
+                          "crypto registry: the standard registry has no fixed purpose "
+                              + StandardSuites.NODE_SEED_EXPANSION)));
     }
 
     private static IllegalStateException missing(Layer layer, SuiteId id) {

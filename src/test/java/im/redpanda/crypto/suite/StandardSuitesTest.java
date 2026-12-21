@@ -51,6 +51,8 @@ class StandardSuitesTest {
         .isEqualTo(AlgId.of(0x0501));
     assertThat(standard.fixedPurposeDigest("updateDigest").orElseThrow().algId())
         .isEqualTo(AlgId.of(0x0502));
+    assertThat(standard.fixedPurposeDigest("nodeSeedExpansion").orElseThrow().algId())
+        .isEqualTo(AlgId.of(0x0501));
     assertThat(standard.fixedPurposeDigest("sha3")).isEmpty();
     assertThat(standard.algorithmName(AlgId.of(0x0502))).contains("SHA-512 (FIPS 180-4)");
   }
@@ -199,7 +201,8 @@ class StandardSuitesTest {
   void fixedPurposesHashWithTheRightFunction() {
     byte[] abc = "abc".getBytes(StandardCharsets.US_ASCII);
 
-    for (String purpose : List.of("fingerprint", "proofOfWork", "negativeCache")) {
+    for (String purpose :
+        List.of("fingerprint", "proofOfWork", "negativeCache", "nodeSeedExpansion")) {
       Digest digest = standard.fixedPurposeDigest(purpose).orElseThrow();
       assertThat(digest.algId()).as(purpose).isEqualTo(SHA_256);
       assertThat(digest.length()).as(purpose).isEqualTo(32);

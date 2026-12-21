@@ -1,6 +1,7 @@
 package im.redpanda.identity;
 
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
@@ -111,6 +112,14 @@ public class NodeId {
   }
 
   /**
+   * The hash that turns a seed into the encryption key ({@link #fromSeed}); a fixed purpose of the
+   * crypto registry, so that this class does not name the algorithm.
+   */
+  private static Digest seedExpansion() {
+    return Protocol23Suites.nodeSeedExpansion();
+  }
+
+  /**
    * Fails unless the cryptography an identity needs is available, i.e. the crypto registry can be
    * built. Draws no randomness and touches no key. For callers that must tell "the crypto is
    * missing" apart from "the key material is bad" (an unreadable identity file).
@@ -121,6 +130,7 @@ public class NodeId {
     signer();
     verifier();
     keyAgreement();
+    seedExpansion();
   }
 
   /** Obtains a NodeId object from a given KademliaId, the keys are unknown. */
@@ -159,15 +169,16 @@ public class NodeId {
 
   /**
    * Deterministically derives a NodeId from a 32-byte seed: the Ed25519 signing key is the seed
-   * itself, the X25519 encryption key is SHA-256 of the seed (key separation). Same seed → same
-   * NodeId on every node. Used for the self-certifying OH announce records (see {@code OhDht}).
+   * itself, the X25519 encryption key is the registry's node seed expansion of the seed (SHA-256,
+   * {@link Protocol23Suites#nodeSeedExpansion()}; key separation). Same seed → same NodeId on every
+   * node. Used for the self-certifying OH announce records (see {@code OhDht}).
    */
   public static NodeId fromSeed(byte[] seed) {
     if (seed == null || seed.length != KEY_COMPONENT_LEN) {
       throw new IllegalArgumentException("seed must be exactly 32 bytes");
     }
     KeyPair signing = signer().deriveKeyPair(seed, NO_LABEL);
-    KeyPair encryption = keyAgreement().deriveKeyPair(Sha256Hash.create(seed).getBytes(), NO_LABEL);
+    KeyPair encryption = keyAgreement().deriveKeyPair(seedExpansion().hash(seed), NO_LABEL);
     return new NodeId(signing, encryption);
   }
 
