@@ -38,7 +38,8 @@ import org.junit.jupiter.api.Test;
  *       is no valid encoding wins over a signature of the wrong length;
  *   <li>a key that does not decode is reported as "Signature verification error", not as a failed
  *       verification; since T211 the line names the exception class and message instead of carrying
- *       the stack trace, and is throttled (see {@link #errorLine_isThrottledPerInterval()});
+ *       the stack trace, and is throttled per exception class (see {@link
+ *       #errorLine_isThrottledPerExceptionClass()});
  *   <li>a {@code null} key or {@code null} signing bytes end in the same "error" line (a {@code
  *       NullPointerException} caught by the catch-all), a {@code null} signature in the "length"
  *       line.
@@ -144,7 +145,132 @@ class OutboundAuthOutcomeTest {
     assertThat(check(malformed, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(ERROR, false);
-    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("Exception");
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("java.security.InvalidKeyException");
+  }
+
+  /**
+   * Each exception class has its own throttle slot: a stream of one class does not hold back the
+   * first line of another, and each class reports its own count of left-out lines.
+   */
+  @Test
+  void errorLine_isThrottledPerExceptionClass() {
+    clockMs = 1_000_000L;
+    OutboundAuth auth = new OutboundAuth(() -> clockMs);
+    byte[] malformed = hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    long now = System.currentTimeMillis();
+
+    for (int i = 0; i < 3; i++) {
+      events.clear();
+      assertThat(auth.verify(malformed, PAYLOAD, signature, now, ohId, ("k" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertThat(events).hasSize(i == 0 ? 1 : 0);
+    }
+
+    // another class: its first line is not held back by the InvalidKeyException slot
+    assertThat(checkWithClock(auth, "n1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("NullPointerException")
+        .contains("0 suppressed");
+    assertThat(checkWithClock(auth, "n2")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertThat(events).isEmpty();
+
+    clockMs += OutboundAuth.ERROR_LOG_INTERVAL_MS;
+    events.clear();
+    assertThat(auth.verify(malformed, PAYLOAD, signature, now, ohId, "k9".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("InvalidKeyException")
+        .contains("2 suppressed");
+    assertThat(checkWithClock(auth, "n3")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("NullPointerException")
+        .contains("1 suppressed");
+  }
+
+  /**
+   * After a burst of undecodable keys, an exception of another class thrown by the verifier itself
+   * is logged at once, with its class name and its stack trace (it is not one of the expected
+   * input-error classes).
+   */
+  @Test
+  void unexpectedExceptionFromTheVerifier_isLoggedAtOnceWithItsStackTrace() {
+    TinyVerifier tiny = new TinyVerifier();
+    OutboundAuth auth = new OutboundAuth(tiny);
+    byte[] undecodable = {0x66, 0, 0, 0, 0};
+    long now = System.currentTimeMillis();
+
+    for (int i = 0; i < 5; i++) {
+      events.clear();
+      assertThat(auth.verify(undecodable, PAYLOAD, new byte[7], now, ohId, ("j" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    }
+    assertThat(events).as("the burst is throttled").isEmpty();
+
+    tiny.failure = new IllegalStateException("verifier broke");
+    events.clear();
+    assertThat(
+            auth.verify(
+                new byte[] {10, 0, 0, 0, 0}, PAYLOAD, new byte[7], now, ohId, "x".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, true);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("java.lang.IllegalStateException: verifier broke")
+        .contains("0 suppressed");
+    assertThat(events.get(0).getThrown()).isSameAs(tiny.failure);
+  }
+
+  /**
+   * At most {@link OutboundAuth#MAX_THROTTLED_ERROR_CLASSES} classes get a slot of their own; all
+   * further classes share one slot.
+   */
+  @Test
+  void errorClassesBeyondTheBound_shareOneSlot() {
+    List<RuntimeException> failures =
+        List.of(
+            new IllegalStateException(),
+            new UnsupportedOperationException(),
+            new ArithmeticException(),
+            new ArrayIndexOutOfBoundsException(),
+            new StringIndexOutOfBoundsException(),
+            new ClassCastException(),
+            new IllegalArgumentException(),
+            new NumberFormatException(),
+            new IllegalMonitorStateException(),
+            new NegativeArraySizeException(),
+            new ArrayStoreException(),
+            new SecurityException(),
+            new java.util.NoSuchElementException(),
+            new java.util.ConcurrentModificationException(),
+            new java.util.EmptyStackException(),
+            new java.util.MissingResourceException("m", "c", "k"),
+            new java.io.UncheckedIOException(new java.io.IOException()),
+            new java.time.DateTimeException("d"));
+    assertThat(failures).hasSize(OutboundAuth.MAX_THROTTLED_ERROR_CLASSES + 2);
+
+    TinyVerifier tiny = new TinyVerifier();
+    OutboundAuth auth = new OutboundAuth(tiny);
+    long now = System.currentTimeMillis();
+    for (int i = 0; i < failures.size(); i++) {
+      tiny.failure = failures.get(i);
+      events.clear();
+      assertThat(
+              auth.verify(
+                  new byte[] {10, 0, 0, 0, 0},
+                  PAYLOAD,
+                  new byte[7],
+                  now,
+                  ohId,
+                  ("c" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      // the first MAX classes and the first class in the shared slot are logged, the last is not
+      assertThat(events)
+          .as("class %d", i)
+          .hasSize(i <= OutboundAuth.MAX_THROTTLED_ERROR_CLASSES ? 1 : 0);
+    }
   }
 
   /**
@@ -283,6 +409,8 @@ class OutboundAuthOutcomeTest {
           .as(encoded)
           .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
       assertRejectedWith(ERROR, false);
+      assertThat(events.get(0).getMessage().getFormattedMessage())
+          .contains("java.security.InvalidKeyException");
     }
   }
 
@@ -335,17 +463,23 @@ class OutboundAuthOutcomeTest {
     assertThat(check(null, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("java.lang.NullPointerException");
     assertThat(check(key, null, signature)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
     assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("java.lang.NullPointerException");
   }
 
   /**
    * A verifier with 5-byte keys and 7-byte signatures; a signature is valid if every byte of it is
-   * the first key byte plus the first message byte. Keys starting with 0x66 do not decode.
+   * the first key byte plus the first message byte. Keys starting with 0x66 do not decode. With
+   * {@code failure} set, {@code verify} throws it.
    */
   private static final class TinyVerifier implements Verifier {
     private final AlgId algId = Protocol23Suites.signature().algId();
     private byte[] lastMessage;
+    private volatile RuntimeException failure;
 
     @Override
     public AlgId algId() {
@@ -372,6 +506,9 @@ class OutboundAuthOutcomeTest {
 
     @Override
     public boolean verify(PublicKey publicKey, byte[] message, byte[] sig) {
+      if (failure != null) {
+        throw failure;
+      }
       lastMessage = message.clone();
       byte expected = (byte) (publicKey.bytes()[0] + message[0]);
       for (byte b : sig) {
