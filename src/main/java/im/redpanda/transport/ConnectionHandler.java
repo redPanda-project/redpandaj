@@ -13,6 +13,7 @@ import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Utils;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import lombok.Getter;
@@ -63,6 +65,75 @@ public class ConnectionHandler extends Thread {
    */
   static final long PEERLIST_LOCK_TIMEOUT_MS = 5000;
 
+  /**
+   * Burst of the per-source limit on inbound connections (T211): how many connections one source
+   * address may open at once before {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND} paces it. A source
+   * is an IPv4 address or an IPv6 /64, see {@link SourceRateLimiter}.
+   *
+   * <p>Below {@link Settings#MAX_INBOUND_CONNECTIONS} (200), so one source alone cannot take the
+   * whole global socket budget. Legitimate use must still never notice it. Measured demand: in the
+   * local lab (5 nodes and 2 apps, all connecting from 127.0.0.1) a node accepts at most 6
+   * connections a minute, about 20 a minute across the network; an app reconnects to a node about
+   * once every 10 to 30 seconds and backs off 2, 4, 8, 16, then 30 seconds after a closed socket. A
+   * restart of this node brings back everyone at once: the whole lab is a few dozen connections
+   * from 127.0.0.1, and a carrier NAT with about 20 devices behind one address that all reconnect
+   * together also stays well inside 64.
+   */
+  static final int INBOUND_HANDSHAKE_BURST = 64;
+
+  /**
+   * Sustained rate of the per-source limit on inbound connections (T211), in connections per second
+   * per source; the bucket of a source that used its whole burst is full again after 32 seconds.
+   *
+   * <p>Two per second is 120 a minute from one address: 20 times the at most 6 a minute a node
+   * accepts in the local lab from 127.0.0.1, and enough for about 20 to 40 devices behind one NAT
+   * that each reconnect every 10 to 30 seconds (see {@link #INBOUND_HANDSHAKE_BURST}).
+   */
+  static final double INBOUND_HANDSHAKE_REFILL_PER_SECOND = 2;
+
+  /**
+   * Burst of the per-/48 aggregate of the per-source limit on inbound connections (T211): all IPv6
+   * /64s of one /48 together may open this many connections at once, each still within its own
+   * {@link #INBOUND_HANDSHAKE_BURST}; IPv4 sources have no aggregate. See {@link
+   * SourceRateLimiter}.
+   *
+   * <p>Below {@link Settings#MAX_INBOUND_CONNECTIONS} (200) like the burst of a single source: a
+   * /48 is easy to get (a tunnel broker hands one out for free), so one /48 alone must not be able
+   * to take the whole global socket budget either. Two full /64 bursts at once.
+   */
+  static final int INBOUND_HANDSHAKE_AGGREGATE_BURST = 128;
+
+  /**
+   * Sustained rate of the per-/48 aggregate (T211), in connections per second for all /64s of one
+   * /48 together: eight times {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND}.
+   *
+   * <p>A trade-off between the bound on one /48 and the room left to the other /64s that share it
+   * (homes with a /56 each, or a mobile pool with a /64 per device, put many unrelated users into
+   * one /48). A higher rate lets more of one /48 through, a lower one lets a single user who
+   * rotates through the /64s of the /48 crowd out the others. 16 per second is about 960 a minute:
+   * enough for several hundred apps in one /48 that each reconnect every 10 to 30 seconds, and a
+   * neighbour still gets through while someone else in the same /48 keeps 8 connections a second
+   * going. The remaining risk is accepted: whoever sends more than this rate from one /48 does
+   * crowd out the others of that /48, and whoever holds many /48s (a /44 or larger) gets this burst
+   * and rate once per /48, which no limit per source can prevent.
+   */
+  static final double INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND = 16;
+
+  /**
+   * How many sources the per-source limit on inbound connections keeps track of (T211). Far above
+   * the number of sources that can hold a connection at the same time ({@link
+   * Settings#MAX_INBOUND_CONNECTIONS}); a bucket is a few dozen bytes, so the table stays well
+   * below a megabyte. The /48 aggregates are bounded by the same number. When a table is full, the
+   * limiter drops full buckets and then the fullest ones, see {@link SourceRateLimiter}.
+   */
+  static final int INBOUND_HANDSHAKE_MAX_TRACKED_SOURCES = 4096;
+
+  /**
+   * At most one log line per this interval summarizes the connections the per-source limit closed
+   * (T211), so a source that keeps hitting the limit cannot fill the log.
+   */
+  static final long INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS = 60_000;
+
   public static ArrayList<PeerInHandshake> peerInHandshakes = new ArrayList<>();
   @Getter private ReentrantLock peerInHandshakesLock = new ReentrantLock(false);
   public static BlockingQueue<Peer> peersToReadAndParse = new LinkedBlockingQueue<>(600);
@@ -74,10 +145,42 @@ public class ConnectionHandler extends Thread {
   private final ServerContext serverContext;
   private final PeerList peerList;
 
+  /** Per-source limit on inbound connections, asked right after {@code accept()} (T211). */
+  private final SourceRateLimiter inboundHandshakeLimiter;
+
+  /** Connections the per-source limit closed since the last summary line; selector thread only. */
+  private long rejectedInboundSinceLastLog;
+
+  /** {@code System.nanoTime()} of the last summary line; selector thread only. */
+  private long lastInboundRejectLogNanos;
+
+  /** Whether a summary line was logged yet; selector thread only. */
+  private boolean inboundRejectLogged;
+
   public ConnectionHandler(ServerContext serverContext, boolean startFurther) {
+    this(serverContext, startFurther, newInboundHandshakeLimiter(System::nanoTime));
+  }
+
+  /** The per-source limit on inbound connections with the default numbers (T211). */
+  static SourceRateLimiter newInboundHandshakeLimiter(LongSupplier nanoClock) {
+    return new SourceRateLimiter(
+        INBOUND_HANDSHAKE_BURST,
+        INBOUND_HANDSHAKE_REFILL_PER_SECOND,
+        INBOUND_HANDSHAKE_AGGREGATE_BURST,
+        INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND,
+        INBOUND_HANDSHAKE_MAX_TRACKED_SOURCES,
+        nanoClock);
+  }
+
+  /** With the given per-source limit on inbound connections, for tests. */
+  ConnectionHandler(
+      ServerContext serverContext,
+      boolean startFurther,
+      SourceRateLimiter inboundHandshakeLimiter) {
     this.startFurther = startFurther;
     this.serverContext = serverContext;
     this.peerList = serverContext.getPeerList();
+    this.inboundHandshakeLimiter = inboundHandshakeLimiter;
   }
 
   static {
@@ -125,7 +228,7 @@ public class ConnectionHandler extends Thread {
     return port;
   }
 
-  private int bindToNextAvailablePort(int port, ServerSocketChannel serverSocketChannel) {
+  int bindToNextAvailablePort(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("searching port to bind to...");
     boolean bound = false;
     while (!bound) {
@@ -133,7 +236,8 @@ public class ConnectionHandler extends Thread {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
-        System.out.println("could not bound to port: %s".formatted(port));
+        logger.info(
+            "could not bind to port {}: {}: {}", port, e.getClass().getName(), e.getMessage());
         port++;
       }
     }
@@ -141,7 +245,7 @@ public class ConnectionHandler extends Thread {
     return port;
   }
 
-  private void bindToSpecificPortWithBlocking(int port, ServerSocketChannel serverSocketChannel) {
+  void bindToSpecificPortWithBlocking(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("bin to specific port %s ...".formatted(port));
     boolean bound = false;
     while (!bound) {
@@ -149,7 +253,11 @@ public class ConnectionHandler extends Thread {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
-        System.out.println("could not bound to port: %s, retry".formatted(port));
+        logger.info(
+            "could not bind to port {}, retrying: {}: {}",
+            port,
+            e.getClass().getName(),
+            e.getMessage());
         try {
           sleep(1000L);
         } catch (InterruptedException ex) {
@@ -474,6 +582,19 @@ public class ConnectionHandler extends Thread {
         return;
       }
 
+      // T211: per-source limit, after the global budget (a connection refused there anyway costs
+      // its source no token) and before anything else is done for this connection. Over the limit
+      // the channel is closed by the finally below: nothing is written, no handshake state exists.
+      // A null address (the peer already reset the connection) is handled further down.
+      InetAddress source = socketChannel.socket().getInetAddress();
+      if (source != null) {
+        SourceRateLimiter.Decision decision = inboundHandshakeLimiter.acquire(source);
+        if (decision != SourceRateLimiter.Decision.GRANTED) {
+          noteInboundRejectedBySourceLimit(source, decision);
+          return;
+        }
+      }
+
       socketChannel.configureBlocking(false);
 
       // null if the peer already reset the connection — routine for scanners, so handle it as a
@@ -515,6 +636,50 @@ public class ConnectionHandler extends Thread {
         }
       }
     }
+  }
+
+  /**
+   * Counts a connection closed by the per-source limit and logs a summary at most once per {@link
+   * #INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first rejection right away, later ones with the
+   * next rejection after the interval has passed.
+   */
+  private void noteInboundRejectedBySourceLimit(
+      InetAddress source, SourceRateLimiter.Decision decision) {
+    rejectedInboundSinceLastLog++;
+    long now = System.nanoTime();
+    if (inboundRejectLogged
+        && now - lastInboundRejectLogNanos
+            < INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS * 1_000_000L) {
+      return;
+    }
+    logger.warn(
+        "per-source inbound connection limit: closed {} connection(s) since the last report"
+            + " (latest refused by {})",
+        rejectedInboundSinceLastLog,
+        describeRefusal(source, decision));
+    rejectedInboundSinceLastLog = 0;
+    lastInboundRejectLogNanos = now;
+    inboundRejectLogged = true;
+  }
+
+  /** Which level of the per-source limit refused {@code source}, with that level's limits. */
+  static String describeRefusal(InetAddress source, SourceRateLimiter.Decision decision) {
+    if (decision == SourceRateLimiter.Decision.REFUSED_AGGREGATE) {
+      return "the /48 aggregate "
+          + SourceRateLimiter.aggregateOf(source)
+          + ", limit "
+          + INBOUND_HANDSHAKE_AGGREGATE_BURST
+          + " at once and "
+          + INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND
+          + "/s per /48";
+    }
+    return "the source "
+        + SourceRateLimiter.sourceOf(source)
+        + ", limit "
+        + INBOUND_HANDSHAKE_BURST
+        + " at once and "
+        + INBOUND_HANDSHAKE_REFILL_PER_SECOND
+        + "/s per source";
   }
 
   public void addPeerInHandshake(PeerInHandshake peerInHandshake) {
