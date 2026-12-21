@@ -234,12 +234,15 @@ class Protocol23SuitesFailureTest {
   }
 
   /**
-   * A VirtualMachineError (here a stack overflow from a constructor, which ServiceLoader wraps) is
-   * not a configuration failure: it propagates to the first caller and is not kept, so later
-   * callers see the JVM's own failed class initialisation instead of a stored report.
+   * A VirtualMachineError from a constructor reaches discovery wrapped in a
+   * ServiceConfigurationError. That wrapper is kept like any other constructor failure, so the
+   * startup check sees an IllegalStateException that names the cause on every call, with one
+   * provider and with two.
    */
   @Test
-  void aVirtualMachineErrorIsNotKeptButPropagates() throws Exception {
+  void aVirtualMachineErrorFromAConstructorIsKeptWrappedAndReportedByEveryAccessor()
+      throws Exception {
+    String cause = "; caused by java.lang.StackOverflowError: " + FatalErrorProviderFixture.MESSAGE;
     List<List<Class<? extends AlgorithmProvider>>> cases =
         List.of(
             List.of(FatalErrorProviderFixture.class),
@@ -247,14 +250,54 @@ class Protocol23SuitesFailureTest {
     for (List<Class<? extends AlgorithmProvider>> providers : cases) {
       try (IsolatedCrypto isolated = isolated(providers)) {
         Throwable first = isolated.failureOf("link");
-
-        assertThat(first).as(providers.toString()).isNotInstanceOf(IllegalStateException.class);
         assertThat(first)
             .as(providers.toString())
-            .hasRootCauseInstanceOf(StackOverflowError.class)
-            .hasRootCauseMessage(FatalErrorProviderFixture.MESSAGE);
-        assertThat(isolated.failureOf("onion"))
-            .as(providers.toString())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageStartingWith("crypto registry could not be built: ")
+            .hasMessageEndingWith(cause);
+        if (providers.size() == 2) {
+          assertThat(first)
+              .as(providers.toString())
+              .hasMessageContaining("exactly one AlgorithmProvider expected, found 2");
+          assertThat(first.getCause().getSuppressed())
+              .as(providers.toString())
+              .singleElement()
+              .isInstanceOf(ServiceConfigurationError.class)
+              .extracting(Throwable::getCause)
+              .isInstanceOf(StackOverflowError.class);
+        } else {
+          assertThat(first)
+              .hasCauseInstanceOf(ServiceConfigurationError.class)
+              .hasRootCauseInstanceOf(StackOverflowError.class);
+        }
+        for (int round = 0; round < 2; round++) {
+          for (String accessor : ACCESSORS) {
+            assertThat(isolated.failureOf(accessor))
+                .as(accessor + " " + providers)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(first.getMessage())
+                .cause()
+                .isSameAs(first.getCause());
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A VirtualMachineError thrown as itself (here from a lookup) is not kept: it leaves the holder's
+   * static initialiser as it is (the JVM wraps only exceptions, not errors, in
+   * ExceptionInInitializerError), and later callers get the JVM's NoClassDefFoundError.
+   */
+  @Test
+  void anUnwrappedVirtualMachineErrorIsNotKeptButPropagates() throws Exception {
+    try (IsolatedCrypto isolated = isolated(FatalErrorProviderFixture.InLookup.class)) {
+      assertThat(isolated.failureOf("link"))
+          .isExactlyInstanceOf(StackOverflowError.class)
+          .hasMessage(FatalErrorProviderFixture.MESSAGE);
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
             .isInstanceOf(NoClassDefFoundError.class);
       }
     }

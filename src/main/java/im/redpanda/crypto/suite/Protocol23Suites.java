@@ -94,7 +94,9 @@ public final class Protocol23Suites {
    * first and names every provider; the failures of their constructors follow, each with its cause
    * chain, and are attached as suppressed (not as the cause, which would repeat the first one in
    * {@link #describe}). Without this a constructor that throws would hide that a second provider is
-   * registered at all.
+   * registered at all. Failures that {@code ServiceLoader} raises while it enumerates the providers
+   * (class not found, no public no-arg constructor) still propagate alone, before the count is
+   * known.
    */
   static List<AlgorithmProvider> discover() {
     List<ServiceLoader.Provider<AlgorithmProvider>> registered =
@@ -178,19 +180,16 @@ public final class Protocol23Suites {
   }
 
   /**
-   * Whether the failure is, or was caused by, a {@link VirtualMachineError} (out of memory, stack
-   * overflow, internal error). Such a failure says nothing about the configuration and may not
-   * recur, so it is not kept: it propagates. The cause chain counts because {@link ServiceLoader}
-   * wraps whatever a provider's constructor throws in a {@link ServiceConfigurationError}.
+   * Whether the failure itself is a {@link VirtualMachineError} (out of memory, stack overflow,
+   * internal error). That is not ours to keep: it propagates out of the holder's static initialiser
+   * to the first caller, and every later caller gets {@link NoClassDefFoundError}, as before this
+   * check existed. Only the failure itself counts, not its cause chain: a {@link
+   * ServiceConfigurationError} that wraps a {@link VirtualMachineError} from a provider's
+   * constructor is kept and reported by every accessor like any other provider failure, so that the
+   * startup check sees an {@link IllegalStateException} naming the cause.
    */
   static boolean fatal(Throwable failure) {
-    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (Throwable t = failure; t != null && seen.add(t); t = t.getCause()) {
-      if (t instanceof VirtualMachineError) {
-        return true;
-      }
-    }
-    return false;
+    return failure instanceof VirtualMachineError;
   }
 
   /**
@@ -199,9 +198,9 @@ public final class Protocol23Suites {
    * {@link NoClassDefFoundError}. That covers every {@link RuntimeException} and every {@link
    * Error} a provider throws — configuration errors ({@link ServiceConfigurationError}), a class
    * path that lacks what an adapter needs ({@link LinkageError}), a failed assertion or a
-   * provider's own error type — except one that is or was caused by a {@link VirtualMachineError}
-   * (see {@link Protocol23Suites#fatal}): out of memory or stack overflow is not ours to keep and
-   * propagates.
+   * provider's own error type — except a {@link VirtualMachineError} itself (see {@link
+   * Protocol23Suites#fatal}): out of memory or stack overflow is not ours to keep and propagates.
+   * One that {@link ServiceLoader} wrapped because a constructor threw it is kept.
    *
    * <p>While the initialiser runs, the thread that runs it sees both fields unset. That only
    * happens if building the registry itself asks for a suite — a provider or an adapter calling

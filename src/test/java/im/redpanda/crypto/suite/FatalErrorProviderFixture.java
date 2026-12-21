@@ -12,9 +12,10 @@ import java.util.Optional;
 
 /**
  * Deliberately broken provider for {@code Protocol23SuitesFailureTest}: its constructor throws a
- * {@link VirtualMachineError} ({@link StackOverflowError}), which must propagate instead of being
- * kept as the configuration failure. Public with a public constructor because {@link
- * java.util.ServiceLoader} instantiates it.
+ * {@link VirtualMachineError} ({@link StackOverflowError}), which {@link java.util.ServiceLoader}
+ * wraps, so it is kept as the configuration failure like any other constructor failure. {@link
+ * InLookup} throws the same from its first lookup, unwrapped, so it propagates. Public with public
+ * constructors because {@link java.util.ServiceLoader} instantiates them.
  */
 public final class FatalErrorProviderFixture implements AlgorithmProvider {
 
@@ -22,6 +23,40 @@ public final class FatalErrorProviderFixture implements AlgorithmProvider {
 
   public FatalErrorProviderFixture() {
     throw new StackOverflowError(MESSAGE);
+  }
+
+  /** Throws {@link StackOverflowError} from a lookup, where nothing wraps it. */
+  public static final class InLookup implements AlgorithmProvider {
+
+    @Override
+    public Optional<Kem> kem(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
+
+    @Override
+    public Optional<DiffieHellman> diffieHellman(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
+
+    @Override
+    public Optional<Signer> signer(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
+
+    @Override
+    public Optional<Verifier> verifier(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
+
+    @Override
+    public Optional<Aead> aead(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
+
+    @Override
+    public Optional<Kdf> kdf(AlgId algId) {
+      throw new StackOverflowError(MESSAGE);
+    }
   }
 
   @Override
