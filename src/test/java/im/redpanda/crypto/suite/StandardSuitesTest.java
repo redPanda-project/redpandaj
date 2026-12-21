@@ -15,6 +15,8 @@ import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.routing.FlaschenpostV2;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -26,13 +28,18 @@ class StandardSuitesTest {
   private static final AlgId ED25519 = AlgId.of(0x0201);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
+  private static final AlgId SHA_256 = AlgId.of(0x0501);
+  private static final AlgId SHA_512 = AlgId.of(0x0502);
+
+  /** FIPS 180-4 example values for the message "abc". */
+  private static final String SHA_256_ABC =
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+  private static final String SHA_512_ABC =
+      "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+          + "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
 
   private final SuiteRegistry standard = TestSuites.standardRegistry();
-
-  private static final List<Digest> STANDARD_DIGESTS =
-      List.of(
-          TestSuites.standardRegistry().fixedPurposeDigest("fingerprint").orElseThrow(),
-          TestSuites.standardRegistry().fixedPurposeDigest("updateDigest").orElseThrow());
 
   @Test
   void fixedPurposeDigestsAreNamedRegistryValues() {
@@ -112,23 +119,58 @@ class StandardSuitesTest {
     StubProvider complete = complete();
 
     assertMissing(
-        new StubProvider(null, complete.aead, complete.kdf, complete.signer, complete.verifier),
+        new StubProvider(
+            null,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            complete.sha512),
         "DH",
         "0x0181");
     assertMissing(
-        new StubProvider(complete.dh, null, complete.kdf, complete.signer, complete.verifier),
+        new StubProvider(
+            complete.dh,
+            null,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            complete.sha512),
         "AEAD",
         "0x0301");
     assertMissing(
-        new StubProvider(complete.dh, complete.aead, null, complete.signer, complete.verifier),
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            null,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            complete.sha512),
         "KDF",
         "0x0401");
     assertMissing(
-        new StubProvider(complete.dh, complete.aead, complete.kdf, null, complete.verifier),
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            null,
+            complete.verifier,
+            complete.sha256,
+            complete.sha512),
         "SIG (signer)",
         "0x0201");
     assertMissing(
-        new StubProvider(complete.dh, complete.aead, complete.kdf, complete.signer, null),
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            null,
+            complete.sha256,
+            complete.sha512),
         "SIG (verifier)",
         "0x0201");
   }
@@ -138,13 +180,101 @@ class StandardSuitesTest {
     StubProvider complete = complete();
     StubProvider lying =
         new StubProvider(
-            complete.dh, complete.aead, TestSuites.FAKE_KDF, complete.signer, complete.verifier);
+            complete.dh,
+            complete.aead,
+            TestSuites.FAKE_KDF,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            complete.sha512);
 
     assertThatThrownBy(() -> StandardSuites.registry(lying))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("0x0401")
         .hasMessageContaining("0xFF41")
         .hasMessageContaining(StubProvider.class.getName());
+  }
+
+  @Test
+  void fixedPurposesHashWithTheRightFunction() {
+    byte[] abc = "abc".getBytes(StandardCharsets.US_ASCII);
+
+    for (String purpose : List.of("fingerprint", "proofOfWork", "negativeCache")) {
+      Digest digest = standard.fixedPurposeDigest(purpose).orElseThrow();
+      assertThat(digest.algId()).as(purpose).isEqualTo(SHA_256);
+      assertThat(digest.length()).as(purpose).isEqualTo(32);
+      assertThat(HexFormat.of().formatHex(digest.hash(abc))).as(purpose).isEqualTo(SHA_256_ABC);
+    }
+    Digest update = standard.fixedPurposeDigest("updateDigest").orElseThrow();
+    assertThat(update.algId()).isEqualTo(SHA_512);
+    assertThat(update.length()).isEqualTo(64);
+    assertThat(HexFormat.of().formatHex(update.hash(abc))).isEqualTo(SHA_512_ABC);
+
+    assertThat(standard.fixedPurposeDigest("unknownPurpose")).isEmpty();
+    assertThat(standard.fixedPurposeDigest("")).isEmpty();
+  }
+
+  @Test
+  void aMissingDigestIsAClearStartupError() {
+    StubProvider complete = complete();
+
+    assertMissing(
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            null,
+            complete.sha512),
+        "HASH",
+        "0x0501");
+    assertMissing(
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            null),
+        "HASH",
+        "0x0502");
+  }
+
+  @Test
+  void aProviderThatAnswersADigestLookupWithAnotherAlgorithmIsRejected() {
+    StubProvider complete = complete();
+    StubProvider swapped =
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            complete.sha512,
+            complete.sha256);
+
+    assertThatThrownBy(() -> StandardSuites.registry(swapped))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("HASH lookup for algorithm 0x0501")
+        .hasMessageContaining("with an implementation of 0x0502")
+        .hasMessageContaining(StubProvider.class.getName());
+
+    StubProvider sha256Twice =
+        new StubProvider(
+            complete.dh,
+            complete.aead,
+            complete.kdf,
+            complete.signer,
+            complete.verifier,
+            complete.sha256,
+            complete.sha256);
+
+    assertThatThrownBy(() -> StandardSuites.registry(sha256Twice))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("HASH lookup for algorithm 0x0502")
+        .hasMessageContaining("with an implementation of 0x0501");
   }
 
   private static void assertMissing(StubProvider provider, String role, String algId) {
@@ -159,12 +289,27 @@ class StandardSuitesTest {
     LinkSuite link = Protocol23Suites.link();
     SignatureScheme signature = standard.signature();
     return new StubProvider(
-        link.keyAgreement(), link.aead(), link.kdf(), signature.signer(), signature.verifier());
+        link.keyAgreement(),
+        link.aead(),
+        link.kdf(),
+        signature.signer(),
+        signature.verifier(),
+        standard.fixedPurposeDigest("fingerprint").orElseThrow(),
+        standard.fixedPurposeDigest("updateDigest").orElseThrow());
   }
 
-  /** Answers every lookup of a role with the one port it was given, or with nothing. */
+  /**
+   * Answers every lookup of a role with the one port it was given, or with nothing; digests are
+   * answered by the requested id, {@code sha256} for 0x0501 and {@code sha512} for 0x0502.
+   */
   private record StubProvider(
-      DiffieHellman dh, Aead aead, Kdf kdf, Signer signer, Verifier verifier)
+      DiffieHellman dh,
+      Aead aead,
+      Kdf kdf,
+      Signer signer,
+      Verifier verifier,
+      Digest sha256,
+      Digest sha512)
       implements AlgorithmProvider {
 
     @Override
@@ -197,10 +342,15 @@ class StandardSuitesTest {
       return Optional.ofNullable(kdf);
     }
 
-    /** The fixed-purpose digests are not under test here: those of the standard registry. */
     @Override
     public Optional<Digest> digest(AlgId algId) {
-      return STANDARD_DIGESTS.stream().filter(d -> d.algId().equals(algId)).findFirst();
+      if (algId.equals(SHA_256)) {
+        return Optional.ofNullable(sha256);
+      }
+      if (algId.equals(SHA_512)) {
+        return Optional.ofNullable(sha512);
+      }
+      return Optional.empty();
     }
   }
 }
