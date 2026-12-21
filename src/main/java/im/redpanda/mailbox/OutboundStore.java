@@ -45,9 +45,10 @@ import org.slf4j.LoggerFactory;
  *   <li>The persisted sequence watermark ({@code seqCountersV1}) is removed together with the items
  *       of that mailbox (T40 semantics: a re-registered mailbox starts at 1 again).
  *   <li>Every counter that is <i>not</i> in the database — the per-mailbox next-sequence and used-
- *       bytes counters — is a projection of the persisted maps, rebuilt on open and after a
- *       rollback (see {@link OutboundMailboxStore#rebuildProjections()}). The overflow flags are
- *       deliberately transient (they mean "deposits were rejected since the last fetch").
+ *       bytes counters, and the number of handles (T211) — is a projection of the persisted maps,
+ *       rebuilt on open and after a rollback (see {@link OutboundMailboxStore#rebuildProjections()}
+ *       and {@link OutboundHandleStore#count()}). The overflow flags are deliberately transient
+ *       (they mean "deposits were rejected since the last fetch").
  * </ol>
  *
  * <p><b>Storage format:</b> the database file is {@code data/outbound_v2_<port>.mapdb}; every value
@@ -296,6 +297,7 @@ public final class OutboundStore {
       }
     }
     mailboxStore.rebuildProjections();
+    handleStore.recount();
   }
 
   /** Closes the database. Waits for a running transaction so no commit is cut in half. */

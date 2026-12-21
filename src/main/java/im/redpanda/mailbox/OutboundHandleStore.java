@@ -33,6 +33,25 @@ public class OutboundHandleStore {
   private final Map<String, HandleRecord> handles;
 
   /**
+   * T211: number of entries in {@link #handles}, kept here so the mailbox cap never has to count
+   * the persisted map (a MapDB hash map without a counter counts by walking all its segments). Read
+   * from the map once on open and after a rollback ({@link #recount()}); every other change goes
+   * through {@link #put}, {@link #putWithinCap} and {@link #remove}, which adjust it. Guarded by
+   * the store lock. Not persisted.
+   */
+  private int handleCount;
+
+  /** Outcome of {@link #putWithinCap}. */
+  public enum PutOutcome {
+    /** The oh_id had no handle; a new one was stored. */
+    CREATED,
+    /** The oh_id already had a handle (expired or not); it was overwritten. */
+    RENEWED,
+    /** The oh_id had no handle and the store already holds the maximum; nothing was stored. */
+    REFUSED_CAP
+  }
+
+  /**
    * The lease a client holds on a mailbox of this node.
    *
    * <p>T117 (TD111): persisted as explicit JSON, not with MapDB's {@code Serializer.JAVA}. That
@@ -99,6 +118,7 @@ public class OutboundHandleStore {
   OutboundHandleStore(OutboundStore owner, Map<String, HandleRecord> handles) {
     this.owner = owner;
     this.handles = handles;
+    this.handleCount = handles.size();
   }
 
   /** Registers (or renews — idempotent overwrite) the handle for an oh_id. */
@@ -106,9 +126,48 @@ public class OutboundHandleStore {
     String handleKey = ohId.toHex();
     owner.tx(
         () -> {
-          handles.put(handleKey, record);
+          if (handles.put(handleKey, record) == null) {
+            handleCount++;
+          }
           owner.markDirty();
         });
+  }
+
+  /**
+   * T211: like {@link #put}, but a handle for an oh_id that has none yet is only created while
+   * fewer than {@code maxHandles} handles are stored. Renewing an existing handle is never refused.
+   * Check and write are one transaction, so concurrent registers cannot overshoot the bound.
+   */
+  public PutOutcome putWithinCap(OhId ohId, HandleRecord record, int maxHandles) {
+    String handleKey = ohId.toHex();
+    return owner.tx(
+        () -> {
+          if (handles.containsKey(handleKey)) {
+            handles.put(handleKey, record);
+            owner.markDirty();
+            return PutOutcome.RENEWED;
+          }
+          if (handleCount >= maxHandles) {
+            return PutOutcome.REFUSED_CAP;
+          }
+          handles.put(handleKey, record);
+          handleCount++;
+          owner.markDirty();
+          return PutOutcome.CREATED;
+        });
+  }
+
+  /**
+   * T211: number of stored handles, expired ones that the cleanup has not removed yet included.
+   * O(1), see {@link #handleCount}.
+   */
+  public int count() {
+    return owner.read(() -> handleCount);
+  }
+
+  /** Re-reads {@link #handleCount} from the map; the store calls this after a rollback. */
+  void recount() {
+    handleCount = handles.size();
   }
 
   public HandleRecord get(OhId ohId) {
@@ -182,6 +241,7 @@ public class OutboundHandleStore {
     owner.tx(
         () -> {
           if (handles.remove(handleKey) != null) {
+            handleCount--;
             owner.markDirty();
           }
         });

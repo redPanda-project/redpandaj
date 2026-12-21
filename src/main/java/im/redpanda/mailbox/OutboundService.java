@@ -5,6 +5,8 @@ import im.redpanda.core.Command;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundAuth.AuthResult;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
+import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.AckFetchResponse;
 import im.redpanda.outbound.v1.FetchRequest;
@@ -21,7 +23,10 @@ import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
 import im.redpanda.transport.Peer;
 import java.lang.ref.WeakReference;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Deque;
@@ -29,6 +34,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 public class OutboundService {
 
@@ -77,24 +84,31 @@ public class OutboundService {
   private static final int MIN_NONCE_BYTES = 8;
   private static final int MAX_NONCE_BYTES = 64;
 
-  /**
-   * Server-side maximum for {@code FetchRequest.limit} (T211). A larger requested limit is clamped
-   * to this value after the signature check (the signature covers the client's original limit, the
-   * signed byte layout is unchanged); a limit of 0 or below is passed through unchanged and yields
-   * no items.
-   *
-   * <p>Why 250: the light client asks for 50 items per fetch (fixed in {@code
-   * RedPandaLightClient.fetchMessages}), so 250 is five times its request and never affects it. It
-   * is half of {@link OutboundMailboxStore#MAX_ITEMS_PER_MAILBOX} (500), so a full mailbox is still
-   * delivered in two fetches by a client that follows {@code next_cursor}; {@code next_cursor} is
-   * the last returned item, so a clamped fetch continues seamlessly on the next request.
-   */
-  static final int MAX_FETCH_LIMIT = 250;
+  // T211: every request limit (per connection, per source, the mailbox cap, the fetch limit clamp)
+  // is defined with its rationale in MailboxLimits.
 
-  // MS02b: register rate limit per connection (handle-store exhaustion defense).
-  // Counted per RegisterOhRequest before signature verification, sliding window.
-  static final int REGISTER_LIMIT_PER_WINDOW = 5;
-  static final long REGISTER_WINDOW_MS = 60_000;
+  /**
+   * The source a request is counted against when its connection has no remote address (see {@link
+   * #sourceAddressOf(Peer)}): all such requests share this one bucket, so lacking an address never
+   * means escaping the limit.
+   */
+  static final InetAddress UNKNOWN_SOURCE = unspecifiedIpv4();
+
+  private final Function<Peer, InetAddress> sourceAddress;
+
+  /** Clock of the register windows and the per-source limiters (monotonic, nanoseconds). */
+  private final LongSupplier nanoClock;
+
+  private final SourceRateLimiter registerBySource;
+  private final SourceRateLimiter fetchBySource;
+  private final SourceRateLimiter ackBySource;
+  private final SourceRateLimiter subscribeBySource;
+
+  private final LimitHitLog registerSourceHits;
+  private final LimitHitLog mailboxCapHits;
+  private final LimitHitLog fetchSourceHits;
+  private final LimitHitLog ackSourceHits;
+  private final LimitHitLog subscribeSourceHits;
 
   /**
    * Register timestamps per connection. WeakHashMap so entries vanish with the Peer object after
@@ -121,10 +135,74 @@ public class OutboundService {
    *     Both facades come from it, so a revoke removes the handle and its mailbox in one commit.
    */
   public OutboundService(OutboundStore store) {
+    this(store, System::nanoTime, OutboundService::sourceAddressOf);
+  }
+
+  /**
+   * @param nanoClock monotonic clock of the per-source limiters and of the limit log throttle
+   * @param sourceAddress the remote address a request of a connection is counted against
+   */
+  OutboundService(
+      OutboundStore store, LongSupplier nanoClock, Function<Peer, InetAddress> sourceAddress) {
     this.store = store;
     this.handleStore = store.handles();
     this.mailboxStore = store.mailbox();
     this.auth = new OutboundAuth();
+    this.sourceAddress = sourceAddress;
+    this.nanoClock = nanoClock;
+    this.registerBySource =
+        new SourceRateLimiter(
+            MailboxLimits.REGISTER_PER_SOURCE_BURST,
+            MailboxLimits.REGISTER_PER_SOURCE_REFILL_PER_MINUTE / 60.0,
+            MailboxLimits.MAX_TRACKED_SOURCES,
+            nanoClock);
+    this.fetchBySource =
+        new SourceRateLimiter(
+            MailboxLimits.FETCH_PER_SOURCE_BURST,
+            MailboxLimits.FETCH_PER_SOURCE_REFILL_PER_SECOND,
+            MailboxLimits.MAX_TRACKED_SOURCES,
+            nanoClock);
+    this.ackBySource =
+        new SourceRateLimiter(
+            MailboxLimits.ACK_PER_SOURCE_BURST,
+            MailboxLimits.ACK_PER_SOURCE_REFILL_PER_SECOND,
+            MailboxLimits.MAX_TRACKED_SOURCES,
+            nanoClock);
+    this.subscribeBySource =
+        new SourceRateLimiter(
+            MailboxLimits.SUBSCRIBE_PER_SOURCE_BURST,
+            MailboxLimits.SUBSCRIBE_PER_SOURCE_REFILL_PER_SECOND,
+            MailboxLimits.MAX_TRACKED_SOURCES,
+            nanoClock);
+    this.registerSourceHits = new LimitHitLog("register per source", nanoClock);
+    this.mailboxCapHits = new LimitHitLog("mailbox cap (new mailbox)", nanoClock);
+    this.fetchSourceHits = new LimitHitLog("fetch per source", nanoClock);
+    this.ackSourceHits = new LimitHitLog("ack per source", nanoClock);
+    this.subscribeSourceHits = new LimitHitLog("subscribe per source", nanoClock);
+  }
+
+  /**
+   * T211: the address requests of {@code peer} are counted against — the remote address of its
+   * socket, the same address the inbound handshake limit uses. A connection without one (no socket,
+   * or not connected any more) is counted against {@link #UNKNOWN_SOURCE}.
+   */
+  static InetAddress sourceAddressOf(Peer peer) {
+    SocketChannel channel = peer.getSocketChannel();
+    if (channel != null) {
+      InetAddress remote = channel.socket().getInetAddress();
+      if (remote != null) {
+        return remote;
+      }
+    }
+    return UNKNOWN_SOURCE;
+  }
+
+  private static InetAddress unspecifiedIpv4() {
+    try {
+      return InetAddress.getByAddress(new byte[4]);
+    } catch (UnknownHostException e) {
+      throw new IllegalStateException("a 4-byte address is always valid", e);
+    }
   }
 
   public void handleRegister(Peer peer, RegisterOhRequest req) {
@@ -142,7 +220,16 @@ public class OutboundService {
     }
 
     // MS02b: rate-limit registers per connection before the (expensive) signature check
-    if (registerRateLimited(peer, now)) {
+    if (registerRateLimited(peer, nanoClock.getAsLong() / 1_000_000L)) {
+      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+      return;
+    }
+
+    // T211: and per source address, which a new connection does not reset. Renewals count too:
+    // before the signature check a renewal cannot be told apart from a request naming an oh_id.
+    InetAddress source = sourceAddress.apply(peer);
+    if (!registerBySource.tryAcquire(source)) {
+      registerSourceHits.record(source);
       sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
       return;
     }
@@ -174,7 +261,13 @@ public class OutboundService {
     HandleRecord handleRecord =
         new HandleRecord(req.getOhAuthPublicKey().toByteArray(), now, validExpiresAt);
 
-    handleStore.put(ohId, handleRecord);
+    // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES; a renewal always.
+    if (handleStore.putWithinCap(ohId, handleRecord, MailboxLimits.MAX_MAILBOXES)
+        == PutOutcome.REFUSED_CAP) {
+      mailboxCapHits.record(source);
+      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+      return;
+    }
 
     // MS02b: make the fresh handle resolvable via the DHT announce. Best-effort — a failing
     // announce hook must never break the register flow (the handle is already stored).
@@ -202,6 +295,14 @@ public class OutboundService {
     // Input validation
     if (ohId == null || outOfRange(nonce.length, MIN_NONCE_BYTES, MAX_NONCE_BYTES)) {
       sendFetchResponse(peer, Status.BAD_REQUEST, 0, List.of(), false);
+      return;
+    }
+
+    // T211: per-source limit before the store lookup and the signature check
+    InetAddress source = sourceAddress.apply(peer);
+    if (!fetchBySource.tryAcquire(source)) {
+      fetchSourceHits.record(source);
+      sendFetchResponse(peer, Status.RATE_LIMIT, 0, List.of(), false);
       return;
     }
 
@@ -259,7 +360,7 @@ public class OutboundService {
     // covers the client's original limit). next_cursor below is the last returned item, so a
     // clamped client simply continues on its next fetch. A limit <= 0 passes through unchanged
     // and returns no items.
-    int limit = Math.min(req.getLimit(), MAX_FETCH_LIMIT);
+    int limit = Math.min(req.getLimit(), MailboxLimits.MAX_FETCH_LIMIT);
 
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
     List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor);
@@ -332,6 +433,14 @@ public class OutboundService {
     // Input validation
     if (ohId == null || outOfRange(nonce.length, MIN_NONCE_BYTES, MAX_NONCE_BYTES)) {
       sendSubscribeResponse(peer, Status.BAD_REQUEST);
+      return;
+    }
+
+    // T211: per-source limit before the store lookup and the signature check
+    InetAddress source = sourceAddress.apply(peer);
+    if (!subscribeBySource.tryAcquire(source)) {
+      subscribeSourceHits.record(source);
+      sendSubscribeResponse(peer, Status.RATE_LIMIT);
       return;
     }
 
@@ -410,6 +519,14 @@ public class OutboundService {
     // Input validation
     if (ohId == null || outOfRange(nonce.length, MIN_NONCE_BYTES, MAX_NONCE_BYTES)) {
       sendAckFetchResponse(peer, Status.BAD_REQUEST);
+      return;
+    }
+
+    // T211: per-source limit before the store lookup and the signature check
+    InetAddress source = sourceAddress.apply(peer);
+    if (!ackBySource.tryAcquire(source)) {
+      ackSourceHits.record(source);
+      sendAckFetchResponse(peer, Status.RATE_LIMIT);
       return;
     }
 
@@ -544,23 +661,73 @@ public class OutboundService {
 
   /**
    * Sliding-window register rate limit per connection: returns true (and rejects) if more than
-   * {@link #REGISTER_LIMIT_PER_WINDOW} registers arrived within {@link #REGISTER_WINDOW_MS}.
+   * {@link MailboxLimits#REGISTER_LIMIT_PER_WINDOW} registers arrived within {@link
+   * MailboxLimits#REGISTER_WINDOW_MS}. {@code nowMs} is read from the monotonic clock (T211; it
+   * used to be the wall clock), so a wall-clock jump neither opens nor closes the window early.
+   *
+   * <p>Bounded: at most {@link MailboxLimits#REGISTER_LIMIT_PER_WINDOW} timestamps per connection,
+   * and the entry of a connection goes away with its {@code Peer} object (weak key), not on
+   * disconnect.
    */
-  private boolean registerRateLimited(Peer peer, long now) {
+  private boolean registerRateLimited(Peer peer, long nowMs) {
     Deque<Long> history;
     // computeIfAbsent is not covered by the synchronizedMap wrapper — do get-or-create atomically
     synchronized (registerHistory) {
       history = registerHistory.computeIfAbsent(peer, p -> new ArrayDeque<>());
     }
     synchronized (history) {
-      while (!history.isEmpty() && now - history.peekFirst() > REGISTER_WINDOW_MS) {
+      while (!history.isEmpty() && nowMs - history.peekFirst() > MailboxLimits.REGISTER_WINDOW_MS) {
         history.pollFirst();
       }
-      if (history.size() >= REGISTER_LIMIT_PER_WINDOW) {
+      if (history.size() >= MailboxLimits.REGISTER_LIMIT_PER_WINDOW) {
         return true;
       }
-      history.addLast(now);
+      history.addLast(nowMs);
       return false;
+    }
+  }
+
+  /**
+   * T211: counts refusals of one limit kind and logs them as one summary line at most once per
+   * {@link MailboxLimits#LIMIT_HIT_LOG_INTERVAL_MS}: the first refusal right away, later ones with
+   * the next refusal after the interval. No stack trace, no per-request line.
+   */
+  static final class LimitHitLog {
+    private final String kind;
+    private final LongSupplier nanoClock;
+
+    /** Guarded by {@code this}. */
+    private long unreported;
+
+    private long lastLogNanos;
+    private boolean logged;
+
+    LimitHitLog(String kind, LongSupplier nanoClock) {
+      this.kind = kind;
+      this.nanoClock = nanoClock;
+    }
+
+    /**
+     * Counts one refusal for {@code source}.
+     *
+     * @return whether this call wrote the summary line
+     */
+    synchronized boolean record(InetAddress source) {
+      unreported++;
+      long now = nanoClock.getAsLong();
+      if (logged && now - lastLogNanos < MailboxLimits.LIMIT_HIT_LOG_INTERVAL_MS * 1_000_000L) {
+        return false;
+      }
+      logger.warn(
+          "mailbox limit '{}': refused {} request(s) with RATE_LIMIT since the last report"
+              + " (latest source {})",
+          kind,
+          unreported,
+          SourceRateLimiter.sourceOf(source));
+      unreported = 0;
+      lastLogNanos = now;
+      logged = true;
+      return true;
     }
   }
 
