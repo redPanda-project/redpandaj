@@ -153,6 +153,14 @@ class GarlicNestedContentBoundsTest {
   }
 
   @Test
+  void rejectsMalformedNestedContentWithNegativeLengthLandingExactlyOnTheEnd() throws Exception {
+    // [count 3][len 4][4][len -8]: entry 0 covers bytes 8..12, entry 1 jumps back to byte 8, entry
+    // 2 reads length 4 there and ends exactly at the end, so only the negative-length check (not
+    // the trailing-bytes check) catches it
+    assertRejected(ByteBuffer.allocate(16).putInt(3).putInt(4).putInt(4).putInt(-8).array());
+  }
+
+  @Test
   void boundsNestedLengthMaxValue() throws Exception {
     // exactly Integer.MAX_VALUE: HotSpot refuses such an array up front without allocating
     assertRejected(ByteBuffer.allocate(8).putInt(1).putInt(Integer.MAX_VALUE).array());
@@ -301,6 +309,39 @@ class GarlicNestedContentBoundsTest {
   @Test
   void forwardsALayerForAnotherNodeNestedAtTheLimit() throws Exception {
     assertForeignLayerHandledAtDepth(NESTING_LIMIT);
+  }
+
+  @Test
+  void boundsNestingDepthDropsALayerForAnotherNodeBeyondTheLimit() throws Exception {
+    GarlicMessage foreign = new GarlicMessage(us, new NodeId());
+    foreign.addGMContent(new GMAck(767676));
+    byte[] foreignBytes = foreign.getContent().clone();
+
+    int depth = NESTING_LIMIT + 1;
+    byte[] wire = foreignBytes;
+    for (int i = 1; i < depth; i++) {
+      wire = sealedToUs(plaintext(1, wire));
+    }
+
+    GMContent parsed = parseWithoutThrowing(wire);
+
+    GMContent found = parsed;
+    for (int i = 1; i < NESTING_LIMIT; i++) {
+      assertThat(found).isInstanceOf(GarlicMessage.class);
+      assertThat(((GarlicMessage) found).isTargetedToUs()).isTrue();
+      List<GMContent> nested = ((GarlicMessage) found).getGMContent();
+      assertThat(nested).hasSize(1);
+      found = nested.get(0);
+    }
+    assertThat(found).isInstanceOf(GarlicMessage.class);
+    assertThat(((GarlicMessage) found).isTargetedToUs()).isTrue();
+    assertThat(((GarlicMessage) found).getGMContent())
+        .as("the layer beyond the limit is not returned as nested content")
+        .noneMatch(GarlicMessage.class::isInstance);
+    assertThat(GMStoreManager.put(new GarlicMessage(us, foreignBytes)))
+        .as("the layer beyond the limit was not put into the dedup store")
+        .isFalse();
+    assertDroppedQuietly(TOO_DEEP_LINE);
   }
 
   // ---------------------------------------------------------------- helpers
