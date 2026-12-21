@@ -929,13 +929,19 @@ class BoundedContextArchitectureTest {
           "javax.crypto.spec.GCMParameterSpec",
           "javax.crypto.spec.IvParameterSpec", // ChaCha20-Poly1305 nonce (2026-12-21)
           "javax.crypto.spec.SecretKeySpec",
+          "org.bouncycastle.crypto.SecretWithEncapsulation", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.agreement.X25519Agreement",
           "org.bouncycastle.crypto.digests.SHA256Digest",
           "org.bouncycastle.crypto.digests.SHA512Digest", // HKDF-SHA-512 (2026-12-21)
           "org.bouncycastle.crypto.generators.HKDFBytesGenerator",
+          "org.bouncycastle.crypto.kems.MLKEMExtractor", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.kems.MLKEMGenerator", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.Ed25519PublicKeyParameters",
           "org.bouncycastle.crypto.params.HKDFParameters",
+          "org.bouncycastle.crypto.params.MLKEMParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.MLKEMPublicKeyParameters", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.params.X25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.X25519PublicKeyParameters",
           "org.bouncycastle.crypto.signers.Ed25519Signer",

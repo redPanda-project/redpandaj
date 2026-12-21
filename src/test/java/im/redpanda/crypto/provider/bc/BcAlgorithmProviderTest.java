@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 class BcAlgorithmProviderTest {
 
   private static final AlgId X25519_DHKEM = AlgId.of(0x0101);
+  private static final AlgId ML_KEM_1024 = AlgId.of(0x0103);
   private static final AlgId X25519 = AlgId.of(0x0181);
   private static final AlgId ED25519 = AlgId.of(0x0201);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
@@ -41,6 +42,7 @@ class BcAlgorithmProviderTest {
   @Test
   void handsOutEachAlgorithmInItsRoleOnly() {
     assertThat(provider.diffieHellman(X25519)).containsInstanceOf(BcX25519.class);
+    assertThat(provider.kem(ML_KEM_1024)).containsInstanceOf(BcMlKem1024.class);
     assertThat(provider.signer(ED25519)).containsInstanceOf(BcEd25519.class);
     assertThat(provider.verifier(ED25519)).containsInstanceOf(BcEd25519.class);
     assertThat(provider.aead(AES_256_GCM)).containsInstanceOf(BcAes256Gcm.class);
@@ -56,6 +58,7 @@ class BcAlgorithmProviderTest {
     for (AlgId algId :
         new AlgId[] {
           X25519,
+          ML_KEM_1024,
           ED25519,
           AES_256_GCM,
           CHACHA20_POLY1305,
@@ -64,7 +67,7 @@ class BcAlgorithmProviderTest {
           SHA_256,
           SHA_512
         }) {
-      assertThat(provider.kem(algId)).isEmpty();
+      assertThat(provider.kem(algId).isPresent()).isEqualTo(algId.equals(ML_KEM_1024));
       assertThat(provider.diffieHellman(algId).isPresent()).isEqualTo(algId.equals(X25519));
       assertThat(provider.signer(algId).isPresent()).isEqualTo(algId.equals(ED25519));
       assertThat(provider.verifier(algId).isPresent()).isEqualTo(algId.equals(ED25519));
@@ -77,6 +80,7 @@ class BcAlgorithmProviderTest {
   @Test
   void everyPortReportsTheAlgIdItWasLookedUpWith() {
     assertThat(provider.diffieHellman(X25519).orElseThrow().algId()).isEqualTo(X25519);
+    assertThat(provider.kem(ML_KEM_1024).orElseThrow().algId()).isEqualTo(ML_KEM_1024);
     assertThat(provider.signer(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
     assertThat(provider.verifier(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
     assertThat(provider.aead(AES_256_GCM).orElseThrow().algId()).isEqualTo(AES_256_GCM);
@@ -88,14 +92,17 @@ class BcAlgorithmProviderTest {
   }
 
   /**
-   * The provider does not offer DHKEM or ML-DSA-87 yet; raw X25519 is not a KEM. ChaCha20-Poly1305
-   * and HKDF-SHA-512 are offered (above) although no suite row uses them yet.
+   * The provider does not offer DHKEM or ML-DSA-87 yet; raw X25519 is not a KEM, ML-KEM-1024 not a
+   * Diffie-Hellman. ChaCha20-Poly1305, HKDF-SHA-512 and ML-KEM-1024 are offered (above) although no
+   * suite row uses them yet.
    */
   @Test
   void doesNotKnowWhatItDoesNotShip() {
     assertThat(provider.kem(X25519_DHKEM)).isEmpty();
     assertThat(provider.kem(X25519)).isEmpty();
     assertThat(provider.diffieHellman(X25519_DHKEM)).isEmpty();
+    assertThat(provider.diffieHellman(ML_KEM_1024)).isEmpty();
+    assertThat(provider.kem(AlgId.of(0x0120))).isEmpty();
     assertThat(provider.signer(AlgId.of(0x0203))).isEmpty();
     assertThat(provider.aead(AlgId.of(0x0303))).isEmpty();
     assertThat(provider.kdf(AlgId.of(0x0403))).isEmpty();
