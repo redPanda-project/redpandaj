@@ -195,7 +195,7 @@ public class ConnectionHandler extends Thread {
     return port;
   }
 
-  private int bindToNextAvailablePort(int port, ServerSocketChannel serverSocketChannel) {
+  int bindToNextAvailablePort(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("searching port to bind to...");
     boolean bound = false;
     while (!bound) {
@@ -203,7 +203,8 @@ public class ConnectionHandler extends Thread {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
-        System.out.println("could not bound to port: %s".formatted(port));
+        logger.info(
+            "could not bind to port {}: {}: {}", port, e.getClass().getName(), e.getMessage());
         port++;
       }
     }
@@ -211,7 +212,7 @@ public class ConnectionHandler extends Thread {
     return port;
   }
 
-  private void bindToSpecificPortWithBlocking(int port, ServerSocketChannel serverSocketChannel) {
+  void bindToSpecificPortWithBlocking(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("bin to specific port %s ...".formatted(port));
     boolean bound = false;
     while (!bound) {
@@ -219,7 +220,11 @@ public class ConnectionHandler extends Thread {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
-        System.out.println("could not bound to port: %s, retry".formatted(port));
+        logger.info(
+            "could not bind to port {}, retrying: {}: {}",
+            port,
+            e.getClass().getName(),
+            e.getMessage());
         try {
           sleep(1000L);
         } catch (InterruptedException ex) {
