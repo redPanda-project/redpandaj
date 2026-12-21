@@ -929,6 +929,23 @@ public class ConnectionHandler extends Thread {
       Log.put("Handshake failed with throwable...", 5);
       Log.sentry(e);
       key.cancel();
+    } finally {
+      removeHandshakeIfClosed(key);
+    }
+  }
+
+  /**
+   * Every rejection on the handshake path closes the socket: a public key that does not match the
+   * announced KademliaId or does not decode, a degenerate ephemeral key, a wrong first encrypted
+   * command, an unsupported protocol version, a connection to ourselves. Such a handshake is over,
+   * so it leaves {@link #peerInHandshakes} in the same event instead of waiting for the reaper in
+   * {@code PeerJobs}. A completed handshake is no longer the key's attachment (it was handed to its
+   * {@link Peer} and removed in {@link #setupConnection}).
+   */
+  private void removeHandshakeIfClosed(SelectionKey key) {
+    if (key.attachment() instanceof PeerInHandshake peerInHandshake
+        && !peerInHandshake.getSocketChannel().isOpen()) {
+      removePeerInHandshake(peerInHandshake);
     }
   }
 
