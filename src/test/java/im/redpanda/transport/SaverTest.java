@@ -9,8 +9,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.testutil.ConcurrencyTestSupport;
-import java.io.File;
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -20,20 +18,44 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
 class SaverTest {
 
-  private static final String TEST_SAVE_DIR = "data";
-  private static final String TEST_FILE = TEST_SAVE_DIR + "/peers.json";
-  private static final String TEST_TMP_FILE = TEST_FILE + ".tmp";
-  private static final String LEGACY_FILE = TEST_SAVE_DIR + "/peers.dat";
+  /**
+   * The peers directory of each test. {@code Saver} defaults to the {@code data} directory of the
+   * working directory, which all Surefire forks share: {@code ServerShutdownIdempotencyTest}
+   * running in another fork used to overwrite or rename away the file under this class.
+   */
+  @TempDir Path saveDir;
+
+  /** The value of {@link Saver#PEERS_DIR_PROPERTY} before this test, {@code null} if unset. */
+  private String previousPeersDir;
 
   @BeforeEach
+  void usePrivatePeersDir() {
+    previousPeersDir = System.setProperty(Saver.PEERS_DIR_PROPERTY, saveDir.toString());
+  }
+
   @AfterEach
-  void cleanUp() throws IOException {
-    Files.deleteIfExists(Path.of(TEST_FILE));
-    Files.deleteIfExists(Path.of(TEST_TMP_FILE));
-    Files.deleteIfExists(Path.of(LEGACY_FILE));
+  void restorePreviousPeersDir() {
+    if (previousPeersDir == null) {
+      System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+    } else {
+      System.setProperty(Saver.PEERS_DIR_PROPERTY, previousPeersDir);
+    }
+  }
+
+  private Path peersFile() {
+    return saveDir.resolve("peers.json");
+  }
+
+  private Path tmpPeersFile() {
+    return saveDir.resolve("peers.json.tmp");
+  }
+
+  private Path legacyFile() {
+    return saveDir.resolve("peers.dat");
   }
 
   @Test
@@ -51,8 +73,7 @@ class SaverTest {
     Saver.savePeers(peers);
 
     // Verify file creation
-    File file = new File(TEST_FILE);
-    assertTrue(file.exists());
+    assertTrue(Files.exists(peersFile()));
 
     // Load peers
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
@@ -133,8 +154,7 @@ class SaverTest {
 
     Saver.savePeers(peers);
 
-    File file = new File(TEST_FILE);
-    assertTrue(file.exists());
+    assertTrue(Files.exists(peersFile()));
 
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
 
@@ -171,17 +191,11 @@ class SaverTest {
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
     assertEquals(1, loadedPeers.size());
     assertNotNull(loadedPeers.get(peer.getKademliaId()));
-    assertFalse(new File(TEST_TMP_FILE).exists());
+    assertFalse(Files.exists(tmpPeersFile()));
   }
 
   @Test
   void loadMissingFile() {
-    // Ensure file does not exist
-    File file = new File(TEST_FILE);
-    if (file.exists()) {
-      file.delete();
-    }
-
     // Load peers
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
 
@@ -192,12 +206,8 @@ class SaverTest {
 
   @Test
   void loadCorruptedFile() throws Exception {
-    // Determine path
-    // Create directory if needed
-    new File(TEST_SAVE_DIR).mkdirs();
-
     // Write garbage content
-    Files.writeString(Path.of(TEST_FILE), "This is not a state document");
+    Files.writeString(peersFile(), "This is not a state document");
 
     // Load peers
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
@@ -213,13 +223,12 @@ class SaverTest {
    */
   @Test
   void legacyPeersDatIsNotReadAndNotDeleted() throws Exception {
-    new File(TEST_SAVE_DIR).mkdirs();
-    Files.write(Path.of(LEGACY_FILE), new byte[] {(byte) 0xac, (byte) 0xed, 0, 5});
+    Files.write(legacyFile(), new byte[] {(byte) 0xac, (byte) 0xed, 0, 5});
 
     Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
 
     assertTrue(loadedPeers.isEmpty());
-    assertTrue(new File(LEGACY_FILE).exists(), "the legacy file must be kept, not deleted");
+    assertTrue(Files.exists(legacyFile()), "the legacy file must be kept, not deleted");
   }
 
   /** A peers file of a future schema version is treated like a corrupt one. */
@@ -231,8 +240,8 @@ class SaverTest {
     peers.add(peer);
     Saver.savePeers(peers);
 
-    String json = Files.readString(Path.of(TEST_FILE));
-    Files.writeString(Path.of(TEST_FILE), json.replace("\"version\":1", "\"version\":42"));
+    String json = Files.readString(peersFile());
+    Files.writeString(peersFile(), json.replace("\"version\":1", "\"version\":42"));
 
     assertTrue(Saver.loadPeers().isEmpty());
   }
@@ -247,7 +256,7 @@ class SaverTest {
 
     Saver.savePeers(peers);
 
-    String written = Files.readString(Path.of(TEST_FILE));
+    String written = Files.readString(peersFile());
     assertTrue(written.startsWith("{\"format\":\"redpanda-peers\",\"version\":1"), written);
     assertFalse(written.contains("im.redpanda"), "no fully qualified class name may be pinned");
   }
@@ -281,8 +290,8 @@ class SaverTest {
     peers.add(peer);
     Saver.savePeers(peers);
 
-    String json = Files.readString(Path.of(TEST_FILE));
-    Files.writeString(Path.of(TEST_FILE), json.replace("\"port\":1234", "\"port\":0"));
+    String json = Files.readString(peersFile());
+    Files.writeString(peersFile(), json.replace("\"port\":1234", "\"port\":0"));
 
     assertTrue(Saver.loadPeers().isEmpty());
   }
@@ -295,8 +304,8 @@ class SaverTest {
     peers.add(peer);
     Saver.savePeers(peers);
 
-    String json = Files.readString(Path.of(TEST_FILE));
-    Files.writeString(Path.of(TEST_FILE), json.replace("\"retries\":0", "\"retries\":-1"));
+    String json = Files.readString(peersFile());
+    Files.writeString(peersFile(), json.replace("\"retries\":0", "\"retries\":-1"));
 
     assertTrue(Saver.loadPeers().isEmpty());
   }

@@ -1,5 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <FindBugsFilter>
+    <!-- Saver builds the peers file paths from the system property redpanda.peers.dir (default
+         "data"). The value comes from the operator's own JVM flags (tests set it so that Surefire
+         forks don't share data/peers.json), the same trust level as the redpanda.update.*.path
+         overrides of UpdateTransfer (which go through Path.of and are not reported); nothing a peer
+         sends reaches it. Only these three methods and only this pattern. -->
+    <Match>
+        <Class name="im.redpanda.transport.Saver"/>
+        <Or>
+            <Method name="peersFile"/>
+            <Method name="tmpPeersFile"/>
+            <Method name="legacyPeersFile"/>
+        </Or>
+        <Bug pattern="PATH_TRAVERSAL_IN"/>
+    </Match>
     <!-- Generated protobuf code (target/generated-sources/protobuf, java_package of the .proto
          files under src/main/proto), not ours to fix (TD073). No hand-written production class lives in
          these packages (only tests do, and SpotBugs does not analyse them). -->
