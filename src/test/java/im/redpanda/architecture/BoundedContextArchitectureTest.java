@@ -418,8 +418,8 @@ class BoundedContextArchitectureTest {
   //         -> idsAreNamedByNumberInTheCryptoCoreOnly() over ID_NAMING_PACKAGES (exact packages;
   //            crypto.policy, crypto.identity, crypto.proto and any further crypto.* package name
   //            no id by number), PolicyIdByNumberFixture
-  //  §3.3 "the seed expansion per algorithm fixed in the registry", §8.2 "fixed-purpose
-  //       algorithms are named registry values that crypto.suite hands out" (T216)
+  //  §3.3 "the seed expansion per algorithm fixed in the registry", §8.2 "Fixed-purpose
+  //       algorithms (...) are named registry values that crypto.suite hands out" (T216)
   //         -> NodeId.fromSeed takes the registry value fixedPurpose.nodeSeedExpansion through
   //            Protocol23Suites.nodeSeedExpansion() and Digest.hash(byte[]), both on
   //            CRYPTO_MEMBERS_USED_OUTSIDE (theCryptoCoreIsUsedThroughThePinnedMembersOnly());

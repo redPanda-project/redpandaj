@@ -16,8 +16,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * {@link NodeId#fromSeed} stays byte-identical now that its seed expansion (SHA-256 of the seed
  * into the X25519 encryption key) is a fixed purpose of the crypto registry instead of a hash that
- * {@code identity} names itself (T216). The OH announce records derive their signer from a seed, so
- * a changed expansion would move every announce key.
+ * {@code identity} names itself (T216). The OH announce and channel records derive their NodeId
+ * from a seed, so a changed expansion would change the encryption key of every such record.
  */
 class NodeIdSeedExpansionTest {
 
