@@ -4,6 +4,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import java.nio.ByteBuffer;
@@ -31,6 +32,7 @@ final class RegistryAlgorithms {
   /** Role names of SPEC-crypto-agility §1. */
   static final String ROLE_DH = "DH";
 
+  static final String ROLE_KEM = "KEM";
   static final String ROLE_SIG = "SIG";
   static final String ROLE_AEAD = "AEAD";
   static final String ROLE_KDF = "KDF";
@@ -46,12 +48,25 @@ final class RegistryAlgorithms {
 
   private RegistryAlgorithms() {}
 
+  /**
+   * The raw Diffie-Hellman of a row.
+   *
+   * @throws IllegalStateException for a LINK row over a KEM
+   */
   static DiffieHellman keyAgreementOf(Suite suite) {
     return switch (suite) {
       case LinkSuite link -> link.keyAgreement();
       case OnionSuite onion -> onion.keyAgreement();
       case E2eSuite e2e -> e2e.keyAgreement();
     };
+  }
+
+  /** The algorithm table row of the key agreement of a suite: role DH or KEM. */
+  static Row keyAgreementRowOf(Suite suite) {
+    if (suite instanceof LinkSuite link && link.usesKem()) {
+      return row(link.kem());
+    }
+    return row(keyAgreementOf(suite));
   }
 
   static Aead aeadOf(Suite suite) {
@@ -95,7 +110,7 @@ final class RegistryAlgorithms {
   static List<Row> of(SuiteRegistry registry) {
     Map<String, Row> rows = new LinkedHashMap<>();
     for (Suite suite : registry.suites()) {
-      add(rows, row(keyAgreementOf(suite)));
+      add(rows, keyAgreementRowOf(suite));
       add(rows, row(aeadOf(suite)));
       add(rows, row(kdfOf(suite)));
     }
@@ -156,6 +171,16 @@ final class RegistryAlgorithms {
     lengths.put("seed", dh.seedLength());
     lengths.put("sharedSecret", dh.sharedSecretLength());
     return new Row(dh.algId(), ROLE_DH, Collections.unmodifiableMap(lengths));
+  }
+
+  private static Row row(Kem kem) {
+    Map<String, Integer> lengths = new LinkedHashMap<>();
+    lengths.put("publicKey", kem.publicKeyLength());
+    lengths.put("privateKey", kem.privateKeyLength());
+    lengths.put("seed", kem.seedLength());
+    lengths.put("ciphertext", kem.ciphertextLength());
+    lengths.put("sharedSecret", kem.sharedSecretLength());
+    return new Row(kem.algId(), ROLE_KEM, Collections.unmodifiableMap(lengths));
   }
 
   private static Row row(Signer signer) {

@@ -26,11 +26,13 @@ import java.util.function.Function;
  *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures.
  * </ul>
  *
- * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3, coordinator decision of 2026-12-13): the
- * LINK suite {@code 0x0101} L-C1 is the suite of the new handshake and uses the X25519 DHKEM; it
- * enters the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
+ * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3): {@code 0x0101} L-C1 and {@code 0x0102} L-C2
+ * are reserved ids and are not shipped; the LINK suites of protocol 24 are {@code 0x0111} L-H1 and
+ * {@code 0x0112} L-H2 over the named hybrid KEM RP-MLKEM1024-X25519 ({@code 0x0120}), and they
+ * enter the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
  * own row {@code 0x0100} L-P23, which is deleted with protocol 23 at the flag day. A registry id is
- * never redefined. O-C1 and E-C1 keep raw X25519 as their composition and are listed as specified.
+ * never redefined; {@code crypto-registry-published.txt} keeps every published row. O-C1 and E-C1
+ * keep raw X25519 as their composition and are listed as specified.
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
  * shared with the light client. Reserved and post-quantum rows arrive with their phases.
@@ -41,7 +43,7 @@ import java.util.function.Function;
  */
 final class StandardSuites {
 
-  /** The protocol-23 link; never reuse 0x0101 (L-C1, phase 2) for it. */
+  /** The protocol-23 link; never reuse the reserved 0x0101 (L-C1) or 0x0102 (L-C2) for it. */
   static final SuiteId L_P23 = SuiteId.of(0x0100);
 
   static final SuiteId O_C1 = SuiteId.of(0x0201);
