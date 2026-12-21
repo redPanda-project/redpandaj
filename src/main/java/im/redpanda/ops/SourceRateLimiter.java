@@ -75,6 +75,16 @@ public final class SourceRateLimiter {
     }
   }
 
+  /** The answer of {@link #acquire(InetAddress)}. */
+  public enum Decision {
+    /** Every bucket concerned had a token; one was taken from each. */
+    GRANTED,
+    /** The bucket of the source itself (IPv4 address or IPv6 /64) was empty; nothing was taken. */
+    REFUSED_SOURCE,
+    /** The bucket of the /48 of an IPv6 source was empty; nothing was taken. */
+    REFUSED_AGGREGATE
+  }
+
   private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
   /** Making room in a full table frees at least this fraction (1/n) of it at once. */
@@ -259,6 +269,24 @@ public final class SourceRateLimiter {
   }
 
   /**
+   * The /48 of {@code address} as text ({@code 2001:db8:1::/48}) if it is a native IPv6 source, the
+   * only kind with an aggregate; otherwise its source as {@link #sourceOf} gives it.
+   */
+  public static String aggregateOf(InetAddress address) {
+    Source source = sourceOf(address);
+    if (!source.ipv6()) {
+      return source.toString();
+    }
+    long bits = source.bits();
+    return Long.toHexString((bits >>> 48) & 0xffff)
+        + ":"
+        + Long.toHexString((bits >>> 32) & 0xffff)
+        + ":"
+        + Long.toHexString((bits >>> 16) & 0xffff)
+        + "::/48";
+  }
+
+  /**
    * Takes one token from the bucket of {@code address}'s source and, for a native IPv6 source, one
    * from the bucket of its /48.
    *
@@ -266,6 +294,15 @@ public final class SourceRateLimiter {
    *     {@code false} if the source or its /48 is over its limit (then no token is taken)
    */
   public boolean tryAcquire(InetAddress address) {
+    return acquire(address) == Decision.GRANTED;
+  }
+
+  /**
+   * Like {@link #tryAcquire(InetAddress)}, and tells which level refused: the /48 aggregate is
+   * asked first, so {@link Decision#REFUSED_AGGREGATE} means the /48 was out of tokens whatever the
+   * source's own bucket held.
+   */
+  public Decision acquire(InetAddress address) {
     Source source = sourceOf(address);
     long now = nanoClock.getAsLong();
     synchronized (this) {
@@ -274,19 +311,19 @@ public final class SourceRateLimiter {
         aggregate = aggregates.bucketFor(source.bits() >>> 16, now);
         if (aggregate.tokens < 1) {
           rejected++;
-          return false;
+          return Decision.REFUSED_AGGREGATE;
         }
       }
       Bucket bucket = sources.bucketFor(source, now);
       if (bucket.tokens < 1) {
         rejected++;
-        return false;
+        return Decision.REFUSED_SOURCE;
       }
       bucket.tokens -= 1;
       if (aggregate != null) {
         aggregate.tokens -= 1;
       }
-      return true;
+      return Decision.GRANTED;
     }
   }
 
@@ -300,7 +337,10 @@ public final class SourceRateLimiter {
     return aggregates.size();
   }
 
-  /** How many calls of {@link #tryAcquire(InetAddress)} answered {@code false} so far. */
+  /**
+   * How many calls of {@link #tryAcquire(InetAddress)} answered {@code false} (or of {@link
+   * #acquire(InetAddress)} anything but {@link Decision#GRANTED}) so far.
+   */
   public synchronized long rejectedTotal() {
     return rejected;
   }

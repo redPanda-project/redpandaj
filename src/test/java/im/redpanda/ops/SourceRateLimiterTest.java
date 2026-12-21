@@ -340,6 +340,29 @@ class SourceRateLimiterTest {
   }
 
   @Test
+  void acquireTellsWhichLevelRefused() throws Exception {
+    SourceRateLimiter limiter = limiter(2, 0.001, 3, 0.001, 16);
+    InetAddress first = ip("2001:db8:1:1::1");
+
+    assertThat(limiter.acquire(first)).isEqualTo(SourceRateLimiter.Decision.GRANTED);
+    assertThat(limiter.acquire(first)).isEqualTo(SourceRateLimiter.Decision.GRANTED);
+    assertThat(limiter.acquire(first)).isEqualTo(SourceRateLimiter.Decision.REFUSED_SOURCE);
+    InetAddress second = ip("2001:db8:1:2::1");
+    assertThat(limiter.acquire(second)).isEqualTo(SourceRateLimiter.Decision.GRANTED);
+    // the /48 is empty now, while the second /64 still has a token of its own
+    assertThat(limiter.acquire(second)).isEqualTo(SourceRateLimiter.Decision.REFUSED_AGGREGATE);
+    assertThat(limiter.acquire(ip("192.0.2.1"))).isEqualTo(SourceRateLimiter.Decision.GRANTED);
+    assertThat(limiter.rejectedTotal()).isEqualTo(2);
+  }
+
+  @Test
+  void aggregateKeysNameTheSlash48() throws Exception {
+    assertThat(SourceRateLimiter.aggregateOf(ip("2001:db8:1:ffff::1")))
+        .isEqualTo("2001:db8:1::/48");
+    assertThat(SourceRateLimiter.aggregateOf(ip("192.0.2.45"))).isEqualTo("192.0.2.45");
+  }
+
+  @Test
   void ipv4SourcesAreNotLimitedByAnAggregate() throws Exception {
     SourceRateLimiter limiter = limiter(3, 1, 1, 0.001, 16);
 

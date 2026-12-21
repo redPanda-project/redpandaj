@@ -103,8 +103,9 @@ class ConnectionHandlerSourceLimitTest {
 
   @Test
   void theDefaultBurstIsBelowTheGlobalInboundBudget() {
-    // one source alone cannot fill the global socket budget
+    // neither one source nor one /48 alone can fill the global socket budget
     assertThat(ConnectionHandler.INBOUND_HANDSHAKE_BURST).isLessThan(originalMaxInbound);
+    assertThat(ConnectionHandler.INBOUND_HANDSHAKE_AGGREGATE_BURST).isLessThan(originalMaxInbound);
     assertThat(ConnectionHandler.INBOUND_HANDSHAKE_AGGREGATE_BURST)
         .isGreaterThan(ConnectionHandler.INBOUND_HANDSHAKE_BURST);
     assertThat(ConnectionHandler.INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND)
@@ -129,6 +130,42 @@ class ConnectionHandlerSourceLimitTest {
       }
     }
     assertThat(limiter.rejectedTotal()).isZero();
+  }
+
+  @Test
+  void theDefaultLimitNeverRefusesANeighbourInTheSameSlash48() throws Exception {
+    // someone rotates through the /64s of a /48 at 8 connections a second, so that each one is a
+    // fresh /64 and every connection charges the /48; a neighbour in another /64 of the same /48
+    // connects every 10 seconds and must always get through. With a refill of 8/s instead of 16 the
+    // /48 would run dry within the hour.
+    SourceRateLimiter limiter = ConnectionHandler.newInboundHandshakeLimiter(clock::get);
+    InetAddress neighbour = InetAddress.getByName("2001:db8:1:ffff::1");
+    long tick = 125_000_000L; // 8 per second
+    int busyGranted = 0;
+    for (int i = 0; i < 8 * 3600; i++) { // one hour
+      clock.addAndGet(tick);
+      InetAddress busy =
+          InetAddress.getByName("2001:db8:1:" + Integer.toHexString(i % 0x8000) + "::1");
+      if (limiter.tryAcquire(busy)) {
+        busyGranted++;
+      }
+      if (i % 80 == 0) {
+        assertThat(limiter.acquire(neighbour))
+            .as("neighbour at %d s", i / 8)
+            .isEqualTo(SourceRateLimiter.Decision.GRANTED);
+      }
+    }
+    // the rotation itself is not refused either at 8/s: the limit is not what crowds out here
+    assertThat(busyGranted).isEqualTo(8 * 3600);
+  }
+
+  @Test
+  void theRefusalNamesTheLevelThatRefusedAndItsLimits() throws Exception {
+    InetAddress v6 = InetAddress.getByName("2001:db8:1:2::1");
+    assertThat(ConnectionHandler.describeRefusal(v6, SourceRateLimiter.Decision.REFUSED_AGGREGATE))
+        .isEqualTo("the /48 aggregate 2001:db8:1::/48, limit 128 at once and 16.0/s per /48");
+    assertThat(ConnectionHandler.describeRefusal(v6, SourceRateLimiter.Decision.REFUSED_SOURCE))
+        .isEqualTo("the source 2001:db8:1:2::/64, limit 64 at once and 2.0/s per source");
   }
 
   @Test

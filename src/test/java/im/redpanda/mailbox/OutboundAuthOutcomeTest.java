@@ -37,12 +37,13 @@ import org.junit.jupiter.api.Test;
  *   <li>the public key is decoded <em>before</em> the signature length is looked at, so a key that
  *       is no valid encoding wins over a signature of the wrong length;
  *   <li>a key that does not decode is reported as "Signature verification error", not as a failed
- *       verification; since T211 the line names the exception class and message instead of carrying
- *       the stack trace, and is throttled per exception class (see {@link
- *       #errorLine_isThrottledPerExceptionClass()});
+ *       verification; since T211 the line names the exception class and message, and those of its
+ *       cause, instead of carrying the stack trace, and is throttled per exception class and cause
+ *       class (see {@link #errorLine_isThrottledPerExceptionClass()});
  *   <li>a {@code null} key or {@code null} signing bytes end in the same "error" line (a {@code
  *       NullPointerException} caught by the catch-all), a {@code null} signature in the "length"
- *       line.
+ *       line. No caller passes {@code null} from the wire, so since T211 the NPE line carries its
+ *       stack trace (it can only be a programming error).
  * </ul>
  */
 class OutboundAuthOutcomeTest {
@@ -138,8 +139,9 @@ class OutboundAuthOutcomeTest {
   void errorLine_namesTheExceptionWithoutAStackTrace() {
     assertThat(check(null, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage()).contains("NullPointerException");
+    assertThat(events.get(0).getThrown()).isInstanceOf(NullPointerException.class);
 
     byte[] malformed = hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
     assertThat(check(malformed, PAYLOAD, signature))
@@ -169,7 +171,7 @@ class OutboundAuthOutcomeTest {
 
     // another class: its first line is not held back by the InvalidKeyException slot
     assertThat(checkWithClock(auth, "n1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage())
         .contains("NullPointerException")
         .contains("0 suppressed");
@@ -185,7 +187,7 @@ class OutboundAuthOutcomeTest {
         .contains("InvalidKeyException")
         .contains("2 suppressed");
     assertThat(checkWithClock(auth, "n3")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage())
         .contains("NullPointerException")
         .contains("1 suppressed");
@@ -221,6 +223,71 @@ class OutboundAuthOutcomeTest {
         .contains("java.lang.IllegalStateException: verifier broke")
         .contains("0 suppressed");
     assertThat(events.get(0).getThrown()).isSameAs(tiny.failure);
+  }
+
+  /**
+   * A key that does not decode because the library itself failed: the verifier wraps the failure in
+   * an {@link InvalidKeyException}, like {@code BcEd25519.publicKey} does. The line names the
+   * cause, and the pair (exception class, cause class) has its own slot, so the failure is not held
+   * back by a burst of junk keys (an {@code InvalidKeyException} without a cause).
+   */
+  @Test
+  void invalidKeyWithAnotherCause_namesTheCauseAndHasItsOwnSlot() {
+    TinyVerifier tiny = new TinyVerifier();
+    OutboundAuth auth = new OutboundAuth(tiny);
+    long now = System.currentTimeMillis();
+
+    for (int i = 0; i < 5; i++) {
+      events.clear();
+      assertThat(
+              auth.verify(
+                  new byte[] {0x66, 0, 0, 0, 0},
+                  PAYLOAD,
+                  new byte[7],
+                  now,
+                  ohId,
+                  ("m" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertThat(events).hasSize(i == 0 ? 1 : 0);
+    }
+
+    tiny.keyFailure =
+        new InvalidKeyException(
+            "not a valid key encoding", new IllegalStateException("library broke"));
+    for (int i = 0; i < 3; i++) {
+      events.clear();
+      assertThat(
+              auth.verify(
+                  new byte[] {10, 0, 0, 0, 0},
+                  PAYLOAD,
+                  new byte[7],
+                  now,
+                  ohId,
+                  ("w" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      if (i == 0) {
+        assertRejectedWith(ERROR, false);
+        assertThat(events.get(0).getMessage().getFormattedMessage())
+            .contains(
+                "java.security.InvalidKeyException: not a valid key encoding"
+                    + " (cause: java.lang.IllegalStateException: library broke)")
+            .contains("0 suppressed");
+      } else {
+        assertThat(events).as("same cause, same slot").isEmpty();
+      }
+    }
+
+    // a third cause class: its own slot again
+    tiny.keyFailure =
+        new InvalidKeyException("not a valid key encoding", new ArithmeticException("overflow"));
+    events.clear();
+    assertThat(
+            auth.verify(
+                new byte[] {10, 0, 0, 0, 0}, PAYLOAD, new byte[7], now, ohId, "w9".getBytes()))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage())
+        .contains("(cause: java.lang.ArithmeticException: overflow)");
   }
 
   /**
@@ -283,7 +350,7 @@ class OutboundAuthOutcomeTest {
     OutboundAuth auth = new OutboundAuth(() -> clockMs);
 
     assertThat(checkWithClock(auth, "a1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage()).contains("0 suppressed");
 
     for (int i = 0; i < 4; i++) {
@@ -295,13 +362,13 @@ class OutboundAuthOutcomeTest {
 
     clockMs = 1_000_000L + OutboundAuth.ERROR_LOG_INTERVAL_MS;
     assertThat(checkWithClock(auth, "c1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage()).contains("4 suppressed");
 
     // the count restarts after each emitted line
     clockMs += OutboundAuth.ERROR_LOG_INTERVAL_MS;
     assertThat(checkWithClock(auth, "d1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage()).contains("0 suppressed");
   }
 
@@ -410,7 +477,8 @@ class OutboundAuthOutcomeTest {
           .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
       assertRejectedWith(ERROR, false);
       assertThat(events.get(0).getMessage().getFormattedMessage())
-          .contains("java.security.InvalidKeyException");
+          .contains("java.security.InvalidKeyException: not a valid Ed25519 public key encoding")
+          .contains("(cause: java.lang.");
     }
   }
 
@@ -462,11 +530,11 @@ class OutboundAuthOutcomeTest {
   void missingPublicKeyOrSigningBytes_endInTheErrorLine() {
     assertThat(check(null, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage())
         .contains("java.lang.NullPointerException");
     assertThat(check(key, null, signature)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, false);
+    assertRejectedWith(ERROR, true);
     assertThat(events.get(0).getMessage().getFormattedMessage())
         .contains("java.lang.NullPointerException");
   }
@@ -480,6 +548,7 @@ class OutboundAuthOutcomeTest {
     private final AlgId algId = Protocol23Suites.signature().algId();
     private byte[] lastMessage;
     private volatile RuntimeException failure;
+    private volatile InvalidKeyException keyFailure;
 
     @Override
     public AlgId algId() {
@@ -498,6 +567,9 @@ class OutboundAuthOutcomeTest {
 
     @Override
     public PublicKey publicKey(byte[] encoded) throws InvalidKeyException {
+      if (keyFailure != null) {
+        throw keyFailure;
+      }
       if (encoded[0] == 0x66) {
         throw new InvalidKeyException("tiny key does not decode");
       }
