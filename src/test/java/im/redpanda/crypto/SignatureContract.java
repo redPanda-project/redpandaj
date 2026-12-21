@@ -118,13 +118,24 @@ public abstract class SignatureContract {
     KeyPair keys = signer.generateKeyPair();
     byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
 
-    for (int i = 0; i < signature.length; i++) {
+    int[] positions = tamperedSignatureBytes(signature.length);
+    assertThat(positions).isNotEmpty();
+    for (int i : positions) {
       byte[] modified = signature.clone();
       modified[i] ^= 0x01;
       assertThat(verifier.verify(keys.publicKey(), MESSAGE, modified))
           .as("bit flipped in signature byte %d", i)
           .isFalse();
     }
+  }
+
+  /**
+   * The signature bytes {@link #contract_aModifiedSignatureDoesNotVerify()} flips a bit in: every
+   * byte by default. An algorithm whose verification is too slow for one verification per byte of a
+   * large signature may return a documented sample instead.
+   */
+  protected int[] tamperedSignatureBytes(int signatureLength) {
+    return IntStream.range(0, signatureLength).toArray();
   }
 
   @Test
@@ -252,13 +263,22 @@ public abstract class SignatureContract {
     assertThatThrownBy(() -> verifier.publicKey(null)).isInstanceOf(InvalidKeyException.class);
   }
 
+  /**
+   * How many key generations and round trips {@link #contract_oneInstanceServesManyThreads()} runs
+   * in parallel: 64 by default, at least 8. An algorithm with slow signing may lower it.
+   */
+  protected int concurrentRoundTrips() {
+    return 64;
+  }
+
   @Test
   public void contract_oneInstanceServesManyThreads() {
     Signer signer = signer();
     Verifier verifier = verifier();
 
+    int roundTrips = concurrentRoundTrips();
     long verified =
-        IntStream.range(0, 64)
+        IntStream.range(0, roundTrips)
             .parallel()
             .filter(
                 i -> {
@@ -273,7 +293,8 @@ public abstract class SignatureContract {
                 })
             .count();
 
-    assertThat(verified).isEqualTo(64);
+    assertThat(roundTrips).isGreaterThanOrEqualTo(8);
+    assertThat(verified).isEqualTo(roundTrips);
   }
 
   protected static byte[] filled(int length, int value) {

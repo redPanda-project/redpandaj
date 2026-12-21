@@ -20,6 +20,8 @@ class BcAlgorithmProviderTest {
   private static final AlgId ML_KEM_1024_X25519 = AlgId.of(0x0120);
   private static final AlgId X25519 = AlgId.of(0x0181);
   private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId ML_DSA_87 = AlgId.of(0x0203);
+  private static final AlgId SLH_DSA_SHA2_256S = AlgId.of(0x0210);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
   private static final AlgId CHACHA20_POLY1305 = AlgId.of(0x0302);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
@@ -47,6 +49,10 @@ class BcAlgorithmProviderTest {
     assertThat(provider.kem(ML_KEM_1024_X25519)).containsInstanceOf(BcMlKem1024X25519.class);
     assertThat(provider.signer(ED25519)).containsInstanceOf(BcEd25519.class);
     assertThat(provider.verifier(ED25519)).containsInstanceOf(BcEd25519.class);
+    assertThat(provider.signer(ML_DSA_87)).containsInstanceOf(BcMlDsa87.class);
+    assertThat(provider.verifier(ML_DSA_87)).containsInstanceOf(BcMlDsa87.class);
+    assertThat(provider.signer(SLH_DSA_SHA2_256S)).containsInstanceOf(BcSlhDsaSha2256s.class);
+    assertThat(provider.verifier(SLH_DSA_SHA2_256S)).containsInstanceOf(BcSlhDsaSha2256s.class);
     assertThat(provider.aead(AES_256_GCM)).containsInstanceOf(BcAes256Gcm.class);
     assertThat(provider.kdf(HKDF_SHA_256)).containsInstanceOf(BcHkdfSha256.class);
     assertThat(provider.aead(CHACHA20_POLY1305)).containsInstanceOf(BcChaCha20Poly1305.class);
@@ -55,6 +61,7 @@ class BcAlgorithmProviderTest {
     assertThat(provider.digest(SHA_512)).containsInstanceOf(BcSha512.class);
 
     List<AlgId> kems = List.of(ML_KEM_1024, ML_KEM_1024_X25519);
+    List<AlgId> signatures = List.of(ED25519, ML_DSA_87, SLH_DSA_SHA2_256S);
     List<AlgId> aeads = List.of(AES_256_GCM, CHACHA20_POLY1305);
     List<AlgId> kdfs = List.of(HKDF_SHA_256, HKDF_SHA_512);
     List<AlgId> digests = List.of(SHA_256, SHA_512);
@@ -64,6 +71,8 @@ class BcAlgorithmProviderTest {
           ML_KEM_1024,
           ML_KEM_1024_X25519,
           ED25519,
+          ML_DSA_87,
+          SLH_DSA_SHA2_256S,
           AES_256_GCM,
           CHACHA20_POLY1305,
           HKDF_SHA_256,
@@ -73,8 +82,8 @@ class BcAlgorithmProviderTest {
         }) {
       assertThat(provider.kem(algId).isPresent()).isEqualTo(kems.contains(algId));
       assertThat(provider.diffieHellman(algId).isPresent()).isEqualTo(algId.equals(X25519));
-      assertThat(provider.signer(algId).isPresent()).isEqualTo(algId.equals(ED25519));
-      assertThat(provider.verifier(algId).isPresent()).isEqualTo(algId.equals(ED25519));
+      assertThat(provider.signer(algId).isPresent()).isEqualTo(signatures.contains(algId));
+      assertThat(provider.verifier(algId).isPresent()).isEqualTo(signatures.contains(algId));
       assertThat(provider.aead(algId).isPresent()).isEqualTo(aeads.contains(algId));
       assertThat(provider.kdf(algId).isPresent()).isEqualTo(kdfs.contains(algId));
       assertThat(provider.digest(algId).isPresent()).isEqualTo(digests.contains(algId));
@@ -89,6 +98,12 @@ class BcAlgorithmProviderTest {
         .isEqualTo(ML_KEM_1024_X25519);
     assertThat(provider.signer(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
     assertThat(provider.verifier(ED25519).orElseThrow().algId()).isEqualTo(ED25519);
+    assertThat(provider.signer(ML_DSA_87).orElseThrow().algId()).isEqualTo(ML_DSA_87);
+    assertThat(provider.verifier(ML_DSA_87).orElseThrow().algId()).isEqualTo(ML_DSA_87);
+    assertThat(provider.signer(SLH_DSA_SHA2_256S).orElseThrow().algId())
+        .isEqualTo(SLH_DSA_SHA2_256S);
+    assertThat(provider.verifier(SLH_DSA_SHA2_256S).orElseThrow().algId())
+        .isEqualTo(SLH_DSA_SHA2_256S);
     assertThat(provider.aead(AES_256_GCM).orElseThrow().algId()).isEqualTo(AES_256_GCM);
     assertThat(provider.kdf(HKDF_SHA_256).orElseThrow().algId()).isEqualTo(HKDF_SHA_256);
     assertThat(provider.aead(CHACHA20_POLY1305).orElseThrow().algId()).isEqualTo(CHACHA20_POLY1305);
@@ -98,9 +113,11 @@ class BcAlgorithmProviderTest {
   }
 
   /**
-   * The provider does not offer DHKEM or ML-DSA-87 yet; raw X25519 is not a KEM, ML-KEM-1024 and
-   * RP-MLKEM1024-X25519 are no Diffie-Hellman. ChaCha20-Poly1305, HKDF-SHA-512, ML-KEM-1024 and
-   * RP-MLKEM1024-X25519 are offered (above) although no suite row uses them yet.
+   * The provider does not offer DHKEM yet nor a signature id the registry does not define (0x0202,
+   * 0x0211); raw X25519 is not a KEM, ML-KEM-1024 and RP-MLKEM1024-X25519 are no Diffie-Hellman,
+   * the signature algorithms are no KEM. ChaCha20-Poly1305, HKDF-SHA-512, ML-KEM-1024,
+   * RP-MLKEM1024-X25519, ML-DSA-87 and SLH-DSA-SHA2-256s are offered (above) although no suite row
+   * uses them yet.
    */
   @Test
   void doesNotKnowWhatItDoesNotShip() {
@@ -110,7 +127,11 @@ class BcAlgorithmProviderTest {
     assertThat(provider.diffieHellman(ML_KEM_1024)).isEmpty();
     assertThat(provider.diffieHellman(ML_KEM_1024_X25519)).isEmpty();
     assertThat(provider.kem(AlgId.of(0x0121))).isEmpty();
-    assertThat(provider.signer(AlgId.of(0x0203))).isEmpty();
+    assertThat(provider.signer(AlgId.of(0x0202))).isEmpty();
+    assertThat(provider.verifier(AlgId.of(0x0202))).isEmpty();
+    assertThat(provider.signer(AlgId.of(0x0211))).isEmpty();
+    assertThat(provider.kem(ML_DSA_87)).isEmpty();
+    assertThat(provider.kem(SLH_DSA_SHA2_256S)).isEmpty();
     assertThat(provider.aead(AlgId.of(0x0303))).isEmpty();
     assertThat(provider.kdf(AlgId.of(0x0403))).isEmpty();
     assertThat(provider.digest(AlgId.of(0x0503))).isEmpty();
@@ -123,6 +144,11 @@ class BcAlgorithmProviderTest {
         .isSameAs(new BcAlgorithmProvider().aead(AES_256_GCM).orElseThrow());
     assertThat(provider.signer(ED25519).orElseThrow())
         .isSameAs(provider.verifier(ED25519).orElseThrow());
+    assertThat(provider.signer(ML_DSA_87).orElseThrow())
+        .isSameAs(provider.verifier(ML_DSA_87).orElseThrow())
+        .isSameAs(new BcAlgorithmProvider().signer(ML_DSA_87).orElseThrow());
+    assertThat(provider.signer(SLH_DSA_SHA2_256S).orElseThrow())
+        .isSameAs(provider.verifier(SLH_DSA_SHA2_256S).orElseThrow());
   }
 
   /**

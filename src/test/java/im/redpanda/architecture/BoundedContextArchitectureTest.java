@@ -929,6 +929,8 @@ class BoundedContextArchitectureTest {
           "javax.crypto.spec.GCMParameterSpec",
           "javax.crypto.spec.IvParameterSpec", // ChaCha20-Poly1305 nonce (2026-12-21)
           "javax.crypto.spec.SecretKeySpec",
+          "org.bouncycastle.crypto.AsymmetricCipherKeyPair", // SLH-DSA-SHA2-256s (2026-12-21)
+          "org.bouncycastle.crypto.CryptoException", // ML-DSA-87 (2026-12-21)
           "org.bouncycastle.crypto.SecretWithEncapsulation", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.agreement.X25519Agreement",
           "org.bouncycastle.crypto.digests.SHA256Digest",
@@ -944,10 +946,25 @@ class BoundedContextArchitectureTest {
           "org.bouncycastle.crypto.params.MLKEMParameters", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.params.MLKEMPublicKeyParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.ParametersWithRandom", // ML-DSA, SLH-DSA (2026-12-21)
           "org.bouncycastle.crypto.params.X25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.X25519PublicKeyParameters",
           "org.bouncycastle.crypto.signers.Ed25519Signer",
-          "org.bouncycastle.jce.provider.BouncyCastleProvider");
+          "org.bouncycastle.jce.provider.BouncyCastleProvider",
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSASigner", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyGenerationParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyPairGenerator", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAParameters", // SLH-DSA-SHA2-256s (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPrivateKeyParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPublicKeyParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSASigner"); // SLH-DSA-SHA2-256s (2026-12-21)
 
   private static final DescribedPredicate<JavaClass> ADAPTER_LIBRARY =
       classesNamed(
