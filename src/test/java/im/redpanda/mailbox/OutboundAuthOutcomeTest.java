@@ -36,8 +36,9 @@ import org.junit.jupiter.api.Test;
  * <ul>
  *   <li>the public key is decoded <em>before</em> the signature length is looked at, so a key that
  *       is no valid encoding wins over a signature of the wrong length;
- *   <li>a key that does not decode is reported as "Signature verification error" with the decoding
- *       exception attached, not as a failed verification;
+ *   <li>a key that does not decode is reported as "Signature verification error", not as a failed
+ *       verification; since T211 the line names the exception class and message instead of carrying
+ *       the stack trace, and is throttled (see {@link #errorLine_isThrottledPerInterval()});
  *   <li>a {@code null} key or {@code null} signing bytes end in the same "error" line (a {@code
  *       NullPointerException} caught by the catch-all), a {@code null} signature in the "length"
  *       line.
@@ -121,6 +122,75 @@ class OutboundAuthOutcomeTest {
     assertThat(event.getLevel()).isEqualTo(Level.WARN);
     assertThat(event.getMessage().getFormattedMessage()).startsWith(message);
     assertThat(event.getThrown() != null).as("throwable attached").isEqualTo(withThrowable);
+  }
+
+  /** Mutable clock for the error-line throttle. */
+  private long clockMs;
+
+  private OutboundAuth.AuthResult checkWithClock(OutboundAuth auth, String nonce) {
+    events.clear();
+    return auth.verify(
+        null, PAYLOAD, signature, System.currentTimeMillis(), ohId, nonce.getBytes());
+  }
+
+  @Test
+  void errorLine_namesTheExceptionWithoutAStackTrace() {
+    assertThat(check(null, PAYLOAD, signature))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("NullPointerException");
+
+    byte[] malformed = hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    assertThat(check(malformed, PAYLOAD, signature))
+        .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("Exception");
+  }
+
+  /**
+   * At most one error line per {@link OutboundAuth#ERROR_LOG_INTERVAL_MS}; the next emitted line
+   * reports how many were left out. The result of every check stays INVALID_SIGNATURE.
+   */
+  @Test
+  void errorLine_isThrottledPerInterval() {
+    clockMs = 1_000_000L;
+    OutboundAuth auth = new OutboundAuth(() -> clockMs);
+
+    assertThat(checkWithClock(auth, "a1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("0 suppressed");
+
+    for (int i = 0; i < 4; i++) {
+      clockMs += OutboundAuth.ERROR_LOG_INTERVAL_MS / 10;
+      assertThat(checkWithClock(auth, "b" + i))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertThat(events).as("suppressed check %d", i).isEmpty();
+    }
+
+    clockMs = 1_000_000L + OutboundAuth.ERROR_LOG_INTERVAL_MS;
+    assertThat(checkWithClock(auth, "c1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("4 suppressed");
+
+    // the count restarts after each emitted line
+    clockMs += OutboundAuth.ERROR_LOG_INTERVAL_MS;
+    assertThat(checkWithClock(auth, "d1")).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+    assertRejectedWith(ERROR, false);
+    assertThat(events.get(0).getMessage().getFormattedMessage()).contains("0 suppressed");
+  }
+
+  /** The throttle covers only the error line; the other rejection lines are logged every time. */
+  @Test
+  void otherRejectionLines_areNotThrottled() {
+    clockMs = 0L;
+    OutboundAuth auth = new OutboundAuth(() -> clockMs);
+    long now = System.currentTimeMillis();
+    for (int i = 0; i < 3; i++) {
+      events.clear();
+      assertThat(auth.verify(key, PAYLOAD, new byte[64], now, ohId, ("f" + i).getBytes()))
+          .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
+      assertRejectedWith(FAILED, false);
+    }
   }
 
   private static byte[] hex(String hex) {
@@ -212,7 +282,7 @@ class OutboundAuthOutcomeTest {
       assertThat(check(hex(encoded), PAYLOAD, signature))
           .as(encoded)
           .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-      assertRejectedWith(ERROR, true);
+      assertRejectedWith(ERROR, false);
     }
   }
 
@@ -222,10 +292,10 @@ class OutboundAuthOutcomeTest {
     byte[] malformed = hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
     assertThat(check(malformed, PAYLOAD, new byte[63]))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, true);
+    assertRejectedWith(ERROR, false);
     assertThat(check(malformed, PAYLOAD, null))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, true);
+    assertRejectedWith(ERROR, false);
   }
 
   /**
@@ -240,7 +310,7 @@ class OutboundAuthOutcomeTest {
       assertThat(check(smallOrderKey, PAYLOAD, signature))
           .as(row[0])
           .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-      assertRejectedWith(row[1], row[1].equals(ERROR));
+      assertRejectedWith(row[1], false);
 
       // the classic forgery against a small-order key: R = neutral element, S = 0
       byte[] forged = new byte[64];
@@ -248,7 +318,7 @@ class OutboundAuthOutcomeTest {
       assertThat(check(smallOrderKey, PAYLOAD, forged))
           .as("forgery for " + row[0])
           .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-      assertRejectedWith(row[1], row[1].equals(ERROR));
+      assertRejectedWith(row[1], false);
     }
   }
 
@@ -264,9 +334,9 @@ class OutboundAuthOutcomeTest {
   void missingPublicKeyOrSigningBytes_endInTheErrorLine() {
     assertThat(check(null, PAYLOAD, signature))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, true);
+    assertRejectedWith(ERROR, false);
     assertThat(check(key, null, signature)).isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, true);
+    assertRejectedWith(ERROR, false);
   }
 
   /**
@@ -365,6 +435,6 @@ class OutboundAuthOutcomeTest {
                     ohId,
                     "t5".getBytes()))
         .isEqualTo(OutboundAuth.AuthResult.INVALID_SIGNATURE);
-    assertRejectedWith(ERROR, true);
+    assertRejectedWith(ERROR, false);
   }
 }
