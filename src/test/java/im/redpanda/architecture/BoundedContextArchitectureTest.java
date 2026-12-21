@@ -49,11 +49,13 @@ import im.redpanda.crypto.suite.SuiteJdkFixture;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.IdentityAdapterFixture;
 import im.redpanda.identity.IdentityContextFixture;
+import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.SystemUpTimeData;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.TransportAdapterFixture;
 import im.redpanda.transport.TransportBypassFixture;
@@ -1011,6 +1013,29 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining(AdapterDependencyFixture.class.getName())
         .hasMessageContaining(Protocol23Suites.class.getName());
+  }
+
+  @Test
+  void routingUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(productionClasses);
+  }
+
+  @Test
+  void cryptoPortsRule_rejectsARoutingClassThatReachesPastThePorts() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(RoutingCryptoFixture.class, NodeId.class);
+
+    assertThatThrownBy(
+            () -> contextUsesCryptoOnlyThroughPorts("im.redpanda.routing..").check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.security.SecureRandom")
+        .hasMessageContaining("java.security.MessageDigest")
+        .hasMessageContaining("javax.crypto.Cipher")
+        .hasMessageContaining("org.bouncycastle.crypto.params.X25519PublicKeyParameters")
+        .hasMessageContaining("im.redpanda.identity.crypt.CryptoUtils")
+        .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider")
+        .hasMessageContaining("getEncryptionPubKey()")
+        .hasMessageContaining("getEncryptionKey()");
   }
 
   @Test

@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
@@ -37,6 +39,8 @@ import org.junit.jupiter.api.Test;
  * when the hop budget is exhausted at a non-host).
  */
 class RoutingAckRouterTest {
+
+  private static final OnionSuite SUITE = Protocol23Suites.onion();
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -142,7 +146,7 @@ class RoutingAckRouterTest {
     for (int i = 0; i < hops.length; i++) {
       descriptors[i] =
           new ReturnPath.Hop(
-              hops[i].getOwnNodeId(), hops[i].getNodeId().getEncryptionPubKey().getEncoded());
+              hops[i].getOwnNodeId(), hops[i].getNodeId().getEncryptionPublicKeyBytes());
     }
     return new ReturnPath(aliceOhId, ackSessionTag, List.of(descriptors));
   }
@@ -174,8 +178,8 @@ class RoutingAckRouterTest {
       throws Exception {
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            station.getNodeId().getEncryptionPubKey(), station.getOwnNodeId(), plaintext);
-    return FlaschenpostV2.buildPacket(RANDOM.nextInt(), station.getOwnNodeId(), body);
+            SUITE, station.getNodeId().encryptionPublicKey(), station.getOwnNodeId(), plaintext);
+    return FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), station.getOwnNodeId(), body);
   }
 
   private RoutingAck fetchSingleRAck() throws Exception {
@@ -432,14 +436,13 @@ class RoutingAckRouterTest {
     assertThat(parsed.hops()).hasSize(2);
     assertThat(parsed.hops().get(0).kademliaId()).isEqualTo(relay.getOwnNodeId());
     assertThat(parsed.hops().get(1).encryptionPub())
-        .isEqualTo(aliceHost.getNodeId().getEncryptionPubKey().getEncoded());
+        .isEqualTo(aliceHost.getNodeId().getEncryptionPublicKeyBytes());
   }
 
   @Test
   void returnPath_constructor_rejectsInvalidComponents() {
     ReturnPath.Hop hop =
-        new ReturnPath.Hop(
-            relay.getOwnNodeId(), relay.getNodeId().getEncryptionPubKey().getEncoded());
+        new ReturnPath.Hop(relay.getOwnNodeId(), relay.getNodeId().getEncryptionPublicKeyBytes());
     org.assertj.core.api.Assertions.assertThatThrownBy(
             () -> new ReturnPath(OhId.fromBytes(randomBytes(19)), ackSessionTag, List.of(hop)))
         .isInstanceOf(IllegalArgumentException.class);

@@ -1,9 +1,9 @@
 package im.redpanda.routing;
 
 import im.redpanda.core.Command;
-import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeEdge;
@@ -145,7 +145,7 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
 
     // nodes = hops + 1
     int garlicSequenceLength =
-        TEST_HOPS_MIN + Server.secureRandom.nextInt(TEST_HOPS_MAX - TEST_HOPS_MIN) + 1;
+        TEST_HOPS_MIN + SecureRandoms.nextInt(TEST_HOPS_MAX - TEST_HOPS_MIN) + 1;
     if (nodeGraph.vertexSet().size() < garlicSequenceLength) {
       garlicSequenceLength = nodeGraph.vertexSet().size();
     }
@@ -254,7 +254,7 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
       double edgeWeight = nodeGraph.getEdgeWeight(edge);
       if (edgeWeight >= MAX_WEIGHT) {
         return System.currentTimeMillis() - edge.getTimeLastCheckFailed()
-            < WAIT_CURT_HARD + rand.nextInt((int) Duration.ofSeconds(60).toMillis());
+            < WAIT_CURT_HARD + SecureRandoms.nextInt((int) Duration.ofSeconds(60).toMillis());
       } else if (edgeWeight > CUT_HARD) {
         return System.currentTimeMillis() - edge.getTimeLastCheckFailed() < WAIT_CURT_HARD;
       } else if (edgeWeight > CUT_MID) {

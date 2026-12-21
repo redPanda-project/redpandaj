@@ -1,20 +1,30 @@
 package im.redpanda.routing;
 
+import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.KeyPair;
+import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.identity.crypt.CryptoUtils;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.mailbox.RoutingAckSender;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
+import java.util.Objects;
 
 /**
  * Flaschenpost v2 (MS04): fixed-size multi-hop garlic packet.
  *
- * <p>Wire format — every packet is exactly {@link #PACKET_SIZE} (2048) bytes:
+ * <p>The layer crypto and every length that follows from it come from the {@link OnionSuite} the
+ * codec is given (MS-CA §8): the cell size, the nonce, the ephemeral public key and the tag. The
+ * numbers below are those of the one onion suite of protocol 23 (X25519, AES-256-GCM, HKDF-SHA256,
+ * 2048-byte cells).
+ *
+ * <p>Wire format — every packet is exactly {@link OnionSuite#cellSize()} (2048) bytes:
  *
  * <pre>
  * [1  version = 0x02]
@@ -62,7 +72,11 @@ public final class FlaschenpostV2 {
   /** Version byte of the fixed-size garlic packet format. */
   public static final byte VERSION = 0x02;
 
-  /** Every Flaschenpost v2 packet is exactly this many bytes. */
+  /**
+   * The cell size of protocol 23's onion suite, for callers outside this codec. The codec itself
+   * never reads it: it takes the size from {@link OnionSuite#cellSize()} of the suite it is given.
+   * {@code StandardSuitesTest} ties the two together.
+   */
   public static final int PACKET_SIZE = 2048;
 
   /** HKDF info string for the per-layer key derivation (domain-separated from "garlic-v2"). */
@@ -105,21 +119,10 @@ public final class FlaschenpostV2 {
   /** Length of the reverse-garlic session tag inside a {@link #CMD_DELIVER_TAGGED} layer. */
   public static final int SESSION_TAG_LEN = 16;
 
-  /** Length of a layer body prefix: [12 nonce][32 ephemeral_pub][4 ciphertext_len] (48). */
-  public static final int BODY_HEADER_LEN =
-      CryptoUtils.GCM_NONCE_LEN + CryptoUtils.X25519_KEY_LEN + 4;
+  /** The part of a packet in front of the layer body: version + packet_id + next_hop (25). */
+  private static final int PREFIX_LEN = 1 + 4 + KademliaId.ID_LENGTH_BYTES;
 
-  /** Header length before the ciphertext: version + packet_id + next_hop + body header (73). */
-  public static final int HEADER_LEN = 1 + 4 + KademliaId.ID_LENGTH_BYTES + BODY_HEADER_LEN;
-
-  /** Maximum ciphertext length (including tag) that fits into a packet (1975). */
-  public static final int MAX_CIPHERTEXT_LEN = PACKET_SIZE - HEADER_LEN;
-
-  /** Minimum ciphertext length: GCM tag + at least the 1-byte layer command (17). */
-  public static final int MIN_CIPHERTEXT_LEN = CryptoUtils.GCM_TAG_LEN + 1;
-
-  private static final SecureRandom RANDOM = new SecureRandom();
-
+  private final OnionSuite suite;
   private final int packetId;
   private final KademliaId nextHop;
   private final byte[] nonce;
@@ -127,7 +130,13 @@ public final class FlaschenpostV2 {
   private final byte[] ciphertext;
 
   private FlaschenpostV2(
-      int packetId, KademliaId nextHop, byte[] nonce, byte[] ephemeralPub, byte[] ciphertext) {
+      OnionSuite suite,
+      int packetId,
+      KademliaId nextHop,
+      byte[] nonce,
+      byte[] ephemeralPub,
+      byte[] ciphertext) {
+    this.suite = suite;
     this.packetId = packetId;
     this.nextHop = nextHop;
     this.nonce = nonce;
@@ -136,13 +145,36 @@ public final class FlaschenpostV2 {
   }
 
   /**
-   * Parses a Flaschenpost v2 packet.
+   * Length of a layer body prefix: {@code [nonce][ephemeral_pub][4 ciphertext_len]} (48 in protocol
+   * 23).
+   */
+  public static int bodyHeaderLength(OnionSuite suite) {
+    return suite.aead().nonceLength() + suite.keyAgreement().publicKeyLength() + 4;
+  }
+
+  /** Header length before the ciphertext: version + packet_id + next_hop + body header (73). */
+  public static int headerLength(OnionSuite suite) {
+    return PREFIX_LEN + bodyHeaderLength(suite);
+  }
+
+  /** Maximum ciphertext length (including tag) that fits into a packet (1975). */
+  public static int maxCiphertextLength(OnionSuite suite) {
+    return suite.cellSize() - headerLength(suite);
+  }
+
+  /** Minimum ciphertext length: the tag plus at least the 1-byte layer command (17). */
+  public static int minCiphertextLength(OnionSuite suite) {
+    return suite.aead().tagLength() + 1;
+  }
+
+  /**
+   * Parses a Flaschenpost v2 packet of the given suite.
    *
    * @return the parsed packet or {@code null} if the packet is malformed (wrong size, wrong
    *     version, ciphertext length out of bounds)
    */
-  public static FlaschenpostV2 parse(byte[] packet) {
-    if (packet == null || packet.length != PACKET_SIZE) {
+  public static FlaschenpostV2 parse(OnionSuite suite, byte[] packet) {
+    if (packet == null || packet.length != suite.cellSize()) {
       return null;
     }
     ByteBuffer buffer = ByteBuffer.wrap(packet);
@@ -151,63 +183,76 @@ public final class FlaschenpostV2 {
     }
     int packetId = buffer.getInt();
     KademliaId nextHop = KademliaId.fromBuffer(buffer);
-    byte[] nonce = new byte[CryptoUtils.GCM_NONCE_LEN];
+    byte[] nonce = new byte[suite.aead().nonceLength()];
     buffer.get(nonce);
-    byte[] ephemeralPub = new byte[CryptoUtils.X25519_KEY_LEN];
+    byte[] ephemeralPub = new byte[suite.keyAgreement().publicKeyLength()];
     buffer.get(ephemeralPub);
     int ciphertextLen = buffer.getInt();
-    if (ciphertextLen < MIN_CIPHERTEXT_LEN || ciphertextLen > MAX_CIPHERTEXT_LEN) {
+    if (ciphertextLen < minCiphertextLength(suite) || ciphertextLen > maxCiphertextLength(suite)) {
       return null;
     }
     byte[] ciphertext = new byte[ciphertextLen];
     buffer.get(ciphertext);
     // remaining bytes are padding and are ignored
-    return new FlaschenpostV2(packetId, nextHop, nonce, ephemeralPub, ciphertext);
+    return new FlaschenpostV2(suite, packetId, nextHop, nonce, ephemeralPub, ciphertext);
   }
 
   /**
-   * Assembles a 2048-byte packet from a layer body ({@code [nonce][ephemeral_pub][ct_len][ct]} as
-   * produced by {@link #encryptLayer} or carried inside a peeled {@code CMD_FORWARD} plaintext) and
-   * fills the rest with random padding.
+   * Assembles a packet of the suite's cell size from a layer body ({@code
+   * [nonce][ephemeral_pub][ct_len][ct]} as produced by {@link #encryptLayer} or carried inside a
+   * peeled {@code CMD_FORWARD} plaintext) and fills the rest with random padding.
    *
    * @throws IllegalArgumentException if the body does not fit or is too short
    */
-  public static byte[] buildPacket(int packetId, KademliaId nextHop, byte[] body) {
-    int minBodyLen = BODY_HEADER_LEN + MIN_CIPHERTEXT_LEN;
-    int maxBodyLen = PACKET_SIZE - 1 - 4 - KademliaId.ID_LENGTH_BYTES;
+  public static byte[] buildPacket(
+      OnionSuite suite, int packetId, KademliaId nextHop, byte[] body) {
+    int minBodyLen = bodyHeaderLength(suite) + minCiphertextLength(suite);
+    int maxBodyLen = suite.cellSize() - PREFIX_LEN;
     if (body.length < minBodyLen || body.length > maxBodyLen) {
       throw new IllegalArgumentException("invalid flaschenpost v2 body length: " + body.length);
     }
-    ByteBuffer buffer = ByteBuffer.allocate(PACKET_SIZE);
+    ByteBuffer buffer = ByteBuffer.allocate(suite.cellSize());
     buffer.put(VERSION);
     buffer.putInt(packetId);
     buffer.put(nextHop.getBytes());
     buffer.put(body);
     byte[] padding = new byte[buffer.remaining()];
-    RANDOM.nextBytes(padding);
+    SecureRandoms.nextBytes(padding);
     buffer.put(padding);
     return buffer.array();
   }
 
   /**
-   * Encrypts one garlic layer for the given hop: generates a fresh ephemeral X25519 key and a
-   * random nonce, derives the AES-256-GCM key via HKDF and authenticates the hop's KademliaId as
-   * AAD. Reference implementation for the client-side layer construction.
+   * Encrypts one garlic layer for the given hop: draws a random nonce, generates a fresh ephemeral
+   * key pair of the suite's key agreement, derives the AEAD key via the suite's KDF and
+   * authenticates the hop's KademliaId as AAD. Reference implementation for the client-side layer
+   * construction.
    *
-   * @return the layer body {@code [12 nonce][32 ephemeral_pub][4 ct_len][ciphertext + tag]}
+   * @param hopEncryptionKey the hop's static encryption key, a handle of the suite's key agreement
+   * @return the layer body {@code [nonce][ephemeral_pub][4 ct_len][ciphertext + tag]}
+   * @throws java.security.InvalidKeyException if the hop's key is degenerate or of another
+   *     algorithm
    */
   public static byte[] encryptLayer(
-      X25519PublicKeyParameters hopEncryptionKey, KademliaId hopId, byte[] plaintext)
+      OnionSuite suite, PublicKey hopEncryptionKey, KademliaId hopId, byte[] plaintext)
       throws GeneralSecurityException {
-    byte[] nonce = new byte[CryptoUtils.GCM_NONCE_LEN];
-    RANDOM.nextBytes(nonce);
-    X25519PrivateKeyParameters ephemeralKey = new X25519PrivateKeyParameters(RANDOM);
-    byte[] ephemeralPub = ephemeralKey.generatePublicKey().getEncoded();
+    DiffieHellman keyAgreement = suite.keyAgreement();
+    Aead aead = suite.aead();
 
-    byte[] key = deriveKey(CryptoUtils.x25519(ephemeralKey, hopEncryptionKey), ephemeralPub);
-    byte[] ciphertext = CryptoUtils.encryptGcm(key, nonce, plaintext, hopId.getBytes());
+    // the order of the two draws is part of the frozen golden bytes: nonce first, then the key
+    byte[] nonce = SecureRandoms.randomBytes(aead.nonceLength());
+    KeyPair ephemeralKey = keyAgreement.generateKeyPair();
+    byte[] ephemeralPub = ephemeralKey.publicKey().bytes();
 
-    ByteBuffer body = ByteBuffer.allocate(BODY_HEADER_LEN + ciphertext.length);
+    // a missing hop key is a NullPointerException, and only here: the old code failed inside the
+    // key agreement, after both draws
+    Objects.requireNonNull(hopEncryptionKey, "hopEncryptionKey");
+    byte[] key =
+        deriveKey(
+            suite, keyAgreement.agree(ephemeralKey.privateKey(), hopEncryptionKey), ephemeralPub);
+    byte[] ciphertext = aead.seal(key, nonce, plaintext, hopId.getBytes());
+
+    ByteBuffer body = ByteBuffer.allocate(bodyHeaderLength(suite) + ciphertext.length);
     body.put(nonce);
     body.put(ephemeralPub);
     body.putInt(ciphertext.length);
@@ -216,24 +261,32 @@ public final class FlaschenpostV2 {
   }
 
   /**
-   * Decrypts this packet's layer with our X25519 encryption key. The AAD is the packet's {@code
-   * next_hop}, so this only succeeds on the relay the layer was encrypted for.
+   * Decrypts this packet's layer with our static encryption key (a handle of the key agreement of
+   * the suite the packet was parsed with). The AAD is the packet's {@code next_hop}, so this only
+   * succeeds on the relay the layer was encrypted for.
    *
-   * @throws javax.crypto.AEADBadTagException if the layer is not encrypted to us or was tampered
-   *     with — the caller must drop the packet silently
+   * @throws im.redpanda.crypto.AeadAuthenticationException if the layer is not encrypted to us or
+   *     was tampered with — the caller must drop the packet silently
+   * @throws java.security.InvalidKeyException if the layer's ephemeral key is malformed or
+   *     degenerate — the caller must drop the packet silently
    */
-  public byte[] decryptLayer(X25519PrivateKeyParameters encryptionKey)
-      throws GeneralSecurityException {
+  public byte[] decryptLayer(PrivateKey encryptionKey) throws GeneralSecurityException {
+    Objects.requireNonNull(encryptionKey, "encryptionKey");
+    DiffieHellman keyAgreement = suite.keyAgreement();
     byte[] key =
         deriveKey(
-            CryptoUtils.x25519(encryptionKey, new X25519PublicKeyParameters(ephemeralPub, 0)),
+            suite,
+            keyAgreement.agree(encryptionKey, keyAgreement.publicKey(ephemeralPub)),
             ephemeralPub);
-    return CryptoUtils.decryptGcm(key, nonce, ciphertext, nextHop.getBytes());
+    return suite.aead().open(key, nonce, ciphertext, nextHop.getBytes());
   }
 
-  private static byte[] deriveKey(byte[] sharedSecret, byte[] ephemeralPublicKey) {
-    return CryptoUtils.hkdfSha256(
-        sharedSecret, ephemeralPublicKey, HKDF_INFO, CryptoUtils.AES_KEY_LEN);
+  /** {@code HKDF(ikm = shared secret, salt = ephemeral public key, info = "flaschenpost-v2")}. */
+  private static byte[] deriveKey(
+      OnionSuite suite, byte[] sharedSecret, byte[] ephemeralPublicKey) {
+    Kdf kdf = suite.kdf();
+    return kdf.expand(
+        kdf.extract(ephemeralPublicKey, sharedSecret), HKDF_INFO, suite.aead().keyLength());
   }
 
   public int getPacketId() {
