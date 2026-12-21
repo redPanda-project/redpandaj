@@ -55,6 +55,11 @@ public class NodeStore {
   private final ScheduledExecutorService threadPool = Executors.newScheduledThreadPool(2);
 
   /**
+   * Upper bound for {@link #stopExpiryExecutor()}; an eviction pass normally takes microseconds.
+   */
+  private static final long EXPIRY_EXECUTOR_STOP_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+  /**
    * These sizes are upper limits of the different dbs, the main eviction should be done via a
    * timeout after a get operation since the eviction by size is random.
    */
@@ -485,10 +490,20 @@ public class NodeStore {
   }
 
   /**
-   * Closes all cache tiers and this store's expiry executor.
+   * Closes this store's expiry executor, then all cache tiers.
    *
    * <p>Null-safe per tier: {@link #buildWithMemoryCacheOnly(ServerContext)} builds a store with
    * only the on-heap tier.
+   *
+   * <p><b>The executor goes first, before any tier lock is taken</b> (T214). MapDB 3.1's {@code
+   * HTreeMap.close()} takes the write lock of every segment and, still holding them, runs {@code
+   * DB.close()}, which shuts the expiry executor down and waits for it without a limit. The expiry
+   * tasks run {@code expireEvictSegment} under exactly those segment locks. A task the executor had
+   * already started when the closer took the locks therefore waited for the closer, and the closer
+   * waited for the task: {@code close()} never returned (seen in a surefire fork; the same close
+   * runs hourly in {@code ServerRestartJob}). Stopped here, the executor cancels its queued
+   * periodic tasks and lets the running ones finish while nobody here holds a tier lock; the tiers'
+   * own {@code DB.close()} then finds it terminated and does not wait at all.
    */
   public void close() {
     synchronized (lifecycleLock) {
@@ -499,6 +514,10 @@ public class NodeStore {
       }
       closed = true;
 
+      boolean interrupted = stopExpiryExecutor();
+
+      // Top tier first: the order in which MapDB takes the tier locks (a miss reads through to the
+      // tier below, an eviction overflows into it), so a closer never waits against that order.
       closeQuietly(onHeap);
       closeQuietly(offHeap);
       closeQuietly(onDisk);
@@ -508,7 +527,45 @@ public class NodeStore {
       closeQuietly(dbDisk);
 
       threadPool.shutdownNow();
+
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
+  }
+
+  /**
+   * Shuts {@link #threadPool} down and waits, bounded, for the eviction tasks that are already
+   * running. An interrupt does not cut the wait short — stopping early is what reopens the deadlock
+   * — it is only reported back so {@link #close()} can restore it after the tiers are closed (with
+   * the flag set, MapDB's own {@code awaitTermination} would throw out of the first tier close and
+   * leave the others open).
+   *
+   * <p>After the timeout {@link #close()} carries on regardless; that is the pre-T214 behaviour. A
+   * task can only still run then if it waits for a tier lock that a <em>different</em> thread
+   * holds, never for one of the closer's.
+   *
+   * @return whether the calling thread was interrupted while waiting
+   */
+  private boolean stopExpiryExecutor() {
+    threadPool.shutdown();
+    boolean interrupted = Thread.interrupted();
+    long deadline = System.nanoTime() + EXPIRY_EXECUTOR_STOP_TIMEOUT_NANOS;
+    while (!threadPool.isTerminated()) {
+      long left = deadline - System.nanoTime();
+      if (left <= 0) {
+        logger.warn(
+            "node cache expiry executor did not stop within {} s, closing the tiers anyway",
+            TimeUnit.NANOSECONDS.toSeconds(EXPIRY_EXECUTOR_STOP_TIMEOUT_NANOS));
+        break;
+      }
+      try {
+        threadPool.awaitTermination(left, TimeUnit.NANOSECONDS);
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    return interrupted;
   }
 
   /**
