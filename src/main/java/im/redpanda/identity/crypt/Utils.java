@@ -8,10 +8,10 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import org.bouncycastle.util.encoders.Hex;
 
 public class Utils {
 
@@ -57,12 +57,40 @@ public class Utils {
   }
 
   /**
+   * Decodes a hex string the way the BouncyCastle {@code Hex.decode(String)} this replaces did:
+   * upper and lower case digits are accepted, and space, tab, CR and LF are skipped wherever they
+   * occur (so the result may be shorter than half the string). What remains must be an even number
+   * of hex digits.
+   *
+   * @throws IllegalStateException if the string is not hex in that sense or is {@code null} — the
+   *     type callers saw before: BouncyCastle threw its unchecked {@code DecoderException}, an
+   *     {@code IllegalStateException}, for exactly these inputs
+   */
+  static byte[] decodeHex(String data) {
+    if (data == null) {
+      throw new IllegalStateException("exception decoding Hex string: the string is null");
+    }
+    StringBuilder digits = new StringBuilder(data.length());
+    for (int i = 0; i < data.length(); i++) {
+      char c = data.charAt(i);
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        digits.append(c);
+      }
+    }
+    try {
+      return HexFormat.of().parseHex(digits);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalStateException("exception decoding Hex string: " + e.getMessage(), e);
+    }
+  }
+
+  /**
    * Attempts to parse the given string as arbitrary-length hex or base58 and then return the
    * results, or null if neither parse was successful.
    */
   public static byte[] parseAsHexOrBase58(String data) {
     try {
-      return Hex.decode(data);
+      return decodeHex(data);
     } catch (Exception e) {
       // Didn't decode as hex, try base58.
       try {

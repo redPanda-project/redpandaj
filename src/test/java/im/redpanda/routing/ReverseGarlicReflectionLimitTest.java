@@ -115,8 +115,7 @@ class ReverseGarlicReflectionLimitTest {
         ohId,
         sessionTag(),
         List.of(
-            new ReturnPath.Hop(
-                hop.getOwnNodeId(), hop.getNodeId().getEncryptionPubKey().getEncoded())));
+            new ReturnPath.Hop(hop.getOwnNodeId(), hop.getNodeId().getEncryptionPublicKeyBytes())));
   }
 
   private static byte[] sessionTag() {

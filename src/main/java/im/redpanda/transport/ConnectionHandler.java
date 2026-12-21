@@ -818,12 +818,12 @@ public class ConnectionHandler extends Thread {
           nodeId = NodeId.importPublic(bytesPublicKey);
         } catch (IllegalArgumentException e) {
           /**
-           * REDPANDAJ-2EH: these 64 bytes are unauthenticated remote input, and BouncyCastle
-           * rejects a malformed Ed25519 encoding (non-canonical or small-order point) with an
-           * IllegalArgumentException. That is hostile-network noise, not an application bug —
-           * reject it exactly like the KademliaId mismatch right below instead of letting the
-           * exception escape into the generic handler (error-level Sentry event, socket left
-           * half-open until the handshake reaper).
+           * REDPANDAJ-2EH: these 64 bytes are unauthenticated remote input, and the signature port
+           * rejects a malformed Ed25519 encoding (non-canonical or small-order point), which
+           * NodeId.importPublic reports as an IllegalArgumentException. That is hostile-network
+           * noise, not an application bug — reject it exactly like the KademliaId mismatch right
+           * below instead of letting the exception escape into the generic handler (error-level
+           * Sentry event, socket left half-open until the handshake reaper).
            */
           Log.put("Malformed public key from peer, closing connection...", 20);
           peerInHandshake.setStatus(2);
@@ -853,13 +853,14 @@ public class ConnectionHandler extends Thread {
       } else if (command == Command.ACTIVATE_ENCRYPTION) {
 
         /**
-         * We received the byte to activate the encryption; the payload is the 32-byte ephemeral
-         * X25519 public key of the peer (v23).
+         * We received the byte to activate the encryption; the payload is the ephemeral public key
+         * of the peer, as long as the link suite's key agreement says (v23: 32-byte X25519).
          */
-        if (buffer.remaining() < 32) {
+        int ephemeralKeyLength = peerInHandshake.ephemeralPublicKeyLength();
+        if (buffer.remaining() < ephemeralKeyLength) {
           return carryOverIncompleteCommand(peerInHandshake, buffer);
         }
-        byte[] ephemeralFromThem = new byte[32];
+        byte[] ephemeralFromThem = new byte[ephemeralKeyLength];
         buffer.get(ephemeralFromThem);
         peerInHandshake.setEphemeralPublicFromThem(ephemeralFromThem);
 

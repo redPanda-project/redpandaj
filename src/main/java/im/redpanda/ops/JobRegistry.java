@@ -1,5 +1,6 @@
 package im.redpanda.ops;
 
+import im.redpanda.identity.crypt.SecureRandoms;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
@@ -26,8 +27,8 @@ public final class JobRegistry {
    * Registers {@code job} under a fresh id that is not in use in this registry, and stores that id
    * on the job.
    *
-   * <p>Drawing the id under the lock is what makes it unique: {@code start()} used to pick {@code
-   * rand.nextInt()} and {@code put} it blindly, so a collision (unlikely, but not impossible over a
+   * <p>Drawing the id under the lock is what makes it unique: {@code start()} used to pick a random
+   * {@code int} and {@code put} it blindly, so a collision (unlikely, but not impossible over a
    * node's lifetime) silently replaced the older job in the map — its ACK would then have been
    * routed to the newer one and its {@code done()} would have deregistered a job it does not own.
    */
@@ -36,7 +37,7 @@ public final class JobRegistry {
     try {
       int jobId;
       do {
-        jobId = Job.rand.nextInt();
+        jobId = SecureRandoms.nextInt();
       } while (runningJobs.containsKey(jobId));
       job.jobId = jobId;
       runningJobs.put(jobId, job);

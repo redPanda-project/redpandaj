@@ -141,7 +141,7 @@ jobs:
   publish:
     name: Publish JAR to Release
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, e2e]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
     permissions:
       contents: write
@@ -152,8 +152,10 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
-      - name: Build JAR
-        run: mvn -B clean package -DskipTests
+      - name: Build JAR and check the crypto provider in exactly that JAR
+        # The published redpanda.jar is the one FatJarCryptoProviderIT ran against: package builds
+        # it, failsafe opens it, nothing rebuilds it before the upload.
+        run: mvn -B -Pe2e clean verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dit.test=FatJarCryptoProviderIT
       - name: Release JAR
         run: |
           # Delete existing 'latest' release and tag so the date is refreshed on each publish.

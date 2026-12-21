@@ -1,0 +1,152 @@
+package im.redpanda.crypto.suite;
+
+import im.redpanda.crypto.Aead;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.AlgorithmProvider;
+import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Kdf;
+import im.redpanda.crypto.Signer;
+import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.Verifier;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+
+/**
+ * The single source of truth for what the node ships (SPEC-crypto-agility §2.1): every algorithm id
+ * and every suite row is written down here and nowhere else. {@code crypto-registry.md} and {@code
+ * crypto-registry.json} are rendered from it ({@link CryptoRegistry}).
+ *
+ * <p><b>Phase 1 of MS-CA</b> ships exactly what protocol 23 runs today:
+ *
+ * <ul>
+ *   <li>{@code 0x0100} L-P23, {@code 0x0201} O-C1, {@code 0x0301} E-C1 — key agreement <b>raw</b>
+ *       X25519 ({@code 0x0181}, not the DHKEM {@code 0x0101}), AES-256-GCM ({@code 0x0301}),
+ *       HKDF-SHA-256 ({@code 0x0401});
+ *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures.
+ * </ul>
+ *
+ * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3, coordinator decision of 2026-12-13): the
+ * LINK suite {@code 0x0101} L-C1 is the suite of the new handshake and uses the X25519 DHKEM; it
+ * enters the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
+ * own row {@code 0x0100} L-P23, which is deleted with protocol 23 at the flag day. A registry id is
+ * never redefined. O-C1 and E-C1 keep raw X25519 as their composition and are listed as specified.
+ *
+ * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
+ * shared with the light client. Reserved and post-quantum rows arrive with their phases.
+ *
+ * <p>Access is restricted (§8.2): protocol code never calls this class and never names an id — it
+ * goes through {@link Protocol23Suites}. The class is package-private, so the compiler enforces
+ * that nothing outside {@code crypto.suite} reaches it.
+ */
+final class StandardSuites {
+
+  /** The protocol-23 link; never reuse 0x0101 (L-C1, phase 2) for it. */
+  static final SuiteId L_P23 = SuiteId.of(0x0100);
+
+  static final SuiteId O_C1 = SuiteId.of(0x0201);
+  static final SuiteId E_C1 = SuiteId.of(0x0301);
+
+  /** Name of the signature set of §2.3 that today's single Ed25519 scheme stands in for. */
+  static final String SIGNATURE_SET_S_C = "S-C";
+
+  private static final AlgId X25519_RAW = AlgId.of(0x0181);
+  private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId AES_256_GCM = AlgId.of(0x0301);
+  private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
+
+  /** Size of one garlic packet on the wire under O-C1, in bytes. */
+  private static final int O_C1_CELL_SIZE = 2048;
+
+  private StandardSuites() {}
+
+  /**
+   * Builds the registry of this build from the port implementations of a provider.
+   *
+   * <p>This is the production path: it registers no suite of the test-only range {@code
+   * 0xFF00}-{@code 0xFFFF}, and the builder it uses would reject one.
+   *
+   * @throws IllegalStateException if the provider lacks an algorithm a row needs, or hands out a
+   *     port that reports another algorithm id — a startup error, the node cannot run
+   */
+  static SuiteRegistry registry(AlgorithmProvider provider) {
+    Objects.requireNonNull(provider, "provider");
+
+    DiffieHellman x25519 =
+        require(
+            provider.diffieHellman(X25519_RAW), DiffieHellman::algId, "DH", X25519_RAW, provider);
+    Aead aes256Gcm =
+        require(provider.aead(AES_256_GCM), Aead::algId, "AEAD", AES_256_GCM, provider);
+    Kdf hkdfSha256 = require(provider.kdf(HKDF_SHA_256), Kdf::algId, "KDF", HKDF_SHA_256, provider);
+    Signer ed25519Signer =
+        require(provider.signer(ED25519), Signer::algId, "SIG (signer)", ED25519, provider);
+    Verifier ed25519Verifier =
+        require(provider.verifier(ED25519), Verifier::algId, "SIG (verifier)", ED25519, provider);
+
+    return SuiteRegistry.builder()
+        .algorithm(X25519_RAW, "X25519 Diffie-Hellman (raw, RFC 7748)")
+        .algorithm(ED25519, "Ed25519 (RFC 8032)")
+        .algorithm(AES_256_GCM, "AES-256-GCM")
+        .algorithm(HKDF_SHA_256, "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)")
+        .link(
+            new LinkSuite(
+                L_P23,
+                "L-P23",
+                x25519,
+                aes256Gcm,
+                hkdfSha256,
+                "Protocol 23 link; removed with protocol 23 at the flag day"))
+        .onion(
+            new OnionSuite(
+                O_C1,
+                "O-C1",
+                x25519,
+                aes256Gcm,
+                hkdfSha256,
+                O_C1_CELL_SIZE,
+                "Today's layers, cell 2048 B"))
+        .e2e(
+            new E2eSuite(
+                E_C1, "E-C1", x25519, aes256Gcm, hkdfSha256, "Today's ratchet and group crypto"))
+        .signature(
+            new SignatureScheme(
+                SIGNATURE_SET_S_C,
+                ed25519Signer,
+                ed25519Verifier,
+                "Usage under protocol 23: node identity records, DHT record signers, mailbox"
+                    + " auth, group members and channel auth keys (clients), update signature."
+                    + " With protocol 24 node identities move to S-H and the update signature to"
+                    + " the root profile (spec section 7)"))
+        .build();
+  }
+
+  private static <T> T require(
+      Optional<T> port,
+      Function<T, AlgId> algIdOf,
+      String role,
+      AlgId algId,
+      AlgorithmProvider provider) {
+    T found =
+        port.orElseThrow(
+            () ->
+                new IllegalStateException(
+                    "crypto registry: no "
+                        + role
+                        + " implementation for algorithm "
+                        + algId
+                        + " in provider "
+                        + provider.getClass().getName()));
+    if (!algId.equals(algIdOf.apply(found))) {
+      throw new IllegalStateException(
+          "crypto registry: provider "
+              + provider.getClass().getName()
+              + " answered the "
+              + role
+              + " lookup for algorithm "
+              + algId
+              + " with an implementation of "
+              + algIdOf.apply(found));
+    }
+    return found;
+  }
+}
