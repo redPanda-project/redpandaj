@@ -227,6 +227,119 @@ class SourceConcurrencyCapTest {
     assertThat(cap.trackedKeys()).isZero();
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // the oldest handle overall
+
+  @Test
+  void evictOldestGivesUpTheOldestHandleOfAllKeys() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(3, 3);
+    Handle a = new Handle("a");
+    Handle b = new Handle("b");
+    Handle c = new Handle("c");
+    cap.acquire(ip("192.0.2.1"), a);
+    cap.acquire(ip("2001:db8:1::1"), b);
+    cap.acquire(ip("192.0.2.2"), c);
+
+    assertThat(cap.evictOldest()).containsSame(a);
+    assertThat(cap.openHandles()).isEqualTo(2);
+    assertThat(cap.openHandles(ip("192.0.2.1"))).isZero();
+    assertThat(cap.trackedKeys()).isEqualTo(2);
+    assertThat(cap.evictedTotal()).isEqualTo(1);
+    assertThat(cap.evictedOldestOverallTotal()).isEqualTo(1);
+    // an evicted handle is not held any more: releasing it changes nothing
+    assertThat(cap.release(a)).isFalse();
+    assertThat(cap.openHandles()).isEqualTo(2);
+
+    assertThat(cap.evictOldest()).containsSame(b);
+    assertThat(cap.evictOldest()).containsSame(c);
+    assertThat(cap.evictOldest()).isEmpty();
+    assertThat(cap.trackedKeys()).isZero();
+  }
+
+  @Test
+  void aReleasedHandleLeavesTheOverallOrder() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(3, 3);
+    Handle a = new Handle("a");
+    Handle b = new Handle("b");
+    cap.acquire(ip("192.0.2.1"), a);
+    cap.acquire(ip("192.0.2.2"), b);
+
+    assertThat(cap.release(a)).isTrue();
+
+    assertThat(cap.evictOldest()).containsSame(b);
+    assertThat(cap.evictOldest()).isEmpty();
+  }
+
+  @Test
+  void aKeyEvictionLeavesTheOverallOrderToo() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(1, 1);
+    Handle a = new Handle("a");
+    Handle b = new Handle("b");
+    Handle c = new Handle("c");
+    cap.acquire(ip("192.0.2.1"), a);
+    cap.acquire(ip("192.0.2.2"), b);
+    assertThat(cap.acquire(ip("192.0.2.1"), c)).containsSame(a);
+
+    assertThat(cap.evictOldest()).containsSame(b);
+    assertThat(cap.evictOldest()).containsSame(c);
+  }
+
+  @Test
+  void acquireInPlaceOfOldestEvictsTheOldestOfAllKeysWhenTheKeyHasRoom() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(2, 2);
+    Handle a = new Handle("a");
+    Handle b = new Handle("b");
+    Handle c = new Handle("c");
+    cap.acquire(ip("192.0.2.1"), a);
+    cap.acquire(ip("192.0.2.2"), b);
+
+    Optional<SourceConcurrencyCap.Eviction<Handle>> eviction =
+        cap.acquireInPlaceOfOldest(ip("192.0.2.3"), c);
+
+    assertThat(eviction)
+        .contains(
+            new SourceConcurrencyCap.Eviction<>(
+                a, SourceConcurrencyCap.EvictionReason.OLDEST_OVERALL));
+    assertThat(cap.openHandles()).isEqualTo(2);
+    assertThat(cap.openHandles(ip("192.0.2.3"))).isEqualTo(1);
+    assertThat(cap.evictedOldestOverallTotal()).isEqualTo(1);
+  }
+
+  @Test
+  void acquireInPlaceOfOldestEvictsOnlyTheKeysOldestWhenTheKeyIsFull() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(2, 2);
+    Handle other = new Handle("other");
+    Handle own1 = new Handle("own1");
+    Handle own2 = new Handle("own2");
+    Handle own3 = new Handle("own3");
+    cap.acquire(ip("192.0.2.9"), other);
+    cap.acquire(ip("192.0.2.1"), own1);
+    cap.acquire(ip("192.0.2.1"), own2);
+
+    Optional<SourceConcurrencyCap.Eviction<Handle>> eviction =
+        cap.acquireInPlaceOfOldest(ip("192.0.2.1"), own3);
+
+    // exactly one handle gives way, and it is the source's own oldest, not the oldest overall
+    assertThat(eviction)
+        .contains(
+            new SourceConcurrencyCap.Eviction<>(own1, SourceConcurrencyCap.EvictionReason.KEY_CAP));
+    assertThat(cap.openHandles()).isEqualTo(3);
+    assertThat(cap.evictedTotal()).isEqualTo(1);
+    assertThat(cap.evictedOldestOverallTotal()).isZero();
+    assertThat(cap.release(other)).isTrue();
+  }
+
+  @Test
+  void acquireInPlaceOfOldestNeverEvictsTheNewHandleItself() throws Exception {
+    SourceConcurrencyCap<Handle> cap = new SourceConcurrencyCap<>(2, 2);
+    Handle only = new Handle("only");
+
+    assertThat(cap.acquireInPlaceOfOldest(ip("192.0.2.1"), only)).isEmpty();
+
+    assertThat(cap.openHandles()).isEqualTo(1);
+    assertThat(cap.release(only)).isTrue();
+  }
+
   @Test
   void rejectsCapsBelowOne() {
     assertThatThrownBy(() -> new SourceConcurrencyCap<Handle>(0, 3))

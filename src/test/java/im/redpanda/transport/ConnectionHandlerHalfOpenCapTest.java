@@ -35,9 +35,10 @@ import org.junit.jupiter.api.Test;
 
 /**
  * T211: the number of half-open inbound handshakes is capped per IPv4 address and per IPv6 /48. A
- * new handshake over the cap evicts the oldest one of the same key; every end of a half-open
- * handshake gives its slot back, and the handshake ends that used to leave the socket open until
- * the reaper now close it.
+ * new handshake over the cap evicts the oldest one of the same key; with the global inbound budget
+ * full, a new handshake the per-source limit grants evicts the oldest one of all sources; every end
+ * of a half-open handshake gives its slot back, and the handshake ends that used to leave the
+ * socket open until the reaper now close it.
  */
 class ConnectionHandlerHalfOpenCapTest {
 
@@ -88,8 +89,24 @@ class ConnectionHandlerHalfOpenCapTest {
   /** Connects one client, hands the accepted channel to the handler and returns that channel. */
   private PeerInHandshake acceptOne(ConnectionHandler handler, ServerSocketChannel serverChannel)
       throws Exception {
-    clients.add(SocketChannel.open(serverChannel.getLocalAddress()));
-    SocketChannel accepted = serverChannel.accept();
+    return acceptFrom(handler, serverChannel, "127.0.0.1");
+  }
+
+  /** Connects one client from {@code clientIp} (a loopback address) and accepts it. */
+  private SocketChannel connectAndAccept(ServerSocketChannel serverChannel, String clientIp)
+      throws Exception {
+    SocketChannel client = SocketChannel.open();
+    clients.add(client);
+    client.bind(new InetSocketAddress(clientIp, 0));
+    client.connect(serverChannel.getLocalAddress());
+    return serverChannel.accept();
+  }
+
+  /** Like {@link #acceptOne}, with the client connecting from {@code clientIp}. */
+  private PeerInHandshake acceptFrom(
+      ConnectionHandler handler, ServerSocketChannel serverChannel, String clientIp)
+      throws Exception {
+    SocketChannel accepted = connectAndAccept(serverChannel, clientIp);
     handler.setupAcceptedChannel(accepted);
     for (PeerInHandshake peerInHandshake : ConnectionHandler.peerInHandshakes) {
       if (peerInHandshake.getSocketChannel() == accepted) {
@@ -401,21 +418,249 @@ class ConnectionHandlerHalfOpenCapTest {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // the global inbound budget
+
+  /** The budget is exactly used up by whatever is registered with the shared selector now. */
+  private static void fillTheBudget() {
+    Settings.MAX_INBOUND_CONNECTIONS = ConnectionHandler.selector.keys().size();
+  }
+
+  @Test
+  void aFullBudgetWithHalfOpenHandshakesOfSeveralSourcesEvictsTheOldestOverallAndProceeds()
+      throws Exception {
+    ConnectionHandler handler = handler(4, 4);
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      PeerInHandshake oldest = acceptFrom(handler, serverChannel, "127.0.0.2");
+      PeerInHandshake second = acceptFrom(handler, serverChannel, "127.0.0.3");
+      PeerInHandshake third = acceptFrom(handler, serverChannel, "127.0.0.2");
+      SelectionKey oldestKey = oldest.getKey();
+      fillTheBudget();
+
+      PeerInHandshake newcomer = acceptFrom(handler, serverChannel, "127.0.0.4");
+
+      // the oldest half-open handshake of all sources is gone, quietly
+      assertThat(oldest.getSocketChannel().isOpen()).isFalse();
+      assertThat(oldestKey.isValid()).isFalse();
+      assertThat(ConnectionHandler.peerInHandshakes).doesNotContain(oldest);
+      // the new connection proceeds, the others stay
+      assertThat(newcomer.getSocketChannel().isOpen()).isTrue();
+      assertThat(newcomer.getKey().attachment()).isSameAs(newcomer);
+      assertThat(second.getSocketChannel().isOpen()).isTrue();
+      assertThat(third.getSocketChannel().isOpen()).isTrue();
+      SourceConcurrencyCap<PeerInHandshake> cap = handler.getHalfOpenHandshakeCap();
+      assertThat(cap.openHandles()).isEqualTo(3);
+      assertThat(cap.evictedTotal()).isEqualTo(1);
+      assertThat(cap.evictedOldestOverallTotal()).isEqualTo(1);
+
+      // ending the evicted handshake again releases nothing twice
+      handler.removePeerInHandshake(oldest);
+      assertThat(cap.openHandles()).isEqualTo(3);
+
+      // the next one, still over the budget, takes the place of the next oldest
+      PeerInHandshake next = acceptFrom(handler, serverChannel, "127.0.0.5");
+      assertThat(second.getSocketChannel().isOpen()).isFalse();
+      assertThat(next.getSocketChannel().isOpen()).isTrue();
+      assertThat(cap.openHandles()).isEqualTo(3);
+    }
+  }
+
+  @Test
+  void aFullBudgetEvictsOnlyTheSourcesOwnOldestWhenThatSourceIsAtItsCap() throws Exception {
+    ConnectionHandler handler = handler(2, 2);
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      PeerInHandshake other = acceptFrom(handler, serverChannel, "127.0.0.2");
+      PeerInHandshake own1 = acceptFrom(handler, serverChannel, "127.0.0.3");
+      PeerInHandshake own2 = acceptFrom(handler, serverChannel, "127.0.0.3");
+      fillTheBudget();
+
+      PeerInHandshake own3 = acceptFrom(handler, serverChannel, "127.0.0.3");
+
+      // one handshake gives way, not two
+      assertThat(own1.getSocketChannel().isOpen()).isFalse();
+      assertThat(other.getSocketChannel().isOpen()).isTrue();
+      assertThat(own2.getSocketChannel().isOpen()).isTrue();
+      assertThat(own3.getSocketChannel().isOpen()).isTrue();
+      assertThat(handler.getHalfOpenHandshakeCap().evictedTotal()).isEqualTo(1);
+      assertThat(handler.getHalfOpenHandshakeCap().evictedOldestOverallTotal()).isZero();
+    }
+  }
+
+  @Test
+  void aFullBudgetWithoutHalfOpenHandshakesRefusesWithoutChargingTheSource() throws Exception {
+    // a burst of one: a charged token would refuse the second attempt below
+    ConnectionHandler handler =
+        new ConnectionHandler(
+            serverContext,
+            false,
+            new SourceRateLimiter(1, 1, 16, clock::get),
+            new SourceConcurrencyCap<>(4, 4));
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      SocketChannel refused = connectAndAccept(serverChannel, "127.0.0.2");
+      fillTheBudget(); // full of other sockets, none of them a half-open inbound handshake
+      int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
+
+      handler.setupAcceptedChannel(refused);
+
+      assertThat(refused.isOpen()).isFalse();
+      assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore);
+      assertThat(handler.getHalfOpenHandshakeCap().openHandles()).isZero();
+
+      // with room again, the same source still has its token
+      Settings.MAX_INBOUND_CONNECTIONS = Integer.MAX_VALUE;
+      PeerInHandshake admitted = acceptFrom(handler, serverChannel, "127.0.0.2");
+      assertThat(admitted.getSocketChannel().isOpen()).isTrue();
+    }
+  }
+
+  @Test
+  void aConnectionThePerSourceLimitRefusesEvictsNothingFromAFullBudget() throws Exception {
+    ConnectionHandler handler =
+        new ConnectionHandler(
+            serverContext,
+            false,
+            new SourceRateLimiter(1, 1, 16, clock::get),
+            new SourceConcurrencyCap<>(4, 4));
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      PeerInHandshake first = acceptFrom(handler, serverChannel, "127.0.0.2");
+      PeerInHandshake second = acceptFrom(handler, serverChannel, "127.0.0.3");
+      fillTheBudget();
+
+      // 127.0.0.2 has used its only token
+      SocketChannel refused = connectAndAccept(serverChannel, "127.0.0.2");
+      handler.setupAcceptedChannel(refused);
+
+      assertThat(refused.isOpen()).isFalse();
+      assertThat(first.getSocketChannel().isOpen()).isTrue();
+      assertThat(second.getSocketChannel().isOpen()).isTrue();
+      assertThat(handler.getHalfOpenHandshakeCap().openHandles()).isEqualTo(2);
+      assertThat(handler.getHalfOpenHandshakeCap().evictedTotal()).isZero();
+    }
+  }
+
+  @Test
+  void aReleasedHandshakeIsNoLongerTheOldestOverall() throws Exception {
+    ConnectionHandler handler = handler(4, 4);
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      PeerInHandshake completed = acceptFrom(handler, serverChannel, "127.0.0.2");
+      PeerInHandshake waiting = acceptFrom(handler, serverChannel, "127.0.0.3");
+      handler.removePeerInHandshake(completed); // what setupConnection does first
+      fillTheBudget();
+
+      acceptFrom(handler, serverChannel, "127.0.0.4");
+
+      assertThat(waiting.getSocketChannel().isOpen()).isFalse();
+      assertThat(completed.getSocketChannel().isOpen()).as("not touched once released").isTrue();
+      assertThat(handler.getHalfOpenHandshakeCap().openHandles()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void theBudgetEvictionNamesTheBudget() {
+    Settings.MAX_INBOUND_CONNECTIONS = 200;
+    assertThat(ConnectionHandler.describeInboundBudget())
+        .isEqualTo(
+            "the inbound socket budget of 200 sockets, full: the oldest half-open handshake of all"
+                + " sources");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // a socket a peer has taken over
+
+  @Test
+  void aHandshakeWhosePeerHasTakenTheSocketOverIsNotClosed() throws Exception {
+    // setupConnection failing after Peer.setupConnectionForPeer, before the key is re-attached:
+    // the key still carries the handshake, the socket belongs to the peer
+    ConnectionHandler handler = handler(2, 2);
+    NodeId identity = NodeId.generateWithSimpleKey();
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open();
+        Selector selector = Selector.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      try (SocketChannel client = SocketChannel.open(serverChannel.getLocalAddress())) {
+        SocketChannel accepted = serverChannel.accept();
+        accepted.configureBlocking(false);
+        Peer peer =
+            new Peer("127.0.0.1", 0, identity) {
+              @Override
+              public void setupConnectionForPeer(PeerInHandshake peerInHandshake) {
+                super.setupConnectionForPeer(peerInHandshake);
+                throw new IllegalStateException("fails after taking the socket over");
+              }
+            };
+        PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", accepted);
+        peerInHandshake.setPeer(peer);
+        peerInHandshake.setLightClient(true);
+        peerInHandshake.setIdentity(identity.getKademliaId());
+        peerInHandshake.setNodeId(identity);
+        SelectionKey key = accepted.register(selector, SelectionKey.OP_READ, peerInHandshake);
+        peerInHandshake.setKey(key);
+        handler.addPeerInHandshake(peerInHandshake);
+        try {
+          try {
+            handler.setupConnection(peer, peerInHandshake);
+            throw new AssertionError("setupConnection should have failed");
+          } catch (IllegalStateException expected) {
+            // what the generic catch of the handshake handler then does
+            ConnectionHandler.closeHandshake(key);
+          }
+
+          assertThat(key.attachment()).isSameAs(peerInHandshake);
+          assertThat(key.isValid()).isFalse();
+          assertThat(accepted.isOpen()).as("the socket belongs to the peer").isTrue();
+        } finally {
+          peer.disconnect("test done");
+          accepted.close();
+        }
+      }
+    }
+  }
+
+  @Test
+  void aHandshakeWhosePeerHasNotTakenTheSocketOverIsClosed() throws Exception {
+    try (ServerSocketChannel serverChannel = ServerSocketChannel.open();
+        Selector selector = Selector.open()) {
+      serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
+      try (SocketChannel client = SocketChannel.open(serverChannel.getLocalAddress())) {
+        SocketChannel accepted = serverChannel.accept();
+        accepted.configureBlocking(false);
+        PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", accepted);
+        peerInHandshake.setPeer(new Peer("127.0.0.1", 0));
+        SelectionKey key = accepted.register(selector, SelectionKey.OP_READ, peerInHandshake);
+
+        ConnectionHandler.closeHandshake(key);
+
+        assertThat(key.isValid()).isFalse();
+        assertThat(accepted.isOpen()).isFalse();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // the default numbers
 
   @Test
   void theDefaultCapsLeaveTheGlobalBudgetToOtherSourcesAndOwnPeers() {
     int budget = originalMaxInbound;
+    assertThat(budget).isEqualTo(200);
     assertThat(ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4).isEqualTo(32);
     assertThat(ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48).isEqualTo(48);
-    // one source at its cap plus four other IPv4 sources at theirs still leave room for 40 of the
-    // node's own peer connections
-    assertThat(5 * ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4).isLessThanOrEqualTo(budget - 40);
-    // a /48 at its cap plus four IPv4 sources at theirs stay below the budget too
-    assertThat(
-            ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48
-                + 4 * ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4)
-        .isLessThan(budget);
+    // the budget counts every selector key and refuses at >=: the server socket and up to
+    // MAX_CONNECTIONS of the node's own peer connections come off it first
+    int ownSockets = 1 + Settings.MAX_CONNECTIONS;
+    assertThat(Settings.MAX_CONNECTIONS).isEqualTo(50);
+    // one source alone, even a /48, cannot use up the rest, nor can four IPv4 addresses
+    assertThat(ownSockets + ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48).isLessThan(budget);
+    assertThat(ownSockets + 4 * ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4).isLessThan(budget);
+    // five addresses or four /48s can: that case is what the eviction of the oldest half-open
+    // handshake overall covers (see the tests of the global inbound budget above)
+    assertThat(ownSockets + 5 * ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4)
+        .isGreaterThanOrEqualTo(budget);
+    assertThat(ownSockets + 4 * ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48)
+        .isGreaterThanOrEqualTo(budget);
     // the cap only matters when the per-source burst could open more than it
     assertThat(ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4)
         .isLessThan(ConnectionHandler.INBOUND_HANDSHAKE_BURST);
@@ -429,6 +674,10 @@ class ConnectionHandlerHalfOpenCapTest {
     // accept path with the default numbers. A lab handshake takes milliseconds, i.e. a handful of
     // selector rounds: here every handshake completes 8 accepts after its own (more than the 6
     // other lab members a node has at all), which is the most that can be open at once
+    // with room for the real inbound budget on top of what other tests left in the shared
+    // selector: nothing gives way to the budget either
+    Settings.MAX_INBOUND_CONNECTIONS =
+        ConnectionHandler.selector.keys().size() + originalMaxInbound;
     ConnectionHandler defaults = defaultsWithTestClock();
     InetAddress local = InetAddress.getByName("127.0.0.1");
     int completesAfter = 8;
@@ -451,6 +700,7 @@ class ConnectionHandlerHalfOpenCapTest {
       clock.addAndGet(60 * SECOND);
     }
     assertThat(defaults.getHalfOpenHandshakeCap().evictedTotal()).isZero();
+    assertThat(defaults.getHalfOpenHandshakeCap().evictedOldestOverallTotal()).isZero();
     assertThat(defaults.getHalfOpenHandshakeCap().openHandles(local)).isZero();
   }
 
