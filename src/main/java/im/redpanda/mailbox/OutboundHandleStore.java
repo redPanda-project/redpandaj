@@ -4,9 +4,11 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.core.StateFormat;
+import im.redpanda.ops.SourceRateLimiter.Source;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -31,6 +33,51 @@ public class OutboundHandleStore {
 
   private final OutboundStore owner;
   private final Map<String, HandleRecord> handles;
+
+  /**
+   * T211: number of entries in {@link #handles}, kept here so the mailbox cap never has to count
+   * the persisted map (a MapDB hash map without a counter counts by walking all its segments). Read
+   * from the map once on open and after a rollback ({@link #recount()}); every other change goes
+   * through {@link #put}, {@link #putWithinCap} and {@link #remove}, which adjust it. Guarded by
+   * the store lock. Not persisted.
+   */
+  private int handleCount;
+
+  /**
+   * T211: the source each handle is attributed to (persisted key → source). {@link #putWithinCap}
+   * attributes a handle it creates to the creating source, and a handle that has no attribution yet
+   * to the first source that renews it through {@link #putWithinCap}. Handles that already existed
+   * on open, or that {@link #put} stored, have no entry until such a renewal. In memory only, so
+   * the stored handle record is unchanged and the attribution starts empty after a restart; because
+   * a client renews its handles well within their TTL, the renewals re-attribute every handle that
+   * is kept alive within one TTL after a restart, so a restart does not hand a source a fresh share
+   * for long. An existing attribution is never changed by a renewal. An entry is removed together
+   * with its handle ({@link #remove}) and dropped by {@link #recount()} when a rollback undid the
+   * creation, so the map never holds more entries than there are handles: at most the cap passed to
+   * {@link #putWithinCap}. Guarded by the store lock.
+   */
+  private final Map<String, Source> creatorByKey = new HashMap<>();
+
+  /**
+   * T211: number of entries per source in {@link #creatorByKey}; a source whose count drops to zero
+   * is removed. Guarded by the store lock.
+   */
+  private final Map<Source, Integer> createdBySource = new HashMap<>();
+
+  /** Outcome of {@link #putWithinCap}. */
+  public enum PutOutcome {
+    /** The oh_id had no handle; a new one was stored. */
+    CREATED,
+    /** The oh_id already had a handle (expired or not); it was overwritten. */
+    RENEWED,
+    /** The oh_id had no handle and the store already holds the maximum; nothing was stored. */
+    REFUSED_CAP,
+    /**
+     * The oh_id had no handle and the creating source already holds its maximum share of handles;
+     * nothing was stored.
+     */
+    REFUSED_SOURCE_SHARE
+  }
 
   /**
    * The lease a client holds on a mailbox of this node.
@@ -99,6 +146,7 @@ public class OutboundHandleStore {
   OutboundHandleStore(OutboundStore owner, Map<String, HandleRecord> handles) {
     this.owner = owner;
     this.handles = handles;
+    this.handleCount = handles.size();
   }
 
   /** Registers (or renews — idempotent overwrite) the handle for an oh_id. */
@@ -106,9 +154,95 @@ public class OutboundHandleStore {
     String handleKey = ohId.toHex();
     owner.tx(
         () -> {
-          handles.put(handleKey, record);
+          if (handles.put(handleKey, record) == null) {
+            handleCount++;
+          }
           owner.markDirty();
         });
+  }
+
+  /**
+   * T211: like {@link #put}, but a handle for an oh_id that has none yet is only created while
+   * fewer than {@code maxHandles} handles are stored. Renewing an existing handle is never refused.
+   * Check and write are one transaction, so concurrent registers cannot overshoot the bound. The
+   * new handle is not attributed to any source.
+   */
+  public PutOutcome putWithinCap(OhId ohId, HandleRecord record, int maxHandles) {
+    return putWithinCap(ohId, record, maxHandles, null, Integer.MAX_VALUE);
+  }
+
+  /**
+   * T211: like {@link #putWithinCap(OhId, HandleRecord, int)}, and a new handle is in addition only
+   * created while fewer than {@code maxPerCreator} handles are attributed to {@code creator}; the
+   * new handle is then attributed to {@code creator} until it is removed.
+   *
+   * <p>Renewing an existing handle is never refused, neither by {@code maxHandles} nor by {@code
+   * maxPerCreator}. A renewal does not change an existing attribution; a handle that has none (it
+   * existed before the store was opened, or {@link #put} stored it) is attributed to {@code
+   * creator} by the renewal, even when that takes {@code creator} to or past {@code maxPerCreator}.
+   * So after a restart a source that keeps its handles alive gets its share back through its
+   * renewals and is then refused new handles again; only its renewals keep succeeding.
+   *
+   * @param creator the source the register came from, or {@code null} for no attribution
+   */
+  public PutOutcome putWithinCap(
+      OhId ohId, HandleRecord record, int maxHandles, Source creator, int maxPerCreator) {
+    String handleKey = ohId.toHex();
+    return owner.tx(
+        () -> {
+          if (handles.containsKey(handleKey)) {
+            handles.put(handleKey, record);
+            if (creator != null && !creatorByKey.containsKey(handleKey)) {
+              attribute(handleKey, creator);
+            }
+            owner.markDirty();
+            return PutOutcome.RENEWED;
+          }
+          if (handleCount >= maxHandles) {
+            return PutOutcome.REFUSED_CAP;
+          }
+          if (creator != null && createdBy(creator) >= maxPerCreator) {
+            return PutOutcome.REFUSED_SOURCE_SHARE;
+          }
+          handles.put(handleKey, record);
+          handleCount++;
+          if (creator != null) {
+            attribute(handleKey, creator);
+          }
+          owner.markDirty();
+          return PutOutcome.CREATED;
+        });
+  }
+
+  /**
+   * T211: number of stored handles attributed to {@code source} (created by it, or renewed by it
+   * while unattributed), see {@link #creatorByKey}.
+   */
+  public int createdBy(Source source) {
+    return owner.read(() -> createdBySource.getOrDefault(source, 0));
+  }
+
+  /**
+   * T211: number of stored handles, expired ones that the cleanup has not removed yet included.
+   * O(1), see {@link #handleCount}.
+   */
+  public int count() {
+    return owner.read(() -> handleCount);
+  }
+
+  /**
+   * Re-reads {@link #handleCount} from the map and drops the attribution of every handle a rollback
+   * removed again; the store calls this after a rollback. A handle a rollback brought back (a
+   * removal that was rolled back) stays without attribution: the share of its source is then one
+   * lower than it could be, never higher.
+   */
+  void recount() {
+    handleCount = handles.size();
+    creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
+    createdBySource.clear();
+    for (Source creator : creatorByKey.values()) {
+      createdBySource.merge(creator, 1, Integer::sum);
+    }
   }
 
   public HandleRecord get(OhId ohId) {
@@ -182,8 +316,26 @@ public class OutboundHandleStore {
     owner.tx(
         () -> {
           if (handles.remove(handleKey) != null) {
+            handleCount--;
+            forgetCreator(handleKey);
             owner.markDirty();
           }
         });
+  }
+
+  /**
+   * Attributes a handle that has no attribution yet to {@code creator}, see {@link #creatorByKey}.
+   */
+  private void attribute(String handleKey, Source creator) {
+    creatorByKey.put(handleKey, creator);
+    createdBySource.merge(creator, 1, Integer::sum);
+  }
+
+  /** Drops the attribution of a removed handle, see {@link #creatorByKey}. */
+  private void forgetCreator(String handleKey) {
+    Source creator = creatorByKey.remove(handleKey);
+    if (creator != null) {
+      createdBySource.computeIfPresent(creator, (source, n) -> n > 1 ? n - 1 : null);
+    }
   }
 }

@@ -420,7 +420,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchLimitAboveMaximumIsClampedAndCursorContinues() throws Exception {
-    int max = OutboundService.MAX_FETCH_LIMIT;
+    int max = MailboxLimits.MAX_FETCH_LIMIT;
     registerAndDeposit(max + 10);
 
     // The signature covers the client's original limit; the clamp happens after verification.
@@ -442,7 +442,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchLimitAtMaximumIsNotClamped() throws Exception {
-    int max = OutboundService.MAX_FETCH_LIMIT;
+    int max = MailboxLimits.MAX_FETCH_LIMIT;
     registerAndDeposit(max + 1);
 
     service.handleFetch(peer, createSignedFetchRequest(0, max));
@@ -454,7 +454,7 @@ class OutboundServiceIntegrationTest {
   /** The light client asks for 50 items per fetch; the maximum leaves that request unchanged. */
   @Test
   void fetchWithLightClientLimitIsUnaffected() throws Exception {
-    assertThat(OutboundService.MAX_FETCH_LIMIT).isGreaterThanOrEqualTo(4 * 50);
+    assertThat(MailboxLimits.MAX_FETCH_LIMIT).isGreaterThanOrEqualTo(4 * 50);
     registerAndDeposit(60);
 
     service.handleFetch(peer, createSignedFetchRequest(0, 50));
@@ -609,7 +609,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void registerRateLimitPerConnection() throws Exception {
-    for (int i = 0; i < OutboundService.REGISTER_LIMIT_PER_WINDOW; i++) {
+    for (int i = 0; i < MailboxLimits.REGISTER_LIMIT_PER_WINDOW; i++) {
       service.handleRegister(peer, createSignedRegisterRequest());
       assertThat(readRegisterResponse().getStatus()).isEqualTo(Status.OK);
     }
