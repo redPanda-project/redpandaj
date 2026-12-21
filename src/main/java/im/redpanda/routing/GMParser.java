@@ -126,6 +126,15 @@ public class GMParser {
   }
 
   public static GMContent parse(ServerContext serverContext, byte[] content) {
+    return parse(serverContext, content, 1);
+  }
+
+  /**
+   * Parses {@code content} found at {@code nestingDepth} inside a received packet (1 for a packet
+   * as received); a garlic layer deeper than {@link GarlicMessage#MAX_NESTING_DEPTH} is not
+   * decrypted.
+   */
+  static GMContent parse(ServerContext serverContext, byte[] content, int nestingDepth) {
 
     if (content == null || content.length == 0) {
       return null;
@@ -148,6 +157,8 @@ public class GMParser {
         Log.put("dropping malformed garlic message: " + e.getMessage(), 50);
         return null;
       }
+
+      garlicMessage.setNestingDepth(nestingDepth);
 
       boolean alreadyPresent = GMStoreManager.put(garlicMessage);
 

@@ -53,6 +53,17 @@ public class GarlicMessage extends Flaschenpost {
   public static final byte VERSION = 0x02;
   public static final byte[] HKDF_INFO = "garlic-v2".getBytes();
 
+  /**
+   * Garlic layers addressed to us that are decrypted per received packet: the outermost layer has
+   * depth 1, a layer nested in it depth 2, and so on; a deeper layer is dropped. No sender builds
+   * nested layers addressed to the same node today: PeerPerformanceTestGarlicMessageJob builds one
+   * layer per hop, each for a different node, so a node decrypts at most one layer of such a packet
+   * (its nested layer, for the next hop, is forwarded, not decrypted), and the light client does
+   * not build this format at all. 8 leaves headroom for legitimate nesting while keeping the
+   * recursion GMParser.parse -> parseContent -> GMParser.parse shallow.
+   */
+  static final int MAX_NESTING_DEPTH = 8;
+
   /** The onion suite this message is encrypted with; all crypto lengths are read from it. */
   private final OnionSuite suite;
 
@@ -80,6 +91,9 @@ public class GarlicMessage extends Flaschenpost {
 
   /** ciphertext including the AEAD tag (16 bytes in protocol 23) */
   private byte[] encryptedInformation;
+
+  /** Nesting depth of this layer in the received packet, see {@link #MAX_NESTING_DEPTH}. */
+  private int nestingDepth = 1;
 
   /** A new message for the given node, encrypted with the onion suite of protocol 23. */
   public GarlicMessage(ServerContext serverContext, NodeId targetsNodeId) {
@@ -297,6 +311,10 @@ public class GarlicMessage extends Flaschenpost {
         kdf.extract(ephemeralPublicKey, sharedSecret), HKDF_INFO, suite.aead().keyLength());
   }
 
+  void setNestingDepth(int nestingDepth) {
+    this.nestingDepth = nestingDepth;
+  }
+
   protected void tryParseContent() {
     if (isTargetedToUs()) {
       parseContent();
@@ -310,28 +328,23 @@ public class GarlicMessage extends Flaschenpost {
           "We can not decrypt this garlic message since it is not targeted to us!");
     }
 
+    if (nestingDepth > MAX_NESTING_DEPTH) {
+      Log.put("garlic message nested too deep, dropping packet...", 50);
+      return;
+    }
+
     try {
-      byte[] decryptedBytes = decryptPayload();
+      List<byte[]> entries = sliceNestedEntries(decryptPayload());
+      if (entries == null) {
+        Log.put("garlic message with malformed nested content, dropping packet...", 50);
+        return;
+      }
 
-      ByteBuffer decryptedBuffer = ByteBuffer.wrap(decryptedBytes);
-      int numberOfNeastedMessages = decryptedBuffer.getInt();
-
-      for (int i = 0; i < numberOfNeastedMessages; i++) {
-
-        int toParseBytes = decryptedBuffer.getInt();
-        int startingPosition = decryptedBuffer.position();
-
-        byte[] bytesForSingleGM = new byte[toParseBytes];
-
-        decryptedBuffer.get(bytesForSingleGM);
-
-        GMContent parsed = GMParser.parse(serverContext, bytesForSingleGM);
+      // only a completely well-formed plaintext gets here, so no entry is processed for a
+      // packet that is dropped
+      for (byte[] entry : entries) {
+        GMContent parsed = GMParser.parse(serverContext, entry, nestingDepth + 1);
         addGMContent(parsed);
-
-        if (decryptedBuffer.position() != startingPosition + toParseBytes) {
-          throw new RuntimeException(
-              "nested messages of garlic message could not be parsed correctly...");
-        }
       }
 
     } catch (InvalidKeyException e) {
@@ -348,6 +361,43 @@ public class GarlicMessage extends Flaschenpost {
       // stdout, outside log4j's file appender.
       Log.sentry(e);
     }
+  }
+
+  /**
+   * Splits a decrypted plaintext {@code [4 count]([4 len][len bytes])*} into its entries without
+   * parsing them.
+   *
+   * @return the entries in wire order, or {@code null} if the plaintext is malformed: shorter than
+   *     the count, a count or length that is negative or exceeds the remaining bytes, or bytes left
+   *     over after the last entry
+   */
+  static List<byte[]> sliceNestedEntries(byte[] plaintext) {
+    ByteBuffer buffer = ByteBuffer.wrap(plaintext);
+    if (buffer.remaining() < 4) {
+      return null;
+    }
+    int count = buffer.getInt();
+    // every entry needs at least its 4-byte length
+    if (count < 0 || count > buffer.remaining() / 4) {
+      return null;
+    }
+    List<byte[]> entries = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      if (buffer.remaining() < 4) {
+        return null;
+      }
+      int length = buffer.getInt();
+      if (length < 0 || length > buffer.remaining()) {
+        return null;
+      }
+      byte[] entry = new byte[length];
+      buffer.get(entry);
+      entries.add(entry);
+    }
+    if (buffer.hasRemaining()) {
+      return null;
+    }
+    return entries;
   }
 
   /**
