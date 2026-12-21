@@ -22,6 +22,7 @@ import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
 import com.tngtech.archunit.lang.CompositeArchRule;
+import im.redpanda.CompositionRootCryptoFixture;
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.NodeIdCodec;
 import im.redpanda.core.StateFormat;
@@ -38,6 +39,7 @@ import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
+import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.crypto.suite.CryptoRegistry;
 import im.redpanda.crypto.suite.CryptoRegistry$Leak;
 import im.redpanda.crypto.suite.LinkSuite;
@@ -57,7 +59,6 @@ import im.redpanda.ops.SystemUpTimeData;
 import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.transport.Peer;
-import im.redpanda.transport.TransportAdapterFixture;
 import im.redpanda.transport.TransportBypassFixture;
 import im.redpanda.transport.TransportCryptoLibraryFixture;
 import im.redpanda.transport.TransportNodeIdViewFixture;
@@ -531,32 +532,54 @@ class BoundedContextArchitectureTest {
    * A context that has been moved onto the crypto ports (MS-CA phase 1, PLAN §3) reaches
    * cryptography only through {@code im.redpanda.crypto} and {@code im.redpanda.crypto.suite}: no
    * BouncyCastle, no {@code javax.crypto}, no {@code SecureRandom}/{@code MessageDigest} of its own
-   * (randomness comes from {@code identity.crypt.SecureRandoms}), no {@code CryptoUtils}, and not
-   * the deprecated BouncyCastle views of {@code NodeId}.
+   * (randomness comes from {@code identity.crypt.SecureRandoms}), no {@code CryptoUtils}, not the
+   * deprecated BouncyCastle views of {@code NodeId} — and no adapter.
    *
    * <p>One call per migrated context; the last step of the phase replaces these calls by the global
-   * rules of SPEC-crypto-agility §8.1. {@code CryptoUtils} and the two {@code NodeId} accessors are
-   * named by string because that step deletes them.
+   * rules of SPEC-crypto-agility §8.1.
    *
    * @param packageIdentifier ArchUnit package identifier of the context, e.g. {@code
    *     "im.redpanda.transport.."}
    */
   static ArchRule contextUsesCryptoOnlyThroughPorts(String packageIdentifier) {
-    String why =
-        " (MS-CA §8.1: the libraries live in crypto.provider.bc, randomness and hashing in"
-            + " identity.crypt, everything else goes through the ports and the suite)";
+    ArchRule noAdapters =
+        noClasses()
+            .that()
+            .resideInAPackage(packageIdentifier)
+            .should()
+            .dependOnClassesThat()
+            .resideInAPackage("im.redpanda.crypto.provider.bc..")
+            .because(
+                packageIdentifier
+                    + " reaches the adapters through the crypto ports only"
+                    + WHY_PORTS);
+    return CompositeArchRule.of(usesNoCryptoLibraryOfItsOwn(packageIdentifier)).and(noAdapters);
+  }
+
+  private static final String WHY_PORTS =
+      " (MS-CA §8.1: the libraries live in crypto.provider.bc, randomness and hashing in"
+          + " identity.crypt, everything else goes through the ports and the suite)";
+
+  /**
+   * The part of {@link #contextUsesCryptoOnlyThroughPorts} that also holds for the composition
+   * root: everything but the ban on the adapter package, which the root has to name once to install
+   * the provider (see {@link #onlyTheCompositionRootKnowsTheAdapters()}). {@code CryptoUtils} and
+   * the two {@code NodeId} accessors are named by string because the last step of the phase deletes
+   * them.
+   */
+  static ArchRule usesNoCryptoLibraryOfItsOwn(String packageIdentifier) {
     ArchRule noLibraries =
         noClasses()
             .that()
             .resideInAPackage(packageIdentifier)
             .should()
             .dependOnClassesThat(
-                resideInAnyPackage(
-                        "org.bouncycastle..", "javax.crypto..", "im.redpanda.crypto.provider.bc..")
+                resideInAnyPackage("org.bouncycastle..", "javax.crypto..")
                     .or(HasName.Predicates.name("java.security.SecureRandom"))
                     .or(HasName.Predicates.name("java.security.MessageDigest"))
                     .or(HasName.Predicates.name("im.redpanda.identity.crypt.CryptoUtils")))
-            .because(packageIdentifier + " uses cryptography only through the crypto ports" + why);
+            .because(
+                packageIdentifier + " uses cryptography only through the crypto ports" + WHY_PORTS);
     ArchRule noLibraryViewsOfNodeId =
         noClasses()
             .that()
@@ -570,8 +593,26 @@ class BoundedContextArchitectureTest {
                     + " uses the key handles of NodeId (encryptionPublicKey(),"
                     + " encryptionPrivateKey(), getEncryptionPublicKeyBytes()), not its deprecated"
                     + " BouncyCastle views"
-                    + why);
+                    + WHY_PORTS);
     return CompositeArchRule.of(noLibraries).and(noLibraryViewsOfNodeId);
+  }
+
+  /**
+   * TD320: the adapter package is named in exactly one place outside itself, the composition root
+   * ({@code im.redpanda.App} installs the BouncyCastle provider through {@code
+   * BcProviderRegistration}). Everybody else gets port implementations through the {@code
+   * AlgorithmProvider} SPI, so swapping or adding a provider touches the root and nothing else.
+   */
+  static ArchRule onlyTheCompositionRootKnowsTheAdapters() {
+    return noClasses()
+        .that()
+        .resideOutsideOfPackages("im.redpanda", "im.redpanda.crypto.provider.bc..")
+        .should()
+        .dependOnClassesThat()
+        .resideInAPackage("im.redpanda.crypto.provider.bc..")
+        .because(
+            "the adapters are wired in the composition root and nowhere else (MS-CA §8.1, TD320);"
+                + " a context that names an adapter has bypassed the ports");
   }
 
   @Test
@@ -1039,6 +1080,37 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void mailboxUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.mailbox..").check(productionClasses);
+  }
+
+  @Test
+  void dhtUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.dht..").check(productionClasses);
+  }
+
+  @Test
+  void updaterUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.updater..").check(productionClasses);
+  }
+
+  @Test
+  void opsUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.ops..").check(productionClasses);
+  }
+
+  @Test
+  void coreUsesCryptoOnlyThroughPorts() {
+    contextUsesCryptoOnlyThroughPorts("im.redpanda.core..").check(productionClasses);
+  }
+
+  /** The root package itself ({@code App}), not its sub-packages. */
+  @Test
+  void theCompositionRootUsesNoCryptoLibraryOfItsOwn() {
+    usesNoCryptoLibraryOfItsOwn("im.redpanda").check(productionClasses);
+  }
+
+  @Test
   void cryptoRule_rejectsAnAdapterClassThatKnowsAContext() {
     JavaClasses offender = cryptoClassesWith(AdapterContextFixture.class, Peer.class);
 
@@ -1048,42 +1120,43 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining(Peer.class.getName());
   }
 
-  /**
-   * TD320: the adapter package is named in exactly one place outside itself, the composition root
-   * ({@code im.redpanda.App} installs the BouncyCastle provider through {@code
-   * BcProviderRegistration}). Everybody else gets port implementations through the {@code
-   * AlgorithmProvider} SPI, so swapping or adding a provider touches the root and nothing else.
-   */
-  static ArchRule onlyTheCompositionRootKnowsTheAdapters() {
-    return noClasses()
-        .that()
-        .resideOutsideOfPackages("im.redpanda", "im.redpanda.crypto.provider.bc..")
-        .should()
-        .dependOnClassesThat()
-        .resideInAPackage("im.redpanda.crypto.provider.bc..")
-        .because(
-            "the adapters are wired in the composition root and nowhere else (MS-CA §8.1, TD320);"
-                + " a context that names an adapter has bypassed the ports");
-  }
-
   @Test
   void theAdaptersAreKnownToTheCompositionRootOnly() {
     onlyTheCompositionRootKnowsTheAdapters().check(productionClasses);
   }
 
+  /**
+   * The root may name the adapter package (that is its job) but no library; any other package may
+   * not name an adapter. {@code CompositionRootCryptoFixture} does both things in the root package,
+   * {@code RoutingCryptoFixture} names an adapter from a context.
+   */
   @Test
-  void adapterRule_rejectsAContextClassThatNamesAnAdapter() {
-    // Peer: a class outside the root that names no adapter, so the rule has a clean subject too
-    JavaClasses context =
+  void adapterRules_letTheRootRegisterTheProviderAndNothingElse() {
+    // Peer: a class outside the root that names no adapter, so the adapter rule has a subject
+    JavaClasses root =
         new ClassFileImporter()
             .importClasses(
-                TransportAdapterFixture.class, BcAlgorithmProvider.class, AlgId.class, Peer.class);
+                CompositionRootCryptoFixture.class, BcProviderRegistration.class, Peer.class);
+    JavaClasses context =
+        new ClassFileImporter()
+            .importClasses(RoutingCryptoFixture.class, BcAlgorithmProvider.class, NodeId.class);
 
+    onlyTheCompositionRootKnowsTheAdapters().check(root);
+    assertThatThrownBy(() -> usesNoCryptoLibraryOfItsOwn("im.redpanda").check(root))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("CompositionRootCryptoFixture.ownRandom")
+        .hasMessageContaining("java.security.SecureRandom")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage()).doesNotContain("CompositionRootCryptoFixture.register"));
+    assertThatThrownBy(() -> contextUsesCryptoOnlyThroughPorts("im.redpanda").check(root))
+        .as("the context rule would not let the root register the provider")
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("CompositionRootCryptoFixture.register");
     assertThatThrownBy(() -> onlyTheCompositionRootKnowsTheAdapters().check(context))
         .isInstanceOf(AssertionError.class)
-        .hasMessageContaining("TransportAdapterFixture.adapter")
-        .hasMessageContaining(BcAlgorithmProvider.class.getName())
-        .satisfies(e -> assertThat(e.getMessage()).doesNotContain("<" + Peer.class.getName()));
+        .hasMessageContaining("RoutingCryptoFixture.adapter")
+        .hasMessageContaining("im.redpanda.crypto.provider.bc.BcAlgorithmProvider");
   }
 
   /** The crypto packages that may name the {@code AlgorithmProvider} SPI. */

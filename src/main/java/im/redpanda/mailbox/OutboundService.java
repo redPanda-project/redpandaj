@@ -2,6 +2,7 @@ package im.redpanda.mailbox;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundAuth.AuthResult;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.AckFetchRequest;
@@ -21,7 +22,6 @@ import im.redpanda.outbound.v1.SubscribeResponse;
 import im.redpanda.transport.Peer;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
-import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Deque;
@@ -62,7 +62,6 @@ public class OutboundService {
   private final OutboundHandleStore handleStore;
   private final OutboundMailboxStore mailboxStore;
   private final OutboundAuth auth;
-  private final SecureRandom secureRandom = new SecureRandom();
 
   /**
    * MS02b: invoked with the oh_id after every successful register, so the host node can announce
@@ -553,7 +552,7 @@ public class OutboundService {
    */
   private byte[] newMessageId() {
     byte[] id = new byte[MESSAGE_ID_BYTES];
-    secureRandom.nextBytes(id);
+    SecureRandoms.nextBytes(id);
     id[6] = (byte) ((id[6] & 0x0F) | 0x40); // version 4
     id[8] = (byte) ((id[8] & 0x3F) | 0x80); // IETF variant
     return id;

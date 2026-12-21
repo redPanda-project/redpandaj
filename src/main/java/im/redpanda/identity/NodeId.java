@@ -113,6 +113,19 @@ public class NodeId {
     return Protocol23Suites.onion().keyAgreement();
   }
 
+  /**
+   * Fails unless the cryptography an identity needs is available, i.e. the crypto registry can be
+   * built. Draws no randomness and touches no key. For callers that must tell "the crypto is
+   * missing" apart from "the key material is bad" (an unreadable identity file).
+   *
+   * @throws IllegalStateException if the crypto registry could not be built
+   */
+  public static void requireCryptoAvailable() {
+    signer();
+    verifier();
+    keyAgreement();
+  }
+
   /** Obtains a NodeId object from a given KademliaId, the keys are unknown. */
   public NodeId(KademliaId kademliaId) {
     this.kademliaId = kademliaId;

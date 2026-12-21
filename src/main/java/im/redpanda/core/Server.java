@@ -11,8 +11,6 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
 import im.redpanda.updater.HTTPServer;
-import java.security.SecureRandom;
-import java.security.Security;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,12 +50,6 @@ public class Server {
   private static OutboundHandler outboundHandler;
   private static final Logger log = LoggerFactory.getLogger(Server.class);
   public static final ExecutorService threadPool = Executors.newVirtualThreadPerTaskExecutor();
-
-  public static final SecureRandom secureRandom = new SecureRandom();
-
-  static {
-    Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
-  }
 
   public Server(ServerContext serverContext, ConnectionHandler connectionHandler) {
     this.connectionHandler = connectionHandler;

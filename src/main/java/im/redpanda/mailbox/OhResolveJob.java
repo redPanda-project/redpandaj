@@ -4,6 +4,7 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaSearchJob;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import im.redpanda.outbound.v1.OhNodeRecord;
 import java.time.Duration;
@@ -171,7 +172,7 @@ public class OhResolveJob extends KademliaSearchJob {
         Consumer<OhNodeRecord> onResolved,
         Runnable onFailed) {
       // delay sampled uniformly from [0, LOOKUP_DELAY_JITTER_MS]
-      super(serverContext, rand.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
+      super(serverContext, SecureRandoms.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
       this.ohId = ohId;
       this.onResolved = onResolved;
       this.onFailed = onFailed;
