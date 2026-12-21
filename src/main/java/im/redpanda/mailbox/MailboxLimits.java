@@ -103,8 +103,9 @@ final class MailboxLimits {
    * /64, see {@link im.redpanda.ops.SourceRateLimiter#sourceOf}) number this many. A handle is
    * attributed to the source that created it. Renewing an existing handle is never refused, and the
    * share of a source shrinks again when one of its handles is revoked, expires or its creation is
-   * rolled back. So no single source can fill the node-wide cap on its own; it takes at least 20
-   * sources.
+   * rolled back. Within one run of the node a single source can therefore hold at most this share
+   * of new mailboxes; because the attribution is kept in memory only (see below), the share bounds
+   * a source per run, not across restarts.
    *
    * <p>Why 5 000: the lab creates 6 mailboxes per run, a device holds about 3 per 1:1 channel and 1
    * per group, so a heavy device holds a few dozen; 5 000 is room for several hundred devices
