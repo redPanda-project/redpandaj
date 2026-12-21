@@ -21,12 +21,15 @@ import java.util.Optional;
  *       any thread.
  *   <li><b>None</b> registered: startup error. Every accessor of {@code Protocol23Suites} throws an
  *       {@link IllegalStateException} that names the missing service file; the node cannot run.
- *   <li><b>Two or more</b> registered: startup error that names every provider found. There is no
- *       "first one wins" and no merging.
+ *   <li><b>Two or more</b> registered: startup error that names every provider found, also when one
+ *       of their constructors throws (that failure follows in the message). There is no "first one
+ *       wins" and no merging.
  *   <li><b>A provider that throws</b> — from its constructor (reported by {@code ServiceLoader} as
- *       {@link java.util.ServiceConfigurationError}), from a lookup, or with a {@link LinkageError}
- *       because its library is missing: the failure is kept and every accessor reports it, with its
- *       whole cause chain, every time.
+ *       {@link java.util.ServiceConfigurationError}), from a lookup, with a {@link LinkageError}
+ *       because its library is missing, or with any other {@link Error}: the failure is kept and
+ *       every accessor reports it, with its whole cause chain, every time. Only a {@link
+ *       VirtualMachineError} (out of memory, stack overflow) in the chain is not kept; it
+ *       propagates.
  *   <li>A provider and its adapters must not call {@code Protocol23Suites} while the registry is
  *       built from them, and must not start threads during construction or lookups that do: the
  *       registry is not there yet. A direct call is reported as re-entrant use; a call from another
