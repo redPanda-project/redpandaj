@@ -32,8 +32,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * {@link BcMlKem1024}: the {@link KemContract}, the NIST ACVP vectors of FIPS 203 (ML-KEM-1024
- * groups only, {@code vectors/acvp/README.md}), the Wycheproof seed-based ML-KEM-1024 vectors, and
- * the FIPS 203 §7.2 modulus check.
+ * groups only, {@code vectors/acvp/README.md}), the Wycheproof seed-based and encapsulation
+ * ML-KEM-1024 vectors, and the FIPS 203 §7.2 modulus check.
  *
  * <p>The adapter holds only the 64-byte seed {@code d ‖ z}. ACVP groups that give the expanded
  * decapsulation key {@code dk} but no seed (decapsulation, decapsulation key check) are run through
@@ -271,30 +271,120 @@ class BcMlKem1024Test extends KemContract {
     assertThat(badCiphertext).isEqualTo(20);
   }
 
+  // ---------------------------------------------------------------- Wycheproof (encapsulation)
+
+  /**
+   * All 269 cases of Wycheproof {@code mlkem_1024_encaps_test.json} through the adapter. "valid"
+   * keys pass {@code publicKey}, and encapsulation with the given {@code m} as its one 32-byte draw
+   * reproduces {@code c} and {@code K}. Every "invalid" key, a non-reduced coefficient (the 16
+   * {@code ModulusOverflow} cases put it at indices 0, 255, 256, 511, 512, 767, 768 and 1023; 100
+   * more have random non-reduced keys) or a wrong length, is rejected with {@link
+   * InvalidKeyException} by {@code publicKey} and by {@code encapsulate}, without a draw.
+   */
+  @Test
+  void wycheproofEncapsulation_throughTheAdapter() throws Exception {
+    JsonObject root = load("/vectors/wycheproof/mlkem_1024_encaps_test.json");
+    assertThat(root.get("algorithm").getAsString()).isEqualTo("ML-KEM");
+    int valid = 0;
+    int modulusOverflow = 0;
+    int notReduced = 0;
+    int wrongLength = 0;
+    int total = 0;
+    for (var element : root.getAsJsonArray("testGroups")) {
+      JsonObject group = element.getAsJsonObject();
+      assertThat(group.get("type").getAsString()).isEqualTo("MLKEMEncapsTest");
+      assertThat(group.get("parameterSet").getAsString()).isEqualTo("ML-KEM-1024");
+      for (var t : group.getAsJsonArray("tests")) {
+        JsonObject test = t.getAsJsonObject();
+        total++;
+        String id = "tcId " + test.get("tcId").getAsInt();
+        byte[] ek = hex(test, "ek");
+        String result = test.get("result").getAsString();
+        FixedDraws random = new FixedDraws(hex(test, "m"));
+        BcMlKem1024 deterministic = new BcMlKem1024(random);
+        if (result.equals("valid")) {
+          assertThat(test.getAsJsonArray("flags")).as(id).isEmpty();
+          PublicKey handle = deterministic.publicKey(ek);
+          assertThat(handle).as(id).isEqualTo(new PublicKey(BcMlKem1024.ALG_ID, ek));
+
+          Encapsulation encapsulation = deterministic.encapsulate(handle);
+
+          assertThat(random.exhausted()).as(id + ": m drawn in one 32-byte draw").isTrue();
+          assertThat(encapsulation.ciphertext()).as(id + " c").isEqualTo(hex(test, "c"));
+          assertThat(encapsulation.sharedSecret()).as(id + " K").isEqualTo(hex(test, "K"));
+          valid++;
+          continue;
+        }
+        assertThat(result).as(id).isEqualTo("invalid");
+        assertThatThrownBy(() -> deterministic.publicKey(ek))
+            .as(id)
+            .isInstanceOf(InvalidKeyException.class);
+        PublicKey handle = new PublicKey(BcMlKem1024.ALG_ID, ek);
+        assertThatThrownBy(() -> deterministic.encapsulate(handle))
+            .as(id)
+            .isInstanceOf(InvalidKeyException.class);
+        assertThat(random.exhausted()).as(id + ": nothing drawn for a rejected key").isFalse();
+        boolean flagged = test.getAsJsonArray("flags").toString().contains("\"ModulusOverflow\"");
+        if (ek.length != 1568) {
+          assertThat(flagged).as(id).isFalse();
+          wrongLength++;
+        } else if (flagged) {
+          modulusOverflow++;
+        } else {
+          notReduced++;
+        }
+      }
+    }
+    assertThat(total).isEqualTo(root.get("numberOfTests").getAsInt()).isEqualTo(269);
+    assertThat(valid).isEqualTo(133);
+    assertThat(modulusOverflow).isEqualTo(16);
+    assertThat(notReduced).isEqualTo(100);
+    assertThat(wrongLength).isEqualTo(20);
+  }
+
   // ---------------------------------------------------------------- adapter-specific
 
   /**
-   * FIPS 203 §7.2: a key whose first 12-bit coefficient is 0xFFF (≥ q = 3329) is not a valid
-   * encapsulation key; BouncyCastle checks it, the adapter turns it into InvalidKeyException.
+   * FIPS 203 §7.2: a key with one 12-bit coefficient {@code >= q = 3329} is not a valid
+   * encapsulation key; BouncyCastle checks it, the adapter turns it into InvalidKeyException. The
+   * bad coefficient is placed at the first and last index (1023: high nibble of bytes 1534/1535),
+   * at both ends of an inner polynomial (256, 511) and at odd indices inside polynomials (1, 641),
+   * so a check of only the first polynomial, only even coefficients or an off-by-one loop fails.
    */
   @Test
   void aNonReducedEncapsulationKeyIsRejected() throws Exception {
     byte[] ek = kem.deriveKeyPair(filled(0x31), NO_LABEL).publicKey().bytes();
-    byte[] bad = ek.clone();
-    bad[0] = (byte) 0xFF;
-    bad[1] = (byte) (bad[1] | 0x0F);
-    PublicKey handle = new PublicKey(BcMlKem1024.ALG_ID, bad);
+    for (int index : new int[] {0, 1, 256, 511, 641, 1023}) {
+      for (int value : new int[] {3329, 4095}) {
+        byte[] bad = withCoefficient(ek, index, value);
+        PublicKey handle = new PublicKey(BcMlKem1024.ALG_ID, bad);
+        String id = "coefficient " + index + " = " + value;
 
-    assertThatThrownBy(() -> kem.publicKey(bad)).isInstanceOf(InvalidKeyException.class);
-    assertThatThrownBy(() -> kem.encapsulate(handle)).isInstanceOf(InvalidKeyException.class);
+        assertThatThrownBy(() -> kem.publicKey(bad)).as(id).isInstanceOf(InvalidKeyException.class);
+        assertThatThrownBy(() -> kem.encapsulate(handle))
+            .as(id)
+            .isInstanceOf(InvalidKeyException.class);
+      }
+      // The highest reduced value, 3328 = q - 1, passes.
+      byte[] edge = withCoefficient(ek, index, 3328);
+      assertThat(kem.encapsulate(kem.publicKey(edge)).ciphertext())
+          .as("coefficient " + index + " = 3328")
+          .hasSize(1568);
+    }
+  }
 
-    // The highest reduced value, 3328 = 0xD00, passes.
-    byte[] edge = ek.clone();
-    edge[0] = 0x00;
-    edge[1] = (byte) ((edge[1] & 0xF0) | 0x0D);
-    assertThat(kem.encapsulate(kem.publicKey(edge)).ciphertext()).hasSize(1568);
-    edge[0] = 0x01; // 3329 = q
-    assertThatThrownBy(() -> kem.publicKey(edge)).isInstanceOf(InvalidKeyException.class);
+  /** Sets 12-bit coefficient {@code index} (0..1023) of the t-hat part of {@code ek} to value. */
+  private static byte[] withCoefficient(byte[] ek, int index, int value) {
+    byte[] out = ek.clone();
+    int at = (index / 2) * 3;
+    if (index % 2 == 0) {
+      out[at] = (byte) value;
+      out[at + 1] = (byte) ((out[at + 1] & 0xF0) | (value >>> 8));
+    } else {
+      out[at + 1] = (byte) ((out[at + 1] & 0x0F) | ((value & 0x0F) << 4));
+      out[at + 2] = (byte) (value >>> 4);
+    }
+    return out;
   }
 
   @Test
