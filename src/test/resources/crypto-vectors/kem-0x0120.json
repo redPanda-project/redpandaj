@@ -150,7 +150,7 @@
       "ss_bad_x": "7c2f7b2ce2c71ab150a77c5c068a29509b54647071f6054d095439d0573c3157"
     }
   ],
-  "errors_input": "vectors[vector][field][0:offset] ‖ replace ‖ vectors[vector][field][offset + len(replace):], truncated to length bytes",
+  "errors_input": "(F[0:offset] ‖ replace ‖ S)[0:length] with F = vectors[vector][field], 0 <= offset <= len(F) and S = F[offset + len(replace):] if offset + len(replace) < len(F), else empty (S is the bytes of F after the replaced range, empty if the range ends at or beyond the end of F); length <= offset + len(replace) + len(S)",
   "errors": [
     {
       "name": "encaps-ek-x-zero",
@@ -173,6 +173,50 @@
       "length": 1600,
       "expect": "error",
       "reason": "ek_X is a point of order 8: ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"
+    },
+    {
+      "name": "encaps-ek-x-one",
+      "operation": "encapsulate",
+      "vector": 0,
+      "field": "ek",
+      "offset": 1568,
+      "replace": "0100000000000000000000000000000000000000000000000000000000000000",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ek_X = 0100000000000000000000000000000000000000000000000000000000000000, u = 1, a point of order 4: ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"
+    },
+    {
+      "name": "encaps-ek-x-p-minus-1",
+      "operation": "encapsulate",
+      "vector": 0,
+      "field": "ek",
+      "offset": 1568,
+      "replace": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ek_X = ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f, u = p - 1 = -1, a point of order 4 (on the twist): ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"
+    },
+    {
+      "name": "encaps-ek-x-p",
+      "operation": "encapsulate",
+      "vector": 0,
+      "field": "ek",
+      "offset": 1568,
+      "replace": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ek_X = edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f, u = p, the non-canonical encoding of u = 0 (RFC 7748 decodes it modulo p): ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"
+    },
+    {
+      "name": "encaps-ek-x-zero-high-bit",
+      "operation": "encapsulate",
+      "vector": 0,
+      "field": "ek",
+      "offset": 1568,
+      "replace": "0000000000000000000000000000000000000000000000000000000000000080",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ek_X = 0000000000000000000000000000000000000000000000000000000000000080, u = 0 with bit 255 set (RFC 7748 masks bit 255, so this is u = 0): ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"
     },
     {
       "name": "encaps-ek-m-coefficient-q",
@@ -228,6 +272,50 @@
       "length": 1600,
       "expect": "error",
       "reason": "ct_X is a point of order 8: ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"
+    },
+    {
+      "name": "decaps-ct-x-one",
+      "operation": "decapsulate",
+      "vector": 0,
+      "field": "ct",
+      "offset": 1568,
+      "replace": "0100000000000000000000000000000000000000000000000000000000000000",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ct_X = 0100000000000000000000000000000000000000000000000000000000000000, u = 1, a point of order 4: ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"
+    },
+    {
+      "name": "decaps-ct-x-p-minus-1",
+      "operation": "decapsulate",
+      "vector": 0,
+      "field": "ct",
+      "offset": 1568,
+      "replace": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ct_X = ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f, u = p - 1 = -1, a point of order 4 (on the twist): ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"
+    },
+    {
+      "name": "decaps-ct-x-p",
+      "operation": "decapsulate",
+      "vector": 0,
+      "field": "ct",
+      "offset": 1568,
+      "replace": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ct_X = edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f, u = p, the non-canonical encoding of u = 0 (RFC 7748 decodes it modulo p): ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"
+    },
+    {
+      "name": "decaps-ct-x-zero-high-bit",
+      "operation": "decapsulate",
+      "vector": 0,
+      "field": "ct",
+      "offset": 1568,
+      "replace": "0000000000000000000000000000000000000000000000000000000000000080",
+      "length": 1600,
+      "expect": "error",
+      "reason": "ct_X = 0000000000000000000000000000000000000000000000000000000000000080, u = 0 with bit 255 set (RFC 7748 masks bit 255, so this is u = 0): ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"
     },
     {
       "name": "decaps-ct-1599",

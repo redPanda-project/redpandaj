@@ -98,6 +98,34 @@ class CrossLanguageVectorsTest {
   private static final String X25519_ORDER_8 =
       "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800";
 
+  /**
+   * Further encodings whose X25519 output is all zero for every scalar (checked by {@link
+   * #checkKemErrorReason}): name suffix, hex, description. A byte-wise deny list of 0 and the
+   * order-8 point does not catch them; only the all-zero output check does.
+   */
+  private static final String[][] X25519_ZERO_OUTPUT = {
+    {
+      "one",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "u = 1, a point of order 4"
+    },
+    {
+      "p-minus-1",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "u = p - 1 = -1, a point of order 4 (on the twist)"
+    },
+    {
+      "p",
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "u = p, the non-canonical encoding of u = 0 (RFC 7748 decodes it modulo p)"
+    },
+    {
+      "zero-high-bit",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+      "u = 0 with bit 255 set (RFC 7748 masks bit 255, so this is u = 0)"
+    },
+  };
+
   /** The KEM vector whose {@code seed}, {@code ek} and {@code ct} the error cases modify. */
   private static final int KEM_ERROR_BASE = 0;
 
@@ -254,8 +282,8 @@ class CrossLanguageVectorsTest {
         default -> throw new AssertionError(id + ": unknown operation");
       }
     }
-    assertThat(encapsulate).isEqualTo(5);
-    assertThat(decapsulate).isEqualTo(4);
+    assertThat(encapsulate).isEqualTo(5 + X25519_ZERO_OUTPUT.length);
+    assertThat(decapsulate).isEqualTo(4 + X25519_ZERO_OUTPUT.length);
   }
 
   /** The stated reason holds for the input, independently of the adapter. */
@@ -340,7 +368,8 @@ class CrossLanguageVectorsTest {
       }
       assertThat(positive).as(file).isEqualTo(3);
       assertThat(negative).as(file).isGreaterThanOrEqualTo(5);
-      assertThat(malformed).as(file).isEqualTo(set.algIds().size());
+      // duplicate-entry; with more than one member also duplicate-replaces-member, unsorted.
+      assertThat(malformed).as(file).isEqualTo(set.algIds().size() > 1 ? 3 : 1);
     }
   }
 
@@ -402,6 +431,14 @@ class CrossLanguageVectorsTest {
         assertThat(listed).as(id).hasSize(members.size() + 1);
         assertThat(listed.get(0)).as(id).isEqualTo(listed.get(1)).isEqualTo(AlgId.of(ED25519));
         assertThat(listed.stream().distinct().toList()).as(id).isEqualTo(members);
+      }
+      case "duplicate-replaces-member" -> {
+        assertThat(listed).as(id).hasSize(members.size());
+        assertThat(listed.get(listed.size() - 1)).as(id).isEqualTo(listed.get(0));
+        assertThat(listed).as(id).doesNotContain(members.get(members.size() - 1));
+        assertThat(listed.stream().distinct().toList())
+            .as(id)
+            .isEqualTo(members.subList(0, members.size() - 1));
       }
       case "unsorted-entries" -> {
         List<AlgId> descending = new ArrayList<>(members);
@@ -473,8 +510,10 @@ class CrossLanguageVectorsTest {
     root.add("vectors", vectors);
     root.addProperty(
         "errors_input",
-        "vectors[vector][field][0:offset] ‖ replace ‖ vectors[vector][field][offset +"
-            + " len(replace):], truncated to length bytes");
+        "(F[0:offset] ‖ replace ‖ S)[0:length] with F = vectors[vector][field], 0 <= offset <="
+            + " len(F) and S = F[offset + len(replace):] if offset + len(replace) < len(F), else"
+            + " empty (S is the bytes of F after the replaced range, empty if the range ends at or"
+            + " beyond the end of F); length <= offset + len(replace) + len(S)");
     root.add("errors", kemErrors(vectors.get(KEM_ERROR_BASE).getAsJsonObject()));
     return root;
   }
@@ -508,6 +547,21 @@ class CrossLanguageVectorsTest {
             KEM_LENGTH,
             "ek_X is a point of order 8: ss_X = X25519(sk_E, ek_X) is all zero,"
                 + " encapsulation must abort"));
+    for (String[] point : X25519_ZERO_OUTPUT) {
+      errors.add(
+          kemError(
+              "encaps-ek-x-" + point[0],
+              "encapsulate",
+              "ek",
+              ML_KEM_CT_LENGTH,
+              HEX.parseHex(point[1]),
+              KEM_LENGTH,
+              "ek_X = "
+                  + point[1]
+                  + ", "
+                  + point[2]
+                  + ": ss_X = X25519(sk_E, ek_X) is all zero, encapsulation must abort"));
+    }
     errors.add(
         kemError(
             "encaps-ek-m-coefficient-q",
@@ -556,6 +610,21 @@ class CrossLanguageVectorsTest {
             KEM_LENGTH,
             "ct_X is a point of order 8: ss_X = X25519(sk_X, ct_X) is all zero,"
                 + " decapsulation must abort"));
+    for (String[] point : X25519_ZERO_OUTPUT) {
+      errors.add(
+          kemError(
+              "decaps-ct-x-" + point[0],
+              "decapsulate",
+              "ct",
+              ML_KEM_CT_LENGTH,
+              HEX.parseHex(point[1]),
+              KEM_LENGTH,
+              "ct_X = "
+                  + point[1]
+                  + ", "
+                  + point[2]
+                  + ": ss_X = X25519(sk_X, ct_X) is all zero, decapsulation must abort"));
+    }
     errors.add(
         kemError(
             "decaps-ct-1599",
@@ -872,6 +941,39 @@ class CrossLanguageVectorsTest {
       cases.add(c);
     }
     if (set.members().size() > 1) {
+      // Length n, but the duplicate stands in for the last member: no signature of that member.
+      int i = index++;
+      Party party = Party.of(file, setName, i);
+      byte[] context = derive(file, "context", i, 16);
+      byte[] message = derive(file, "message", i, 64);
+      List<SignatureBlock.Entry> entries =
+          new ArrayList<>(set.sign(party.privateKeys(), context, message).entries());
+      AlgId replaced = entries.get(entries.size() - 1).algId();
+      entries.set(entries.size() - 1, entries.get(0));
+      JsonObject c =
+          signatureCase(
+              set,
+              "duplicate-replaces-member",
+              false,
+              "the block has n = "
+                  + entries.size()
+                  + " entries, but the last is a second copy of the "
+                  + idHex(entries.get(0).algId())
+                  + " entry (the same valid signature over signedBytes) instead of the "
+                  + idHex(replaced)
+                  + " entry; a block must name each AlgId at most once, so it is rejected before"
+                  + " any signature check even though its length is n and every entry verifies"
+                  + " (accepting it would drop "
+                  + idHex(replaced)
+                  + ")",
+              party,
+              context,
+              message,
+              entries);
+      c.addProperty("expect", "malformed");
+      cases.add(c);
+    }
+    if (set.members().size() > 1) {
       int i = index++;
       Party party = Party.of(file, setName, i);
       byte[] context = derive(file, "context", i, 16);
@@ -1057,7 +1159,10 @@ class CrossLanguageVectorsTest {
     return out;
   }
 
-  /** {@code (base[0:offset] ‖ replace ‖ base[offset + len(replace):])[0:length]}. */
+  /**
+   * {@code (base[0:offset] ‖ replace ‖ suffix)[0:length]}, suffix = the bytes of base after the
+   * replaced range, empty if that range ends at or beyond the end of base.
+   */
   private static byte[] patch(byte[] base, int offset, byte[] replace, int length) {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     out.write(base, 0, offset);

@@ -7,7 +7,7 @@ here.
 
 | File | Content |
 | --- | --- |
-| `kem-0x0120.json` | Hybrid KEM `RP-MLKEM1024-X25519` (AlgId `0x0120`, §2.4): the five S1 vectors plus three generated ones, with intermediates, and nine must-fail cases |
+| `kem-0x0120.json` | Hybrid KEM `RP-MLKEM1024-X25519` (AlgId `0x0120`, §2.4): the five S1 vectors plus three generated ones, with intermediates, and 17 must-fail cases |
 | `signature-block-S-H.json` | Composite signatures (`rp-sig-v1`) of set S-H: Ed25519 `0x0201` + ML-DSA-87 `0x0203` |
 | `signature-block-S-C.json` | Composite signatures (`rp-sig-v1`) of set S-C: Ed25519 `0x0201` |
 
@@ -73,10 +73,14 @@ Each case modifies `ek` or `ct` of one vector (`vector`, always 0 here) instead 
 bytes. The input is
 
 ```
-input = (vectors[vector][field][0:offset] ‖ replace ‖ vectors[vector][field][offset + len(replace):])[0:length]
+F      = vectors[vector][field]                      (1600 bytes; 0 <= offset <= len(F))
+S      = F[offset + len(replace):]  if offset + len(replace) < len(F), else empty
+input  = (F[0:offset] ‖ replace ‖ S)[0:length]        (length <= offset + len(replace) + len(S))
 ```
 
-(`errors_input` states the same). `operation` is `encapsulate` (`field` = `ek`; encapsulate to
+`S` is the bytes of `F` after the replaced range, empty if that range ends at or beyond the end of
+`F`; no step relies on slice clamping (in the `*-1601` cases `offset` = 1600 and `replace` = `00`,
+so `S` is empty and the input is `F ‖ 00`). `errors_input` states the same. `operation` is `encapsulate` (`field` = `ek`; encapsulate to
 `input`, with the vector's `m`, `sk_e` as draws if the implementation gets that far) or
 `decapsulate` (`field` = `ct`; decapsulate `input` with the vector's `seed`). `expect` is
 `"error"`: the operation MUST fail and MUST NOT return any shared secret. `reason` states why:
@@ -85,14 +89,22 @@ input = (vectors[vector][field][0:offset] ‖ replace ‖ vectors[vector][field]
 | --- | --- | --- |
 | `encaps-ek-x-zero` | `ek_X` = 32 zero bytes | small-order point, `ss_X` all zero (§2.4, RFC 7748 §6.1) |
 | `encaps-ek-x-order-8` | `ek_X` = `e0eb7a7c…5f49b800` | point of order 8, `ss_X` all zero |
+| `encaps-ek-x-one` | `ek_X` = `0100…00` | u = 1, point of order 4, `ss_X` all zero |
+| `encaps-ek-x-p-minus-1` | `ek_X` = `ecff…ff7f` | u = p − 1 = −1, point of order 4 (on the twist), `ss_X` all zero |
+| `encaps-ek-x-p` | `ek_X` = `edff…ff7f` | u = p, non-canonical encoding of u = 0 (decoded modulo p), `ss_X` all zero |
+| `encaps-ek-x-zero-high-bit` | `ek_X` = `00…0080` | u = 0 with bit 255 set (masked by RFC 7748), `ss_X` all zero |
 | `encaps-ek-m-coefficient-q` | bytes 0–1 of `ek_M` set so that coefficient 0 of its first polynomial is 3329 (`ByteEncode_12`, 12-bit little-endian; the other nibble kept) | FIPS 203 §7.2 encapsulation key (modulus) check |
 | `encaps-ek-1599` / `encaps-ek-1601` | `ek` truncated by one byte / one `00` byte appended | wrong length |
 | `decaps-ct-x-zero` | `ct_X` = 32 zero bytes | small-order point, `ss_X` all zero |
 | `decaps-ct-x-order-8` | `ct_X` = the order-8 point | `ss_X` all zero |
+| `decaps-ct-x-one` / `-p-minus-1` / `-p` / `-zero-high-bit` | `ct_X` = the four encodings above | `ss_X` all zero |
 | `decaps-ct-1599` / `decaps-ct-1601` | `ct` one byte short / long | wrong length |
 
-The all-zero check is on the X25519 output, so it must catch every small-order point, not only
-these two encodings. (Java: `encapsulate` throws `InvalidKeyException`, `decapsulate`
+The all-zero check is on the X25519 output, so it must catch every small-order point and every
+encoding of one (non-canonical u ≥ p is reduced modulo p, bit 255 is masked), not a fixed list of
+byte strings; the six encodings here (each checked in Java to give an all-zero `ss_X` for several
+scalars) only probe that. All six give an all-zero output because the clamped scalar is a multiple
+of 8, so none of them is a "non-zero but rejected" case. (Java: `encapsulate` throws `InvalidKeyException`, `decapsulate`
 `GeneralSecurityException`; `publicKey(ek)` already rejects the wrong lengths and the modulus
 failure, but accepts a small-order `ek_X`, which only `encapsulate` detects.)
 
@@ -105,7 +117,7 @@ Top level: `set` (name), `encoding` (`rp-sig-v1`), `algIds` (the set's members, 
 | --- | --- |
 | `name` | Case name |
 | `valid` | Expected result of verifying `block` against `members[].publicKey`, `context`, `message` under this set |
-| `expect` | `"valid"`, `"invalid"` (a well-formed block that must fail verification) or `"malformed"` (the entry list itself is not a block: must be rejected before any signature check) |
+| `expect` | `"valid"` or one of two informative rejection categories: `"invalid"` (Java decodes it into a `SignatureBlock`, and `SignatureSet.verify` returns `false`) or `"malformed"` (Java cannot even build a `SignatureBlock` from the list: a duplicate AlgId or not strictly ascending). Normative for any verifier is only valid versus rejected; it need not reject in the same stage (see below) |
 | `reason` | Why, precisely: which entry is wrong and that every other entry is valid over `signedBytes` (the Java test checks each claim) |
 | `context` | Context, 0–255 bytes (`derive(file, "context", i, n)`) |
 | `message` | Message (`derive(file, "message", i, n)`) |
@@ -141,17 +153,28 @@ own keys, context and message:
   list differs. It verifies over `otherSignedBytes`.
 - `duplicate-entry` (`malformed`): the `0201` entry twice (the same valid signature), then the
   other entries: `[0201, 0201, 0203]` in S-H, `[0201, 0201]` in S-C.
+- `duplicate-replaces-member` (`malformed`, S-H only): `[0201, 0201]`, both the same valid
+  signature over `signedBytes` and no `0203` entry; see below.
 - `unsorted-entries` (`malformed`, S-H only; S-C has a single member): `[0203, 0201]`, both valid
   signatures over `signedBytes`.
 - `wrong-length-<algId>`: that member's valid signature followed by one `00` byte (65 instead of
   64 bytes for Ed25519, 4628 instead of 4627 for ML-DSA-87); every other entry is valid.
 
-A verifier must reject a block whose AlgId list is not exactly the set's (missing or foreign
-entry) before running any signature check, and require every member to verify. It MUST process
-`block` as the ordered list it is: a list with two entries for one AlgId or not in strictly
-ascending AlgId order MUST be rejected before any signature check, and the verifier MUST NOT
-sort, deduplicate or read the list into a map keyed by AlgId (where the last duplicate would win).
-A signature of the wrong length for its AlgId MUST be rejected. (Java: `new SignatureBlock(...)`
+A verifier MUST reject a block, before running any signature check, if its entries for the set
+are not exactly one per member (§2.4: "exactly one valid signature for every signing key", an entry
+for any other AlgId "or two entries for one, is rejected before any verification"). That covers the
+`missing-entry` and `extra-foreign-entry` cases (tagged `invalid` only because Java's
+`SignatureBlock` accepts those lists and `SignatureSet.verify` rejects them, still before any
+signature check) as well as `duplicate-entry` and `duplicate-replaces-member` (`[0201, 0201]` in
+S-H: length n, every entry a valid signature, but no ML-DSA-87 entry; a check of only
+`len(block) == n` plus a non-strict order check would accept this downgrade to Ed25519 alone). It
+then requires every member to verify. It MUST process `block` as the ordered list it is and MUST
+NOT sort, deduplicate or read the list into a map keyed by AlgId (where the last duplicate would
+win). A list not in strictly ascending AlgId order MUST be rejected: §2.4 defines a block as a list
+"in ascending AlgId order", and this project reads that as a requirement on received blocks
+(Java's `SignatureBlock` refuses anything else), not only on blocks it produces. A signature of the
+wrong length for its AlgId MUST be rejected; whether a decoder does that structurally or the
+signature check returns `false` is up to the implementation. (Java: `new SignatureBlock(...)`
 throws `IllegalArgumentException` for the `malformed` lists; `SignatureSet.verify` returns `false`
 for every `invalid` case.)
 
