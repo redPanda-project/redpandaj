@@ -84,8 +84,8 @@ public class OutboundService {
   private static final int MIN_NONCE_BYTES = 8;
   private static final int MAX_NONCE_BYTES = 64;
 
-  // T211: every request limit (per connection, per source, the mailbox cap, the fetch limit clamp)
-  // is defined with its rationale in MailboxLimits.
+  // T211: every request limit (per connection, per source, the mailbox cap and its share per
+  // source, the fetch limit clamp) is defined with its rationale in MailboxLimits.
 
   /**
    * The source a request is counted against when its connection has no remote address (see {@link
@@ -96,19 +96,29 @@ public class OutboundService {
 
   private final Function<Peer, InetAddress> sourceAddress;
 
-  /** Clock of the register windows and the per-source limiters (monotonic, nanoseconds). */
+  /** Clock of the register windows and of all rate limiters (monotonic, nanoseconds). */
   private final LongSupplier nanoClock;
 
   private final SourceRateLimiter registerBySource;
-  private final SourceRateLimiter fetchBySource;
-  private final SourceRateLimiter ackBySource;
-  private final SourceRateLimiter subscribeBySource;
+
+  /**
+   * T211: fetch, ack and subscribe are limited per connection, not per source: they are charged
+   * before the store lookup and the signature check, and a per-source budget charged there could be
+   * used up by any other client behind the same address. Per connection, a client can only use up
+   * its own budget; the number of connections per source is bounded by the inbound handshake limit,
+   * see {@link MailboxLimits}.
+   */
+  private final ConnectionRateLimiter fetchByConnection;
+
+  private final ConnectionRateLimiter ackByConnection;
+  private final ConnectionRateLimiter subscribeByConnection;
 
   private final LimitHitLog registerSourceHits;
   private final LimitHitLog mailboxCapHits;
-  private final LimitHitLog fetchSourceHits;
-  private final LimitHitLog ackSourceHits;
-  private final LimitHitLog subscribeSourceHits;
+  private final LimitHitLog mailboxShareHits;
+  private final LimitHitLog fetchConnectionHits;
+  private final LimitHitLog ackConnectionHits;
+  private final LimitHitLog subscribeConnectionHits;
 
   /**
    * Register timestamps per connection. WeakHashMap so entries vanish with the Peer object after
@@ -139,7 +149,7 @@ public class OutboundService {
   }
 
   /**
-   * @param nanoClock monotonic clock of the per-source limiters and of the limit log throttle
+   * @param nanoClock monotonic clock of the rate limiters and of the limit log throttle
    * @param sourceAddress the remote address a request of a connection is counted against
    */
   OutboundService(
@@ -156,29 +166,27 @@ public class OutboundService {
             MailboxLimits.REGISTER_PER_SOURCE_REFILL_PER_MINUTE / 60.0,
             MailboxLimits.MAX_TRACKED_SOURCES,
             nanoClock);
-    this.fetchBySource =
-        new SourceRateLimiter(
-            MailboxLimits.FETCH_PER_SOURCE_BURST,
-            MailboxLimits.FETCH_PER_SOURCE_REFILL_PER_SECOND,
-            MailboxLimits.MAX_TRACKED_SOURCES,
+    this.fetchByConnection =
+        new ConnectionRateLimiter(
+            MailboxLimits.FETCH_PER_CONNECTION_BURST,
+            MailboxLimits.FETCH_PER_CONNECTION_REFILL_PER_SECOND,
             nanoClock);
-    this.ackBySource =
-        new SourceRateLimiter(
-            MailboxLimits.ACK_PER_SOURCE_BURST,
-            MailboxLimits.ACK_PER_SOURCE_REFILL_PER_SECOND,
-            MailboxLimits.MAX_TRACKED_SOURCES,
+    this.ackByConnection =
+        new ConnectionRateLimiter(
+            MailboxLimits.ACK_PER_CONNECTION_BURST,
+            MailboxLimits.ACK_PER_CONNECTION_REFILL_PER_SECOND,
             nanoClock);
-    this.subscribeBySource =
-        new SourceRateLimiter(
-            MailboxLimits.SUBSCRIBE_PER_SOURCE_BURST,
-            MailboxLimits.SUBSCRIBE_PER_SOURCE_REFILL_PER_SECOND,
-            MailboxLimits.MAX_TRACKED_SOURCES,
+    this.subscribeByConnection =
+        new ConnectionRateLimiter(
+            MailboxLimits.SUBSCRIBE_PER_CONNECTION_BURST,
+            MailboxLimits.SUBSCRIBE_PER_CONNECTION_REFILL_PER_SECOND,
             nanoClock);
     this.registerSourceHits = new LimitHitLog("register per source", nanoClock);
     this.mailboxCapHits = new LimitHitLog("mailbox cap (new mailbox)", nanoClock);
-    this.fetchSourceHits = new LimitHitLog("fetch per source", nanoClock);
-    this.ackSourceHits = new LimitHitLog("ack per source", nanoClock);
-    this.subscribeSourceHits = new LimitHitLog("subscribe per source", nanoClock);
+    this.mailboxShareHits = new LimitHitLog("mailbox share per source (new mailbox)", nanoClock);
+    this.fetchConnectionHits = new LimitHitLog("fetch per connection", nanoClock);
+    this.ackConnectionHits = new LimitHitLog("ack per connection", nanoClock);
+    this.subscribeConnectionHits = new LimitHitLog("subscribe per connection", nanoClock);
   }
 
   /**
@@ -219,19 +227,23 @@ public class OutboundService {
       return;
     }
 
-    // MS02b: rate-limit registers per connection before the (expensive) signature check
-    if (registerRateLimited(peer, nanoClock.getAsLong() / 1_000_000L)) {
-      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
-      return;
-    }
-
-    // T211: and per source address, which a new connection does not reset. Renewals count too:
-    // before the signature check a renewal cannot be told apart from a request naming an oh_id.
+    // MS02b: rate-limit registers per connection before the (expensive) signature check; T211:
+    // and per source address, which a new connection does not reset. Renewals count too: before
+    // the signature check a renewal cannot be told apart from a request naming an oh_id.
     InetAddress source = sourceAddress.apply(peer);
-    if (!registerBySource.tryAcquire(source)) {
-      registerSourceHits.record(source);
-      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
-      return;
+    switch (admitRegister(peer, nanoClock.getAsLong() / 1_000_000L, source)) {
+      case CONNECTION_WINDOW_FULL -> {
+        sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+        return;
+      }
+      case SOURCE_LIMITED -> {
+        registerSourceHits.record(source);
+        sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+        return;
+      }
+      case ADMITTED -> {
+        // go on with the signature check
+      }
     }
 
     // Reconstruct signing bytes (unversioned body — OutboundAuth applies the MS03 version byte)
@@ -261,10 +273,22 @@ public class OutboundService {
     HandleRecord handleRecord =
         new HandleRecord(req.getOhAuthPublicKey().toByteArray(), now, validExpiresAt);
 
-    // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES; a renewal always.
-    if (handleStore.putWithinCap(ohId, handleRecord, MailboxLimits.MAX_MAILBOXES)
-        == PutOutcome.REFUSED_CAP) {
+    // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and this source
+    // created fewer than MAX_MAILBOXES_PER_SOURCE of them; a renewal always.
+    PutOutcome outcome =
+        handleStore.putWithinCap(
+            ohId,
+            handleRecord,
+            MailboxLimits.MAX_MAILBOXES,
+            SourceRateLimiter.sourceOf(source),
+            MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    if (outcome == PutOutcome.REFUSED_CAP) {
       mailboxCapHits.record(source);
+      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+      return;
+    }
+    if (outcome == PutOutcome.REFUSED_SOURCE_SHARE) {
+      mailboxShareHits.record(source);
       sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
       return;
     }
@@ -298,10 +322,9 @@ public class OutboundService {
       return;
     }
 
-    // T211: per-source limit before the store lookup and the signature check
-    InetAddress source = sourceAddress.apply(peer);
-    if (!fetchBySource.tryAcquire(source)) {
-      fetchSourceHits.record(source);
+    // T211: per-connection limit before the store lookup and the signature check
+    if (!fetchByConnection.tryAcquire(peer)) {
+      fetchConnectionHits.record(sourceAddress.apply(peer));
       sendFetchResponse(peer, Status.RATE_LIMIT, 0, List.of(), false);
       return;
     }
@@ -436,10 +459,9 @@ public class OutboundService {
       return;
     }
 
-    // T211: per-source limit before the store lookup and the signature check
-    InetAddress source = sourceAddress.apply(peer);
-    if (!subscribeBySource.tryAcquire(source)) {
-      subscribeSourceHits.record(source);
+    // T211: per-connection limit before the store lookup and the signature check
+    if (!subscribeByConnection.tryAcquire(peer)) {
+      subscribeConnectionHits.record(sourceAddress.apply(peer));
       sendSubscribeResponse(peer, Status.RATE_LIMIT);
       return;
     }
@@ -522,10 +544,9 @@ public class OutboundService {
       return;
     }
 
-    // T211: per-source limit before the store lookup and the signature check
-    InetAddress source = sourceAddress.apply(peer);
-    if (!ackBySource.tryAcquire(source)) {
-      ackSourceHits.record(source);
+    // T211: per-connection limit before the store lookup and the signature check
+    if (!ackByConnection.tryAcquire(peer)) {
+      ackConnectionHits.record(sourceAddress.apply(peer));
       sendAckFetchResponse(peer, Status.RATE_LIMIT);
       return;
     }
@@ -659,31 +680,46 @@ public class OutboundService {
     };
   }
 
+  /** Outcome of {@link #admitRegister}. */
+  private enum RegisterAdmission {
+    ADMITTED,
+    CONNECTION_WINDOW_FULL,
+    SOURCE_LIMITED
+  }
+
   /**
-   * Sliding-window register rate limit per connection: returns true (and rejects) if more than
-   * {@link MailboxLimits#REGISTER_LIMIT_PER_WINDOW} registers arrived within {@link
-   * MailboxLimits#REGISTER_WINDOW_MS}. {@code nowMs} is read from the monotonic clock (T211; it
-   * used to be the wall clock), so a wall-clock jump neither opens nor closes the window early.
+   * Register admission before the signature check: first the sliding window per connection (at most
+   * {@link MailboxLimits#REGISTER_LIMIT_PER_WINDOW} registers within {@link
+   * MailboxLimits#REGISTER_WINDOW_MS}), then the bucket of the source. A timestamp is recorded in
+   * the window only for a register that both admit (T211), so a register refused by the source does
+   * not take a place in the window of its connection, and one refused by the window does not take a
+   * token of the source. {@code nowMs} is read from the monotonic clock (T211; it used to be the
+   * wall clock), so a wall-clock jump neither opens nor closes the window early.
    *
    * <p>Bounded: at most {@link MailboxLimits#REGISTER_LIMIT_PER_WINDOW} timestamps per connection,
    * and the entry of a connection goes away with its {@code Peer} object (weak key), not on
    * disconnect.
    */
-  private boolean registerRateLimited(Peer peer, long nowMs) {
+  private RegisterAdmission admitRegister(Peer peer, long nowMs, InetAddress source) {
     Deque<Long> history;
     // computeIfAbsent is not covered by the synchronizedMap wrapper — do get-or-create atomically
     synchronized (registerHistory) {
       history = registerHistory.computeIfAbsent(peer, p -> new ArrayDeque<>());
     }
+    // The source check runs under the lock of the window, so concurrent registers on one
+    // connection cannot both pass a window with one place left.
     synchronized (history) {
       while (!history.isEmpty() && nowMs - history.peekFirst() > MailboxLimits.REGISTER_WINDOW_MS) {
         history.pollFirst();
       }
       if (history.size() >= MailboxLimits.REGISTER_LIMIT_PER_WINDOW) {
-        return true;
+        return RegisterAdmission.CONNECTION_WINDOW_FULL;
+      }
+      if (!registerBySource.tryAcquire(source)) {
+        return RegisterAdmission.SOURCE_LIMITED;
       }
       history.addLast(nowMs);
-      return false;
+      return RegisterAdmission.ADMITTED;
     }
   }
 

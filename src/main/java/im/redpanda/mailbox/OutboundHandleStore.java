@@ -4,9 +4,11 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.core.StateFormat;
+import im.redpanda.ops.SourceRateLimiter.Source;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -41,6 +43,23 @@ public class OutboundHandleStore {
    */
   private int handleCount;
 
+  /**
+   * T211: the source each handle was created from, for the handles {@link #putWithinCap} created
+   * since this store was opened (persisted key → creating source). Handles that already existed on
+   * open, or that {@link #put} stored, have no entry. In memory only, so the stored handle record
+   * is unchanged and the attribution starts empty after a restart. An entry is removed together
+   * with its handle ({@link #remove}) and dropped by {@link #recount()} when a rollback undid the
+   * creation, so the map never holds more entries than there are handles: at most the cap passed to
+   * {@link #putWithinCap}. Guarded by the store lock.
+   */
+  private final Map<String, Source> creatorByKey = new HashMap<>();
+
+  /**
+   * T211: number of entries per source in {@link #creatorByKey}; a source whose count drops to zero
+   * is removed. Guarded by the store lock.
+   */
+  private final Map<Source, Integer> createdBySource = new HashMap<>();
+
   /** Outcome of {@link #putWithinCap}. */
   public enum PutOutcome {
     /** The oh_id had no handle; a new one was stored. */
@@ -48,7 +67,12 @@ public class OutboundHandleStore {
     /** The oh_id already had a handle (expired or not); it was overwritten. */
     RENEWED,
     /** The oh_id had no handle and the store already holds the maximum; nothing was stored. */
-    REFUSED_CAP
+    REFUSED_CAP,
+    /**
+     * The oh_id had no handle and the creating source already holds its maximum share of handles;
+     * nothing was stored.
+     */
+    REFUSED_SOURCE_SHARE
   }
 
   /**
@@ -136,9 +160,23 @@ public class OutboundHandleStore {
   /**
    * T211: like {@link #put}, but a handle for an oh_id that has none yet is only created while
    * fewer than {@code maxHandles} handles are stored. Renewing an existing handle is never refused.
-   * Check and write are one transaction, so concurrent registers cannot overshoot the bound.
+   * Check and write are one transaction, so concurrent registers cannot overshoot the bound. The
+   * new handle is not attributed to any source.
    */
   public PutOutcome putWithinCap(OhId ohId, HandleRecord record, int maxHandles) {
+    return putWithinCap(ohId, record, maxHandles, null, Integer.MAX_VALUE);
+  }
+
+  /**
+   * T211: like {@link #putWithinCap(OhId, HandleRecord, int)}, and a new handle is in addition only
+   * created while fewer than {@code maxPerCreator} of the handles created since open came from
+   * {@code creator}; the new handle is then attributed to {@code creator} until it is removed.
+   * Renewing an existing handle is never refused and does not change its attribution.
+   *
+   * @param creator the source the register came from, or {@code null} for no attribution
+   */
+  public PutOutcome putWithinCap(
+      OhId ohId, HandleRecord record, int maxHandles, Source creator, int maxPerCreator) {
     String handleKey = ohId.toHex();
     return owner.tx(
         () -> {
@@ -150,11 +188,26 @@ public class OutboundHandleStore {
           if (handleCount >= maxHandles) {
             return PutOutcome.REFUSED_CAP;
           }
+          if (creator != null && createdBy(creator) >= maxPerCreator) {
+            return PutOutcome.REFUSED_SOURCE_SHARE;
+          }
           handles.put(handleKey, record);
           handleCount++;
+          if (creator != null) {
+            creatorByKey.put(handleKey, creator);
+            createdBySource.merge(creator, 1, Integer::sum);
+          }
           owner.markDirty();
           return PutOutcome.CREATED;
         });
+  }
+
+  /**
+   * T211: number of stored handles created from {@code source} since this store was opened, see
+   * {@link #creatorByKey}.
+   */
+  public int createdBy(Source source) {
+    return owner.read(() -> createdBySource.getOrDefault(source, 0));
   }
 
   /**
@@ -165,9 +218,19 @@ public class OutboundHandleStore {
     return owner.read(() -> handleCount);
   }
 
-  /** Re-reads {@link #handleCount} from the map; the store calls this after a rollback. */
+  /**
+   * Re-reads {@link #handleCount} from the map and drops the attribution of every handle a rollback
+   * removed again; the store calls this after a rollback. A handle a rollback brought back (a
+   * removal that was rolled back) stays without attribution: the share of its source is then one
+   * lower than it could be, never higher.
+   */
   void recount() {
     handleCount = handles.size();
+    creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
+    createdBySource.clear();
+    for (Source creator : creatorByKey.values()) {
+      createdBySource.merge(creator, 1, Integer::sum);
+    }
   }
 
   public HandleRecord get(OhId ohId) {
@@ -242,8 +305,17 @@ public class OutboundHandleStore {
         () -> {
           if (handles.remove(handleKey) != null) {
             handleCount--;
+            forgetCreator(handleKey);
             owner.markDirty();
           }
         });
+  }
+
+  /** Drops the attribution of a removed handle, see {@link #creatorByKey}. */
+  private void forgetCreator(String handleKey) {
+    Source creator = creatorByKey.remove(handleKey);
+    if (creator != null) {
+      createdBySource.computeIfPresent(creator, (source, n) -> n > 1 ? n - 1 : null);
+    }
   }
 }

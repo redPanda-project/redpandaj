@@ -1,12 +1,15 @@
 package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
+import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.ops.SourceRateLimiter.Source;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.AckFetchResponse;
 import im.redpanda.outbound.v1.FetchRequest;
@@ -33,17 +36,22 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * T211: per-source limits on mailbox requests (register, fetch, ack, subscribe) and the node-wide
- * cap on the number of mailboxes. The service runs on a fake nano clock (no sleeps); a peer's
- * source address is its {@code ip} string, so a "reconnect" is a new {@link Peer} with the same
- * address.
+ * T211: limits on mailbox requests (register per source; fetch, ack and subscribe per connection),
+ * the node-wide cap on the number of mailboxes and the share of it one source may hold. The service
+ * runs on a fake nano clock (no sleeps); a peer's source address is its {@code ip} string, so a
+ * "reconnect" is a new {@link Peer} with the same address.
  */
 class OutboundServiceLimitsTest {
 
@@ -130,6 +138,21 @@ class OutboundServiceLimitsTest {
     assertThat(register(connect("10.0.0.2"), client, newOhId())).isEqualTo(Status.OK);
   }
 
+  @Test
+  void aRegisterRefusedAtTheSourceDoesNotUseAPerConnectionSlot() throws Exception {
+    Client client = new Client();
+    exhaustRegisterBudget("10.0.0.1", client);
+
+    Peer connection = connect("10.0.0.1");
+    for (int i = 0; i < MailboxLimits.REGISTER_LIMIT_PER_WINDOW; i++) {
+      assertThat(register(connection, client, newOhId())).isEqualTo(Status.RATE_LIMIT);
+    }
+    // One source token later, within the same window: had the refused registers been recorded in
+    // the per-connection window, it would be full now.
+    advanceMillis(60_000 / (long) MailboxLimits.REGISTER_PER_SOURCE_REFILL_PER_MINUTE);
+    assertThat(register(connection, client, newOhId())).isEqualTo(Status.OK);
+  }
+
   // --- node-wide mailbox cap ---
 
   @Test
@@ -159,6 +182,193 @@ class OutboundServiceLimitsTest {
     assertThat(store.handles().count()).isEqualTo(MailboxLimits.MAX_MAILBOXES - 1);
     assertThat(register(newcomer, client, fresh)).isEqualTo(Status.OK);
     assertThat(store.handles().count()).isEqualTo(MailboxLimits.MAX_MAILBOXES);
+  }
+
+  @Test
+  void reRegisteringALostMailboxAtAFullCapAnswersRateLimit() throws Exception {
+    Client client = new Client();
+    OhId lost = newOhId();
+    Peer connection = connect("10.0.1.1");
+    assertThat(register(connection, client, lost)).isEqualTo(Status.OK);
+    store.removeHandle(lost); // the node lost this handle (store loss, or cleaned up)
+    fillHandlesUpTo(MailboxLimits.MAX_MAILBOXES);
+
+    // The client renews with the same oh_id; for the node that is a new mailbox.
+    RegisterOhResponse refused = registerResponse(connection, client, lost);
+    assertThat(refused.getStatus()).isEqualTo(Status.RATE_LIMIT);
+    assertThat(store.handles().get(lost)).isNull();
+    assertThat(store.handles().count()).isEqualTo(MailboxLimits.MAX_MAILBOXES);
+    assertThat(connection.isConnected()).isTrue();
+  }
+
+  @Test
+  void perSourceShareAnswersRateLimitWhileAnotherSourceCanStillCreate() throws Exception {
+    Client client = new Client();
+    Source crowded = SourceRateLimiter.sourceOf(literal("100.64.0.1"));
+    fillShare(crowded, MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 1, 60_000);
+
+    assertThat(register(connect("100.64.0.1"), client, newOhId())).isEqualTo(Status.OK);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+
+    OhId refusedOh = newOhId();
+    Peer connection = connect("100.64.0.1");
+    assertThat(register(connection, client, refusedOh)).isEqualTo(Status.RATE_LIMIT);
+    assertThat(store.handles().get(refusedOh)).isNull();
+    assertThat(connection.isConnected()).isTrue();
+    // The share is per /64 for IPv6 and per address for IPv4: a neighbouring address can create.
+    assertThat(register(connect("100.64.0.2"), client, newOhId())).isEqualTo(Status.OK);
+  }
+
+  @Test
+  void renewingAMailboxIsNeverRefusedByTheShare() throws Exception {
+    Client client = new Client();
+    OhId own = newOhId();
+    assertThat(register(connect("100.64.0.1"), client, own)).isEqualTo(Status.OK);
+    Source crowded = SourceRateLimiter.sourceOf(literal("100.64.0.1"));
+    fillShare(crowded, MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 1, 60_000);
+
+    assertThat(register(connect("100.64.0.1"), client, newOhId())).isEqualTo(Status.RATE_LIMIT);
+    assertThat(registerResponse(connect("100.64.0.1"), client, own, 3_600_000).getStatus())
+        .isEqualTo(Status.OK);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+  }
+
+  @Test
+  void theShareIsFreedWhenAMailboxOfThatSourceIsRevokedOrExpires() throws Exception {
+    Client client = new Client();
+    Source crowded = SourceRateLimiter.sourceOf(literal("2001:db8:7:7::1"));
+    OhId revoked = newOhId();
+    assertThat(register(connect("2001:db8:7:7::1"), client, revoked)).isEqualTo(Status.OK);
+    fillShare(crowded, 1, -60_000); // one already expired, not yet cleaned up
+    fillShare(crowded, MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 2, 60_000);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    // Another interface identifier in the same /64 is the same source.
+    assertThat(register(connect("2001:db8:7:7::2"), client, newOhId()))
+        .isEqualTo(Status.RATE_LIMIT);
+
+    assertThat(revoke(connect("2001:db8:7:7::1"), client, revoked)).isEqualTo(Status.OK);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 1);
+    assertThat(register(connect("2001:db8:7:7::2"), client, newOhId())).isEqualTo(Status.OK);
+    assertThat(register(connect("2001:db8:7:7::2"), client, newOhId()))
+        .isEqualTo(Status.RATE_LIMIT);
+
+    assertThat(store.cleanupExpiredHandles(System.currentTimeMillis())).isEqualTo(1);
+    assertThat(store.handles().createdBy(crowded))
+        .isEqualTo(MailboxLimits.MAX_MAILBOXES_PER_SOURCE - 1);
+    assertThat(register(connect("2001:db8:7:7::3"), client, newOhId())).isEqualTo(Status.OK);
+  }
+
+  @Test
+  void handlesStoredWithoutACreatorAreNotAttributed() {
+    OutboundHandleStore handles = store.handles();
+    Source source = SourceRateLimiter.sourceOf(literal("10.0.9.1"));
+    OhId unattributed = newOhId();
+    handles.put(unattributed, record(60_000)); // e.g. read from the store on start
+    assertThat(handles.putWithinCap(unattributed, record(120_000), 10, source, 1))
+        .isEqualTo(PutOutcome.RENEWED);
+    assertThat(handles.createdBy(source)).isZero();
+    assertThat(handles.putWithinCap(newOhId(), record(60_000), 10, source, 1))
+        .isEqualTo(PutOutcome.CREATED);
+    assertThat(handles.putWithinCap(newOhId(), record(60_000), 10, source, 1))
+        .isEqualTo(PutOutcome.REFUSED_SOURCE_SHARE);
+    store.removeHandle(unattributed);
+    assertThat(handles.createdBy(source)).isEqualTo(1);
+    assertThat(handles.count()).isEqualTo(1);
+  }
+
+  @Test
+  void putWithinCapNeverExceedsTheCapUnderConcurrentCreates() throws Exception {
+    OutboundHandleStore handles = store.handles();
+    int cap = 64;
+    handles.put(newOhId(), record(60_000)); // one slot already taken
+    int threads = 8;
+    int perThread = 40;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger created = new AtomicInteger();
+    AtomicInteger refused = new AtomicInteger();
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        Source source = SourceRateLimiter.sourceOf(literal("10.0.8." + (t + 1)));
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  for (int i = 0; i < perThread; i++) {
+                    PutOutcome outcome =
+                        handles.putWithinCap(newOhId(), record(60_000), cap, source, perThread);
+                    if (outcome == PutOutcome.CREATED) {
+                      created.incrementAndGet();
+                    } else if (outcome == PutOutcome.REFUSED_CAP) {
+                      refused.incrementAndGet();
+                    }
+                  }
+                  return null;
+                }));
+      }
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    assertThat(created.get()).isEqualTo(cap - 1);
+    assertThat(refused.get()).isEqualTo(threads * perThread - (cap - 1));
+    assertThat(handles.count()).isEqualTo(cap);
+    int attributed = 0;
+    for (int t = 0; t < threads; t++) {
+      attributed += handles.createdBy(SourceRateLimiter.sourceOf(literal("10.0.8." + (t + 1))));
+    }
+    assertThat(attributed).isEqualTo(cap - 1);
+  }
+
+  @Test
+  void aRolledBackCreateLeavesNeitherTheHandleNorItsCountNorItsShare(@TempDir Path dir) {
+    OutboundStore fileStore = OutboundStore.fileBacked(dir.resolve("rollback.mapdb").toString());
+    try {
+      OutboundHandleStore handles = fileStore.handles();
+      Source source = SourceRateLimiter.sourceOf(literal("10.0.7.1"));
+      OhId kept = newOhId();
+      assertThat(handles.putWithinCap(kept, record(60_000), 10, source, 10))
+          .isEqualTo(PutOutcome.CREATED);
+
+      OhId rolledBack = newOhId();
+      assertThatThrownBy(
+              () ->
+                  fileStore.tx(
+                      () -> {
+                        assertThat(handles.putWithinCap(rolledBack, record(60_000), 10, source, 10))
+                            .isEqualTo(PutOutcome.CREATED);
+                        assertThat(handles.count()).isEqualTo(2);
+                        throw new IllegalStateException("fails after the handle was written");
+                      }))
+          .isInstanceOf(IllegalStateException.class);
+
+      assertThat(handles.get(rolledBack)).isNull();
+      assertThat(handles.count()).isEqualTo(1);
+      assertThat(handles.createdBy(source)).isEqualTo(1);
+
+      // A rolled-back removal brings the handle and its count back.
+      assertThatThrownBy(
+              () ->
+                  fileStore.tx(
+                      () -> {
+                        fileStore.removeHandle(kept);
+                        assertThat(handles.count()).isZero();
+                        throw new IllegalStateException("fails after the handle was removed");
+                      }))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(handles.get(kept)).isNotNull();
+      assertThat(handles.count()).isEqualTo(1);
+    } finally {
+      fileStore.close();
+    }
   }
 
   @Test
@@ -221,79 +431,128 @@ class OutboundServiceLimitsTest {
     }
   }
 
-  // --- fetch / ack / subscribe per source ---
+  // --- fetch / ack / subscribe per connection ---
 
   @Test
-  void fetchOverThePerSourceLimitAnswersRateLimitAndTheConnectionStaysUsable() throws Exception {
+  void fetchOverThePerConnectionLimitAnswersRateLimitAndTheConnectionStaysUsable()
+      throws Exception {
     Client client = new Client();
     OhId oh = newOhId();
     assertThat(register(connect("10.0.2.1"), client, oh)).isEqualTo(Status.OK);
     Peer connection = connect("10.0.2.1");
 
     // Counted before the signature check: requests with a bad signature use up the budget too.
-    for (int i = 0; i < MailboxLimits.FETCH_PER_SOURCE_BURST; i++) {
+    for (int i = 0; i < MailboxLimits.FETCH_PER_CONNECTION_BURST; i++) {
       service.handleFetch(connection, withBadSignature(client.fetch(oh)));
       assertThat(readFetch(connection).getStatus()).isEqualTo(Status.INVALID_SIGNATURE);
     }
     service.handleFetch(connection, client.fetch(oh));
     assertThat(readFetch(connection).getStatus()).isEqualTo(Status.RATE_LIMIT);
 
-    // Only this source's budget is used up.
-    Peer other = connect("10.0.2.2");
-    service.handleFetch(other, client.fetch(oh));
-    assertThat(readFetch(other).getStatus()).isEqualTo(Status.OK);
-
-    advanceMillis(1_000);
+    // One refill interval later the same connection gets through again.
+    advanceMillis(1_000 / (long) MailboxLimits.FETCH_PER_CONNECTION_REFILL_PER_SECOND);
     assertThat(connection.isConnected()).isTrue();
     service.handleFetch(connection, client.fetch(oh));
     assertThat(readFetch(connection).getStatus()).isEqualTo(Status.OK);
   }
 
   @Test
-  void ackOverThePerSourceLimitAnswersRateLimitAndTheConnectionStaysUsable() throws Exception {
+  void aNeighbourConnectionFromTheSameAddressCannotUseUpAnotherConnectionsFetchBudget()
+      throws Exception {
+    Client client = new Client();
+    OhId oh = newOhId();
+    Peer own = connect("10.0.2.1");
+    assertThat(register(own, client, oh)).isEqualTo(Status.OK);
+
+    // A neighbour behind the same address sends unauthenticated fetches for random oh_ids until
+    // its own budget is used up.
+    Client neighbour = new Client();
+    Peer noisy = connect("10.0.2.1");
+    for (int i = 0; i < MailboxLimits.FETCH_PER_CONNECTION_BURST; i++) {
+      service.handleFetch(noisy, neighbour.fetch(newOhId()));
+      assertThat(readFetch(noisy).getStatus()).isEqualTo(Status.NOT_FOUND);
+    }
+    service.handleFetch(noisy, neighbour.fetch(newOhId()));
+    assertThat(readFetch(noisy).getStatus()).isEqualTo(Status.RATE_LIMIT);
+    service.handleAckFetch(noisy, neighbour.ack(newOhId(), 0));
+    assertThat(readAck(noisy).getStatus()).isEqualTo(Status.NOT_FOUND);
+
+    // The other connection from that address still has its whole budget.
+    for (int i = 0; i < MailboxLimits.FETCH_PER_CONNECTION_BURST; i++) {
+      service.handleFetch(own, client.fetch(oh));
+      assertThat(readFetch(own).getStatus()).isEqualTo(Status.OK);
+    }
+  }
+
+  @Test
+  void ackOverThePerConnectionLimitAnswersRateLimitAndTheConnectionStaysUsable() throws Exception {
     Client client = new Client();
     OhId oh = newOhId();
     assertThat(register(connect("10.0.3.1"), client, oh)).isEqualTo(Status.OK);
     Peer connection = connect("10.0.3.1");
 
-    for (int i = 0; i < MailboxLimits.ACK_PER_SOURCE_BURST; i++) {
+    for (int i = 0; i < MailboxLimits.ACK_PER_CONNECTION_BURST; i++) {
       service.handleAckFetch(connection, client.ack(oh, 0));
       assertThat(readAck(connection).getStatus()).isEqualTo(Status.OK);
     }
     service.handleAckFetch(connection, client.ack(oh, 0));
     assertThat(readAck(connection).getStatus()).isEqualTo(Status.RATE_LIMIT);
 
-    Peer other = connect("10.0.3.2");
+    // Another connection, from the same address as well, is not affected.
+    Peer other = connect("10.0.3.1");
     service.handleAckFetch(other, client.ack(oh, 0));
     assertThat(readAck(other).getStatus()).isEqualTo(Status.OK);
 
-    advanceMillis(1_000);
+    advanceMillis(1_000 / (long) MailboxLimits.ACK_PER_CONNECTION_REFILL_PER_SECOND);
     service.handleAckFetch(connection, client.ack(oh, 0));
     assertThat(readAck(connection).getStatus()).isEqualTo(Status.OK);
   }
 
   @Test
-  void subscribeOverThePerSourceLimitAnswersRateLimitAndTheConnectionStaysUsable()
+  void subscribeOverThePerConnectionLimitAnswersRateLimitAndTheConnectionStaysUsable()
       throws Exception {
     Client client = new Client();
     OhId oh = newOhId();
     assertThat(register(connect("10.0.4.1"), client, oh)).isEqualTo(Status.OK);
     Peer connection = connect("10.0.4.1");
 
-    for (int i = 0; i < MailboxLimits.SUBSCRIBE_PER_SOURCE_BURST; i++) {
+    for (int i = 0; i < MailboxLimits.SUBSCRIBE_PER_CONNECTION_BURST; i++) {
       service.handleSubscribe(connection, client.subscribe(oh));
       assertThat(readSubscribe(connection).getStatus()).isEqualTo(Status.OK);
     }
     service.handleSubscribe(connection, client.subscribe(oh));
     assertThat(readSubscribe(connection).getStatus()).isEqualTo(Status.RATE_LIMIT);
 
-    Peer other = connect("10.0.4.2");
+    Peer other = connect("10.0.4.1");
     service.handleSubscribe(other, client.subscribe(oh));
     assertThat(readSubscribe(other).getStatus()).isEqualTo(Status.OK);
 
-    advanceMillis(1_000);
+    advanceMillis(1_000 / (long) MailboxLimits.SUBSCRIBE_PER_CONNECTION_REFILL_PER_SECOND);
     service.handleSubscribe(connection, client.subscribe(oh));
     assertThat(readSubscribe(connection).getStatus()).isEqualTo(Status.OK);
+  }
+
+  @Test
+  void connectionRateLimiterRefillsUpToItsCapacityAndKeepsOneBucketPerConnection() {
+    ConnectionRateLimiter limiter = new ConnectionRateLimiter(3, 2, nanos::get);
+    Peer a = connect("10.0.5.1");
+    Peer b = connect("10.0.5.1");
+    for (int i = 0; i < 3; i++) {
+      assertThat(limiter.tryAcquire(a)).isTrue();
+    }
+    assertThat(limiter.tryAcquire(a)).isFalse();
+    assertThat(limiter.tryAcquire(b)).isTrue();
+    assertThat(limiter.trackedConnections()).isEqualTo(2);
+
+    advanceMillis(500); // one token back at 2 per second
+    assertThat(limiter.tryAcquire(a)).isTrue();
+    assertThat(limiter.tryAcquire(a)).isFalse();
+
+    advanceMillis(60_000); // never more than the capacity
+    for (int i = 0; i < 3; i++) {
+      assertThat(limiter.tryAcquire(a)).isTrue();
+    }
+    assertThat(limiter.tryAcquire(a)).isFalse();
   }
 
   // --- the lab and recovery patterns never hit a limit ---
@@ -301,7 +560,9 @@ class OutboundServiceLimitsTest {
   /**
    * Five clients on 127.0.0.1 register 3 mailboxes each and subscribe, then poll every 5 s for 10
    * minutes (fetch every mailbox, ack whatever arrived), all in the same instant; halfway through
-   * every client reconnects, renews its mailboxes and subscribes again.
+   * every client reconnects, renews its mailboxes and subscribes again. A sixth connection from
+   * 127.0.0.1 sends fetches for oh_ids this node does not host, far more than its own budget, on
+   * every tick: it is refused with RATE_LIMIT, the five clients never are.
    */
   @Test
   void labPatternOfFiveClientsOnLoopbackNeverHitsALimit() throws Exception {
@@ -315,12 +576,20 @@ class OutboundServiceLimitsTest {
       clients.add(client);
     }
 
+    Client neighbour = new Client();
+    Peer noisy = connect("127.0.0.1");
+    List<Status> noisyAnswers = new ArrayList<>();
+
     List<Status> answers = new ArrayList<>();
     for (Client client : clients) {
       connectAndSubscribeAll(client, answers);
     }
     for (int tick = 1; tick <= 120; tick++) {
       advanceMillis(5_000);
+      for (int i = 0; i < 2 * MailboxLimits.FETCH_PER_CONNECTION_BURST; i++) {
+        service.handleFetch(noisy, neighbour.fetch(newOhId()));
+        noisyAnswers.add(readFetch(noisy).getStatus());
+      }
       if (tick == 60) {
         for (Client client : clients) {
           client.connection = connect("127.0.0.1");
@@ -344,6 +613,7 @@ class OutboundServiceLimitsTest {
     }
 
     assertThat(answers).hasSizeGreaterThan(1_800).containsOnly(Status.OK);
+    assertThat(noisyAnswers).contains(Status.RATE_LIMIT, Status.NOT_FOUND);
   }
 
   /**
@@ -438,6 +708,21 @@ class OutboundServiceLimitsTest {
       for (int i = 0; i < perConnection; i++) {
         assertThat(register(connection, client, newOhId())).isEqualTo(Status.OK);
       }
+    }
+  }
+
+  /** Stores {@code n} new handles created by {@code creator}, as registers from it would. */
+  private void fillShare(Source creator, int n, long ttlMs) {
+    OutboundHandleStore handles = store.handles();
+    for (int i = 0; i < n; i++) {
+      assertThat(
+              handles.putWithinCap(
+                  newOhId(),
+                  record(ttlMs),
+                  MailboxLimits.MAX_MAILBOXES,
+                  creator,
+                  MailboxLimits.MAX_MAILBOXES_PER_SOURCE))
+          .isEqualTo(PutOutcome.CREATED);
     }
   }
 
