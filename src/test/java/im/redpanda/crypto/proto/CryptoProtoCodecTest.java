@@ -205,7 +205,7 @@ class CryptoProtoCodecTest {
             "4 uint64 not_after",
             "5 repeated TypedKey sig_keys",
             "6 repeated TypedKey kem_keys",
-            "7 repeated uint32 suites");
+            "7 repeated uint32 suites packed");
     assertThat(KeyBundle.getDescriptor().isReservedNumber(8)).isTrue();
     assertThat(fields(Signature.getDescriptor())).containsExactly("1 uint32 alg_id", "2 bytes sig");
     assertThat(fields(SignatureBlock.getDescriptor())).containsExactly("1 repeated Signature sigs");
@@ -215,8 +215,8 @@ class CryptoProtoCodecTest {
         .map(value -> value.getNumber() + " " + value.getName())
         .containsExactly("0 EXPERIMENTAL", "1 ACTIVE", "2 PREFERRED", "3 SUNSET", "4 FORBIDDEN");
     assertThat(fields(SuiteRule.getDescriptor()))
-        .containsExactly("1 uint32 suite_id", "2 enum state", "3 uint64 sunset_hint");
-    assertThat(fields(SigSet.getDescriptor())).containsExactly("1 repeated uint32 alg_ids");
+        .containsExactly("1 uint32 suite_id", "2 enum SuiteState state", "3 uint64 sunset_hint");
+    assertThat(fields(SigSet.getDescriptor())).containsExactly("1 repeated uint32 alg_ids packed");
     assertThat(fields(CryptoPolicy.getDescriptor()))
         .containsExactly(
             "1 uint32 root_profile",
@@ -238,8 +238,12 @@ class CryptoProtoCodecTest {
                             == com.google.protobuf.Descriptors.FieldDescriptor.Type.MESSAGE
                         ? field.getMessageType().getName()
                         : field.getType().name().toLowerCase(java.util.Locale.ROOT))
+                    + (field.getType() == com.google.protobuf.Descriptors.FieldDescriptor.Type.ENUM
+                        ? " " + field.getEnumType().getName()
+                        : "")
                     + " "
-                    + field.getName())
+                    + field.getName()
+                    + (field.isPacked() ? " packed" : ""))
         .toList();
   }
 

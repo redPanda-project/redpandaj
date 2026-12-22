@@ -19,6 +19,16 @@ class EmbeddedRootTest {
   }
 
   @Test
+  void thePublicChoiceFollowsTheBuildSwitch() {
+    assertThat(EmbeddedRoot.choose(EMBEDDED, INJECTED)).isEqualTo(INJECTED);
+    assertThat(EmbeddedRoot.choose(EMBEDDED, Optional.empty())).isEmpty();
+    assertThat(EmbeddedRoot.class.getMethods())
+        .filteredOn(method -> method.getName().equals("choose"))
+        .singleElement()
+        .satisfies(method -> assertThat(method.getParameterCount()).isEqualTo(2));
+  }
+
+  @Test
   void offOnlyTheInjectedRootCounts() {
     assertThat(EmbeddedRoot.choose(false, EMBEDDED, INJECTED)).isEqualTo(INJECTED);
     assertThat(EmbeddedRoot.choose(false, Optional.empty(), INJECTED)).isEqualTo(INJECTED);

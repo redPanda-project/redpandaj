@@ -78,6 +78,7 @@ import im.redpanda.crypto.policy.Equivocation;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
@@ -2849,6 +2850,17 @@ class BoundedContextArchitectureTest {
     CompositeArchRule.of(suitesAndRegistriesAreComposedInCryptoSuiteOnly())
         .and(isPackagePrivate(STANDARD_SUITES))
         .check(productionClasses());
+  }
+
+  @Test
+  void compositionRule_rejectsARootProfileBuiltInThePolicyPackage() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(PolicyRootProfileFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(() -> suitesAndRegistriesAreComposedInCryptoSuiteOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootProfileFixture.profileOfItsOwn");
   }
 
   @Test
