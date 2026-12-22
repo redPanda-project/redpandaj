@@ -68,6 +68,7 @@ import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
 import im.redpanda.crypto.provider.bc.AdapterRandomnessFixture;
+import im.redpanda.crypto.provider.bc.AdapterRegistrarRandomFixture;
 import im.redpanda.crypto.provider.bc.AdapterWeakRandomFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -482,6 +483,9 @@ class BoundedContextArchitectureTest {
   //            getInstance*, seed, reseed, subclass, java.util.Random, shuffle, clock or identity
   //            hash), adapterRandomnessIsMadeInBcSecureRandomOnly() (new SecureRandom() in
   //            the adapters in BcSecureRandom only),
+  //            adapterRandomnessNeverFallsBackToBouncyCastlesDefault() (no new
+  //            ParametersWithRandom(key), no CryptoServicesRegistrar randomness; null arguments:
+  //            BcRegistrarRandomnessTest),
   // securityIsTouchedByTheProviderRegistrationOnly()
   //            (Security.getProvider/addProvider, from BcProviderRegistration only)
   //  PLAN §2.9 for the entry points, without a suite type in the signature
@@ -946,17 +950,42 @@ class BoundedContextArchitectureTest {
           "javax.crypto.spec.GCMParameterSpec",
           "javax.crypto.spec.IvParameterSpec", // ChaCha20-Poly1305 nonce (2026-12-21)
           "javax.crypto.spec.SecretKeySpec",
+          "org.bouncycastle.crypto.AsymmetricCipherKeyPair", // SLH-DSA-SHA2-256s (2026-12-21)
+          "org.bouncycastle.crypto.CryptoException", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.crypto.SecretWithEncapsulation", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.agreement.X25519Agreement",
           "org.bouncycastle.crypto.digests.SHA256Digest",
+          "org.bouncycastle.crypto.digests.SHA3Digest", // RP-MLKEM1024-X25519 (2026-12-21)
           "org.bouncycastle.crypto.digests.SHA512Digest", // HKDF-SHA-512 (2026-12-21)
+          "org.bouncycastle.crypto.digests.SHAKEDigest", // RP-MLKEM1024-X25519 (2026-12-21)
           "org.bouncycastle.crypto.generators.HKDFBytesGenerator",
+          "org.bouncycastle.crypto.kems.MLKEMExtractor", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.kems.MLKEMGenerator", // ML-KEM-1024 (2026-12-21)
           "org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.Ed25519PublicKeyParameters",
           "org.bouncycastle.crypto.params.HKDFParameters",
+          "org.bouncycastle.crypto.params.MLKEMParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.MLKEMPublicKeyParameters", // ML-KEM-1024 (2026-12-21)
+          "org.bouncycastle.crypto.params.ParametersWithRandom", // ML-DSA, SLH-DSA (2026-12-21)
           "org.bouncycastle.crypto.params.X25519PrivateKeyParameters",
           "org.bouncycastle.crypto.params.X25519PublicKeyParameters",
           "org.bouncycastle.crypto.signers.Ed25519Signer",
-          "org.bouncycastle.jce.provider.BouncyCastleProvider");
+          "org.bouncycastle.jce.provider.BouncyCastleProvider",
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.mldsa.MLDSASigner", // ML-DSA-87 (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyGenerationParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAKeyPairGenerator", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAParameters", // SLH-DSA-SHA2-256s (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPrivateKeyParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSAPublicKeyParameters", // SLH-DSA-SHA2-256s
+          // (2026-12-21)
+          "org.bouncycastle.pqc.crypto.slhdsa.SLHDSASigner"); // SLH-DSA-SHA2-256s (2026-12-21)
 
   private static final DescribedPredicate<JavaClass> ADAPTER_LIBRARY =
       classesNamed(
@@ -1216,6 +1245,65 @@ class BoundedContextArchitectureTest {
         .because(
             "the adapters' one SecureRandom is made by BcSecureRandom; every other adapter draws"
                 + " from the instance it is handed (MS-CA §8.1, PLAN §2.8)");
+  }
+
+  private static final String BC_REGISTRAR = "org.bouncycastle.crypto.CryptoServicesRegistrar";
+
+  /**
+   * {@code new ParametersWithRandom(CipherParameters)}, the overload without a random source, and
+   * any member of {@code CryptoServicesRegistrar} that reads or replaces BouncyCastle's
+   * process-wide default randomness.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> BOUNCY_CASTLE_DEFAULT_RANDOMNESS =
+      DescribedPredicate.describe(
+          "new ParametersWithRandom(CipherParameters) or"
+              + " CryptoServicesRegistrar.getSecureRandom/setSecureRandom/setSecureRandomProvider",
+          access ->
+              access.getTarget() instanceof CodeUnitAccessTarget target
+                  && ((access
+                              .getTargetOwner()
+                              .getName()
+                              .equals("org.bouncycastle.crypto.params.ParametersWithRandom")
+                          && access.getName().equals(JavaConstructor.CONSTRUCTOR_NAME)
+                          && target.getRawParameterTypes().size() == 1)
+                      || (access.getTargetOwner().getName().equals(BC_REGISTRAR)
+                          && Set.of("getSecureRandom", "setSecureRandom", "setSecureRandomProvider")
+                              .contains(access.getName()))));
+
+  /**
+   * Step 07, review pass 1 (finding 1): {@link #ADAPTER_LIBRARY_CLASSES} is a class list, and some
+   * listed classes fall back to BouncyCastle's process-wide {@code
+   * CryptoServicesRegistrar.getSecureRandom()} when they get no random source: whoever calls {@code
+   * CryptoServicesRegistrar.setSecureRandom} anywhere in the process would then choose the
+   * adapter's signing randomness. This rule closes the forms visible in the bytecode: the
+   * one-argument {@code new ParametersWithRandom(key)} and the registrar's randomness members
+   * themselves. The registrar class is not on {@link #ADAPTER_LIBRARY_CLASSES} either, so {@link
+   * #cryptoPackagesFollowTheirDependencyTable()} rejects it already; this rule keeps it out even if
+   * the class is ever listed for another member.
+   *
+   * <p>Not visible here, and covered by {@code BcRegistrarRandomnessTest} instead (a recording
+   * default installed through the registrar, never drawn from by key generation, encapsulation or
+   * signing of ML-KEM-1024, RP-MLKEM1024-X25519, ML-DSA-87 and SLH-DSA-SHA2-256s): a {@code null}
+   * {@code SecureRandom} argument to {@code new ParametersWithRandom(key, random)}, {@code new
+   * SLHDSAKeyGenerationParameters(random, ..)}, {@code new MLKEMGenerator(random)} or any other
+   * BouncyCastle constructor that calls {@code CryptoServicesRegistrar.getSecureRandom(random)}.
+   * Leaving {@code ParametersWithRandom} out altogether makes ML-DSA/SLH-DSA signing silently
+   * deterministic, also invisible to ArchUnit; the {@code everySignatureDrawsExactly32Bytes} tests
+   * of both adapters and {@code BcRegistrarRandomnessTest} require one 32-byte draw from the
+   * adapter's own source per signature. Not covered by either: a future adapter without such a
+   * test.
+   */
+  static ArchRule adapterRandomnessNeverFallsBackToBouncyCastlesDefault() {
+    return noClasses()
+        .that()
+        .resideInAPackage(ADAPTERS)
+        .should()
+        .accessTargetWhere(BOUNCY_CASTLE_DEFAULT_RANDOMNESS)
+        .because(
+            "every random source an adapter hands BouncyCastle is its own (BcSecureRandom or the"
+                + " test source of its package-private constructor); BouncyCastle's process-wide"
+                + " default randomness can be replaced by anybody through"
+                + " CryptoServicesRegistrar.setSecureRandom (MS-CA §8.1, PLAN §2.8)");
   }
 
   /** The two classes of {@code identity.crypt} that make a {@code MessageDigest}. */
@@ -1959,6 +2047,46 @@ class BoundedContextArchitectureTest {
     cryptoPackagesFollowTheirDependencyTable().check(cryptoClassesWith());
     theRandomnessHomesUseTheDefaultInstancesOnly().check(cryptoClassesWith());
     adapterRandomnessIsMadeInBcSecureRandomOnly().check(cryptoClassesWith());
+    adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(cryptoClassesWith());
+  }
+
+  @Test
+  void adaptersNeverFallBackToBouncyCastlesDefaultRandomness() {
+    adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(productionClasses());
+  }
+
+  /**
+   * Step 07, review pass 1 (finding 1): the one-argument {@code ParametersWithRandom} and the
+   * registrar's randomness members are rejected in an adapter; {@code new ParametersWithRandom(key,
+   * random)} with the adapter's own source passes, and so does the registrar's non-random member.
+   */
+  @Test
+  void randomnessRule_rejectsBouncyCastlesDefaultRandomnessInAnAdapter() {
+    JavaClasses offender = cryptoClassesWith(AdapterRegistrarRandomFixture.class);
+
+    assertThatThrownBy(
+            () -> adapterRandomnessNeverFallsBackToBouncyCastlesDefault().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.withoutRandom(org.bouncycastle.crypto.CipherParameters)>"
+                + " calls constructor <org.bouncycastle.crypto.params.ParametersWithRandom.<init>"
+                + "(org.bouncycastle.crypto.CipherParameters)>")
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.registrarDefault()> calls method <"
+                + BC_REGISTRAR
+                + ".getSecureRandom()>")
+        .hasMessageContaining(
+            "AdapterRegistrarRandomFixture.registrarDefaultOr(java.security.SecureRandom)> calls"
+                + " method <"
+                + BC_REGISTRAR
+                + ".getSecureRandom(java.security.SecureRandom)>")
+        .hasMessageContaining(BC_REGISTRAR + ".setSecureRandom(java.security.SecureRandom)>")
+        .satisfies(
+            e ->
+                assertThat(e.getMessage())
+                    .as("the own source handed to BouncyCastle, and a non-random member")
+                    .doesNotContain("allowedWithRandom")
+                    .doesNotContain("allowedConstraints"));
   }
 
   /**

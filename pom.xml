@@ -309,6 +309,14 @@
                 <groupId>org.jacoco</groupId>
                 <artifactId>jacoco-maven-plugin</artifactId>
                 <version>0.8.14</version>
+                <!-- Plugin level, not per execution: CI also calls jacoco:prepare-agent directly. The
+                     library is not part of our coverage report, and instrumenting it slows the
+                     post-quantum tests down. -->
+                <configuration>
+                    <excludes>
+                        <exclude>org.bouncycastle.*</exclude>
+                    </excludes>
+                </configuration>
                 <executions>
                     <execution>
                         <goals>

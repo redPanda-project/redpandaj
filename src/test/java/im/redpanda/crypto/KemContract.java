@@ -13,10 +13,10 @@ import org.junit.jupiter.api.Test;
 /**
  * Contract every {@link Kem} implementation must pass (SPEC-crypto-agility §8.3, "Liskov").
  *
- * <p>MS-CA phase 1 has no production {@code Kem} (protocol 23 runs raw X25519 through {@link
- * DiffieHellman}). The contract runs against the test-only KEM in {@code
- * im.redpanda.crypto.provider.bc.TestOnlyDhKemTest} so that it is known to pass for a correct KEM;
- * the DHKEM, ML-KEM and {@code HybridKem} of phase 2 start from the same contract.
+ * <p>The production ML-KEM-1024 adapter runs it in {@code
+ * im.redpanda.crypto.provider.bc.BcMlKem1024Test}, the named hybrid RP-MLKEM1024-X25519 in {@code
+ * im.redpanda.crypto.provider.bc.BcMlKem1024X25519Test}, the test-only KEM in {@code
+ * im.redpanda.crypto.provider.bc.TestOnlyDhKemTest}; DHKEM starts from the same contract.
  */
 public abstract class KemContract {
 

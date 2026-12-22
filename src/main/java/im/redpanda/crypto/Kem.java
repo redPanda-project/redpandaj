@@ -6,8 +6,8 @@ import java.security.InvalidKeyException;
 /**
  * Port for a key encapsulation mechanism.
  *
- * <p>Phase 1 of MS-CA ships this interface without an implementation: protocol 23 runs raw X25519
- * through {@link DiffieHellman}. The DHKEM, ML-KEM and hybrid implementations of phase 2 must pass
+ * <p>The ML-KEM-1024 and RP-MLKEM1024-X25519 adapters implement this port; protocol 23 still runs
+ * raw X25519 through {@link DiffieHellman}. Every implementation (ML-KEM, DHKEM, hybrid) must pass
  * the same contract test.
  *
  * <p>Implementations are stateless and safe for concurrent use.

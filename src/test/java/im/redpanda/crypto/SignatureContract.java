@@ -118,13 +118,34 @@ public abstract class SignatureContract {
     KeyPair keys = signer.generateKeyPair();
     byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
 
-    for (int i = 0; i < signature.length; i++) {
+    int[] positions = tamperedSignatureBytes(signature.length);
+    assertThat(positions)
+        .as("the sample covers the first and the last signature byte")
+        .contains(0, signature.length - 1);
+    assertThat(IntStream.of(positions).allMatch(i -> i >= 0 && i < signature.length))
+        .as("the sample lies inside the signature")
+        .isTrue();
+    assertThat(IntStream.of(positions).distinct().count())
+        .as("the sample has at least min(length, 256) distinct positions")
+        .isGreaterThanOrEqualTo(Math.min(signature.length, 256));
+    for (int i : positions) {
       byte[] modified = signature.clone();
       modified[i] ^= 0x01;
       assertThat(verifier.verify(keys.publicKey(), MESSAGE, modified))
           .as("bit flipped in signature byte %d", i)
           .isFalse();
     }
+  }
+
+  /**
+   * The signature bytes {@link #contract_aModifiedSignatureDoesNotVerify()} flips a bit in: every
+   * byte by default. An algorithm whose verification is too slow for one verification per byte of a
+   * large signature may return a documented sample instead; it must contain the first and the last
+   * byte and at least {@code min(signatureLength, 256)} distinct positions (step 07 review, finding
+   * 3).
+   */
+  protected int[] tamperedSignatureBytes(int signatureLength) {
+    return IntStream.range(0, signatureLength).toArray();
   }
 
   @Test
@@ -252,13 +273,22 @@ public abstract class SignatureContract {
     assertThatThrownBy(() -> verifier.publicKey(null)).isInstanceOf(InvalidKeyException.class);
   }
 
+  /**
+   * How many key generations and round trips {@link #contract_oneInstanceServesManyThreads()} runs
+   * in parallel: 64 by default, at least 8. An algorithm with slow signing may lower it.
+   */
+  protected int concurrentRoundTrips() {
+    return 64;
+  }
+
   @Test
   public void contract_oneInstanceServesManyThreads() {
     Signer signer = signer();
     Verifier verifier = verifier();
 
+    int roundTrips = concurrentRoundTrips();
     long verified =
-        IntStream.range(0, 64)
+        IntStream.range(0, roundTrips)
             .parallel()
             .filter(
                 i -> {
@@ -273,7 +303,8 @@ public abstract class SignatureContract {
                 })
             .count();
 
-    assertThat(verified).isEqualTo(64);
+    assertThat(roundTrips).isGreaterThanOrEqualTo(8);
+    assertThat(verified).isEqualTo(roundTrips);
   }
 
   protected static byte[] filled(int length, int value) {
