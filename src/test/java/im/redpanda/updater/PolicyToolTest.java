@@ -30,10 +30,13 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -1003,6 +1006,230 @@ class PolicyToolTest {
     assertThat(never).doesNotExist();
   }
 
+  private Path keysIn(Path where) throws IOException {
+    Path keys = Files.copy(keys(TestRoots.TESTNET), where.resolve("test-root-keys.json"));
+    Files.setPosixFilePermissions(keys, PosixFilePermissions.fromString("rw-------"));
+    return keys;
+  }
+
+  @Test
+  void aLogBesideTheKeysCountsAlsoWithALogDirectory() throws Exception {
+    Path log = Files.createDirectory(directory.resolve("log"));
+    Path logged = log.resolve(logName(TestRoots.TESTNET) + ".bin");
+    Path keys = keys(TestRoots.TESTNET);
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path beside = recordOf(TestRoots.TESTNET);
+
+    // the record beside the keys is found, although --log holds none yet
+    assertSecondFirstRefused(keys, "--log", log.toString());
+    assertThat(logged).doesNotExist();
+
+    Path two = directory.resolve("two.bin");
+    assertThat(signWith(keys, draftJson(2, BASE, "S-H"), two, "--log", log.toString()))
+        .as(text(err))
+        .isZero();
+    assertThat(logged).hasSameBinaryContentAs(two);
+    assertThat(beside).hasSameBinaryContentAs(two);
+
+    // the higher epoch counts, whichever log holds it
+    Files.copy(one, beside, StandardCopyOption.REPLACE_EXISTING);
+    Path never = directory.resolve("never.bin");
+    String other = draftJson(2, with(BASE, "L-H2 SUNSET"), "S-H");
+    assertThat(signWith(keys, other, never, "--log", log.toString())).isEqualTo(1);
+    assertThat(text(err)).contains("epoch must be higher", "2");
+    Files.copy(one, logged, StandardCopyOption.REPLACE_EXISTING);
+    Files.copy(two, beside, StandardCopyOption.REPLACE_EXISTING);
+    assertThat(signWith(keys, other, never, "--log", log.toString())).isEqualTo(1);
+    assertThat(text(err)).contains("epoch must be higher", "2");
+    // a repeated run brings the older one up to date
+    Path again = directory.resolve("again.bin");
+    assertThat(signWith(keys, draftJson(2, BASE, "S-H"), again, "--log", log.toString()))
+        .as(text(err))
+        .isZero();
+    assertThat(again).hasSameBinaryContentAs(two);
+    assertThat(logged).hasSameBinaryContentAs(two);
+    assertThat(never).doesNotExist();
+  }
+
+  @Test
+  void twoDifferentPoliciesOfAnEpochInTheTwoLogsStopTheRun() throws Exception {
+    Path log = Files.createDirectory(directory.resolve("log"));
+    Path keys = keys(TestRoots.TESTNET);
+    first(registry, draftJson(1, BASE, "S-H"));
+    Path beside = recordOf(TestRoots.TESTNET);
+    byte[] one = Files.readAllBytes(beside);
+    first(registry, draftJson(1, with(BASE, "L-H2 SUNSET"), "S-H"));
+    Files.move(beside, log.resolve(beside.getFileName()));
+    Files.write(beside, one);
+    Path never = directory.resolve("never.bin");
+    int signed = counting.signed.size();
+
+    assertThat(signWith(keys, draftJson(2, BASE, "S-H"), never, "--log", log.toString()))
+        .isEqualTo(1);
+
+    assertThat(text(err)).contains("two different policies of epoch 1");
+    assertThat(never).doesNotExist();
+    assertThat(counting.signed).hasSize(signed);
+    assertThat(beside).hasBinaryContent(one);
+  }
+
+  @Test
+  void nothingIsRecordedIfTheLogBesideTheKeysCannotBeWritten() throws Exception {
+    Path log = Files.createDirectory(directory.resolve("log"));
+    Path logged = log.resolve(logName(TestRoots.TESTNET) + ".bin");
+    Path keys = keys(TestRoots.TESTNET);
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path beside = recordOf(TestRoots.TESTNET);
+    // a link is read, but never replaced
+    Files.delete(beside);
+    Files.createSymbolicLink(beside, one);
+    Path never = directory.resolve("never.bin");
+
+    assertThat(signWith(keys, draftJson(2, BASE, "S-H"), never, "--log", log.toString()))
+        .isEqualTo(1);
+
+    assertThat(text(err)).contains("cannot write the record of these keys");
+    assertThat(logged).doesNotExist();
+    assertThat(never).doesNotExist();
+  }
+
+  @Test
+  void aRunWithALogDirectoryHoldsTheLockBesideTheKeysToo() throws Exception {
+    Path log = Files.createDirectory(directory.resolve("log"));
+    Path keys = keys(TestRoots.TESTNET);
+    Path lock = directory.resolve(logName(TestRoots.TESTNET) + ".lock");
+    Path never = directory.resolve("never.bin");
+    try (FileChannel channel =
+            FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        FileLock held = channel.lock()) {
+      assertThat(
+              signWith(keys, draftJson(1, BASE, "S-H"), never, "--first", "--log", log.toString()))
+          .isEqualTo(1);
+    }
+    assertThat(text(err)).contains("another run is signing");
+    assertThat(never).doesNotExist();
+
+    // the key directory given as --log is one log, not two
+    assertThat(
+            signWith(
+                keys,
+                draftJson(1, BASE, "S-H"),
+                never,
+                "--first",
+                "--log",
+                directory.resolve("log/..").toString()))
+        .as(text(err))
+        .isZero();
+  }
+
+  @Test
+  void aKeyDirectoryThatCannotBeWrittenNeedsNoLockWithALogDirectory() throws Exception {
+    Path log = Files.createDirectory(directory.resolve("log"));
+    Path vault = Files.createDirectory(directory.resolve("vault"));
+    Path keys = keysIn(vault);
+    Files.setPosixFilePermissions(vault, PosixFilePermissions.fromString("r-x------"));
+    try {
+      assertThat(
+              signWith(
+                  keys,
+                  draftJson(1, BASE, "S-H"),
+                  directory.resolve("one.bin"),
+                  "--first",
+                  "--log",
+                  log.toString()))
+          .as(text(err))
+          .isZero();
+    } finally {
+      Files.setPosixFilePermissions(vault, PosixFilePermissions.fromString("rwx------"));
+    }
+  }
+
+  @Test
+  void aSymbolicLinkFromElsewhereFindsTheLog() throws Exception {
+    Path keys = keys(TestRoots.TESTNET);
+    first(registry, draftJson(1, BASE, "S-H"));
+    Path elsewhere = Files.createDirectory(directory.resolve("elsewhere"));
+
+    assertSecondFirstRefused(Files.createSymbolicLink(elsewhere.resolve("k.json"), keys));
+  }
+
+  @Test
+  void aDamagedKeyFileLeavesNoLockBehind() throws Exception {
+    TestRoots.TestRoot root = TestRoots.TESTNET;
+    Path damaged =
+        file(
+            "damaged.json",
+            keyJson(root.profileId(), base64Keys(root), base64PublicKeys(TestRoots.PRODUCTION)));
+
+    assertThat(
+            signWith(damaged, draftJson(1, BASE, "S-H"), directory.resolve("never.bin"), "--first"))
+        .isEqualTo(1);
+
+    assertThat(text(err)).contains("do not belong to its private keys");
+    try (var files = Files.list(directory)) {
+      assertThat(files.map(file -> file.getFileName().toString()))
+          .noneMatch(name -> name.startsWith("policy-log-"));
+    }
+  }
+
+  @Test
+  void aRootFileThatDiffersInOneKeyOrTheProfileIsRefused() throws Exception {
+    TestRoots.TestRoot root = TestRoots.TESTNET;
+    List<String> own = base64PublicKeys(root);
+    List<String> mixed = List.of(own.get(0), base64PublicKeys(TestRoots.PRODUCTION).get(1));
+    String otherProfile =
+        rootJson(root, own)
+            .replace(
+                "\"rootProfile\":" + root.profileId(),
+                "\"rootProfile\":" + TestRoots.PRODUCTION.profileId());
+    Path never = directory.resolve("never.bin");
+
+    for (String wrong : List.of(rootJson(root, mixed), otherProfile)) {
+      Path file = file("wrong-root.json", wrong);
+      assertThat(
+              signWithRecord(
+                  draftJson(1, BASE, "S-H"), never, "--first", "--root", file.toString()))
+          .isEqualTo(1);
+      assertThat(text(err)).contains("not those of the root file");
+    }
+    assertThat(never).doesNotExist();
+    assertThat(counting.signed).isEmpty();
+  }
+
+  @Test
+  void aRepeatedRunDoesNotConfirmAHardCut() throws Exception {
+    Path one = first(registry, draftJson(1, BEFORE_L_H2, "S-H"));
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), directory.resolve("two.bin")))
+        .as(text(err))
+        .isZero();
+    String cut = draftJson(3, with(BASE, "L-H2 PREFERRED", "L-H1 FORBIDDEN"), "S-H");
+    assertThat(signWithRecord(cut, directory.resolve("three.bin"))).as(text(err)).isZero();
+    Path never = directory.resolve("never.bin");
+
+    assertThat(signWithRecord(cut, never, "--previous", one.toString())).isEqualTo(1);
+
+    assertThat(text(err)).contains("L-H2 becomes PREFERRED", "the previous policy");
+    assertThat(never).doesNotExist();
+  }
+
+  @Test
+  void aWeakerSetInPlaceOfTheOnlyOneTakesTheBreakSwitchAlone() throws Exception {
+    first(registry, draftJson(1, BASE, "S-H"));
+
+    assertThat(
+            signWithRecord(
+                draftJson(2, BASE, "S-C"), directory.resolve("two.bin"), "--allow-signature-break"))
+        .as(text(err))
+        .isZero();
+
+    assertThat(text(err))
+        .contains(
+            "every bundle signed with S-H is rejected",
+            "bundles signed with S-C alone are accepted");
+    assertThat(run(registry)).isEqualTo(2);
+    assertThat(text(err)).contains("also if a weaker one takes");
+  }
+
   @Test
   void aReserveSetAndALockOutTakeDifferentSwitches() throws Exception {
     Path one = first(registry, draftJson(1, BASE, "S-H"));
@@ -1161,6 +1388,19 @@ class PolicyToolTest {
         .as(text(err))
         .isZero();
     assertThat(text(err)).contains("two different policies of epoch 2");
+
+    // nodes may have either: a step that the recorded one does not allow is refused
+    Files.write(recordOf(TestRoots.TESTNET), Files.readAllBytes(other));
+    Path never = directory.resolve("never.bin");
+    assertThat(
+            signWithRecord(
+                draftJson(3, with(BASE, "L-H2 PREFERRED"), "S-H"),
+                never,
+                "--previous",
+                two.toString()))
+        .isEqualTo(1);
+    assertThat(text(err)).contains("L-H2 becomes PREFERRED");
+    assertThat(never).doesNotExist();
   }
 
   @Test

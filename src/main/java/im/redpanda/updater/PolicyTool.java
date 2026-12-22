@@ -27,14 +27,17 @@ import java.util.Set;
  * <p>The options of {@code sign} and {@code show} are listed in the usage text.
  *
  * <p><b>The log.</b> Every signed policy is recorded in {@code policy-log-<profile>-<hash of the
- * public keys>.bin} before it is written to {@code --out}, beside the key file (symbolic links
- * resolved) or in the {@code --log} directory; {@code .lock} beside it keeps two runs apart. A new
- * epoch must be higher than the recorded one, and a run whose draft says what the log says hands
- * out the recorded bytes again. <b>Keep the log and back it up</b>: without it, or with an old one,
- * the tool can sign a second policy of an epoch, which nodes cannot resolve. The name follows the
- * keys, so a renamed or copied key file in the same directory finds it; a key file used from
- * several places needs one {@code --log}. A validly signed {@code --previous} above the recorded
- * epoch shows that the log is old, and takes its place.
+ * public keys>.bin} before it is written to {@code --out}, in the {@code --log} directory, else
+ * beside the key file (symbolic links resolved); {@code .lock} beside it keeps two runs apart. With
+ * {@code --log}, a log beside the key file is read and locked too: the higher epoch counts, two
+ * different policies of one epoch stop the run, and that log is kept up to date. A new epoch must
+ * be higher than the recorded one, and a run whose draft says what the log says hands out the
+ * recorded bytes again. <b>Keep the log and back it up</b>: without it, or with an old one, the
+ * tool can sign a second policy of an epoch, which nodes cannot resolve. The name follows the keys,
+ * so a renamed or copied key file in the same directory finds it; a key file used from several
+ * places, hard links included, needs one {@code --log}, and every run has to name it. A validly
+ * signed {@code --previous} above the recorded epoch shows that the log is old, and takes its
+ * place.
  *
  * <p>The key file is {@code {"format":"redpanda-root-keys","version":1,"rootProfile":32769,
  * "privateKeys":["..."],"publicKeys":["..."]}} with one Base64 key per algorithm of the profile,
@@ -67,14 +70,18 @@ public final class PolicyTool {
                  [--root <root file>] [--log <directory>]
                  [--allow-reserve-set] [--allow-signature-break]
              PolicyTool show --policy <file> [--root <root file>]
-      sign records each policy before writing --out, in policy-log-<profile>-<key hash>.bin beside
-      the key file or in --log. Keep that log: it stops a second policy of an epoch. A repeated run
-      hands out the recorded policy again. --first or --previous is needed while there is no log.
+      sign records each policy before writing --out, in policy-log-<profile>-<key hash>.bin in
+      --log, else beside the key file. Keep that log: it stops a second policy of an epoch. A
+      repeated run hands out the recorded policy again. --first or --previous is needed while there
+      is no log. With --log a log beside the key file counts too. A key file used from another
+      directory, also through a hard link, needs one --log in every run.
         --previous       the policy nodes have; else the recorded one counts as distributed
-        --previous-root  the root of --previous if another one signed it (only without a log)
+        --previous-root  the root of --previous if another one signed it (only without a log, so
+                         not after the first policy of the new root)
         --root           the keys must be those of this root, the epoch not below its minimum
         --allow-reserve-set      accept a weaker node signature set beside the present ones
-        --allow-signature-break  stop accepting a node signature set
+        --allow-signature-break  stop accepting a node signature set, also if a weaker one takes
+                                 its place
       No private key is ever printed.""";
 
   private record RootFile(PolicySigning.PublicRoot keys, long minPolicyEpoch) {}
@@ -175,6 +182,8 @@ public final class PolicyTool {
       }
       minEpoch = root.minPolicyEpoch();
     }
+    // the log and its lock are named after the public keys: not before they belong to the file
+    PolicySigning.requireKeys(registry, keys);
     Optional<PolicySigning.PublicRoot> previousRoot = Optional.empty();
     if (options.containsKey("--previous-root")) {
       previousRoot = Optional.of(root("--previous-root", options.get("--previous-root")).keys());
@@ -187,7 +196,7 @@ public final class PolicyTool {
     try (PolicyToolFiles.Log log =
         PolicyToolFiles.log(
             "--keys", keyFile, options.get("--log"), keys.rootProfile(), keys.publicKeys())) {
-      Optional<byte[]> lastSigned = log.lastSigned();
+      Optional<byte[]> lastSigned = lastSigned(log, keys);
       if (previous.isPresent() && previousRoot.isEmpty() && lastSigned.isPresent()) {
         lastSigned = Optional.of(newer(log, keys, lastSigned.get(), previous.get()));
       }
@@ -207,10 +216,8 @@ public final class PolicyTool {
                   options.containsKey(RESERVE),
                   options.containsKey(BREAK)));
       signed.warnings().forEach(warning -> err.println("warning: " + warning));
-      // recorded before anybody can get hold of it
-      if (!signed.alreadySigned()) {
-        log.record(signed.signedPolicy());
-      }
+      // recorded before anybody can get hold of it; a repeated run brings the logs up to date
+      log.record(signed.signedPolicy());
     }
     try {
       PolicyToolFiles.writeNew("--out", target, signed.signedPolicy());
@@ -226,14 +233,40 @@ public final class PolicyTool {
   }
 
   /**
+   * The recorded policy of the highest epoch. A record that is not a policy of these keys is
+   * returned as it is, for the signing rules to refuse.
+   */
+  private Optional<byte[]> lastSigned(PolicyToolFiles.Log log, PolicySigning.RootKeys keys)
+      throws Failure {
+    Optional<byte[]> last = Optional.empty();
+    long highest = 0;
+    for (byte[] record : log.records()) {
+      long epoch = PolicySigning.signedEpoch(registry, publicRoot(keys), record);
+      if (epoch == 0) {
+        return Optional.of(record);
+      }
+      if (epoch == highest && !Arrays.equals(record, last.orElseThrow())) {
+        throw new Failure(
+            "the logs in --log and beside the key file hold two different policies of epoch "
+                + epoch
+                + "; move away the one that nodes do not have");
+      }
+      if (epoch > highest) {
+        highest = epoch;
+        last = Optional.of(record);
+      }
+    }
+    return last;
+  }
+
+  /**
    * The newer of the recorded and the previous policy. A previous one above the record proves the
    * record old; it is recorded at once, so that it stays the floor whatever this run does.
    */
   private byte[] newer(
       PolicyToolFiles.Log log, PolicySigning.RootKeys keys, byte[] recorded, byte[] previous)
       throws Failure {
-    PolicySigning.PublicRoot own =
-        new PolicySigning.PublicRoot(keys.rootProfile(), keys.publicKeys());
+    PolicySigning.PublicRoot own = publicRoot(keys);
     long last = PolicySigning.signedEpoch(registry, own, recorded);
     long given = PolicySigning.signedEpoch(registry, own, previous);
     if (last == 0 || given <= last) {
@@ -247,6 +280,10 @@ public final class PolicyTool {
             + "; that one is recorded and followed");
     log.record(previous);
     return previous;
+  }
+
+  private static PolicySigning.PublicRoot publicRoot(PolicySigning.RootKeys keys) {
+    return new PolicySigning.PublicRoot(keys.rootProfile(), keys.publicKeys());
   }
 
   private static boolean sameKeys(PolicySigning.RootKeys keys, PolicySigning.PublicRoot root) {

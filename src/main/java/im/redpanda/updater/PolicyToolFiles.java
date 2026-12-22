@@ -23,6 +23,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -53,45 +54,83 @@ final class PolicyToolFiles {
     }
   }
 
-  /** The log of the keys, held while one run signs with them. */
+  /** The logs of the keys, held while one run signs with them. */
   static final class Log implements AutoCloseable {
-    private final FileChannel channel;
+    private final List<FileChannel> locks = new ArrayList<>();
     private final Path record;
+    private final Optional<Path> beside;
 
-    private Log(FileChannel channel, Path record) {
-      this.channel = channel;
+    private Log(Path record, Optional<Path> beside) {
       this.record = record;
+      this.beside = beside;
     }
 
-    /** The policy last signed with these keys, empty if there is no record. */
-    Optional<byte[]> lastSigned() throws Failure {
+    /** The records there are: that of the log that is written, then one beside the key file. */
+    List<byte[]> records() throws Failure {
+      List<byte[]> records = new ArrayList<>();
+      read(record).ifPresent(records::add);
+      if (beside.isPresent()) {
+        read(beside.get()).ifPresent(records::add);
+      }
+      return records;
+    }
+
+    /**
+     * Records a signed policy; it is durable when this returns. A record beside the key file is
+     * brought up to date first, so that nothing is recorded if it cannot be written.
+     */
+    void record(byte[] signedPolicy) throws Failure {
+      if (beside.isPresent() && read(beside.get()).isPresent()) {
+        write(beside.get(), signedPolicy);
+      }
+      write(record, signedPolicy);
+    }
+
+    private static Optional<byte[]> read(Path file) throws Failure {
       // notExists, not !exists: a record that cannot be looked at is not an absent one
-      if (Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) {
+      if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
         return Optional.empty();
       }
       try {
-        return Optional.of(Files.readAllBytes(record));
+        return Optional.of(Files.readAllBytes(file));
       } catch (IOException e) {
         throw new Failure("cannot read the record of these keys (" + kind(e) + ")");
       }
     }
 
-    /** Records a signed policy; it is durable when this returns. */
-    void record(byte[] signedPolicy) throws Failure {
+    private static void write(Path file, byte[] signedPolicy) throws Failure {
+      if (holds(file, signedPolicy)) {
+        return;
+      }
       try {
-        StateFormat.writeOwnerOnly(record.toFile(), signedPolicy);
+        StateFormat.writeOwnerOnly(file.toFile(), signedPolicy);
       } catch (IOException e) {
         throw new Failure(
             "cannot write the record of these keys (" + kind(e) + "); nothing is handed out");
       }
     }
 
+    /** Whether there is nothing to write; what cannot be read is left to the write to report. */
+    private static boolean holds(Path file, byte[] signedPolicy) {
+      try {
+        return Arrays.equals(Files.readAllBytes(file), signedPolicy);
+      } catch (IOException e) {
+        return false;
+      }
+    }
+
     @Override
     public void close() throws Failure {
-      try {
-        channel.close();
-      } catch (IOException e) {
-        throw new Failure("cannot release the lock of the log (" + kind(e) + ")");
+      Failure failure = null;
+      for (FileChannel lock : locks) {
+        try {
+          lock.close();
+        } catch (IOException e) {
+          failure = new Failure("cannot release the lock of the log (" + kind(e) + ")");
+        }
+      }
+      if (failure != null) {
+        throw failure;
       }
     }
   }
@@ -99,24 +138,23 @@ final class PolicyToolFiles {
   private PolicyToolFiles() {}
 
   /**
-   * Locks the log of these keys against a second run. It is named after the public keys and lies in
-   * {@code directory}, or beside the key file that symbolic links lead to.
+   * Locks the logs of these keys against a second run. They are named after the public keys; one
+   * lies in {@code directory}, one beside the key file that symbolic links lead to, which is the
+   * same if {@code directory} is not given.
    *
    * @param directory the value of {@code --log}, null if not given
    */
   static Log log(
       String option, String keyFile, String directory, int rootProfile, List<byte[]> publicKeys)
       throws Failure {
-    Path parent;
-    if (directory != null) {
-      parent = path("--log", directory);
-    } else {
-      try {
-        parent = Objects.requireNonNull(path(option, keyFile).toRealPath().getParent());
-      } catch (IOException e) {
-        throw unreadable(option, e);
-      }
+    Path keyDirectory;
+    try {
+      keyDirectory = Objects.requireNonNull(path(option, keyFile).toRealPath().getParent());
+    } catch (IOException e) {
+      throw unreadable(option, e);
     }
+    Path written = directory == null ? keyDirectory : path("--log", directory);
+    boolean apart = !same(written, keyDirectory);
     ByteArrayOutputStream named = new ByteArrayOutputStream();
     publicKeys.forEach(named::writeBytes);
     String name =
@@ -125,25 +163,47 @@ final class PolicyToolFiles {
             + "-"
             + HexFormat.of()
                 .formatHex(Sha256Hash.create(named.toByteArray()).getBytes(), 0, NAMED_HASH_BYTES);
+    Log log =
+        new Log(
+            written.resolve(name + LOG_SUFFIX),
+            apart ? Optional.of(keyDirectory.resolve(name + LOG_SUFFIX)) : Optional.empty());
+    boolean locked = false;
+    try {
+      String where =
+          directory == null ? "beside the file given with " + option : "given with --log";
+      log.locks.add(lock(written.resolve(name + LOCK_SUFFIX), where));
+      if (apart) {
+        lockIfWritable(log, keyDirectory, name, "beside the file given with " + option);
+      }
+      locked = true;
+    } finally {
+      if (!locked) {
+        log.locks.forEach(PolicyToolFiles::closeQuietly);
+      }
+    }
+    return log;
+  }
+
+  /** A directory that nothing can be written to may lack the lock: nothing is recorded there. */
+  private static void lockIfWritable(Log log, Path directory, String name, String where)
+      throws Failure {
+    Path file = directory.resolve(name + LOCK_SUFFIX);
+    if (Files.isWritable(directory) || Files.exists(file)) {
+      log.locks.add(lock(file, where));
+    }
+  }
+
+  private static FileChannel lock(Path file, String where) throws Failure {
     FileChannel channel = null;
     boolean locked = false;
     try {
-      channel =
-          FileChannel.open(
-              parent.resolve(name + LOCK_SUFFIX),
-              StandardOpenOption.CREATE,
-              StandardOpenOption.WRITE);
+      channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
       FileLock lock = channel.tryLock();
       locked = lock != null;
     } catch (OverlappingFileLockException e) {
       locked = false;
     } catch (IOException e) {
-      throw new Failure(
-          "cannot lock the log "
-              + (directory == null ? "beside the file given with " + option : "given with --log")
-              + " ("
-              + kind(e)
-              + ")");
+      throw new Failure("cannot lock the log " + where + " (" + kind(e) + ")");
     } finally {
       if (!locked && channel != null) {
         closeQuietly(channel);
@@ -152,7 +212,15 @@ final class PolicyToolFiles {
     if (!locked) {
       throw new Failure("another run is signing with these keys");
     }
-    return new Log(channel, parent.resolve(name + LOG_SUFFIX));
+    return channel;
+  }
+
+  private static boolean same(Path one, Path other) {
+    try {
+      return Files.isSameFile(one, other);
+    } catch (IOException e) {
+      return false;
+    }
   }
 
   private static void closeQuietly(FileChannel channel) {

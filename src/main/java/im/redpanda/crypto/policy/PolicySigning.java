@@ -24,7 +24,9 @@ import java.util.Optional;
  *
  * <p>The epoch of a policy rises above that of the one recorded as last signed with these keys. The
  * transition rules compare it with the previous policy the operator names, which may be older than
- * the recorded one, else with the recorded one, else with the built-in baseline. While nothing is
+ * the recorded one, else with the recorded one, else with the built-in baseline; a previous policy
+ * of the recorded epoch that differs from the recorded one adds to it instead of replacing it. A
+ * repeated run checks the recorded policy against a named previous one too. While nothing is
  * recorded, the previous policy may be of another root.
  */
 public final class PolicySigning {
@@ -119,6 +121,16 @@ public final class PolicySigning {
   private PolicySigning() {}
 
   /**
+   * Checks the key file alone, before anything is done in the name of its public keys.
+   *
+   * @throws IllegalArgumentException if the private keys are not those of the profile and of the
+   *     public keys
+   */
+  public static void requireKeys(SuiteRegistry registry, RootKeys rootKeys) {
+    load(registry, rootKeys);
+  }
+
+  /**
    * Signs a draft. All rules are checked before anything is signed, and the result is verified with
    * the public keys. A draft that says what the last signed policy says, whenever it was issued,
    * yields that policy again. The caller records the result before it hands it out.
@@ -146,7 +158,12 @@ public final class PolicySigning {
     if (last.isPresent()) {
       byte[] again = request.draft().toContent(registry, profile, last.get().issuedAt()).bytes();
       if (Arrays.equals(again, last.get().bytes())) {
-        return new Signed(request.lastSigned().orElseThrow(), List.of(), true);
+        List<String> warnings = new ArrayList<>();
+        // what the operator says nodes have binds a repeated run as well; the epoch rule does not
+        if (previous.filter(given -> !Arrays.equals(given.bytes(), again)).isPresent()) {
+          check(registry, keys.root().testnet(), last.get(), previous, request, warnings);
+        }
+        return new Signed(request.lastSigned().orElseThrow(), warnings, true);
       }
       if (request.first()) {
         throw new IllegalArgumentException(
@@ -170,6 +187,10 @@ public final class PolicySigning {
             : unrecorded(previous, request.first(), warnings);
     checkEpoch(content, last.or(() -> before));
     check(registry, keys.root().testnet(), content, before, request, warnings);
+    // with two policies of the recorded epoch, nodes may have either
+    if (previous.isPresent() && last.filter(given -> twins(previous.get(), given)).isPresent()) {
+      check(registry, keys.root().testnet(), content, last, request, warnings);
+    }
 
     SignatureBlock block;
     try {
@@ -181,7 +202,7 @@ public final class PolicySigning {
     if (!keys.root().verify(RootPurpose.POLICY, content.bytes(), block)) {
       throw new IllegalArgumentException("the new signatures do not verify; nothing was signed");
     }
-    return new Signed(wire, warnings, false);
+    return new Signed(wire, warnings.stream().distinct().toList(), false);
   }
 
   /**
@@ -365,10 +386,17 @@ public final class PolicySigning {
               + "; what was signed after it, up to epoch "
               + last.epoch()
               + ", must never be distributed");
-    } else if (!Arrays.equals(given.get().bytes(), last.bytes())) {
-      warnings.add("these keys have signed two different policies of epoch " + epoch);
+    } else if (twins(given.get(), last)) {
+      warnings.add(
+          "these keys have signed two different policies of epoch "
+              + epoch
+              + "; a higher epoch has to be distributed");
     }
     return given.get();
+  }
+
+  private static boolean twins(PolicyContent one, PolicyContent other) {
+    return one.epoch() == other.epoch() && !Arrays.equals(one.bytes(), other.bytes());
   }
 
   /** The predecessor while nothing is recorded, empty for a first policy. */
