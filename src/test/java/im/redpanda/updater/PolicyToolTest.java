@@ -1213,6 +1213,25 @@ class PolicyToolTest {
   }
 
   @Test
+  void aRepeatedRunIsRefusedBesideAnotherPolicyOfItsEpoch() throws Exception {
+    Path other = directory.resolve("other.bin");
+    Files.copy(first(registry, draftJson(1, BASE, "S-H")), other);
+    String draft = draftJson(1, with(BASE, "L-H2 SUNSET"), "S-H");
+    first(registry, draft);
+    int signed = counting.signed.size();
+    Path never = directory.resolve("never.bin");
+    out.reset();
+
+    assertThat(signWithRecord(draft, never, "--previous", other.toString())).isEqualTo(1);
+
+    assertThat(text(err))
+        .contains("two different policies of epoch 1; a higher epoch has to be distributed");
+    assertThat(text(out)).isEmpty();
+    assertThat(never).doesNotExist();
+    assertThat(counting.signed).hasSize(signed);
+  }
+
+  @Test
   void aWeakerSetInPlaceOfTheOnlyOneTakesTheBreakSwitchAlone() throws Exception {
     first(registry, draftJson(1, BASE, "S-H"));
 
