@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.SuiteId;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -123,14 +125,36 @@ class LinkSuiteKemTest {
         .isEqualTo(
             "Key agreement of every DH row is a raw Diffie-Hellman whose shared secret always"
                 + " goes through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC"
-                + " 7748), 0xFF81 Fake DH (test-only). Key agreement of every KEM row is a KEM:"
-                + " algorithm 0xFF82 Fake KEM (test-only).");
+                + " 7748), 0xFF81 Fake DH (test-only). Key agreement of every KEM row is a KEM"
+                + " whose shared secret always goes through the suite's KDF: algorithm 0x0120"
+                + " RP-MLKEM1024-X25519 (named hybrid KEM, ML-KEM-1024 + raw X25519), 0xFF82 Fake"
+                + " KEM (test-only). The X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not"
+                + " shipped.");
   }
 
-  /** Without a KEM row the key agreement note says so; with one it never does. */
+  /**
+   * Without a KEM row the key agreement note says so; with one (the standard registry has L-H1 and
+   * L-H2 since phase 2) it never does.
+   */
   @Test
   void theKeyAgreementNoteNamesAKemOnlyWhenARowUsesOne() {
-    assertThat(CryptoRegistry.notes(TestSuites.standardRegistry()).get(1))
+    SuiteRegistry standard = TestSuites.standardRegistry();
+    SuiteRegistry.Builder dhOnlyBuilder = SuiteRegistry.builder();
+    for (AlgId algId :
+        List.of(
+            protocol23.keyAgreement().algId(),
+            protocol23.aead().algId(),
+            protocol23.kdf().algId(),
+            standard.signature().algId())) {
+      dhOnlyBuilder.algorithm(algId, standard.algorithmName(algId).orElseThrow());
+    }
+    SuiteRegistry dhOnly = dhOnlyBuilder.link(protocol23).signature(standard.signature()).build();
+
+    assertThat(CryptoRegistry.notes(standard).get(1))
+        .doesNotContain("No suite uses a KEM")
+        .contains("Key agreement of every KEM row is a KEM")
+        .contains("0x0120 RP-MLKEM1024-X25519");
+    assertThat(CryptoRegistry.notes(dhOnly).get(1))
         .isEqualTo(
             "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
                 + " through the suite's KDF: algorithm 0x0181 X25519 Diffie-Hellman (raw, RFC"

@@ -12,6 +12,7 @@ import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.Signer;
+import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import java.util.List;
 import java.util.Optional;
@@ -24,11 +25,13 @@ import org.junit.jupiter.api.Test;
 class Protocol23SuitesTest {
 
   @Test
-  void eachAccessorReturnsTheOneSuiteOfItsLayer() {
+  void eachAccessorReturnsTheProtocol23SuiteOfItsLayer() {
     SuiteRegistry registry = Protocol23Suites.registry();
 
-    assertThat(registry.shipped(Layer.LINK)).containsExactly(Protocol23Suites.link().id());
-    assertThat(registry.shipped(Layer.ONION)).containsExactly(Protocol23Suites.onion().id());
+    assertThat(registry.shipped(Layer.LINK))
+        .containsExactly(Protocol23Suites.link().id(), StandardSuites.L_H1, StandardSuites.L_H2);
+    assertThat(registry.shipped(Layer.ONION))
+        .containsExactly(Protocol23Suites.onion().id(), StandardSuites.O_C2);
     assertThat(registry.shipped(Layer.E2E)).containsExactly(Protocol23Suites.e2e().id());
     assertThat(registry.link(Protocol23Suites.link().id())).containsSame(Protocol23Suites.link());
     assertThat(registry.onion(Protocol23Suites.onion().id()))
@@ -39,6 +42,36 @@ class Protocol23SuitesTest {
     assertThat(Protocol23Suites.onion().name()).isEqualTo("O-C1");
     assertThat(Protocol23Suites.e2e().name()).isEqualTo("E-C1");
     assertThat(Protocol23Suites.signature().name()).isEqualTo("S-C");
+  }
+
+  /**
+   * The protocol-24 rows L-H1, L-H2 and O-C2 are registered but must not change what protocol 23
+   * gets: the accessors pick their rows by id, not as "the first row of the layer". Pinned to the
+   * numbers and the algorithm ids protocol 23 runs on the wire.
+   */
+  @Test
+  void theProtocol24RowsDoNotChangeTheProtocol23Answers() {
+    LinkSuite link = Protocol23Suites.link();
+    OnionSuite onion = Protocol23Suites.onion();
+    E2eSuite e2e = Protocol23Suites.e2e();
+
+    assertThat(link.id()).isEqualTo(SuiteId.of(0x0100));
+    assertThat(link.usesKem()).isFalse();
+    assertThat(link.keyAgreement().algId()).isEqualTo(AlgId.of(0x0181));
+    assertThat(link.aead().algId()).isEqualTo(AlgId.of(0x0301));
+    assertThat(link.kdf().algId()).isEqualTo(AlgId.of(0x0401));
+    assertThat(onion.id()).isEqualTo(SuiteId.of(0x0201));
+    assertThat(onion.keyAgreement().algId()).isEqualTo(AlgId.of(0x0181));
+    assertThat(onion.aead().algId()).isEqualTo(AlgId.of(0x0301));
+    assertThat(onion.kdf().algId()).isEqualTo(AlgId.of(0x0401));
+    assertThat(onion.cellSize()).isEqualTo(2048);
+    assertThat(e2e.id()).isEqualTo(SuiteId.of(0x0301));
+    assertThat(e2e.keyAgreement().algId()).isEqualTo(AlgId.of(0x0181));
+    assertThat(e2e.aead().algId()).isEqualTo(AlgId.of(0x0301));
+    assertThat(e2e.kdf().algId()).isEqualTo(AlgId.of(0x0401));
+    assertThat(Protocol23Suites.signature().algId()).isEqualTo(AlgId.of(0x0201));
+    assertThat(StandardSuites.PROTOCOL_23_ROWS)
+        .containsExactlyInAnyOrder(link.id(), onion.id(), e2e.id());
   }
 
   /** §3.3: the node seed expansion is the registry's fixed purpose, SHA-256 under protocol 23. */

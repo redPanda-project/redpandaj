@@ -12,9 +12,10 @@ import java.util.Objects;
  * sign is a property of the signer's identity, not of a layer or a session.
  *
  * <p><b>Phase 1 stand-in.</b> This is exactly one algorithm producing raw signatures over the
- * message as given, as protocol 23 does today. It is <em>not</em> the {@code SignatureSet} of the
- * spec: there is no {@code SignatureBlock}, and the composite prefix {@code "rp-sig-v1" || ...} of
- * §2.4 is <b>not</b> applied. Both arrive in phase 2 and replace this type.
+ * message as given, as protocol 23 does today. It is <em>not</em> a {@link SignatureSet}: there is
+ * no {@code SignatureBlock}, and the composite prefix {@code "rp-sig-v1" || ...} of §2.4 is
+ * <b>not</b> applied. The signature sets are registered next to it (not yet used, T216) and replace
+ * this type with protocol 24.
  *
  * @param name registry name of the signature set this scheme stands in for
  * @param signer the signing half

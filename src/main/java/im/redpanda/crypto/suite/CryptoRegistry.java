@@ -44,7 +44,9 @@ import java.util.stream.IntStream;
  * anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or seconds,
  * algorithm ids are {@code 0xNNNN} strings. A mirror compares {@code values} exactly and fails on a
  * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
- * needs a mirror sync. All five are empty until later steps fill them.
+ * needs a mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of
+ * its algorithm ids (ascending); {@code limits} and {@code lifetimes} are empty until later steps
+ * fill them.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -100,8 +102,12 @@ public final class CryptoRegistry {
   static final List<String> VALUE_SECTIONS =
       List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
 
-  /** The MS-CA phase whose content the standard registry holds. */
-  private static final int PHASE = 1;
+  /**
+   * The registry phase: 1 while the suite rows were those protocol 23 runs (MS-CA phase 1); 2 since
+   * the protocol-24 suite rows L-H1, L-H2 and O-C2 are registered (MS-CA phase 2, T216), although
+   * nothing uses them before protocol 24.
+   */
+  static final int PHASE = 2;
 
   /**
    * How a signature of a {@link SignatureScheme} is encoded: the signer's output as it is, no
@@ -114,13 +120,14 @@ public final class CryptoRegistry {
   /**
    * The notes at the top of both files. Ids, names and lists of rows in the notes are read from the
    * registry (and from {@link SuiteId} for the id layout). The prose around them is fixed text, and
-   * some of it makes claims about the rows: the LINK note says that every LINK row it lists is the
-   * link of protocol 23 over raw X25519 and that the reserved L-C1 and L-C2 are not shipped. {@code
-   * CryptoRegistryTest} asserts each such claim against the registry (no KEM and no algorithm
-   * {@code 0x0101} in use, no suite {@code 0x0101} or {@code 0x0102}, the only LINK row is protocol
-   * 23's link over raw X25519, signatures are the signer's raw output, the test-only range is
-   * contiguous), so a row that falsifies a note (L-H1 in phase 2) fails that test until the note is
-   * rewritten.
+   * some of it makes claims about the rows: the LINK note says that the DH LINK rows it lists are
+   * the link of protocol 23 over raw X25519, that the KEM LINK rows are unused until protocol 24
+   * and that the reserved L-C1 and L-C2 are not shipped. {@code CryptoRegistryTest} asserts each
+   * such claim against the registry (no algorithm {@code 0x0101} in use, no suite {@code 0x0101} or
+   * {@code 0x0102}, the DH LINK rows are protocol 23's link over raw X25519, every other LINK row
+   * is over a KEM, the rows in use are exactly the ones {@link Protocol23Suites} answers,
+   * signatures are the signer's raw output, the test-only range is contiguous), so a row that
+   * falsifies a note fails that test until the note is rewritten.
    */
   static List<String> notes(SuiteRegistry registry) {
     StringJoiner dhAlgorithms = new StringJoiner(", ");
@@ -140,9 +147,17 @@ public final class CryptoRegistry {
       }
     }
     StringJoiner protocol23Links = new StringJoiner(", ");
+    StringJoiner kemLinks = new StringJoiner(", ");
     for (Suite suite : registry.suites()) {
-      if (suite.layer() == Layer.LINK && !suite.id().isTestOnly()) {
-        protocol23Links.add(hex(suite.id()) + " " + suite.name());
+      if (suite instanceof LinkSuite link && !suite.id().isTestOnly()) {
+        (link.usesKem() ? kemLinks : protocol23Links).add(hex(suite.id()) + " " + suite.name());
+      }
+    }
+    StringJoiner inUse = new StringJoiner(", ");
+    StringJoiner unused = new StringJoiner(", ");
+    for (Suite suite : registry.suites()) {
+      if (!suite.id().isTestOnly()) {
+        (StandardSuites.PROTOCOL_23_ROWS.contains(suite.id()) ? inUse : unused).add(suite.name());
       }
     }
     StringJoiner layers = new StringJoiner(", ");
@@ -151,19 +166,26 @@ public final class CryptoRegistry {
       SuiteId.of(highByte << 8).layer().ifPresent(layer -> layers.add(prefix + layer.name()));
     }
     return List.of(
-        "MS-CA phase "
+        "Registry phase "
             + PHASE
-            + " (crypto core): this registry lists exactly what the node ships today under"
-            + " protocol 23. Drill and post-quantum rows arrive with their phases.",
+            + ": the suites "
+            + inUse
+            + " and the signature scheme are what the node runs today under protocol 23 (MS-CA"
+            + " phase 1, crypto core). The protocol-24 suites "
+            + unused
+            + ", the protocol-24 signature sets and the anchor sets in values (MS-CA phase 2) are"
+            + " registered but unused until protocol 24; the algorithms they need are rows of the"
+            + " algorithm table. Further post-quantum and drill rows arrive with their phases.",
         keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
             + registry.signature().name()
             + " is one algorithm producing "
             + SIGNATURE_ENCODING_RAW
-            + " signatures over the message as given. The composite signature prefix"
-            + " \"rp-sig-v1\" of SPEC-crypto-agility 2.4 is not applied in phase "
-            + PHASE
-            + ".",
+            + " signatures over the message as given (protocol 23). The composite signature"
+            + " prefix \""
+            + SignatureSet.ENCODING
+            + "\" of SPEC-crypto-agility 2.4 is not applied to it; the signature sets and anchor"
+            + " sets in values use it.",
         "The node does not run end-to-end crypto itself; "
             + e2eRows
             + " is listed because the registry is shared with the clients.",
@@ -183,9 +205,10 @@ public final class CryptoRegistry {
             + protocol23Links
             + " is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the"
             + " flag day. L-C1 (0x0101) and L-C2 (0x0102) are reserved ids in SPEC-crypto-agility"
-            + " 2.3 and are not shipped; protocol 24 uses L-H1 (0x0111) and L-H2 (0x0112) over"
-            + " the named hybrid KEM RP-MLKEM1024-X25519 (algorithm 0x0120), which arrive with"
-            + " phase 2. A registry id is never redefined.",
+            + " 2.3 and are not shipped; protocol 24 uses "
+            + kemLinks
+            + " over the KEM of the key agreement note, registered but unused until protocol 24."
+            + " A registry id is never redefined.",
         "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite"
             + " ids are separate namespaces"
             + sharedNumberExample(registry)
@@ -196,7 +219,39 @@ public final class CryptoRegistry {
             + String.join(", ", VALUE_SECTIONS)
             + ". Keys are lower camel case, integers are bytes or seconds, algorithm ids are"
             + " 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a"
-            + " new key inside values does not raise formatVersion but needs a mirror sync.");
+            + " new key inside values does not raise formatVersion but needs a mirror sync.",
+        "values.signatureSets (protocol 24, SPEC-crypto-agility 2.3) and values.anchorSets"
+            + " (3.1) map a set name to its algorithm ids, ascending. Every member signs with the"
+            + " encoding "
+            + SignatureSet.ENCODING
+            + " of SPEC-crypto-agility 2.4: \""
+            + SignatureSet.ENCODING
+            + "\" || u8(len(context)) || context || u16(n) || u16(alg_id_1) ... u16(alg_id_n) ||"
+            + " message, with the set's complete id list; a signature block holds exactly one"
+            + " signature per member. Set names are a namespace of their own, apart from the"
+            + " signature scheme"
+            + sharedSchemeNameExample(registry)
+            + ".");
+  }
+
+  /**
+   * The example for the set-name note: the scheme's name if a signature set has it too, else
+   * nothing.
+   */
+  private static String sharedSchemeNameExample(SuiteRegistry registry) {
+    String name = registry.signature().name();
+    if (registry.signatureSet(name).isEmpty()) {
+      return "";
+    }
+    return ": the signature set "
+        + name
+        + " ("
+        + SignatureSet.ENCODING
+        + ") is not the signature scheme "
+        + name
+        + " ("
+        + SIGNATURE_ENCODING_RAW
+        + ")";
   }
 
   /**
@@ -212,7 +267,10 @@ public final class CryptoRegistry {
           + " particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
     }
     String kemSentence =
-        "Key agreement of every KEM row is a KEM: algorithm " + kemAlgorithms + ".";
+        "Key agreement of every KEM row is a KEM whose shared secret always goes through the"
+            + " suite's KDF: algorithm "
+            + kemAlgorithms
+            + ". The X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
     if (dhAlgorithms.length() == 0) {
       return kemSentence;
     }
@@ -354,9 +412,14 @@ public final class CryptoRegistry {
 
     sb.append("\n## Values\n\n");
     for (String section : VALUE_SECTIONS) {
-      Map<String, String> entries = valueSection(registry, section);
+      Map<String, List<String>> entries = valueSection(registry, section);
       StringJoiner text = new StringJoiner(", ");
-      entries.forEach((name, value) -> text.add(name + " `" + value + "`"));
+      entries.forEach(
+          (name, ids) -> {
+            StringJoiner idText = new StringJoiner(" ");
+            ids.forEach(id -> idText.add("`" + id + "`"));
+            text.add(name + " " + (isListSection(section) ? "[" + idText + "]" : idText));
+          });
       sb.append("- ")
           .append(section)
           .append(": ")
@@ -451,7 +514,15 @@ public final class CryptoRegistry {
     for (String section : VALUE_SECTIONS) {
       StringJoiner entries = new StringJoiner(", ", "{", "}");
       valueSection(registry, section)
-          .forEach((name, value) -> entries.add(quote(name) + ": " + quote(value)));
+          .forEach(
+              (name, ids) -> {
+                StringJoiner idList = new StringJoiner(", ", "[", "]");
+                ids.forEach(id -> idList.add(quote(id)));
+                entries.add(
+                    quote(name)
+                        + ": "
+                        + (isListSection(section) ? idList.toString() : quote(ids.get(0))));
+              });
       values.add(quote(section) + ": " + entries);
     }
     sb.append("  \"values\": ").append(values).append("\n");
@@ -463,14 +534,29 @@ public final class CryptoRegistry {
    * The entries of one object of the {@code values} section, in file order; only {@code
    * fixedPurpose} has entries so far (purpose to algorithm id).
    */
-  private static Map<String, String> valueSection(SuiteRegistry registry, String section) {
-    Map<String, String> entries = new LinkedHashMap<>();
-    if (section.equals("fixedPurpose")) {
-      registry
-          .fixedPurposeDigests()
-          .forEach((purpose, digest) -> entries.put(purpose, hex(digest.algId())));
+  private static Map<String, List<String>> valueSection(SuiteRegistry registry, String section) {
+    Map<String, List<String>> entries = new LinkedHashMap<>();
+    switch (section) {
+      case "fixedPurpose" ->
+          registry
+              .fixedPurposeDigests()
+              .forEach((purpose, digest) -> entries.put(purpose, List.of(hex(digest.algId()))));
+      case "signatureSets" ->
+          registry.signatureSets().forEach((name, set) -> entries.put(name, hexList(set)));
+      case "anchorSets" ->
+          registry.anchorSets().forEach((name, set) -> entries.put(name, hexList(set)));
+      default -> {}
     }
     return entries;
+  }
+
+  /** Sections whose values are lists of algorithm ids rather than one id. */
+  private static boolean isListSection(String section) {
+    return section.equals("signatureSets") || section.equals("anchorSets");
+  }
+
+  private static List<String> hexList(SignatureSet set) {
+    return set.algIds().stream().map(RegistryAlgorithms::hex).toList();
   }
 
   private static String nameOf(SuiteRegistry registry, AlgId algId) {

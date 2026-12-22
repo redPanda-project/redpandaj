@@ -17,6 +17,10 @@
  * reads everything else from the suite and its ports. It never touches {@code StandardSuites} or
  * names an algorithm or suite by number (§8.2).
  *
+ * <p>{@link im.redpanda.crypto.suite.SignatureSet} is a named set of signature algorithms that
+ * signs and verifies a composite {@link im.redpanda.crypto.SignatureBlock} (§2.4); the registry
+ * holds the signature sets of §2.3 and the anchor sets of §3.1.
+ *
  * <p>{@link im.redpanda.crypto.suite.CryptoRegistry} renders the registry into {@code
  * src/main/resources/crypto-registry.md} and {@code crypto-registry.json}.
  */

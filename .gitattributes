@@ -6,3 +6,6 @@ src/main/resources/wire-registry.md text eol=lf
 # and the JSON is vendored into the light client.
 src/main/resources/crypto-registry.md text eol=lf
 src/main/resources/crypto-registry.json text eol=lf
+# The cross-language vectors are compared byte-for-byte with their generator by
+# CrossLanguageVectorsTest and read by the Dart light client.
+src/test/resources/crypto-vectors/** text eol=lf

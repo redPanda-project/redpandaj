@@ -33,7 +33,7 @@ class SuiteRegistryTest {
 
   @Test
   void anUnknownIdIsEmptyNotAnException() {
-    for (int unknown : new int[] {0x0000, 0x0102, 0x0111, 0x0401, 0xFF01, 0xFFFF}) {
+    for (int unknown : new int[] {0x0000, 0x0101, 0x0102, 0x0121, 0x0401, 0xFF01, 0xFFFF}) {
       SuiteId id = SuiteId.of(unknown);
       assertThat(standard.link(id)).as("link %s", id).isEmpty();
       assertThat(standard.onion(id)).as("onion %s", id).isEmpty();
@@ -43,12 +43,13 @@ class SuiteRegistryTest {
 
   @Test
   void shippedListsTheIdsOfALayerInRegistryOrder() {
-    assertThat(standard.shipped(Layer.LINK)).containsExactly(L_P23);
-    assertThat(standard.shipped(Layer.ONION)).containsExactly(O_C1);
+    assertThat(standard.shipped(Layer.LINK))
+        .containsExactly(L_P23, StandardSuites.L_H1, StandardSuites.L_H2);
+    assertThat(standard.shipped(Layer.ONION)).containsExactly(O_C1, StandardSuites.O_C2);
     assertThat(standard.shipped(Layer.E2E)).containsExactly(E_C1);
 
     assertThat(TestSuites.registry().shipped(Layer.LINK))
-        .containsExactly(L_P23, TestSuites.FAKE_SUITE_ID);
+        .containsExactly(L_P23, StandardSuites.L_H1, StandardSuites.L_H2, TestSuites.FAKE_SUITE_ID);
     assertThatThrownBy(() -> standard.shipped(Layer.LINK).add(O_C1))
         .isInstanceOf(UnsupportedOperationException.class);
     assertThatThrownBy(() -> standard.suites().clear())
