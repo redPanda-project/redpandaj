@@ -237,6 +237,7 @@ public class App {
    * Ends the process by {@code halt} if it is still running after {@code millis}: on a hung disk
    * logging can block too, so this depends on neither the logger nor the shutdown itself.
    */
+  @SuppressWarnings("java:S6881") // deliberate: hung disk I/O can pin all virtual-thread carriers
   static Thread armShutdownWatchdog(long millis, Runnable halt) {
     return Thread.ofPlatform()
         .name("shutdown-watchdog")
