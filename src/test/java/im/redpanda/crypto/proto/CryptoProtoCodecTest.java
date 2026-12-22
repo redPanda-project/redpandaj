@@ -9,6 +9,7 @@ import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
+import java.util.HexFormat;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -37,6 +38,20 @@ class CryptoProtoCodecTest {
         .isInstanceOf(MalformedCryptoMessageException.class);
     assertThatThrownBy(() -> CryptoProtoCodec.fromProto(block(wire)))
         .isInstanceOf(MalformedCryptoMessageException.class);
+  }
+
+  /** Pins a limit of the check above: protobuf truncates before the codec sees the value. */
+  @Test
+  void anIdVarintLongerThanThirtyTwoBitsReadsAsItsLowBits() throws Exception {
+    // 81 83 80 80 10 is the varint of 0x1_0000_0181.
+    HexFormat hex = HexFormat.of();
+    SignedKeyBundle signed =
+        CryptoProtoCodec.parseSignedKeyBundle(hex.parseHex("120a0a080881838080101200"));
+    KeyBundle bundle = CryptoProtoCodec.parseKeyBundle(hex.parseHex("388183808010"));
+
+    assertThat(CryptoProtoCodec.fromProto(signed.getAnchorSigs()).algIds())
+        .containsExactly(AlgId.of(0x0181));
+    assertThat(CryptoProtoCodec.suiteId(bundle.getSuites(0))).isEqualTo(SuiteId.of(0x0181));
   }
 
   @Test

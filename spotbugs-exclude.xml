@@ -21,12 +21,10 @@
         <Package name="~im\.redpanda\.(proto|outbound\.v1)"/>
     </Match>
     <!-- The same for the classes generated from crypto.proto. Their package also holds hand-written
-         classes, which stay analysed. -->
+         classes, so the generated ones are listed by name (with their nested classes): anything
+         else in the package is analysed. A message added to crypto.proto is added here. -->
     <Match>
-        <Package name="im.redpanda.crypto.proto"/>
-        <Not>
-            <Class name="~im\.redpanda\.crypto\.proto\.(CryptoProtoCodec|MalformedCryptoMessageException)(\$.*)?"/>
-        </Not>
+        <Class name="~^im\.redpanda\.crypto\.proto\.(CryptoProto|(KeyBundle|Signature|SignatureBlock|SignedKeyBundle|TypedKey)(OrBuilder)?)(\$.*)?$"/>
     </Match>
     <!-- im.redpanda.crypto.AlgId is immutable (one final int, no setter). SpotBugs takes it for
          mutable because of its codec method writeTo(ByteBuffer) (a "write..." name counts as a
