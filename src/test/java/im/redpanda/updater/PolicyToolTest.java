@@ -1117,17 +1117,37 @@ class PolicyToolTest {
   }
 
   @Test
-  void aPreviousPolicyThatIsNotOfTheseKeysLeavesTheLogInCharge() throws Exception {
-    first(registry, draftJson(1, BASE, "S-H"));
+  void aPreviousPolicyThatIsNotOfTheseKeysStopsTheRun() throws Exception {
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path foreign = signOld(draftJson(1, BASE, "S-H"));
+    byte[] tampered = Files.readAllBytes(one);
+    tampered[tampered.length - 1] ^= 1;
+    Path broken = directory.resolve("tampered.bin");
+    Files.write(broken, tampered);
     Path junk = file("junk.bin", "junk");
-    Path two = directory.resolve("two.bin");
+    Path never = directory.resolve("never.bin");
+    int signed = counting.signed.size();
 
-    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), two, "--previous", junk.toString()))
-        .as(text(err))
-        .isZero();
-    assertThat(text(err))
-        .contains("--previous is not a policy signed by this root and is ignored")
-        .contains("checked against the recorded policy of epoch 1");
+    // also for a run that would only hand out the recorded bytes again
+    for (long epoch : List.of(2L, 1L)) {
+      String draft = draftJson(epoch, BASE, "S-H");
+      assertThat(signWithRecord(draft, never, "--previous", junk.toString())).isEqualTo(1);
+      assertThat(text(err)).contains("the previous policy is not a signed policy");
+      for (Path wrong : List.of(broken, foreign)) {
+        assertThat(signWithRecord(draft, never, "--previous", wrong.toString())).isEqualTo(1);
+        assertThat(text(err)).contains("the previous policy is not signed by this root");
+      }
+    }
+    assertThat(never).doesNotExist();
+    assertThat(counting.signed).hasSize(signed);
+    assertThat(recordOf(TestRoots.TESTNET)).hasSameBinaryContentAs(one);
+  }
+
+  @Test
+  void twoPoliciesOfAnEpochAreWarnedAbout() throws Exception {
+    first(registry, draftJson(1, BASE, "S-H"));
+    Path two = directory.resolve("two.bin");
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), two)).as(text(err)).isZero();
 
     forget(TestRoots.TESTNET);
     Path other = first(registry, draftJson(2, with(BASE, "L-H2 SUNSET"), "S-H"));

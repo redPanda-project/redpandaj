@@ -2160,7 +2160,8 @@ class BoundedContextArchitectureTest {
 
   /**
    * A policy built beside the startup would trust a root of its own: the service and the node
-   * policy are built by the startup only, the root and its profile by the root file only.
+   * policy are built by the startup only, the root and its profile by the root file only. The
+   * signing rules of the operator's tool build a profile from the keys it signs with, never a root.
    */
   static ArchRule thePolicyAndItsRootAreBuiltInOnePlaceEach() {
     return noClasses()
@@ -2177,9 +2178,12 @@ class BoundedContextArchitectureTest {
                           || owner.equals(PolicyService.class.getName()))) {
                     return !origin.equals("im.redpanda.core.PolicyStartup");
                   }
-                  return (constructor && owner.equals(TrustedRoot.class.getName())
-                          || owner.equals(RootProfile.class.getName())
-                              && access.getName().equals("of"))
+                  if (owner.equals(RootProfile.class.getName()) && access.getName().equals("of")) {
+                    return !origin.equals("im.redpanda.core.PolicyRootFile")
+                        && !origin.equals(PolicySigning.class.getName());
+                  }
+                  return constructor
+                      && owner.equals(TrustedRoot.class.getName())
                       && !origin.equals("im.redpanda.core.PolicyRootFile");
                 }))
         .because("only the start of the node decides what this node trusts");

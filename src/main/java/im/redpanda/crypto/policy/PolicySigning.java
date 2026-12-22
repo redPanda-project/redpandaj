@@ -67,7 +67,8 @@ public final class PolicySigning {
   /**
    * What is to be signed, and after what.
    *
-   * @param previous the signed policy the operator says nodes have
+   * @param previous the signed policy the operator says nodes have; refused unless signed by the
+   *     root of the keys, or by {@code previousRoot}
    * @param previousRoot the root of {@code previous} if it is not that of the keys
    * @param lastSigned the signed policy recorded as the last one signed with these keys
    * @param first the operator says that no policy came before
@@ -131,6 +132,11 @@ public final class PolicySigning {
       throw new IllegalArgumentException(
           "the epoch is below the minPolicyEpoch of the root, " + request.minEpoch());
     }
+    RootProfile signer =
+        request.previousRoot().map(other -> root(registry, other)).orElse(keys.root());
+    // named by the operator, so it has to hold, whether or not the run ends up comparing with it
+    Optional<PolicyContent> previous =
+        request.previous().map(wire -> signedBy(registry, signer, wire, "the previous policy"));
     Optional<PolicyContent> last =
         request
             .lastSigned()
@@ -160,8 +166,8 @@ public final class PolicySigning {
     List<String> warnings = new ArrayList<>();
     Optional<PolicyContent> before =
         last.isPresent()
-            ? Optional.of(distributed(registry, keys.root(), last.get(), request, warnings))
-            : unrecorded(registry, keys.root(), request, warnings);
+            ? Optional.of(distributed(last.get(), previous, warnings))
+            : unrecorded(previous, request.first(), warnings);
     checkEpoch(content, last.or(() -> before));
     check(registry, keys.root().testnet(), content, before, request, warnings);
 
@@ -340,17 +346,8 @@ public final class PolicySigning {
    * as the operator names it, else the recorded one.
    */
   private static PolicyContent distributed(
-      SuiteRegistry registry,
-      RootProfile root,
-      PolicyContent last,
-      Request request,
-      List<String> warnings) {
-    Optional<PolicyContent> given =
-        request.previous().flatMap(wire -> ifSignedBy(registry, root, wire));
+      PolicyContent last, Optional<PolicyContent> given, List<String> warnings) {
     if (given.isEmpty()) {
-      if (request.previous().isPresent()) {
-        warnings.add("--previous is not a policy signed by this root and is ignored");
-      }
       warnings.add(
           "checked against the recorded policy of epoch "
               + last.epoch()
@@ -376,15 +373,14 @@ public final class PolicySigning {
 
   /** The predecessor while nothing is recorded, empty for a first policy. */
   private static Optional<PolicyContent> unrecorded(
-      SuiteRegistry registry, RootProfile root, Request request, List<String> warnings) {
+      Optional<PolicyContent> previous, boolean first, List<String> warnings) {
     warnings.add(
         "no policy is recorded for these keys, so this tool cannot know what they have signed"
             + " before");
-    if (request.first()) {
+    if (first) {
       warnings.add("--first: what was signed under an earlier root is not checked");
     }
-    RootProfile signer = request.previousRoot().map(other -> root(registry, other)).orElse(root);
-    return request.previous().map(wire -> signedBy(registry, signer, wire, "the previous policy"));
+    return previous;
   }
 
   private static void check(
