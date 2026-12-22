@@ -64,6 +64,10 @@ import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
+import im.redpanda.crypto.proto.CryptoProto;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.ProtoCodecDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
@@ -174,8 +178,9 @@ class BoundedContextArchitectureTest {
     "im.redpanda.crypto", // MS-CA crypto core: ports, AlgId/SuiteId, key handles (JDK only)
     "im.redpanda.crypto.suite", // MS-CA registry: suite types, SuiteRegistry, StandardSuites
     "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
-    // MS-CA phase 2 adds im.redpanda.crypto.policy and im.redpanda.crypto.proto (spec §8.1 lists
-    // five packages); they do not exist yet and get their entry together with their first class.
+    "im.redpanda.crypto.proto", // MS-CA schema: generated from crypto.proto, plus its codec
+    // MS-CA phase 2 also adds im.redpanda.crypto.policy and im.redpanda.crypto.identity (spec
+    // §8.1); each gets its entry together with its first class.
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
@@ -316,8 +321,8 @@ class BoundedContextArchitectureTest {
    * {@code im.redpanda.crypto}, and {@code im.redpanda.crypto.suite} for the protocol-23 suite
    * accessor that names which ports those are. Never an adapter: {@code crypto.provider.bc} is
    * reached through the ports only. The edge cannot close a cycle, because {@link
-   * #cryptoPackagesFollowTheirDependencyTable()} keeps all three crypto packages away from every
-   * context, identity included.
+   * #cryptoPackagesFollowTheirDependencyTable()} keeps all crypto packages away from every context,
+   * identity included.
    */
   static ArchRule identityDependsOnlyOnTheCryptoCore() {
     return noClasses()
@@ -514,12 +519,12 @@ class BoundedContextArchitectureTest {
   // and the classes nested in it by the class file's attributes, never a name pattern — a top-level
   // class named App$Zz is legal Java and is no part of App (round 1 pass 2, finding 6).
   //
-  // The spec lists five crypto packages; crypto.policy and crypto.proto arrive in phase 2 and are
-  // deliberately not in CONTEXT_PACKAGES yet (an entry without classes would only hide a typo).
-  // They fall under CRYPTO_CORE, so the rules "outside im.redpanda.crypto.." exempt them: with
-  // their CONTEXT_PACKAGES entry they need their row in cryptoPackagesFollowTheirDependencyTable()
-  // (spec §8.1: crypto.policy on crypto, crypto.suite, crypto.proto; crypto.proto on protobuf),
-  // or a class there is held to nothing but IMPURE_JDK_MEMBERS.
+  // crypto.policy and crypto.identity arrive later in phase 2 and are deliberately not in
+  // CONTEXT_PACKAGES yet (an entry without classes would only hide a typo). They fall under
+  // CRYPTO_CORE, so the rules "outside im.redpanda.crypto.." exempt them: with their
+  // CONTEXT_PACKAGES entry they need their row in cryptoPackagesFollowTheirDependencyTable()
+  // (spec §8.1: crypto.policy on crypto, crypto.suite, crypto.proto), or a class there is held to
+  // nothing but IMPURE_JDK_MEMBERS.
   //
   // All rules run on the production classes: every class file of the output directory, in whatever
   // package (allClassesUnder(productionClassesRoot())), so a facade around a crypto library in a
@@ -894,11 +899,20 @@ class BoundedContextArchitectureTest {
    * {@link #cryptoPackagesFollowTheirDependencyTable()}.
    */
   static ArchRule cryptoPackagesCallNoBannedJdkMethod() {
+    // protoc's hashCode() of a message mixes in getDescriptor().hashCode(), an identity hash: that
+    // one call, in that one method of the generated classes, is left out
+    DescribedPredicate<JavaAccess<?>> generatedMessageHash =
+        DescribedPredicate.describe(
+            "Object.hashCode in the hashCode() of a generated message",
+            access ->
+                access.getName().equals("hashCode")
+                    && access.getOrigin().getName().equals("hashCode")
+                    && GENERATED_PROTO.test(access.getOriginOwner()));
     return noClasses()
         .that()
         .resideInAPackage(CRYPTO_CORE)
         .should()
-        .accessTargetWhere(IMPURE_JDK_MEMBERS)
+        .accessTargetWhere(IMPURE_JDK_MEMBERS.and(not(generatedMessageHash)))
         .because(
             "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
                 + " an adapter's SecureRandom, and no crypto class reads or writes the process"
@@ -993,17 +1007,46 @@ class BoundedContextArchitectureTest {
           "the adapters' library classes (ADAPTER_LIBRARY_CLASSES)", ADAPTER_LIBRARY_CLASSES);
 
   /**
+   * What protoc's output in {@code crypto.proto} is: the outer class of {@code crypto.proto} and
+   * per message its class and {@code OrBuilder} interface, with nested classes, read off the
+   * descriptor. Every other class of the package is hand-written.
+   */
+  private static final DescribedPredicate<JavaClass> GENERATED_PROTO =
+      classOrNestedIn(
+          Stream.concat(
+                  Stream.of(CryptoProto.class.getName()),
+                  CryptoProto.getDescriptor().getMessageTypes().stream()
+                      .map(message -> CryptoProto.class.getPackageName() + "." + message.getName())
+                      .flatMap(name -> Stream.of(name, name + "OrBuilder")))
+              .toArray(String[]::new));
+
+  /**
+   * What protoc's output takes of the JDK beyond {@link #PURE_JDK_CLASSES}; exact in both
+   * directions ({@link #theJdkAndLibraryListsAreExact()}). Not for hand-written classes.
+   */
+  private static final Set<String> GENERATED_PROTO_JDK_CLASSES =
+      Set.of(
+          "java.io.IOException", // parseFrom, writeTo
+          "java.io.InputStream", // parseFrom(InputStream)
+          "java.lang.Iterable", // Builder.addAll*
+          "java.lang.NullPointerException"); // Builder setters
+
+  private static final String PROTOBUF = "com.google.protobuf";
+
+  /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
    * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
-   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
-   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
+   * adapters only the ports (and their libraries), the schema package only the ports and protobuf
+   * (its generated classes also {@link #GENERATED_PROTO_JDK_CLASSES}). {@code crypto.suite} in
+   * particular must not see an adapter: port implementations reach it through the {@code
+   * AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
    * without anybody having to think of it first. Ports and registry get the narrowed {@link
    * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
    * KeyAgreement}, {@code KeyPairGenerator}, no reflection, no file, no randomness); the adapters
-   * get {@link #PURE_JDK} plus {@link #ADAPTER_LIBRARY_CLASSES}, named for them alone. All three
+   * get {@link #PURE_JDK} plus {@link #ADAPTER_LIBRARY_CLASSES}, named for them alone. All of them
    * keep off {@link #IMPURE_JDK_MEMBERS}. {@link
    * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} and {@link
    * #reflectionIsConfinedToTheWireRegistry()} hold for the crypto packages as for everybody else.
@@ -1052,10 +1095,36 @@ class BoundedContextArchitectureTest {
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
                     + " the registry nor any context, and of the JDK and the libraries the pure"
                     + " part and the crypto classes it uses today (ADAPTER_LIBRARY_CLASSES)");
+    String schema =
+        "the wire schema and its codec translate to the ports' types with protobuf (MS-CA §8.1):"
+            + " no adapter, no registry, no context, no other library";
+    ArchRule codec =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.proto")
+            .and(not(GENERATED_PROTO))
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.proto", PROTOBUF)
+                    .or(PURE_JDK))
+            .because(schema);
+    ArchRule generated =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.proto")
+            .and(GENERATED_PROTO)
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto.proto", PROTOBUF)
+                    .or(PURE_JDK)
+                    .or(classesNamed("GENERATED_PROTO_JDK_CLASSES", GENERATED_PROTO_JDK_CLASSES)))
+            .because(schema);
     return CompositeArchRule.of(ports)
         .and(suites)
         .and(generator)
         .and(adapters)
+        .and(codec)
+        .and(generated)
         .and(cryptoPackagesCallNoBannedJdkMethod());
   }
 
@@ -2041,7 +2110,13 @@ class BoundedContextArchitectureTest {
   private static JavaClasses cryptoClassesWith(Class<?>... offenderAndTargets) {
     List<Class<?>> classes =
         new ArrayList<>(
-            List.of(AlgId.class, LinkSuite.class, CryptoRegistry.class, BcAlgorithmProvider.class));
+            List.of(
+                AlgId.class,
+                LinkSuite.class,
+                CryptoRegistry.class,
+                BcAlgorithmProvider.class,
+                CryptoProtoCodec.class,
+                KeyBundle.class));
     classes.addAll(List.of(offenderAndTargets));
     return new ClassFileImporter().importClasses(classes);
   }
@@ -2159,6 +2234,20 @@ class BoundedContextArchitectureTest {
                 assertThat(e.getMessage())
                     .as("drawing from a handed-in SecureRandom is fine")
                     .doesNotContain("allowedDraw"));
+  }
+
+  @Test
+  void cryptoRule_rejectsASchemaClassThatReachesIntoAContextOrALibrary() {
+    JavaClasses offender = cryptoClassesWith(ProtoCodecDependencyFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(ProtoCodecDependencyFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName())
+        .hasMessageContaining("org.bouncycastle.crypto.digests.SHA256Digest")
+        .hasMessageContaining("java.io.InputStream")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + CryptoProtoCodec.class.getName()));
   }
 
   @Test
@@ -3029,23 +3118,34 @@ class BoundedContextArchitectureTest {
    * The JDK classes the crypto packages use (outside {@code im.redpanda..}), less what the adapters
    * take of their libraries ({@link #ADAPTER_LIBRARY_CLASSES}) and what the registry generator
    * takes for its files ({@link #REGISTRY_GENERATOR_IO_CLASSES}): what {@link #PURE_JDK_CLASSES}
-   * must be. The second and third sets come out of the same pass.
+   * must be. The other sets come out of the same pass; protobuf, the library of the schema package,
+   * is in none of them.
    */
   record CryptoDependencies(
-      SortedSet<String> pure, SortedSet<String> adapterLibrary, SortedSet<String> generatorIo) {}
+      SortedSet<String> pure,
+      SortedSet<String> adapterLibrary,
+      SortedSet<String> generatorIo,
+      SortedSet<String> generatedProto) {}
 
   static CryptoDependencies cryptoDependencies(JavaClasses classes) {
     CryptoDependencies result =
-        new CryptoDependencies(new TreeSet<>(), new TreeSet<>(), new TreeSet<>());
+        new CryptoDependencies(new TreeSet<>(), new TreeSet<>(), new TreeSet<>(), new TreeSet<>());
     for (JavaClass javaClass : classes) {
       if (!resideInAPackage(CRYPTO_CORE).test(javaClass)) {
         continue;
       }
       boolean adapter = resideInAPackage(ADAPTERS).test(javaClass);
       boolean generator = REGISTRY_GENERATOR.test(javaClass);
+      boolean schema = resideInAPackage("im.redpanda.crypto.proto").test(javaClass);
+      boolean protoc = GENERATED_PROTO.test(javaClass);
       for (JavaClass target : foreignDependencies(javaClass)) {
         String name = target.getName();
-        if (adapter && !PURE_JDK_CLASSES.contains(name)) {
+        if (schema && target.getPackageName().equals(PROTOBUF)) {
+          continue;
+        }
+        if (protoc && !PURE_JDK_CLASSES.contains(name)) {
+          result.generatedProto().add(name);
+        } else if (adapter && !PURE_JDK_CLASSES.contains(name)) {
           result.adapterLibrary().add(name);
         } else if (generator && !PURE_JDK_CLASSES.contains(name)) {
           result.generatorIo().add(name);
@@ -4442,6 +4542,9 @@ class BoundedContextArchitectureTest {
     assertThat(crypto.generatorIo())
         .as("what the registry generator needs beyond the pure JDK")
         .containsExactlyInAnyOrderElementsOf(REGISTRY_GENERATOR_IO_CLASSES);
+    assertThat(crypto.generatedProto())
+        .as("what protoc's output needs beyond the pure JDK")
+        .containsExactlyInAnyOrderElementsOf(GENERATED_PROTO_JDK_CLASSES);
   }
 
   /** The functions behind the exactness checks see a new package or class, and miss a stale one. */
