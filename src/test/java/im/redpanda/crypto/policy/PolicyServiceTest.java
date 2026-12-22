@@ -432,6 +432,16 @@ class PolicyServiceTest {
     assertThat(store.content).containsExactly(eight);
   }
 
+  private static UnknownFieldSet padding(int length) {
+    return UnknownFieldSet.newBuilder()
+        .addField(
+            99,
+            UnknownFieldSet.Field.newBuilder()
+                .addLengthDelimited(ByteString.copyFrom(new byte[length]))
+                .build())
+        .build();
+  }
+
   /** A policy of this root that is beyond the limits of this build, signed for real. */
   private byte[] beyondTheLimits(long epoch, int rules, int padding) {
     CryptoPolicy.Builder message =
@@ -442,14 +452,7 @@ class PolicyServiceTest {
     for (int i = 0; i < rules; i++) {
       message.addRules(im.redpanda.crypto.proto.SuiteRule.newBuilder().setSuiteId(0x7000 + i));
     }
-    message.setUnknownFields(
-        UnknownFieldSet.newBuilder()
-            .addField(
-                99,
-                UnknownFieldSet.Field.newBuilder()
-                    .addLengthDelimited(ByteString.copyFrom(new byte[padding]))
-                    .build())
-            .build());
+    message.setUnknownFields(padding(padding));
     byte[] bytes = message.build().toByteArray();
     return SignedPolicy.newBuilder()
         .setPolicy(ByteString.copyFrom(bytes))
@@ -511,6 +514,83 @@ class PolicyServiceTest {
         .isEqualTo(PolicyDecision.EQUIVOCATION);
     assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
     assertThat(store.saves).isEmpty();
+  }
+
+  @Test
+  void anUnsupportedStoredPolicyOfTheEffectiveEpochProvesTwoPoliciesOfIt() {
+    store.content = withoutSignatureSets(5);
+    PolicyService service = start(5);
+
+    assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.UNSUPPORTED);
+    assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
+  }
+
+  @Test
+  void theEffectivePolicyInAnUnsupportedEnvelopeIsNoEquivocation() throws Exception {
+    store.content =
+        SignedPolicy.parseFrom(policies.signed(5)).toBuilder()
+            .setUnknownFields(padding(SUITES.policyLimits().maxSignedPolicyBytes()))
+            .build()
+            .toByteArray();
+    PolicyService service = start(5);
+
+    assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.UNSUPPORTED);
+    assertThat(service.equivocation()).isEmpty();
+  }
+
+  @Test
+  void aStoredPolicyWhoseJudgementBrokeOffIsReadAgain() {
+    byte[] nine = policies.signed(9);
+    store.content = nine.clone();
+    store.failLoad = true;
+    PolicyService service = start(1);
+    byte[] four = policies.signed(4);
+    store.failLoad = false;
+    policies.counting.duringNextVerify =
+        () -> {
+          throw new IllegalStateException("verifier broke");
+        };
+    assertThatThrownBy(() -> service.accept(four)).hasMessage("verifier broke");
+
+    assertThat(service.accept(four).decision()).isEqualTo(PolicyDecision.LOWER_EPOCH);
+    assertThat(service.epoch()).isEqualTo(9);
+    assertThat(store.content).containsExactly(nine);
+  }
+
+  @Test
+  void aProofOfALaterEpochOutlivesTheCheckOfAnEarlierOne() {
+    PolicyService service = start(5);
+    byte[] other = policies.signed(5, 1);
+    byte[] six = policies.signed(6);
+    byte[] otherSix = policies.signed(6, 1);
+    // the first hook runs in the cheap check, the second one in the full check after it
+    policies.counting.duringNextVerify =
+        () ->
+            policies.counting.duringNextVerify =
+                () -> {
+                  service.accept(six);
+                  service.accept(otherSix);
+                };
+    assertThat(service.accept(other).decision()).isEqualTo(PolicyDecision.EQUIVOCATION);
+
+    assertThat(service.equivocation()).contains(new Equivocation(6, true));
+    assertThat(service.provenEquivocation()).contains(new Equivocation(6, true));
+  }
+
+  @Test
+  void aPolicyWhoseSaveFailedWhileItWasVerifiedAgainIsWritten() {
+    PolicyService service = start(1);
+    byte[] five = policies.signed(5);
+    policies.counting.duringNextVerify =
+        () -> {
+          store.failSave = true;
+          service.accept(five);
+          store.failSave = false;
+        };
+
+    assertThat(service.accept(five).decision()).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(service.epoch()).isEqualTo(5);
+    assertThat(store.content).containsExactly(five);
   }
 
   @Test

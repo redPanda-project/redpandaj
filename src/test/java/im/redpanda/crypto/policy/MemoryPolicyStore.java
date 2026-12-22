@@ -9,6 +9,10 @@ public final class MemoryPolicyStore implements PolicyStore {
 
   public final List<byte[]> saves = new ArrayList<>();
   public byte[] content;
+
+  /** What the last save that did not fail wrote. */
+  public byte[] confirmed;
+
   public boolean failLoad;
   public boolean failSave;
   public boolean writeBeforeFailing;
@@ -36,5 +40,6 @@ public final class MemoryPolicyStore implements PolicyStore {
     if (failSave) {
       throw new PolicyStoreException("save fails");
     }
+    confirmed = content;
   }
 }
