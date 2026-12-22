@@ -22,9 +22,10 @@ import java.util.Optional;
  * What the signing tool does with root keys, with the rules only the signer checks (spec section
  * 6.2); receivers do not. No message or exception of this class carries key material.
  *
- * <p>A policy follows the one recorded as last signed with these keys, else the previous policy the
- * operator names, else it is the first. The transition rules compare it with that predecessor, a
- * first one with the built-in baseline.
+ * <p>The epoch of a policy rises above that of the one recorded as last signed with these keys. The
+ * transition rules compare it with the previous policy the operator names, which may be older than
+ * the recorded one, else with the recorded one, else with the built-in baseline. While nothing is
+ * recorded, the previous policy may be of another root.
  */
 public final class PolicySigning {
 
@@ -55,22 +56,37 @@ public final class PolicySigning {
     }
   }
 
+  /** The public keys of a root, ascending by algorithm. */
+  public record PublicRoot(int rootProfile, List<byte[]> publicKeys) {
+
+    public PublicRoot {
+      publicKeys = List.copyOf(publicKeys);
+    }
+  }
+
   /**
    * What is to be signed, and after what.
    *
-   * @param previous the signed policy the operator says this one follows
+   * @param previous the signed policy the operator says nodes have; refused unless signed by the
+   *     root of the keys, or by {@code previousRoot}
+   * @param previousRoot the root of {@code previous} if it is not that of the keys
    * @param lastSigned the signed policy recorded as the last one signed with these keys
    * @param first the operator says that no policy came before
    * @param baseline the built-in draft
-   * @param allowSignatureBreak node signature sets may stop accepting what was accepted before
+   * @param minEpoch the lowest epoch the builds with this root accept, 0 if not known
+   * @param allowReserveSet a weaker node signature set may be accepted beside the earlier ones
+   * @param allowSignatureBreak a node signature set may stop being accepted
    */
   public record Request(
       PolicyDraft draft,
       long issuedAt,
       Optional<byte[]> previous,
+      Optional<PublicRoot> previousRoot,
       Optional<byte[]> lastSigned,
       boolean first,
       PolicyDraft baseline,
+      long minEpoch,
+      boolean allowReserveSet,
       boolean allowSignatureBreak) {}
 
   /**
@@ -112,6 +128,15 @@ public final class PolicySigning {
   public static Signed sign(SuiteRegistry registry, RootKeys rootKeys, Request request) {
     Loaded keys = load(registry, rootKeys);
     int profile = keys.root().id();
+    if (request.draft().epoch() < request.minEpoch()) {
+      throw new IllegalArgumentException(
+          "the epoch is below the minPolicyEpoch of the root, " + request.minEpoch());
+    }
+    RootProfile signer =
+        request.previousRoot().map(other -> root(registry, other)).orElse(keys.root());
+    // named by the operator, so it has to hold, whether or not the run ends up comparing with it
+    Optional<PolicyContent> previous =
+        request.previous().map(wire -> signedBy(registry, signer, wire, "the previous policy"));
     Optional<PolicyContent> last =
         request
             .lastSigned()
@@ -127,29 +152,23 @@ public final class PolicySigning {
         throw new IllegalArgumentException(
             "--first is refused: these keys have already signed epoch " + last.get().epoch());
       }
-      if (request.previous().isPresent()
-          && !Arrays.equals(request.previous().get(), request.lastSigned().orElseThrow())) {
+      if (request.previousRoot().isPresent()) {
         throw new IllegalArgumentException(
-            "the previous policy is not the one last signed with these keys, of epoch "
+            "--previous-root is refused: these keys have already signed epoch "
                 + last.get().epoch());
       }
     } else if (request.previous().isEmpty() && !request.first()) {
       throw new IllegalArgumentException(
-          "no policy is recorded for these keys: --previous or --first is needed");
+          "no policy is recorded for these keys. If they have signed before, restore their log"
+              + " (--log names its directory); only else use --previous or --first");
     }
-    Optional<PolicyContent> before =
-        last.isPresent()
-            ? last
-            : request
-                .previous()
-                .map(wire -> signedBy(registry, keys.root(), wire, "the previous policy"));
     PolicyContent content = request.draft().toContent(registry, profile, request.issuedAt());
     List<String> warnings = new ArrayList<>();
-    if (last.isEmpty()) {
-      warnings.add(
-          "no policy is recorded for these keys, so this tool cannot know what they have signed"
-              + " before");
-    }
+    Optional<PolicyContent> before =
+        last.isPresent()
+            ? Optional.of(distributed(last.get(), previous, warnings))
+            : unrecorded(previous, request.first(), warnings);
+    checkEpoch(content, last.or(() -> before));
     check(registry, keys.root().testnet(), content, before, request, warnings);
 
     SignatureBlock block;
@@ -166,18 +185,25 @@ public final class PolicySigning {
   }
 
   /**
+   * The epoch of a policy signed by the root of these public keys, 0 if it is not such a policy.
+   *
+   * @throws IllegalArgumentException if the keys are not those of the profile
+   */
+  public static long signedEpoch(
+      SuiteRegistry registry, PublicRoot publicRoot, byte[] signedPolicy) {
+    Optional<PolicyContent> content =
+        ifSignedBy(registry, root(registry, publicRoot), signedPolicy);
+    return content.isPresent() ? content.get().epoch() : 0;
+  }
+
+  /**
    * Whether the policy is signed by the root of these public keys.
    *
    * @throws IllegalArgumentException if the keys or the policy cannot be read
    */
   public static boolean verify(
       SuiteRegistry registry, int rootProfile, List<byte[]> publicKeys, byte[] signedPolicy) {
-    RootProfile root;
-    try {
-      root = RootProfile.of(registry, rootProfile, publicKeys);
-    } catch (InvalidKeyException e) {
-      throw new IllegalArgumentException("not the public keys of root profile " + rootProfile);
-    }
+    RootProfile root = root(registry, new PublicRoot(rootProfile, publicKeys));
     PolicyEnvelope envelope = envelope(registry, signedPolicy, "the file");
     return content(registry, envelope, "the file").rootProfile() == root.id()
         && root.verify(RootPurpose.POLICY, envelope.policy(), envelope.rootSigs());
@@ -297,6 +323,66 @@ public final class PolicySigning {
     return content;
   }
 
+  private static RootProfile root(SuiteRegistry registry, PublicRoot publicRoot) {
+    try {
+      return RootProfile.of(registry, publicRoot.rootProfile(), publicRoot.publicKeys());
+    } catch (InvalidKeyException e) {
+      throw new IllegalArgumentException(
+          "not the public keys of root profile " + publicRoot.rootProfile());
+    }
+  }
+
+  private static Optional<PolicyContent> ifSignedBy(
+      SuiteRegistry registry, RootProfile root, byte[] wire) {
+    try {
+      return Optional.of(signedBy(registry, root, wire, "the policy"));
+    } catch (IllegalArgumentException e) {
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * What the transition rules compare with while a policy is recorded: the one nodes have, as far
+   * as the operator names it, else the recorded one.
+   */
+  private static PolicyContent distributed(
+      PolicyContent last, Optional<PolicyContent> given, List<String> warnings) {
+    if (given.isEmpty()) {
+      warnings.add(
+          "checked against the recorded policy of epoch "
+              + last.epoch()
+              + "; it must have been distributed");
+      return last;
+    }
+    long epoch = given.get().epoch();
+    if (epoch > last.epoch()) {
+      throw new IllegalArgumentException("the record is older than the previous policy");
+    }
+    if (epoch < last.epoch()) {
+      warnings.add(
+          "checked against the previous policy of epoch "
+              + epoch
+              + "; what was signed after it, up to epoch "
+              + last.epoch()
+              + ", must never be distributed");
+    } else if (!Arrays.equals(given.get().bytes(), last.bytes())) {
+      warnings.add("these keys have signed two different policies of epoch " + epoch);
+    }
+    return given.get();
+  }
+
+  /** The predecessor while nothing is recorded, empty for a first policy. */
+  private static Optional<PolicyContent> unrecorded(
+      Optional<PolicyContent> previous, boolean first, List<String> warnings) {
+    warnings.add(
+        "no policy is recorded for these keys, so this tool cannot know what they have signed"
+            + " before");
+    if (first) {
+      warnings.add("--first: what was signed under an earlier root is not checked");
+    }
+    return previous;
+  }
+
   private static void check(
       SuiteRegistry registry,
       boolean testnet,
@@ -304,7 +390,6 @@ public final class PolicySigning {
       Optional<PolicyContent> before,
       Request request,
       List<String> warnings) {
-    checkEpoch(content, before);
     PolicyContent reference =
         before.orElseGet(
             () -> request.baseline().toContent(registry, content.rootProfile(), 0, false));
@@ -399,8 +484,8 @@ public final class PolicySigning {
   }
 
   /**
-   * A node runs the union of the sets of its policy. That union must stay acceptable, and no new
-   * set may do without an algorithm that every set required.
+   * Two things need the operator's word: a set of the predecessor that is not accepted any more,
+   * and a new set that does without an algorithm every earlier set required.
    */
   private static void checkSignatureSets(
       SuiteRegistry registry,
@@ -409,28 +494,43 @@ public final class PolicySigning {
       String against,
       Request request,
       List<String> warnings) {
-    List<AlgId> running = reference.sigSets().stream().flatMap(List::stream).distinct().toList();
-    List<AlgId> required =
-        running.stream()
-            .filter(id -> reference.sigSets().stream().allMatch(set -> set.contains(id)))
-            .toList();
+    List<List<AlgId>> earlier = reference.sigSets();
     List<List<AlgId>> sets = content.sigSets();
-    boolean accepted =
-        sets.stream().anyMatch(running::containsAll)
-            && running.stream().allMatch(id -> sets.stream().anyMatch(set -> set.contains(id)));
-    if (accepted && sets.stream().allMatch(set -> set.containsAll(required))) {
+    List<AlgId> required =
+        earlier.stream()
+            .flatMap(List::stream)
+            .filter(id -> earlier.stream().allMatch(set -> set.contains(id)))
+            .toList();
+    List<String> consequences = new ArrayList<>();
+    for (List<AlgId> set : earlier) {
+      if (!accepted(sets, set)) {
+        consequences.add("every bundle signed with " + setName(registry, set) + " is rejected");
+      }
+    }
+    boolean rejects = !consequences.isEmpty();
+    for (List<AlgId> set : sets) {
+      if (!set.containsAll(required)) {
+        consequences.add("bundles signed with " + setName(registry, set) + " alone are accepted");
+      }
+    }
+    if (consequences.isEmpty()) {
       return;
     }
-    String broken =
-        "the node signature sets break with "
-            + reference.sigSets().stream().map(set -> setName(registry, set)).toList()
-            + " of "
-            + against;
-    if (!request.allowSignatureBreak()) {
+    String consequence = "compared with " + against + ", " + String.join(" and ", consequences);
+    if (rejects && !request.allowSignatureBreak()) {
       throw new IllegalArgumentException(
-          broken + "; --allow-signature-break if an algorithm is meant to be dropped");
+          consequence + "; --allow-signature-break if that is meant");
     }
-    warnings.add(broken);
+    if (!rejects && !request.allowReserveSet()) {
+      throw new IllegalArgumentException(consequence + "; --allow-reserve-set if that is meant");
+    }
+    warnings.add(consequence);
+  }
+
+  /** As {@link AppliedPolicy#acceptsSigSet}. */
+  private static boolean accepted(List<List<AlgId>> sets, List<AlgId> signed) {
+    return sets.stream().anyMatch(signed::containsAll)
+        && signed.stream().allMatch(id -> sets.stream().anyMatch(set -> set.contains(id)));
   }
 
   private static Optional<SuiteId> first(

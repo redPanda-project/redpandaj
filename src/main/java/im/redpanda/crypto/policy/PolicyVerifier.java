@@ -47,6 +47,9 @@ final class PolicyVerifier {
     }
   }
 
+  /** The epoch and the signed bytes of a policy whose root signatures verified. */
+  record Signed(long epoch, byte[] policy) {}
+
   /** A signed policy split and parsed, nothing about it judged yet. */
   record Candidate(PolicyEnvelope envelope, byte[] bytes, CryptoPolicy message) {
     /** The epoch it states, 0 if out of range. */
@@ -123,15 +126,14 @@ final class PolicyVerifier {
   }
 
   /**
-   * The epoch of a policy that this root signed, whatever this build makes of its content: the
-   * limits of the registry do not apply, only {@link PolicyStore#MAX_STORED_BYTES}. For the stored
-   * policy only.
+   * A policy that this root signed, whatever this build makes of its content: the limits of the
+   * registry do not apply, only {@link PolicyStore#MAX_STORED_BYTES}. For the stored policy only.
    *
-   * @return 0 if it is not such a policy
+   * @return empty if it is not such a policy
    */
-  long signedEpoch(byte[] wire) {
+  Optional<Signed> signed(byte[] wire) {
     if (wire.length > PolicyStore.MAX_STORED_BYTES) {
-      return 0;
+      return Optional.empty();
     }
     try {
       SignedPolicy envelope = CryptoProtoCodec.parseSignedPolicy(wire);
@@ -143,11 +145,11 @@ final class PolicyVerifier {
               RootPurpose.POLICY,
               bytes,
               CryptoProtoCodec.signatureBlock(envelope.getRootSigsList()))) {
-        return message.getEpoch();
+        return Optional.of(new Signed(message.getEpoch(), bytes));
       }
-      return 0;
+      return Optional.empty();
     } catch (MalformedCryptoMessageException | PolicyException e) {
-      return 0;
+      return Optional.empty();
     }
   }
 

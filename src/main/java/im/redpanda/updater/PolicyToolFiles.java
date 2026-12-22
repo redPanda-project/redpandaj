@@ -5,6 +5,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.stream.JsonReader;
 import im.redpanda.core.StateFormat;
+import im.redpanda.identity.crypt.Sha256Hash;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
@@ -23,6 +25,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -34,8 +37,12 @@ import java.util.Set;
  */
 final class PolicyToolFiles {
 
-  private static final String RECORD_SUFFIX = ".last-policy";
+  private static final String LOG_PREFIX = "policy-log-";
+  private static final String LOG_SUFFIX = ".bin";
   private static final String LOCK_SUFFIX = ".lock";
+
+  /** Bytes of the hash of the public keys in the name of a log. */
+  private static final int NAMED_HASH_BYTES = 8;
 
   /** A failure whose message is safe to print. */
   static final class Failure extends Exception {
@@ -46,17 +53,17 @@ final class PolicyToolFiles {
     }
   }
 
-  /** Held while one run signs with a key file. */
-  static final class KeyLock implements AutoCloseable {
+  /** The log of the keys, held while one run signs with them. */
+  static final class Log implements AutoCloseable {
     private final FileChannel channel;
     private final Path record;
 
-    private KeyLock(FileChannel channel, Path record) {
+    private Log(FileChannel channel, Path record) {
       this.channel = channel;
       this.record = record;
     }
 
-    /** The policy last signed with this key file, empty if there is no record. */
+    /** The policy last signed with these keys, empty if there is no record. */
     Optional<byte[]> lastSigned() throws Failure {
       // notExists, not !exists: a record that cannot be looked at is not an absent one
       if (Files.notExists(record, LinkOption.NOFOLLOW_LINKS)) {
@@ -65,7 +72,7 @@ final class PolicyToolFiles {
       try {
         return Optional.of(Files.readAllBytes(record));
       } catch (IOException e) {
-        throw new Failure("cannot read the record next to the key file (" + kind(e) + ")");
+        throw new Failure("cannot read the record of these keys (" + kind(e) + ")");
       }
     }
 
@@ -75,9 +82,7 @@ final class PolicyToolFiles {
         StateFormat.writeOwnerOnly(record.toFile(), signedPolicy);
       } catch (IOException e) {
         throw new Failure(
-            "cannot write the record next to the key file ("
-                + kind(e)
-                + "); nothing is handed out");
+            "cannot write the record of these keys (" + kind(e) + "); nothing is handed out");
       }
     }
 
@@ -86,42 +91,68 @@ final class PolicyToolFiles {
       try {
         channel.close();
       } catch (IOException e) {
-        throw new Failure("cannot release the lock of the key file (" + kind(e) + ")");
+        throw new Failure("cannot release the lock of the log (" + kind(e) + ")");
       }
     }
   }
 
   private PolicyToolFiles() {}
 
-  /** Locks a key file against a second run; symbolic links lead to the same lock and record. */
-  static KeyLock lock(String option, String keyFile) throws Failure {
-    Path real;
-    try {
-      real = path(option, keyFile).toRealPath();
-    } catch (IOException e) {
-      throw unreadable(option, e);
+  /**
+   * Locks the log of these keys against a second run. It is named after the public keys and lies in
+   * {@code directory}, or beside the key file that symbolic links lead to.
+   *
+   * @param directory the value of {@code --log}, null if not given
+   */
+  static Log log(
+      String option, String keyFile, String directory, int rootProfile, List<byte[]> publicKeys)
+      throws Failure {
+    Path parent;
+    if (directory != null) {
+      parent = path("--log", directory);
+    } else {
+      try {
+        parent = Objects.requireNonNull(path(option, keyFile).toRealPath().getParent());
+      } catch (IOException e) {
+        throw unreadable(option, e);
+      }
     }
+    ByteArrayOutputStream named = new ByteArrayOutputStream();
+    publicKeys.forEach(named::writeBytes);
+    String name =
+        LOG_PREFIX
+            + rootProfile
+            + "-"
+            + HexFormat.of()
+                .formatHex(Sha256Hash.create(named.toByteArray()).getBytes(), 0, NAMED_HASH_BYTES);
     FileChannel channel = null;
     boolean locked = false;
     try {
       channel =
           FileChannel.open(
-              Path.of(real + LOCK_SUFFIX), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+              parent.resolve(name + LOCK_SUFFIX),
+              StandardOpenOption.CREATE,
+              StandardOpenOption.WRITE);
       FileLock lock = channel.tryLock();
       locked = lock != null;
     } catch (OverlappingFileLockException e) {
       locked = false;
     } catch (IOException e) {
-      throw new Failure("cannot lock the key file given with " + option + " (" + kind(e) + ")");
+      throw new Failure(
+          "cannot lock the log "
+              + (directory == null ? "beside the file given with " + option : "given with --log")
+              + " ("
+              + kind(e)
+              + ")");
     } finally {
       if (!locked && channel != null) {
         closeQuietly(channel);
       }
     }
     if (!locked) {
-      throw new Failure("another run is signing with this key file");
+      throw new Failure("another run is signing with these keys");
     }
-    return new KeyLock(channel, Path.of(real + RECORD_SUFFIX));
+    return new Log(channel, parent.resolve(name + LOG_SUFFIX));
   }
 
   private static void closeQuietly(FileChannel channel) {

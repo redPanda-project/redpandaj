@@ -2,6 +2,7 @@ package im.redpanda.crypto.policy;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** The build switch for the embedded root, and which root a build therefore trusts. */
 public final class EmbeddedRoot {
@@ -15,13 +16,13 @@ public final class EmbeddedRoot {
 
   /**
    * The root to trust, as {@link #ACTIVE} decides. With the switch on only the embedded one counts,
-   * with it off only the injected one. The result can therefore be a test root and must never
-   * verify updates; use {@link #forUpdates} for that.
+   * with it off only the injected one; the other one is not asked for. The result can therefore be
+   * a test root and must never verify updates; use {@link #forUpdates} for that.
    *
    * @throws IllegalStateException if the switch is on and there is no embedded root
    */
   public static Optional<TrustedRoot> choose(
-      Optional<TrustedRoot> embedded, Optional<TrustedRoot> injected) {
+      Supplier<Optional<TrustedRoot>> embedded, Supplier<Optional<TrustedRoot>> injected) {
     return choose(ACTIVE, embedded, injected);
   }
 
@@ -37,20 +38,24 @@ public final class EmbeddedRoot {
 
   /** For tests: the update root with either position of the switch. */
   static Optional<TrustedRoot> forUpdates(boolean active, Optional<TrustedRoot> embedded) {
-    return choose(active, embedded, Optional.empty());
+    Objects.requireNonNull(embedded, "embedded");
+    return choose(active, () -> embedded, Optional::empty);
   }
 
   /** For tests: the choice with either position of the switch. */
   static Optional<TrustedRoot> choose(
-      boolean active, Optional<TrustedRoot> embedded, Optional<TrustedRoot> injected) {
+      boolean active,
+      Supplier<Optional<TrustedRoot>> embedded,
+      Supplier<Optional<TrustedRoot>> injected) {
     Objects.requireNonNull(embedded, "embedded");
     Objects.requireNonNull(injected, "injected");
     if (!active) {
-      return injected;
+      return injected.get();
     }
-    if (embedded.isEmpty()) {
+    Optional<TrustedRoot> root = embedded.get();
+    if (root.isEmpty()) {
       throw new IllegalStateException("the root switch is on but no root is embedded");
     }
-    return embedded;
+    return root;
   }
 }

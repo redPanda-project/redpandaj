@@ -4,6 +4,8 @@ import static im.redpanda.core.PolicyTestSupport.rootJson;
 import static im.redpanda.core.PolicyTestSupport.write;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
@@ -14,6 +16,7 @@ import im.redpanda.crypto.policy.TrustedRoot;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -84,6 +87,18 @@ class PolicyRootFileTest {
     Files.writeString(garbage.toPath(), "not json");
     assertThatThrownBy(() -> PolicyRootFile.read(TestPolicies.SUITES, garbage))
         .isInstanceOf(IOException.class);
+  }
+
+  @Test
+  void aPipeInPlaceOfTheFileIsRefusedAndDoesNotBlock() throws Exception {
+    File pipe = new File(directory, "pipe");
+    assumeThat(new ProcessBuilder("mkfifo", pipe.getPath()).start().waitFor()).isZero();
+    assertTimeoutPreemptively(
+        Duration.ofSeconds(5),
+        () ->
+            assertThatThrownBy(() -> PolicyRootFile.read(TestPolicies.SUITES, pipe))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("not a regular file"));
   }
 
   @Test

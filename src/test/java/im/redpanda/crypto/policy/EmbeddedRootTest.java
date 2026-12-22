@@ -21,8 +21,9 @@ class EmbeddedRootTest {
   @Test
   void thePublicChoiceFollowsTheBuildSwitch() {
     boolean on = EmbeddedRoot.ACTIVE;
-    assertThat(EmbeddedRoot.choose(EMBEDDED, INJECTED)).isEqualTo(on ? EMBEDDED : INJECTED);
-    assertThat(EmbeddedRoot.choose(EMBEDDED, Optional.empty()))
+    assertThat(EmbeddedRoot.choose(() -> EMBEDDED, () -> INJECTED))
+        .isEqualTo(on ? EMBEDDED : INJECTED);
+    assertThat(EmbeddedRoot.choose(() -> EMBEDDED, Optional::empty))
         .isEqualTo(on ? EMBEDDED : Optional.empty());
     assertThat(EmbeddedRoot.class.getMethods())
         .filteredOn(method -> method.getName().equals("choose"))
@@ -53,18 +54,22 @@ class EmbeddedRootTest {
         .isInstanceOf(IllegalStateException.class);
   }
 
-  @Test
-  void offOnlyTheInjectedRootCounts() {
-    assertThat(EmbeddedRoot.choose(false, EMBEDDED, INJECTED)).isEqualTo(INJECTED);
-    assertThat(EmbeddedRoot.choose(false, Optional.empty(), INJECTED)).isEqualTo(INJECTED);
-    assertThat(EmbeddedRoot.choose(false, EMBEDDED, Optional.empty())).isEmpty();
+  private static Optional<TrustedRoot> notAsked() {
+    throw new AssertionError("this root is not to be read");
   }
 
   @Test
-  void onOnlyTheEmbeddedRootCounts() {
-    assertThat(EmbeddedRoot.choose(true, EMBEDDED, INJECTED)).isEqualTo(EMBEDDED);
-    assertThat(EmbeddedRoot.choose(true, EMBEDDED, Optional.empty())).isEqualTo(EMBEDDED);
-    assertThatThrownBy(() -> EmbeddedRoot.choose(true, Optional.empty(), INJECTED))
+  void offOnlyTheInjectedRootCountsAndTheEmbeddedOneIsNotRead() {
+    assertThat(EmbeddedRoot.choose(false, EmbeddedRootTest::notAsked, () -> INJECTED))
+        .isEqualTo(INJECTED);
+    assertThat(EmbeddedRoot.choose(false, EmbeddedRootTest::notAsked, Optional::empty)).isEmpty();
+  }
+
+  @Test
+  void onOnlyTheEmbeddedRootCountsAndTheInjectedOneIsNotRead() {
+    assertThat(EmbeddedRoot.choose(true, () -> EMBEDDED, EmbeddedRootTest::notAsked))
+        .isEqualTo(EMBEDDED);
+    assertThatThrownBy(() -> EmbeddedRoot.choose(true, Optional::empty, EmbeddedRootTest::notAsked))
         .isInstanceOf(IllegalStateException.class);
   }
 }

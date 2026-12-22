@@ -231,6 +231,22 @@ class NodePolicyTest {
   }
 
   @Test
+  void aStoreThatBecomesUnreadableAgainAfterAnAppliedPolicyIsNamedAgain() {
+    store.failLoad = true;
+    PolicyService service = service();
+    try (LogCapture log = capture()) {
+      NodePolicy policy = new NodePolicy(service);
+      store.failLoad = false;
+      policy.accept(policies.signed(2));
+      store.failSave = true;
+      policy.accept(policies.signed(3));
+      store.failLoad = true;
+      policy.accept(policies.signed(3));
+      assertThat(log.at(Level.WARN)).filteredOn(line -> line.contains("cannot be read")).hasSize(2);
+    }
+  }
+
+  @Test
   void aStoredPolicyFoundUnsupportedAfterTheStartIsNamedOnce() {
     store.content = policies.beyondTheLimits(9, 0, 1 << 17);
     store.failLoad = true;
