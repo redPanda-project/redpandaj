@@ -605,10 +605,10 @@ class BoundedContextArchitectureTest {
   //  - the JDK's own hashing and randomness outside java.security: UUID.nameUUIDFromBytes (MD5)
   //    and UUID.randomUUID (SecureRandom) are closed like MessageDigest and SecureRandom
   //    (javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()). java.util.Random and the other
-  //    RandomGenerators, Math.random and Collections.shuffle(List) are used by exactly the four
+  //    RandomGenerators, Math.random and Collections.shuffle(List) are used by exactly the three
   //    classes of WEAK_RANDOMNESS_USERS (ops.JobScheduler and routing.PeerPerformanceTest-
-  //    SchedulerJob: ThreadLocalRandom for jitter and sampling; routing.GMParser and
-  //    routing.graph.NodeStore: shuffle for the order of entry points and nodes), and those name
+  //    SchedulerJob: ThreadLocalRandom for jitter and sampling; routing.graph.NodeStore: shuffle
+  //    for the order of nodes), and those name
   //    nothing of im.redpanda.crypto.. (weakRandomnessStaysAwayFromTheCryptoCore()). What stays
   //    unseen is data flow: a pinned class handing its numbers to another that seals with them.
   //    java.util.zip's CRC32/Adler32 are checksums, not crypto, and stay allowed in the contexts.
@@ -2866,14 +2866,14 @@ class BoundedContextArchitectureTest {
    * {@code Collections.shuffle}, {@code Math/StrictMath.random} — read off the compiled classes
    * (2026-12-15, round 1 pass 3) and exact in both directions. None of them names anything of
    * {@code im.redpanda.crypto..}: job jitter ({@code ops.JobScheduler}), the sampling of the
-   * performance test ({@code routing.PeerPerformanceTestSchedulerJob}), the order in which garlic
-   * entry points ({@code routing.GMParser}) and nodes ({@code routing.graph.NodeStore}) are tried.
-   * The crypto packages and {@code identity.crypt} are closed to all of it by the rules above.
+   * performance test ({@code routing.PeerPerformanceTestSchedulerJob}), the order in which nodes
+   * ({@code routing.graph.NodeStore}) are tried. The order of garlic entry points ({@code
+   * routing.GMParser}) comes from {@code SecureRandoms} since T210. The crypto packages and {@code
+   * identity.crypt} are closed to all of it by the rules above.
    */
   private static final List<String> WEAK_RANDOMNESS_USERS =
       List.of(
           "im.redpanda.ops.JobScheduler",
-          "im.redpanda.routing.GMParser",
           "im.redpanda.routing.PeerPerformanceTestSchedulerJob",
           "im.redpanda.routing.graph.NodeStore");
 

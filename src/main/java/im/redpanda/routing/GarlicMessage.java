@@ -178,6 +178,12 @@ public class GarlicMessage extends Flaschenpost {
     return nestedMessages;
   }
 
+  /**
+   * Encrypts the nested contents for the destination and sets the wire bytes as content.
+   *
+   * @throws IllegalStateException if the layer cannot be encrypted, e.g. the destination's
+   *     encryption key is degenerate; the {@link GeneralSecurityException} is the cause
+   */
   @Override
   protected void computeContent() {
 
@@ -244,9 +250,12 @@ public class GarlicMessage extends Flaschenpost {
       setContent(encryptedAndAuthenticatedBytes.array());
 
     } catch (GeneralSecurityException e) {
-      // Log.sentry already logs the throwable; the extra printStackTrace only duplicated it on
-      // stdout, outside log4j's file appender.
-      Log.sentry(e);
+      // Fail where the layer cannot be built (e.g. the destination's encryption key is
+      // degenerate) instead of leaving the content null for a later caller. The job that builds
+      // the message ends in Job.run(), which reports it and calls done(). A missing (null) key
+      // stays the NullPointerException of sealLayer: a programming error, not a bad key.
+      throw new IllegalStateException(
+          "cannot encrypt garlic message for destination " + destination, e);
     }
   }
 
@@ -419,6 +428,12 @@ public class GarlicMessage extends Flaschenpost {
     return GMType.GARLIC_MESSAGE;
   }
 
+  /**
+   * Two garlic messages are equal if they are the same layer as addressed on the wire: same
+   * destination, ephemeral public key, nonce and ciphertext. This is the dedup key of the {@link
+   * GMStoreManager}; the destination is part of it so that a copy carrying another destination does
+   * not mark the genuine layer as already seen.
+   */
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -430,6 +445,9 @@ public class GarlicMessage extends Flaschenpost {
 
     GarlicMessage that = (GarlicMessage) o;
 
+    if (!Objects.equals(destination, that.destination)) {
+      return false;
+    }
     if (!Arrays.equals(ephemeralPublicKey, that.ephemeralPublicKey)) {
       return false;
     }
@@ -441,7 +459,8 @@ public class GarlicMessage extends Flaschenpost {
 
   @Override
   public int hashCode() {
-    int result = Arrays.hashCode(ephemeralPublicKey);
+    int result = Objects.hashCode(destination);
+    result = 31 * result + Arrays.hashCode(ephemeralPublicKey);
     result = 31 * result + Arrays.hashCode(nonce);
     result = 31 * result + Arrays.hashCode(encryptedInformation);
     return result;
