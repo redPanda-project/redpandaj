@@ -14,12 +14,17 @@ public final class EmbeddedRoot {
   private EmbeddedRoot() {}
 
   /**
-   * The root to trust. With the switch on only the embedded one counts, with it off only the
+   * The root to trust. With {@link #ACTIVE} on only the embedded one counts, with it off only the
    * injected one (a test root).
    *
    * @throws IllegalStateException if the switch is on and there is no embedded root
    */
   public static Optional<TrustedRoot> choose(
+      Optional<TrustedRoot> embedded, Optional<TrustedRoot> injected) {
+    return choose(ACTIVE, embedded, injected);
+  }
+
+  static Optional<TrustedRoot> choose(
       boolean active, Optional<TrustedRoot> embedded, Optional<TrustedRoot> injected) {
     Objects.requireNonNull(embedded, "embedded");
     Objects.requireNonNull(injected, "injected");

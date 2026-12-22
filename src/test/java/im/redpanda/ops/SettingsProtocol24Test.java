@@ -1,5 +1,6 @@
 package im.redpanda.ops;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,5 +30,13 @@ class SettingsProtocol24Test {
     assertFalse(Settings.parseProtocol24("on"));
     assertFalse(Settings.parseProtocol24("24"));
     assertFalse(Settings.parseProtocol24("truee"));
+  }
+
+  @Test
+  void aBlankTestRootIsNotSet() {
+    assertEquals(null, Settings.parseTestRoot(null));
+    assertEquals(null, Settings.parseTestRoot(""));
+    assertEquals(null, Settings.parseTestRoot("  "));
+    assertEquals("root.json", Settings.parseTestRoot(" root.json "));
   }
 }

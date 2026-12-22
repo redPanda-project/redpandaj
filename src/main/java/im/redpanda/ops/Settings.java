@@ -101,6 +101,21 @@ public class Settings {
   }
 
   /**
+   * Path of a test root file for the crypto policy (T219), or null. Only looked at with {@link
+   * #PROTOCOL_24} on and a build without an embedded root.
+   *
+   * <p>Set via the system property {@code redpanda.testRoot} or the environment variable {@code
+   * REDPANDA_TEST_ROOT}, with the same precedence as {@link #knownNodes}.
+   */
+  public static final String TEST_ROOT =
+      parseTestRoot(System.getProperty("redpanda.testRoot", System.getenv("REDPANDA_TEST_ROOT")));
+
+  /** A blank value counts as "not configured". */
+  static String parseTestRoot(String configured) {
+    return configured == null || configured.isBlank() ? null : configured.trim();
+  }
+
+  /**
    * Hard ceiling for accepting inbound connections (T66), enforced in {@code
    * ConnectionHandler.setupAcceptedChannel} against the number of keys registered with the
    * selector, i.e. every socket the networking layer owns. Deliberately far above {@link

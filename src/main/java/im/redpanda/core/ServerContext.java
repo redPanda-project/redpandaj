@@ -31,6 +31,9 @@ public class ServerContext {
   /** This node's identity anchor and key bundle; only set with {@link #protocol24}. */
   private OwnIdentity ownIdentity;
 
+  /** The crypto policy in effect; only set with {@link #protocol24} and a trusted root. */
+  private NodePolicy nodePolicy;
+
   private final KadStoreManager kadStoreManager = new KadStoreManager(this);
 
   /**
