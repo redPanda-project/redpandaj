@@ -129,12 +129,191 @@ class Protocol23SuitesFailureTest {
     }
   }
 
+  /**
+   * A second provider is the configuration error whatever the constructors do, so the message says
+   * so first and names both, in either order, followed by the constructor failure.
+   */
+  @Test
+  void twoProvidersOneOfWhichThrowsReportBothTheCountAndTheFailure() throws Exception {
+    List<List<Class<? extends AlgorithmProvider>>> orders =
+        List.of(
+            List.of(ThrowingProviderFixture.class, MissingLibraryProviderFixture.class),
+            List.of(MissingLibraryProviderFixture.class, ThrowingProviderFixture.class));
+    for (List<Class<? extends AlgorithmProvider>> order : orders) {
+      try (IsolatedCrypto isolated = isolated(order)) {
+        String expected =
+            "crypto registry could not be built: java.lang.IllegalStateException: crypto registry:"
+                + " exactly one AlgorithmProvider expected, found 2 via "
+                + SERVICE
+                + ": "
+                + order.stream().map(Class::getName).toList()
+                + "; java.util.ServiceConfigurationError: "
+                + AlgorithmProvider.class.getName()
+                + ": Provider "
+                + ThrowingProviderFixture.class.getName()
+                + " could not be instantiated; caused by java.lang.IllegalStateException: "
+                + ThrowingProviderFixture.MESSAGE;
+        for (String accessor : ACCESSORS) {
+          Throwable failure = isolated.failureOf(accessor);
+          assertThat(failure).as(accessor + " " + order).hasMessage(expected);
+          assertThat(failure.getCause().getSuppressed())
+              .as(accessor + " " + order)
+              .singleElement()
+              .isInstanceOf(ServiceConfigurationError.class);
+        }
+      }
+    }
+  }
+
+  @Test
+  void twoProvidersThatBothThrowReportTheCountAndBothFailures() throws Exception {
+    try (IsolatedCrypto isolated =
+        isolated(ThrowingProviderFixture.class, ErrorProviderFixture.InConstructor.class)) {
+      for (String accessor : ACCESSORS) {
+        Throwable failure = isolated.failureOf(accessor);
+        assertThat(failure)
+            .as(accessor)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("exactly one AlgorithmProvider expected, found 2")
+            .hasMessageContaining(
+                "caused by java.lang.IllegalStateException: "
+                    + ThrowingProviderFixture.MESSAGE
+                    + "; and java.util.ServiceConfigurationError: ")
+            .hasMessageEndingWith(
+                "; caused by "
+                    + ErrorProviderFixture.FixtureError.class.getName()
+                    + ": "
+                    + ErrorProviderFixture.MESSAGE);
+        assertThat(failure.getCause().getSuppressed()).as(accessor).hasSize(2);
+      }
+    }
+  }
+
+  /** Not only a LinkageError: any Error a lookup throws is kept like the other failures. */
+  @Test
+  void anErrorFromALookupIsKeptAndReportedByEveryAccessor() throws Exception {
+    try (IsolatedCrypto isolated = isolated(ErrorProviderFixture.class)) {
+      Throwable first = isolated.failureOf("link");
+
+      assertThat(first)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage(
+              "crypto registry could not be built: "
+                  + ErrorProviderFixture.FixtureError.class.getName()
+                  + ": "
+                  + ErrorProviderFixture.MESSAGE);
+      assertThat(first.getCause().getClass().getName())
+          .isEqualTo(ErrorProviderFixture.FixtureError.class.getName());
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .hasMessage(first.getMessage())
+            .cause()
+            .isSameAs(first.getCause());
+      }
+    }
+  }
+
+  @Test
+  void anErrorFromAConstructorIsKeptWithItsRootCause() throws Exception {
+    try (IsolatedCrypto isolated = isolated(ErrorProviderFixture.InConstructor.class)) {
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageStartingWith(
+                "crypto registry could not be built: java.util.ServiceConfigurationError: ")
+            .hasMessageEndingWith(
+                "; caused by "
+                    + ErrorProviderFixture.FixtureError.class.getName()
+                    + ": "
+                    + ErrorProviderFixture.MESSAGE)
+            .hasCauseInstanceOf(ServiceConfigurationError.class);
+      }
+    }
+  }
+
+  /**
+   * A VirtualMachineError from a constructor reaches discovery wrapped in a
+   * ServiceConfigurationError. That wrapper is kept like any other constructor failure, so the
+   * startup check sees an IllegalStateException that names the cause on every call, with one
+   * provider and with two.
+   */
+  @Test
+  void aVirtualMachineErrorFromAConstructorIsKeptWrappedAndReportedByEveryAccessor()
+      throws Exception {
+    String cause = "; caused by java.lang.StackOverflowError: " + FatalErrorProviderFixture.MESSAGE;
+    List<List<Class<? extends AlgorithmProvider>>> cases =
+        List.of(
+            List.of(FatalErrorProviderFixture.class),
+            List.of(MissingLibraryProviderFixture.class, FatalErrorProviderFixture.class));
+    for (List<Class<? extends AlgorithmProvider>> providers : cases) {
+      try (IsolatedCrypto isolated = isolated(providers)) {
+        Throwable first = isolated.failureOf("link");
+        assertThat(first)
+            .as(providers.toString())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageStartingWith("crypto registry could not be built: ")
+            .hasMessageEndingWith(cause);
+        if (providers.size() == 2) {
+          assertThat(first)
+              .as(providers.toString())
+              .hasMessageContaining("exactly one AlgorithmProvider expected, found 2");
+          assertThat(first.getCause().getSuppressed())
+              .as(providers.toString())
+              .singleElement()
+              .isInstanceOf(ServiceConfigurationError.class)
+              .extracting(Throwable::getCause)
+              .isInstanceOf(StackOverflowError.class);
+        } else {
+          assertThat(first)
+              .hasCauseInstanceOf(ServiceConfigurationError.class)
+              .hasRootCauseInstanceOf(StackOverflowError.class);
+        }
+        for (int round = 0; round < 2; round++) {
+          for (String accessor : ACCESSORS) {
+            assertThat(isolated.failureOf(accessor))
+                .as(accessor + " " + providers)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(first.getMessage())
+                .cause()
+                .isSameAs(first.getCause());
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A VirtualMachineError thrown as itself (here from a lookup) is not kept: it leaves the holder's
+   * static initialiser as it is (the JVM wraps only exceptions, not errors, in
+   * ExceptionInInitializerError), and later callers get the JVM's NoClassDefFoundError.
+   */
+  @Test
+  void anUnwrappedVirtualMachineErrorIsNotKeptButPropagates() throws Exception {
+    try (IsolatedCrypto isolated = isolated(FatalErrorProviderFixture.InLookup.class)) {
+      assertThat(isolated.failureOf("link"))
+          .isExactlyInstanceOf(StackOverflowError.class)
+          .hasMessage(FatalErrorProviderFixture.MESSAGE);
+      for (String accessor : ACCESSORS) {
+        assertThat(isolated.failureOf(accessor))
+            .as(accessor)
+            .isInstanceOf(NoClassDefFoundError.class);
+      }
+    }
+  }
+
   /** A second copy of the crypto classes whose service file lists exactly these providers. */
   @SafeVarargs
   private IsolatedCrypto isolated(Class<? extends AlgorithmProvider>... providers)
       throws Exception {
+    return isolated(List.of(providers));
+  }
+
+  private IsolatedCrypto isolated(List<Class<? extends AlgorithmProvider>> providers)
+      throws Exception {
     List<URL> services = new ArrayList<>();
-    if (providers.length > 0) {
+    if (!providers.isEmpty()) {
       StringBuilder lines = new StringBuilder();
       for (Class<? extends AlgorithmProvider> provider : providers) {
         lines.append(provider.getName()).append('\n');

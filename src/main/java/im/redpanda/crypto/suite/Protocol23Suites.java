@@ -38,6 +38,8 @@ import java.util.StringJoiner;
  */
 public final class Protocol23Suites {
 
+  private static final String SERVICE = "META-INF/services/" + AlgorithmProvider.class.getName();
+
   private Protocol23Suites() {}
 
   /** The suite of the transport link. */
@@ -88,19 +90,63 @@ public final class Protocol23Suites {
     if (found.size() == 1) {
       return found.get(0);
     }
-    String service = "META-INF/services/" + AlgorithmProvider.class.getName();
     if (found.isEmpty()) {
       throw new IllegalStateException(
-          "crypto registry: no AlgorithmProvider registered (" + service + " missing or empty)");
+          "crypto registry: no AlgorithmProvider registered (" + SERVICE + " missing or empty)");
     }
-    List<String> names = found.stream().map(provider -> provider.getClass().getName()).toList();
     throw new IllegalStateException(
-        "crypto registry: exactly one AlgorithmProvider expected, found "
-            + found.size()
-            + " via "
-            + service
-            + ": "
-            + names);
+        several(found.stream().map(provider -> provider.getClass().getName()).toList()));
+  }
+
+  /**
+   * Instantiates the registered providers. With one or none, a failure propagates as it is. With
+   * two or more the configuration is wrong whatever their constructors do, so the error says that
+   * first and names every provider; the failures of their constructors follow, each with its cause
+   * chain, and are attached as suppressed (not as the cause, which would repeat the first one in
+   * {@link #describe}). Without this a constructor that throws would hide that a second provider is
+   * registered at all. Failures that {@code ServiceLoader} raises while it enumerates the providers
+   * (class not found, no public no-arg constructor) still propagate alone, before the count is
+   * known.
+   */
+  static List<AlgorithmProvider> discover() {
+    List<ServiceLoader.Provider<AlgorithmProvider>> registered =
+        ServiceLoader.load(AlgorithmProvider.class, Protocol23Suites.class.getClassLoader())
+            .stream()
+            .toList();
+    if (registered.size() < 2) {
+      return registered.stream().map(ServiceLoader.Provider::get).toList();
+    }
+    List<Throwable> failures = new ArrayList<>();
+    for (ServiceLoader.Provider<AlgorithmProvider> provider : registered) {
+      try {
+        provider.get();
+      } catch (RuntimeException | Error e) {
+        if (fatal(e)) {
+          throw e;
+        }
+        failures.add(e);
+      }
+    }
+    String message = several(registered.stream().map(p -> p.type().getName()).toList());
+    if (failures.isEmpty()) {
+      throw new IllegalStateException(message);
+    }
+    StringJoiner causes = new StringJoiner("; and ");
+    for (Throwable failure : failures) {
+      causes.add(describe(failure));
+    }
+    IllegalStateException error = new IllegalStateException(message + "; " + causes);
+    failures.forEach(error::addSuppressed);
+    throw error;
+  }
+
+  private static String several(List<String> names) {
+    return "crypto registry: exactly one AlgorithmProvider expected, found "
+        + names.size()
+        + " via "
+        + SERVICE
+        + ": "
+        + names;
   }
 
   /** The suites of protocol 23, resolved once. */
@@ -112,10 +158,7 @@ public final class Protocol23Suites {
       Digest nodeSeedExpansion) {
 
     static Resolved load() {
-      List<AlgorithmProvider> found = new ArrayList<>();
-      ServiceLoader.load(AlgorithmProvider.class, Protocol23Suites.class.getClassLoader())
-          .forEach(found::add);
-      SuiteRegistry registry = StandardSuites.registry(sole(found));
+      SuiteRegistry registry = StandardSuites.registry(sole(discover()));
       return new Resolved(
           registry,
           registry
@@ -157,11 +200,27 @@ public final class Protocol23Suites {
   }
 
   /**
+   * Whether the failure itself is a {@link VirtualMachineError} (out of memory, stack overflow,
+   * internal error). That is not ours to keep: it propagates out of the holder's static initialiser
+   * to the first caller, and every later caller gets {@link NoClassDefFoundError}, as before this
+   * check existed. Only the failure itself counts, not its cause chain: a {@link
+   * ServiceConfigurationError} that wraps a {@link VirtualMachineError} from a provider's
+   * constructor is kept and reported by every accessor like any other provider failure, so that the
+   * startup check sees an {@link IllegalStateException} naming the cause.
+   */
+  static boolean fatal(Throwable failure) {
+    return failure instanceof VirtualMachineError;
+  }
+
+  /**
    * Initialisation-on-demand holder. A failure is kept instead of thrown from the static
    * initialiser: otherwise only the first caller would see the cause and every later one a bare
-   * {@link NoClassDefFoundError}. That covers configuration errors ({@link RuntimeException},
-   * {@link ServiceConfigurationError}) and a class path that lacks what an adapter needs ({@link
-   * LinkageError}); other errors (out of memory, stack overflow) are not ours to keep.
+   * {@link NoClassDefFoundError}. That covers every {@link RuntimeException} and every {@link
+   * Error} a provider throws — configuration errors ({@link ServiceConfigurationError}), a class
+   * path that lacks what an adapter needs ({@link LinkageError}), a failed assertion or a
+   * provider's own error type — except a {@link VirtualMachineError} itself (see {@link
+   * Protocol23Suites#fatal}): out of memory or stack overflow is not ours to keep and propagates.
+   * One that {@link ServiceLoader} wrapped because a constructor threw it is kept.
    *
    * <p>While the initialiser runs, the thread that runs it sees both fields unset. That only
    * happens if building the registry itself asks for a suite — a provider or an adapter calling
@@ -177,7 +236,10 @@ public final class Protocol23Suites {
       Throwable failure = null;
       try {
         resolved = Resolved.load();
-      } catch (RuntimeException | ServiceConfigurationError | LinkageError e) {
+      } catch (RuntimeException | Error e) {
+        if (fatal(e)) {
+          throw e;
+        }
         failure = e;
       }
       RESOLVED = resolved;

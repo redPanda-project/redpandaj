@@ -705,10 +705,10 @@ class BoundedContextArchitectureTest {
       Set.of(
           "java.lang.Class",
           "java.lang.Enum",
+          "java.lang.Error", // provider discovery diagnostics (2026-12-21)
           "java.lang.IllegalArgumentException",
           "java.lang.IllegalStateException",
           "java.lang.Integer",
-          "java.lang.LinkageError",
           "java.lang.MatchException",
           "java.lang.Object",
           "java.lang.Record",
@@ -716,6 +716,7 @@ class BoundedContextArchitectureTest {
           "java.lang.String",
           "java.lang.StringBuilder",
           "java.lang.Throwable",
+          "java.lang.VirtualMachineError", // provider discovery diagnostics (2026-12-21)
           "java.nio.ByteBuffer",
           "java.nio.charset.StandardCharsets",
           "java.security.GeneralSecurityException",
@@ -734,8 +735,8 @@ class BoundedContextArchitectureTest {
           "java.util.Map",
           "java.util.Objects",
           "java.util.Optional",
-          "java.util.ServiceConfigurationError",
           "java.util.ServiceLoader",
+          "java.util.ServiceLoader$Provider", // provider discovery diagnostics (2026-12-21)
           "java.util.Set",
           "java.util.SortedMap",
           "java.util.StringJoiner",
