@@ -4,10 +4,14 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.crypt.Utils;
+import java.security.InvalidKeyException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -46,6 +50,44 @@ public final class OutboundAuth {
   /** Safety valve only (forces an early cleanup); not reached in normal operation. */
   private static final int GLOBAL_SAFETY_LIMIT = 100_000;
 
+  /**
+   * Minimum time between two "Signature verification error" lines of the same exception class and
+   * cause class (T211). Checks of that pair that end in the catch-all in between are counted, and
+   * the next emitted line of that pair reports the count. Package-private for tests.
+   */
+  static final long ERROR_LOG_INTERVAL_MS = 10_000L;
+
+  /**
+   * Number of (exception class, cause class) pairs that get a throttle slot of their own; all
+   * further pairs share one slot, so the bookkeeping stays bounded. Package-private for tests.
+   */
+  static final int MAX_THROTTLED_ERROR_CLASSES = 16;
+
+  /** Monotonic millisecond clock of the error-line throttle; injectable for tests. */
+  private final LongSupplier throttleClockMs;
+
+  /**
+   * Throttle slots by (exception class, cause class); at most {@link #MAX_THROTTLED_ERROR_CLASSES}
+   * entries. Guarded by {@link #errorThrottlesLock}.
+   */
+  private final Map<String, ErrorLineThrottle> errorThrottles = new HashMap<>();
+
+  private final Object errorThrottlesLock = new Object();
+
+  /** The slot of every exception class beyond {@link #MAX_THROTTLED_ERROR_CLASSES}. */
+  private final ErrorLineThrottle sharedErrorThrottle;
+
+  /** One throttle slot: time of its last emitted line and the lines left out since then. */
+  private static final class ErrorLineThrottle {
+    private final AtomicLong lastLogMs;
+    private final AtomicInteger suppressed = new AtomicInteger();
+
+    private ErrorLineThrottle(long nowMs) {
+      // the first line of a slot is never held back
+      this.lastLogMs = new AtomicLong(nowMs - ERROR_LOG_INTERVAL_MS);
+    }
+  }
+
   // Replay cache: (ohIdHex + "_" + nonceHex) -> command timestamp
   private final ConcurrentHashMap<String, Long> replayCache = new ConcurrentHashMap<>();
 
@@ -71,7 +113,18 @@ public final class OutboundAuth {
 
   /** For tests that run the check over another verifier. */
   OutboundAuth(Verifier verifier) {
+    this(verifier, () -> System.nanoTime() / 1_000_000L);
+  }
+
+  /** For tests that drive the error-line throttle with their own clock (milliseconds). */
+  OutboundAuth(LongSupplier throttleClockMs) {
+    this(Protocol23Suites.signature().verifier(), throttleClockMs);
+  }
+
+  private OutboundAuth(Verifier verifier, LongSupplier throttleClockMs) {
     this.verifier = Objects.requireNonNull(verifier, "verifier");
+    this.throttleClockMs = Objects.requireNonNull(throttleClockMs, "throttleClockMs");
+    this.sharedErrorThrottle = new ErrorLineThrottle(throttleClockMs.getAsLong());
   }
 
   public enum AuthResult {
@@ -195,8 +248,60 @@ public final class OutboundAuth {
       logger.warn("OutboundAuth: unsupported public key length {} bytes", ohAuthPublicKey.length);
       return false;
     } catch (Exception e) {
-      logger.warn("OutboundAuth: Signature verification error", e);
+      logVerificationError(e);
       return false;
+    }
+  }
+
+  /**
+   * Logs the catch-all case of {@link #verifySignature}: the exception class and message and those
+   * of its cause, at most once per {@link #ERROR_LOG_INTERVAL_MS} per (exception class, cause
+   * class); lines left out in between are counted and reported with the next emitted line of that
+   * pair. The cause matters because a verifier wraps any failure of its library in an {@link
+   * InvalidKeyException}: keyed by the cause, such a failure is not held back by a stream of junk
+   * keys. The expected input error (a key that does not decode, {@link InvalidKeyException}) is
+   * logged without a stack trace; any other class carries its stack trace. Lines are only ever
+   * dropped, never delayed, and the outcome of the check does not depend on the throttle.
+   */
+  private void logVerificationError(Exception e) {
+    long now = throttleClockMs.getAsLong();
+    Throwable cause = e.getCause();
+    // the slot key: exception class and cause class
+    String kind =
+        e.getClass().getName() + (cause == null ? "" : " / " + cause.getClass().getName());
+    ErrorLineThrottle slot = errorThrottleFor(kind, now);
+    long last = slot.lastLogMs.get();
+    if (now - last >= ERROR_LOG_INTERVAL_MS && slot.lastLogMs.compareAndSet(last, now)) {
+      String line =
+          "OutboundAuth: Signature verification error: {} ({} suppressed since the previous line)";
+      String description = cause == null ? String.valueOf(e) : e + " (cause: " + cause + ")";
+      int suppressed = slot.suppressed.getAndSet(0);
+      if (e instanceof InvalidKeyException) {
+        logger.warn(line, description, suppressed);
+      } else {
+        logger.warn(line, description, suppressed, e);
+      }
+    } else {
+      slot.suppressed.incrementAndGet();
+    }
+  }
+
+  /**
+   * The slot of {@code kind} (exception class and cause class): its own while fewer than {@link
+   * #MAX_THROTTLED_ERROR_CLASSES} pairs have one, otherwise the shared slot. Lookup and insertion
+   * run under one lock, so the bound is exact; only the catch-all path takes it.
+   */
+  private ErrorLineThrottle errorThrottleFor(String kind, long nowMs) {
+    synchronized (errorThrottlesLock) {
+      ErrorLineThrottle slot = errorThrottles.get(kind);
+      if (slot == null) {
+        if (errorThrottles.size() >= MAX_THROTTLED_ERROR_CLASSES) {
+          return sharedErrorThrottle;
+        }
+        slot = new ErrorLineThrottle(nowMs);
+        errorThrottles.put(kind, slot);
+      }
+      return slot;
     }
   }
 }

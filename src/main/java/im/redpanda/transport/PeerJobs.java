@@ -183,11 +183,13 @@ public class PeerJobs extends Thread {
 
   /**
    * Closes and drops every {@link PeerInHandshake} that has not completed within {@link
-   * #HANDSHAKE_TIMEOUT_MS}. Package-private so the timeout behaviour is testable without starting
-   * the thread.
+   * #HANDSHAKE_TIMEOUT_MS}, through {@link ConnectionHandler#removePeerInHandshake} so that it also
+   * gives its slot in the cap on half-open handshakes back. Package-private so the timeout
+   * behaviour is testable without starting the thread.
    */
   void reapStaleHandshakes() {
-    serverContext.getConnectionHandler().getPeerInHandshakesLock().lock();
+    ConnectionHandler connectionHandler = serverContext.getConnectionHandler();
+    connectionHandler.getPeerInHandshakesLock().lock();
     try {
       long currentTimeMillis = System.currentTimeMillis();
       ArrayList<PeerInHandshake> toRemove = new ArrayList<>();
@@ -201,9 +203,11 @@ public class PeerJobs extends Thread {
           toRemove.add(peerInHandshake);
         }
       }
-      ConnectionHandler.peerInHandshakes.removeAll(toRemove);
+      for (PeerInHandshake peerInHandshake : toRemove) {
+        connectionHandler.removePeerInHandshake(peerInHandshake);
+      }
     } finally {
-      serverContext.getConnectionHandler().getPeerInHandshakesLock().unlock();
+      connectionHandler.getPeerInHandshakesLock().unlock();
     }
   }
 }

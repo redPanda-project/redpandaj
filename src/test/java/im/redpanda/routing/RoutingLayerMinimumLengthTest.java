@@ -11,7 +11,6 @@ import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
-import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -31,10 +30,9 @@ class RoutingLayerMinimumLengthTest {
 
   /**
    * A garlic message whose encrypted part is exactly the tag, i.e. an empty plaintext, passes the
-   * length check of the parser and authenticates. What happens then is today's behaviour, pinned as
-   * it is: the content parser reads the number of nested messages from the empty plaintext and the
-   * {@link BufferUnderflowException} leaves {@code GMParser.parse} — the old code did the same
-   * (same bound {@code encryptedLength < tag length}, same uncaught {@code getInt()}).
+   * length check of the parser and authenticates. The empty plaintext has no room for the number of
+   * nested messages, so the content parser drops it without nested content and without throwing
+   * (see {@link GarlicNestedContentBoundsTest}).
    */
   @Test
   void garlicMessageWithExactlyTheTagAsCiphertext_isAcceptedByTheParserAndAuthenticates()
@@ -48,12 +46,13 @@ class RoutingLayerMinimumLengthTest {
 
     assertThat(message.isTargetedToUs()).isTrue();
     assertThat(message.decryptPayload()).isEmpty();
-    assertThatThrownBy(message::parseContent).isExactlyInstanceOf(BufferUnderflowException.class);
+    message.parseContent();
     assertThat(message.getGMContent()).isEmpty();
 
     byte[] second = garlicMessageTo(serverContext, new byte[0]);
-    assertThatThrownBy(() -> GMParser.parse(serverContext, second))
-        .isExactlyInstanceOf(BufferUnderflowException.class);
+    GMContent parsed = GMParser.parse(serverContext, second);
+    assertThat(parsed).isInstanceOf(GarlicMessage.class);
+    assertThat(((GarlicMessage) parsed).getGMContent()).isEmpty();
   }
 
   /** One byte less than the tag is refused by the parser; {@code GMParser} drops the packet. */
