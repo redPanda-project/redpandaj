@@ -5,9 +5,10 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
-import im.redpanda.ops.Settings;
 import java.nio.ByteBuffer;
 import java.security.Security;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class RequestPeerListJobTest {
@@ -43,6 +44,25 @@ class RequestPeerListJobTest {
     assertThat(peer.writeBuffer.get(0)).isEqualTo(im.redpanda.core.Command.REQUEST_PEERLIST);
   }
 
+  private static final String INTERVAL_PROPERTY = "redpanda.peerListRequestIntervalMillis";
+
+  private String previousInterval;
+
+  @BeforeEach
+  void clearIntervalProperty() {
+    previousInterval = System.getProperty(INTERVAL_PROPERTY);
+    System.clearProperty(INTERVAL_PROPERTY);
+  }
+
+  @AfterEach
+  void restoreIntervalProperty() {
+    if (previousInterval == null) {
+      System.clearProperty(INTERVAL_PROPERTY);
+    } else {
+      System.setProperty(INTERVAL_PROPERTY, previousInterval);
+    }
+  }
+
   @Test
   void runsEveryThirtySecondsUnlessConfigured() {
     ServerContext ctx = ServerContext.buildDefaultServerContext();
@@ -52,14 +72,9 @@ class RequestPeerListJobTest {
 
   @Test
   void takesTheConfiguredInterval() {
-    long previous = Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS;
-    Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS = 2_000L;
-    try {
-      ServerContext ctx = ServerContext.buildDefaultServerContext();
+    System.setProperty(INTERVAL_PROPERTY, "2000");
+    ServerContext ctx = ServerContext.buildDefaultServerContext();
 
-      assertThat(new RequestPeerListJob(ctx).getReRunDelay()).isEqualTo(2_000L);
-    } finally {
-      Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS = previous;
-    }
+    assertThat(new RequestPeerListJob(ctx).getReRunDelay()).isEqualTo(2_000L);
   }
 }

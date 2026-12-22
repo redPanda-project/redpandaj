@@ -13,7 +13,7 @@ public class RequestPeerListJob extends Job {
   private static final Logger logger = LogManager.getLogger();
 
   public RequestPeerListJob(ServerContext serverContext) {
-    super(serverContext, Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS, true);
+    super(serverContext, Settings.readPeerListRequestIntervalMillis(), true);
   }
 
   @Override

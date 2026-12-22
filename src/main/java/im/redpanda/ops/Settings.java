@@ -71,12 +71,11 @@ public class Settings {
   /**
    * How often a node asks one of its peers for that peer's peer list ({@code RequestPeerListJob}).
    * Overridable without rebuilding via the system property {@code
-   * redpanda.peerListRequestIntervalMillis}, so that a local test network connects up quickly; a
-   * blank, unparsable or non-positive value falls back to the default.
+   * redpanda.peerListRequestIntervalMillis}, given in milliseconds and meant for tests, so that a
+   * local test network connects up quickly; a blank, unparsable or non-positive value falls back to
+   * the default.
    */
-  public static long PEER_LIST_REQUEST_INTERVAL_MILLIS = readPeerListRequestIntervalMillis();
-
-  static long readPeerListRequestIntervalMillis() {
+  public static long readPeerListRequestIntervalMillis() {
     String configured = System.getProperty(PEER_LIST_REQUEST_INTERVAL_PROPERTY);
     if (configured == null || configured.isBlank()) {
       return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
