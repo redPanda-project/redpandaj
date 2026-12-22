@@ -74,6 +74,11 @@ First byte of a decrypted garlic layer, inside a `FLASCHENPOST_V2` (142) packet.
 | `commands.proto` | message | `JobAck` |
 | `commands.proto` | message | `FlaschenpostPut` |
 | `commands.proto` | message | `PandaMessage` |
+| `crypto.proto` | message | `TypedKey` |
+| `crypto.proto` | message | `KeyBundle` |
+| `crypto.proto` | message | `Signature` |
+| `crypto.proto` | message | `SignatureBlock` |
+| `crypto.proto` | message | `SignedKeyBundle` |
 | `outbound.proto` | enum | `Status` |
 | `outbound.proto` | message | `RegisterOhRequest` |
 | `outbound.proto` | message | `RegisterOhResponse` |

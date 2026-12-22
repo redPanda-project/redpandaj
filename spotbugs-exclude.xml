@@ -20,6 +20,14 @@
     <Match>
         <Package name="~im\.redpanda\.(proto|outbound\.v1)"/>
     </Match>
+    <!-- The same for the classes generated from crypto.proto. Their package also holds hand-written
+         classes, which stay analysed. -->
+    <Match>
+        <Package name="im.redpanda.crypto.proto"/>
+        <Not>
+            <Class name="~im\.redpanda\.crypto\.proto\.(CryptoProtoCodec|MalformedCryptoMessageException)(\$.*)?"/>
+        </Not>
+    </Match>
     <!-- im.redpanda.crypto.AlgId is immutable (one final int, no setter). SpotBugs takes it for
          mutable because of its codec method writeTo(ByteBuffer) (a "write..." name counts as a
          mutator) and then reports every algId() getter that returns the field. Only that getter,

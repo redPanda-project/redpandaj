@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package im.redpanda.crypto.proto;
+
+option java_package = "im.redpanda.crypto.proto";
+option java_multiple_files = true;
+option java_outer_classname = "CryptoProto";
+
+// Identity anchor and key bundle (SPEC-crypto-agility §3.2). Ids are unsigned 16-bit values.
+
+message TypedKey {
+  uint32 alg_id = 1;
+  bytes key = 2;
+}
+
+// The operational keys of one identity. Signatures cover the exact serialized bytes of this
+// message, so a receiver verifies the bytes it got and never a re-serialization.
+message KeyBundle {
+  bytes identity_tlv = 1;  // anchor keys, §3.1, exact bytes
+  bytes pow_nonce = 2;     // 8 bytes
+  // Strictly increasing per identity; 1 .. 2^63-1.
+  uint64 seq = 3;
+  // Unix seconds, 1 .. 2^63-1; receivers reject an expired bundle.
+  uint64 not_after = 4;
+  // Operational signature set, strictly ascending by alg_id.
+  repeated TypedKey sig_keys = 5;
+  // Static KEM/DH keys, one per alg_id, strictly ascending by alg_id.
+  repeated TypedKey kem_keys = 6;
+  // ONION suites this node accepts, preference order.
+  repeated uint32 suites = 7;
+  // For signed, rotating onion key entries. Receivers ignore unknown fields; the signature covers
+  // the exact bytes, unknown fields included.
+  reserved 8;
+}
+
+message Signature {
+  uint32 alg_id = 1;
+  bytes sig = 2;
+}
+
+// A composite signature: strictly ascending by alg_id, one entry per signing key.
+message SignatureBlock {
+  repeated Signature sigs = 1;
+}
+
+message SignedKeyBundle {
+  // Serialized KeyBundle; the signed bytes, context "key bundle" under "rp-sig-v1".
+  bytes bundle = 1;
+  SignatureBlock anchor_sigs = 2;  // one per anchor key
+}
