@@ -582,6 +582,11 @@ class BoundedContextArchitectureTest {
   //    `byte[] idBytes()`, `String name(Suite)`, `int idLength(Suite)` — is caught on its first
   //    use from outside, whatever it returns and whatever it is called: only the members of
   //    CRYPTO_MEMBERS_USED_OUTSIDE may be accessed there.
+  //  - ids as numbers outside the codec's wireValue/algId/suiteId, which alone are confined
+  //    (idsBecomeNumbersInTheIdCodecsOnly()): AlgId and SuiteId write themselves into a buffer
+  //    (writeTo) and are read from one (readFrom), and the generated crypto messages hand out and
+  //    take the number (getAlgId, setAlgId, getSuites), also for a message the codec has built.
+  //    Code could branch on such a number, or build a key with an id from a literal.
   //  - ids encoded as other types: a public enum, int or String constant in im.redpanda.crypto
   //    that stands for an algorithm or a suite. javac inlines int and String constants, so their
   //    use leaves no reference at all; an enum constant is a reference, but to a type no rule

@@ -27,6 +27,9 @@ class ProofOfWorkTest {
 
     assertThat(ProofOfWork.satisfies(twelve, ANCHOR.fingerprint(), nonce("000000000000080b")))
         .isTrue();
+    // starts 00 0f: exactly twelve zero bits
+    assertThat(ProofOfWork.satisfies(twelve, ANCHOR.fingerprint(), nonce("00000000000009f3")))
+        .isTrue();
     assertThat(ProofOfWork.satisfies(twelve, ANCHOR.fingerprint(), nonce("00000000000005c8")))
         .isFalse();
   }
