@@ -76,10 +76,12 @@ import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.Equivocation;
 import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
+import im.redpanda.crypto.policy.PolicySigning;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
@@ -1950,7 +1952,8 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.core.PolicyStartup", // chooses the registry of the node's crypto policy
           // forNode: chooses the registry and sets of the node's own identity and passes them down
-          "im.redpanda.crypto.identity.OwnIdentity");
+          "im.redpanda.crypto.identity.OwnIdentity",
+          "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
 
   /**
    * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
@@ -4099,7 +4102,17 @@ class BoundedContextArchitectureTest {
               members(StoredPolicy.class, "IN_USE", "NONE", "OUTDATED", "REJECTED", "UNREADABLE"),
               members(PolicyStoreException.class, "<init>(String)", "<init>(String, Throwable)"),
               members(TrustedRoot.class, "<init>(RootProfile, long, byte[])", "profile()"),
-              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"))
+              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"),
+              // T219: the operator's tool hands names and encoded keys to the signing rules and
+              // gets bytes and lines of text back
+              members(PolicyDraft.class, "<init>(long, List, List)"),
+              members(PolicyDraft.Rule.class, "<init>(String, String, long)"),
+              members(
+                  PolicySigning.class,
+                  "sign(SuiteRegistry, int, List, PolicyDraft, long, Optional)",
+                  "verify(SuiteRegistry, int, List, byte[])",
+                  "describe(SuiteRegistry, byte[])"),
+              members(PolicySigning.Signed.class, "signedPolicy()", "warnings()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

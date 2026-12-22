@@ -60,6 +60,9 @@ class MainBuildBehavesAsBeforeTest {
                 .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
                 .importPackagesOf(Updater.class))
         .isNotEmpty()
+        // the operator's command line tool; the node never runs it
+        .filteredOn(
+            type -> !type.getName().startsWith(Updater.class.getPackageName() + ".PolicyTool"))
         .allSatisfy(
             type ->
                 assertThat(type.getDirectDependenciesFromSelf())
