@@ -72,6 +72,8 @@ import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
+import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.KeyBundle;
@@ -92,6 +94,7 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol23Suites$DollarFixture;
 import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.RootSignatureSet;
 import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.Suite;
@@ -190,8 +193,7 @@ class BoundedContextArchitectureTest {
     "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
     "im.redpanda.crypto.proto", // MS-CA schema: generated from crypto.proto, plus its codec
     "im.redpanda.crypto.identity", // MS-CA anchor, fingerprint, proof of work, bundle codec
-    // MS-CA phase 2 also adds im.redpanda.crypto.policy (spec §8.1); it gets its entry together
-    // with its first class.
+    "im.redpanda.crypto.policy", // MS-CA root profiles and the signed crypto policy
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
@@ -531,12 +533,6 @@ class BoundedContextArchitectureTest {
   // BcProviderRegistration, the entry points, the state helpers) is classOrNestedIn(..): the class
   // and the classes nested in it by the class file's attributes, never a name pattern — a top-level
   // class named App$Zz is legal Java and is no part of App (round 1 pass 2, finding 6).
-  //
-  // crypto.policy arrives later in phase 2 and is deliberately not in CONTEXT_PACKAGES yet (an
-  // entry without classes would only hide a typo). It falls under CRYPTO_CORE, so the rules
-  // "outside im.redpanda.crypto.." exempt it: with its CONTEXT_PACKAGES entry it needs its row in
-  // cryptoPackagesFollowTheirDependencyTable() (spec §8.1: on crypto, crypto.suite, crypto.proto),
-  // or a class there is held to nothing but IMPURE_JDK_MEMBERS.
   //
   // All rules run on the production classes: every class file of the output directory, in whatever
   // package (allClassesUnder(productionClassesRoot())), so a facade around a crypto library in a
@@ -1061,9 +1057,9 @@ class BoundedContextArchitectureTest {
    * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
    * adapters only the ports (and their libraries), the schema package only the ports and protobuf
    * (its generated classes also {@link #GENERATED_PROTO_JDK_CLASSES}), the identity package only
-   * the ports, the registry, the schema and, of protobuf, {@code ByteString}. {@code crypto.suite}
-   * in particular must not see an adapter: port implementations reach it through the {@code
-   * AlgorithmProvider} SPI.
+   * the ports, the registry, the schema and, of protobuf, {@code ByteString}, the policy package
+   * the same. {@code crypto.suite} in particular must not see an adapter: port implementations
+   * reach it through the {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
@@ -1160,6 +1156,22 @@ class BoundedContextArchitectureTest {
             .because(
                 "anchor and bundle are formats and rules over the ports and the registry (MS-CA"
                     + " §8.1): no adapter, no context, no library");
+    ArchRule policy =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.policy")
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.policy",
+                        "im.redpanda.crypto.proto",
+                        "im.redpanda.crypto.suite")
+                    .or(PURE_JDK)
+                    .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
+            .because(
+                "the policy is a format and rules over the ports and the registry (MS-CA §8.1):"
+                    + " no adapter, no context, no library, no logging");
     return CompositeArchRule.of(ports)
         .and(suites)
         .and(generator)
@@ -1167,6 +1179,7 @@ class BoundedContextArchitectureTest {
         .and(codec)
         .and(generated)
         .and(identity)
+        .and(policy)
         .and(cryptoPackagesCallNoBannedJdkMethod());
   }
 
@@ -1805,7 +1818,8 @@ class BoundedContextArchitectureTest {
                 .or(constructorOf(E2eSuite.class))
                 .or(constructorOf(SignatureScheme.class))
                 .or(constructorOf(SignatureSet.class))
-                .or(constructorOf(SignatureSet.Member.class)))
+                .or(constructorOf(SignatureSet.Member.class))
+                .or(constructorOf(RootSignatureSet.class)))
         .orShould()
         .dependOnClassesThat()
         .areAssignableTo(SuiteRegistry.Builder.class)
@@ -1849,6 +1863,7 @@ class BoundedContextArchitectureTest {
                 .or(member(Suite.class, "layer", "name", "id"))
                 .or(member(SignatureScheme.class, "name"))
                 .or(member(SignatureSet.class, "name", "algIds"))
+                .or(member(RootSignatureSet.class, "name", "algIds"))
                 .or(member(SuiteRegistry.class, "algorithmName", "shipped"))
                 .or(ALG_ID_OF_A_CRYPTO_TYPE))
         .because(
@@ -2285,7 +2300,8 @@ class BoundedContextArchitectureTest {
                 BcAlgorithmProvider.class,
                 CryptoProtoCodec.class,
                 KeyBundle.class,
-                BundleContent.class));
+                BundleContent.class,
+                RootProfile.class));
     classes.addAll(List.of(offenderAndTargets));
     return new ClassFileImporter().importClasses(classes);
   }
@@ -2432,6 +2448,21 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("com.google.protobuf.CodedInputStream")
         .satisfies(
             e -> assertThat(e.getMessage()).doesNotContain("<" + BundleContent.class.getName()));
+  }
+
+  @Test
+  void cryptoRule_rejectsAPolicyClassThatReachesIntoAContextAnAdapterOrALibrary() {
+    JavaClasses offender =
+        cryptoClassesWith(PolicyLibraryFixture.class, Peer.class, BcAlgorithmProvider.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PolicyLibraryFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName())
+        .hasMessageContaining("org.bouncycastle.crypto.digests.SHA256Digest")
+        .hasMessageContaining("com.google.protobuf.CodedInputStream")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + RootProfile.class.getName()));
   }
 
   @Test
@@ -3353,7 +3384,9 @@ class BoundedContextArchitectureTest {
       boolean generator = REGISTRY_GENERATOR.test(javaClass);
       boolean schema = resideInAPackage("im.redpanda.crypto.proto").test(javaClass);
       boolean protoc = GENERATED_PROTO.test(javaClass);
-      boolean identity = resideInAPackage("im.redpanda.crypto.identity").test(javaClass);
+      boolean identity =
+          resideInAnyPackage("im.redpanda.crypto.identity", "im.redpanda.crypto.policy")
+              .test(javaClass);
       for (JavaClass target : foreignDependencies(javaClass)) {
         String name = target.getName();
         if (schema && target.getPackageName().equals(PROTOBUF)
@@ -4037,7 +4070,8 @@ class BoundedContextArchitectureTest {
                           OnionSuite.class,
                           E2eSuite.class,
                           SignatureScheme.class,
-                          SignatureSet.class),
+                          SignatureSet.class,
+                          RootSignatureSet.class),
                       PORTS.stream())
                   .anyMatch(javaClass::isAssignableTo));
 
