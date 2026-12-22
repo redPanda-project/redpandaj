@@ -7,6 +7,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.Layer;
@@ -38,6 +39,17 @@ class Protocol23SuitesTest {
     assertThat(Protocol23Suites.onion().name()).isEqualTo("O-C1");
     assertThat(Protocol23Suites.e2e().name()).isEqualTo("E-C1");
     assertThat(Protocol23Suites.signature().name()).isEqualTo("S-C");
+  }
+
+  /** §3.3: the node seed expansion is the registry's fixed purpose, SHA-256 under protocol 23. */
+  @Test
+  void theNodeSeedExpansionIsTheRegistryValue() {
+    Digest expansion = Protocol23Suites.nodeSeedExpansion();
+
+    assertThat(Protocol23Suites.registry().fixedPurposeDigest(StandardSuites.NODE_SEED_EXPANSION))
+        .containsSame(expansion);
+    assertThat(expansion.algId()).isEqualTo(AlgId.of(0x0501));
+    assertThat(expansion.length()).isEqualTo(32);
   }
 
   @Test
@@ -134,6 +146,11 @@ class Protocol23SuitesTest {
 
     @Override
     public Optional<Kdf> kdf(AlgId algId) {
+      return Optional.empty();
+    }
+
+    @Override
+    public Optional<Digest> digest(AlgId algId) {
       return Optional.empty();
     }
   }

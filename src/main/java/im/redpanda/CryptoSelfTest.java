@@ -3,6 +3,7 @@ package im.redpanda;
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AeadAuthenticationException;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.Verifier;
@@ -24,9 +25,10 @@ import java.util.Objects;
  * (an incomplete BouncyCastle in the jar) would otherwise only show at the first handshake, garlic
  * message or identity load.
  *
- * <p>Each port of each suite and of the signature scheme computes one fixed, published vector. No
- * step draws randomness or touches a file: keys come from the vectors, the AEAD nonce is the
- * vector's, and Ed25519 signatures are deterministic. Only port methods are used.
+ * <p>Each port of each suite and of the signature scheme, and the node seed expansion digest,
+ * computes one fixed, published vector. No step draws randomness or touches a file: keys come from
+ * the vectors, the AEAD nonce is the vector's, and Ed25519 signatures are deterministic. Only port
+ * methods are used.
  *
  * <p>Besides the positive vectors, the two security-relevant directions are checked negatively: the
  * verifier must reject the RFC 8032 TEST 1 signature with one bit flipped, and the AEAD must refuse
@@ -55,7 +57,7 @@ final class CryptoSelfTest {
   private static final byte[] HKDF_OKM =
       hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
 
-  // FIPS 180-2 appendix B.1 (SHA-256 of "abc"), the suites' hash
+  // FIPS 180-2 appendix B.1 (SHA-256 of "abc"), the suites' hash and the node seed expansion
   private static final byte[] SHA256_INPUT = {'a', 'b', 'c'};
   private static final byte[] SHA256_DIGEST =
       hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -114,6 +116,7 @@ final class CryptoSelfTest {
     check("Protocol23Suites.e2e()", e2e.keyAgreement(), e2e.kdf(), e2e.aead(), checked);
     SignatureScheme signature = Protocol23Suites.signature();
     check("Protocol23Suites.signature()", signature.signer(), signature.verifier(), checked);
+    check("Protocol23Suites.nodeSeedExpansion()", Protocol23Suites.nodeSeedExpansion(), checked);
     return checked;
   }
 
@@ -197,6 +200,14 @@ final class CryptoSelfTest {
                 ED25519_MESSAGE.clone(),
                 ED25519_FORGED_SIGNATURE.clone()));
     checked.add(scheme);
+  }
+
+  private static void check(String purpose, Digest digest, List<String> checked) {
+    expect(
+        purpose + " hash (SHA-256 of \"abc\")",
+        SHA256_DIGEST,
+        () -> digest.hash(SHA256_INPUT.clone()));
+    checked.add(purpose);
   }
 
   /** One step of a vector: computes a value from fixed inputs. */

@@ -50,6 +50,17 @@ class CryptoRegistryTest {
         CryptoRegistry.renderJson(standard), resource(CryptoRegistry.JSON_RESOURCE), OUT_OF_DATE);
   }
 
+  @Test
+  void theMarkdownEndsWithTheValuesSection() {
+    assertThat(CryptoRegistry.renderMarkdown(standard))
+        .contains("(format version 2)")
+        .endsWith(
+            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: none"
+                + " yet\n- anchorSets: none yet\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
+                + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion"
+                + " `0x0501`\n");
+  }
+
   /**
    * Self-check of the two drift tests above: a registry with one more row renders differently, so a
    * row added to {@link StandardSuites} without regenerating cannot go unnoticed.
@@ -86,7 +97,7 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .isEqualTo(CryptoRegistry.renderMarkdown(standard))
         .doesNotContain("\r")
-        .endsWith("|\n");
+        .endsWith("`\n");
     assertThat(CryptoRegistry.renderJson(standard))
         .isEqualTo(CryptoRegistry.renderJson(standard))
         .doesNotContain("\r")
@@ -107,8 +118,24 @@ class CryptoRegistryTest {
             "testOnlySuiteIds",
             "algorithms",
             "suites",
-            "signatureSchemes");
-    assertThat(root.get("formatVersion").getAsInt()).isEqualTo(1);
+            "signatureSchemes",
+            "values");
+    assertThat(root.get("formatVersion").getAsInt()).isEqualTo(2);
+    assertThat(root.getAsJsonObject("values").keySet())
+        .containsExactly("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
+    JsonObject values = root.getAsJsonObject("values");
+    for (String section : List.of("limits", "lifetimes", "signatureSets", "anchorSets")) {
+      assertThat(values.getAsJsonObject(section).keySet()).isEmpty();
+    }
+    JsonObject fixedPurpose = values.getAsJsonObject("fixedPurpose");
+    assertThat(fixedPurpose.keySet())
+        .containsExactly(
+            "fingerprint", "proofOfWork", "negativeCache", "updateDigest", "nodeSeedExpansion");
+    assertThat(fixedPurpose.get("fingerprint").getAsString()).isEqualTo("0x0501");
+    assertThat(fixedPurpose.get("proofOfWork").getAsString()).isEqualTo("0x0501");
+    assertThat(fixedPurpose.get("negativeCache").getAsString()).isEqualTo("0x0501");
+    assertThat(fixedPurpose.get("updateDigest").getAsString()).isEqualTo("0x0502");
+    assertThat(fixedPurpose.get("nodeSeedExpansion").getAsString()).isEqualTo("0x0501");
     assertThat(root.get("phase").getAsInt()).isEqualTo(1);
     assertThat(root.get("generatedFrom").getAsString()).isEqualTo(StandardSuites.class.getName());
     assertThat(root.getAsJsonArray("notes").toString())
@@ -119,7 +146,8 @@ class CryptoRegistryTest {
         .isEqualTo("0xFFFF");
 
     JsonArray algorithms = root.getAsJsonArray("algorithms");
-    assertThat(ids(algorithms)).containsExactly("0x0181", "0x0201", "0x0301", "0x0401");
+    assertThat(ids(algorithms))
+        .containsExactly("0x0181", "0x0201", "0x0301", "0x0401", "0x0501", "0x0502");
     LinkSuite link = Protocol23Suites.link();
     JsonObject x25519 = algorithms.get(0).getAsJsonObject();
     assertThat(x25519.get("role").getAsString()).isEqualTo("DH");
@@ -159,6 +187,13 @@ class CryptoRegistryTest {
     JsonObject hkdf = algorithms.get(3).getAsJsonObject();
     assertThat(hkdf.get("role").getAsString()).isEqualTo("KDF");
     assertLengths(hkdf, "hash", link.kdf().hashLength(), "maxExpand", link.kdf().maxExpandLength());
+    String[] fixedPurposes = {"fingerprint", "updateDigest"};
+    for (int i = 0; i < fixedPurposes.length; i++) {
+      JsonObject digest = algorithms.get(4 + i).getAsJsonObject();
+      assertThat(digest.get("role").getAsString()).isEqualTo("HASH");
+      assertLengths(
+          digest, "hash", standard.fixedPurposeDigest(fixedPurposes[i]).orElseThrow().length());
+    }
 
     JsonArray suites = root.getAsJsonArray("suites");
     assertThat(ids(suites)).containsExactly("0x0100", "0x0201", "0x0301");
@@ -219,15 +254,20 @@ class CryptoRegistryTest {
     assertThat(notes.get(6)).startsWith("Suite ids 0xFF00-0xFFFF are test-only");
     assertThat(notes.get(7))
         .startsWith("The LINK row 0x0100 L-P23 is the link of protocol 23")
-        .contains("L-C1 (0x0101 in SPEC-crypto-agility 2.3")
-        .contains("is not in phase 1");
+        .contains("L-C1 (0x0101) and L-C2 (0x0102) are reserved ids")
+        .contains("L-H1 (0x0111) and L-H2 (0x0112)")
+        .contains("RP-MLKEM1024-X25519 (algorithm 0x0120)");
     assertThat(notes.get(8))
         .isEqualTo(
             "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and"
                 + " suite ids are separate namespaces, so one number can name both: 0x0201 is"
                 + " Ed25519 (RFC 8032) in the algorithm table and O-C1 in the suite table.");
     assertThat(notes.get(9)).contains("notes, purpose and usedFor are informative");
-    assertThat(notes).hasSize(10);
+    assertThat(notes.get(10))
+        .contains("limits, lifetimes, signatureSets, anchorSets, fixedPurpose")
+        .contains("A mirror compares values exactly and fails on an unknown key")
+        .contains("does not raise formatVersion but needs a mirror sync");
+    assertThat(notes).hasSize(11);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
@@ -275,12 +315,12 @@ class CryptoRegistryTest {
     JsonObject root = JsonParser.parseString(CryptoRegistry.renderJson(standard)).getAsJsonObject();
 
     assertThat(CryptoRegistry.notes(standard).get(1))
-        .contains("No suite uses a KEM")
+        .contains("No suite uses a KEM yet (format 2 has the role KEM")
         .contains("X25519 DHKEM (0x0101");
     assertThat(ids(root.getAsJsonArray("algorithms"))).doesNotContain("0x0101");
     assertThat(ids(root.getAsJsonArray("suites")))
-        .as("no L-C1 in phase 1")
-        .doesNotContain("0x0101");
+        .as("L-C1 and L-C2 are reserved, not shipped")
+        .doesNotContain("0x0101", "0x0102");
     for (JsonElement algorithm : root.getAsJsonArray("algorithms")) {
       assertThat(algorithm.getAsJsonObject().get("role").getAsString()).isNotEqualTo("KEM");
     }

@@ -4,6 +4,7 @@ import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
@@ -23,17 +24,23 @@ import java.util.function.Function;
  *   <li>{@code 0x0100} L-P23, {@code 0x0201} O-C1, {@code 0x0301} E-C1 — key agreement <b>raw</b>
  *       X25519 ({@code 0x0181}, not the DHKEM {@code 0x0101}), AES-256-GCM ({@code 0x0301}),
  *       HKDF-SHA-256 ({@code 0x0401});
- *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures.
+ *   <li>the signature scheme S-C: Ed25519 ({@code 0x0201}), raw signatures;
+ *   <li>the fixed-purpose hashes of §8.2: SHA-256 ({@code 0x0501}) for fingerprint, proof of work
+ *       and negative cache, SHA-512 ({@code 0x0502}) for the update digest; and SHA-256 for the
+ *       node seed expansion of §3.3 (the X25519 key of {@code NodeId.fromSeed} is SHA-256 of the
+ *       seed).
  * </ul>
  *
- * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3, coordinator decision of 2026-12-13): the
- * LINK suite {@code 0x0101} L-C1 is the suite of the new handshake and uses the X25519 DHKEM; it
- * enters the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
+ * <p><b>L-P23, not L-C1</b> (SPEC-crypto-agility §2.3): {@code 0x0101} L-C1 and {@code 0x0102} L-C2
+ * are reserved ids and are not shipped; the LINK suites of protocol 24 are {@code 0x0111} L-H1 and
+ * {@code 0x0112} L-H2 over the named hybrid KEM RP-MLKEM1024-X25519 ({@code 0x0120}), and they
+ * enter the registry with phase 2. Today's protocol-23 link runs raw X25519 and therefore has its
  * own row {@code 0x0100} L-P23, which is deleted with protocol 23 at the flag day. A registry id is
- * never redefined. O-C1 and E-C1 keep raw X25519 as their composition and are listed as specified.
+ * never redefined; {@code crypto-registry-published.txt} keeps every published row. O-C1 and E-C1
+ * keep raw X25519 as their composition and are listed as specified.
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
- * shared with the light client. Reserved and post-quantum rows arrive with their phases.
+ * shared with the light client. Post-quantum rows arrive with their phases.
  *
  * <p>Access is restricted (§8.2): protocol code never calls this class and never names an id — it
  * goes through {@link Protocol23Suites}. The class is package-private, so the compiler enforces
@@ -41,7 +48,7 @@ import java.util.function.Function;
  */
 final class StandardSuites {
 
-  /** The protocol-23 link; never reuse 0x0101 (L-C1, phase 2) for it. */
+  /** The protocol-23 link; never reuse the reserved 0x0101 (L-C1) or 0x0102 (L-C2) for it. */
   static final SuiteId L_P23 = SuiteId.of(0x0100);
 
   static final SuiteId O_C1 = SuiteId.of(0x0201);
@@ -54,6 +61,22 @@ final class StandardSuites {
   private static final AlgId ED25519 = AlgId.of(0x0201);
   private static final AlgId AES_256_GCM = AlgId.of(0x0301);
   private static final AlgId HKDF_SHA_256 = AlgId.of(0x0401);
+  private static final AlgId SHA_256 = AlgId.of(0x0501);
+  private static final AlgId SHA_512 = AlgId.of(0x0502);
+
+  /** The fixed purposes of SPEC-crypto-agility §8.2, in registry order. */
+  static final String FINGERPRINT = "fingerprint";
+
+  static final String PROOF_OF_WORK = "proofOfWork";
+  static final String NEGATIVE_CACHE = "negativeCache";
+  static final String UPDATE_DIGEST = "updateDigest";
+
+  /**
+   * SPEC-crypto-agility §3.3 "the seed expansion per algorithm fixed in the registry": the hash
+   * that turns a node seed into the private key of the key agreement (protocol 23: SHA-256 of the
+   * seed is the X25519 key; the signing key is the seed itself).
+   */
+  static final String NODE_SEED_EXPANSION = "nodeSeedExpansion";
 
   /** Size of one garlic packet on the wire under O-C1, in bytes. */
   private static final int O_C1_CELL_SIZE = 2048;
@@ -82,12 +105,21 @@ final class StandardSuites {
         require(provider.signer(ED25519), Signer::algId, "SIG (signer)", ED25519, provider);
     Verifier ed25519Verifier =
         require(provider.verifier(ED25519), Verifier::algId, "SIG (verifier)", ED25519, provider);
+    Digest sha256 = require(provider.digest(SHA_256), Digest::algId, "HASH", SHA_256, provider);
+    Digest sha512 = require(provider.digest(SHA_512), Digest::algId, "HASH", SHA_512, provider);
 
     return SuiteRegistry.builder()
         .algorithm(X25519_RAW, "X25519 Diffie-Hellman (raw, RFC 7748)")
         .algorithm(ED25519, "Ed25519 (RFC 8032)")
         .algorithm(AES_256_GCM, "AES-256-GCM")
         .algorithm(HKDF_SHA_256, "HKDF-SHA-256 (RFC 5869; SHA-256 is the suite's hash)")
+        .algorithm(SHA_256, "SHA-256 (FIPS 180-4)")
+        .algorithm(SHA_512, "SHA-512 (FIPS 180-4)")
+        .fixedPurpose(FINGERPRINT, sha256)
+        .fixedPurpose(PROOF_OF_WORK, sha256)
+        .fixedPurpose(NEGATIVE_CACHE, sha256)
+        .fixedPurpose(UPDATE_DIGEST, sha512)
+        .fixedPurpose(NODE_SEED_EXPANSION, sha256)
         .link(
             new LinkSuite(
                 L_P23,

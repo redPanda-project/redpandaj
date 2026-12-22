@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -31,16 +32,29 @@ import java.util.stream.IntStream;
  * informative only (a mirror, the light client's registry test, must not compare them). An
  * algorithm is addressed by the pair {@code (id, role)}, a suite by its {@code id}. The role of a
  * reference to an algorithm is fixed by the field that holds it: {@code keyAgreement} carries its
- * {@code role} explicitly, {@code aead} is role {@code AEAD}, {@code kdf} role {@code KDF}, and the
- * {@code algorithms} of a signature scheme are role {@code SIG}. Algorithm ids and suite ids are
- * separate namespaces — {@code 0x0201} is the algorithm Ed25519 and the suite O-C1. Ids are written
- * by the registry itself ({@link RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
+ * {@code role} explicitly ({@code DH}, or {@code KEM} for a LINK row over a KEM), {@code aead} is
+ * role {@code AEAD}, {@code kdf} role {@code KDF}, and the {@code algorithms} of a signature scheme
+ * are role {@code SIG}. Algorithm ids and suite ids are separate namespaces — {@code 0x0201} is the
+ * algorithm Ed25519 and the suite O-C1. Ids are written by the registry itself ({@link
+ * RegistryAlgorithms#hex(AlgId)}), never through {@code toString()}.
  *
- * <p><b>Ids are never redefined</b> (a statement of the notes). Nothing checks it yet: the drift
- * test compares the files with what the code generates today, so changing the composition of a row
- * or reusing a retired id and regenerating stays green, and the files carry no list of retired ids.
- * Whoever changes or removes a row must keep its id retired by hand; an append-only ledger of every
- * published row, checked by a test, is open (review 02-4).
+ * <p><b>Values</b> (format version 2): the top-level {@code values} object holds the registry
+ * values that are not rows (SPEC-crypto-agility §8, {@code fixedPurpose} from §8.2), in five
+ * objects in a fixed order: {@code limits}, {@code lifetimes}, {@code signatureSets}, {@code
+ * anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or seconds,
+ * algorithm ids are {@code 0xNNNN} strings. A mirror compares {@code values} exactly and fails on a
+ * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
+ * needs a mirror sync. All five are empty until later steps fill them.
+ *
+ * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
+ * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
+ * name and lengths; for a suite layer, id, name, key agreement (role and id), AEAD, KDF and sizes.
+ * {@code PublishedRowsTest} fails if a row of the registry has no line for its (id, role) or suite
+ * id, if that line differs from the row in any of these fields, or if the ledger holds a line twice
+ * or two lines for one (id, role) or suite id. So a row of this registry cannot change its name or
+ * composition under a published id. Whether a line was edited or deleted relative to an earlier
+ * release is not checked (that needs the previous release's ledger); rows may leave the registry,
+ * their lines stay.
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
@@ -48,6 +62,9 @@ import java.util.stream.IntStream;
  * mvn -q -DskipTests package
  * java -cp target/redpanda.jar im.redpanda.crypto.suite.CryptoRegistry
  * }</pre>
+ *
+ * <p>and append a line to {@value #PUBLISHED_PATH} for every new row (by hand; never edit or delete
+ * a line).
  */
 public final class CryptoRegistry {
 
@@ -56,10 +73,15 @@ public final class CryptoRegistry {
 
   public static final String JSON_PATH = "src/main/resources/crypto-registry.json";
 
+  /** The append-only ledger of published rows; maintained by hand, not generated. */
+  public static final String PUBLISHED_PATH = "src/main/resources/crypto-registry-published.txt";
+
   /** Class path locations of the same files, for tests and runtime lookups. */
   public static final String MARKDOWN_RESOURCE = "/crypto-registry.md";
 
   public static final String JSON_RESOURCE = "/crypto-registry.json";
+
+  public static final String PUBLISHED_RESOURCE = "/crypto-registry-published.txt";
 
   /** How to regenerate; shown in the generated files and by the drift test. */
   public static final String REGENERATE_COMMAND =
@@ -68,9 +90,15 @@ public final class CryptoRegistry {
 
   /**
    * Version of the JSON layout. Raised when a field is renamed, removed or changes meaning; adding
-   * a field or a row does not raise it.
+   * a field or a row does not raise it. Version 2 (SPEC-crypto-agility §8) adds the role {@code
+   * KEM} and the {@code values} section; the spec fixes the number, so a mirror can tell a registry
+   * that may hold KEM rows from one that cannot.
    */
-  static final int FORMAT_VERSION = 1;
+  static final int FORMAT_VERSION = 2;
+
+  /** The objects of the top-level {@code values} section, in file order. */
+  static final List<String> VALUE_SECTIONS =
+      List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
 
   /** The MS-CA phase whose content the standard registry holds. */
   private static final int PHASE = 1;
@@ -87,20 +115,22 @@ public final class CryptoRegistry {
    * The notes at the top of both files. Ids, names and lists of rows in the notes are read from the
    * registry (and from {@link SuiteId} for the id layout). The prose around them is fixed text, and
    * some of it makes claims about the rows: the LINK note says that every LINK row it lists is the
-   * link of protocol 23 over raw X25519 and that L-C1 is not in this phase. {@code
+   * link of protocol 23 over raw X25519 and that the reserved L-C1 and L-C2 are not shipped. {@code
    * CryptoRegistryTest} asserts each such claim against the registry (no KEM and no algorithm
-   * {@code 0x0101} in use, no suite {@code 0x0101} L-C1, the only LINK row is protocol 23's link
-   * over raw X25519, signatures are the signer's raw output, the test-only range is contiguous), so
-   * a row that falsifies a note (an L-C1 row in phase 2) fails that test until the note is
+   * {@code 0x0101} in use, no suite {@code 0x0101} or {@code 0x0102}, the only LINK row is protocol
+   * 23's link over raw X25519, signatures are the signer's raw output, the test-only range is
+   * contiguous), so a row that falsifies a note (L-H1 in phase 2) fails that test until the note is
    * rewritten.
    */
   static List<String> notes(SuiteRegistry registry) {
-    StringJoiner keyAgreements = new StringJoiner(", ");
-    Set<AlgId> seen = new LinkedHashSet<>();
+    StringJoiner dhAlgorithms = new StringJoiner(", ");
+    StringJoiner kemAlgorithms = new StringJoiner(", ");
+    Set<String> seen = new LinkedHashSet<>();
     for (Suite suite : registry.suites()) {
-      AlgId algId = RegistryAlgorithms.keyAgreementOf(suite).algId();
-      if (seen.add(algId)) {
-        keyAgreements.add(hex(algId) + " " + nameOf(registry, algId));
+      RegistryAlgorithms.Row row = RegistryAlgorithms.keyAgreementRowOf(suite);
+      if (seen.add(row.role() + " " + hex(row.id()))) {
+        String entry = hex(row.id()) + " " + nameOf(registry, row.id());
+        (row.role().equals(RegistryAlgorithms.ROLE_KEM) ? kemAlgorithms : dhAlgorithms).add(entry);
       }
     }
     StringJoiner e2eRows = new StringJoiner(", ");
@@ -124,12 +154,8 @@ public final class CryptoRegistry {
         "MS-CA phase "
             + PHASE
             + " (crypto core): this registry lists exactly what the node ships today under"
-            + " protocol 23. Reserved, drill and post-quantum rows arrive with their phases.",
-        "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
-            + " through the suite's KDF: algorithm "
-            + keyAgreements
-            + ". No suite uses a KEM; in particular the X25519 DHKEM (0x0101 in"
-            + " SPEC-crypto-agility 2.2) is not shipped.",
+            + " protocol 23. Drill and post-quantum rows arrive with their phases.",
+        keyAgreementNote(dhAlgorithms, kemAlgorithms),
         "The signature scheme "
             + registry.signature().name()
             + " is one algorithm producing "
@@ -156,16 +182,45 @@ public final class CryptoRegistry {
         "The LINK row "
             + protocol23Links
             + " is the link of protocol 23 (raw X25519) and is removed with protocol 23 at the"
-            + " flag day. L-C1 (0x0101 in SPEC-crypto-agility 2.3, the new handshake over the"
-            + " X25519 DHKEM) is not in phase "
-            + PHASE
-            + "; it arrives with phase 2. A registry id is never redefined.",
+            + " flag day. L-C1 (0x0101) and L-C2 (0x0102) are reserved ids in SPEC-crypto-agility"
+            + " 2.3 and are not shipped; protocol 24 uses L-H1 (0x0111) and L-H2 (0x0112) over"
+            + " the named hybrid KEM RP-MLKEM1024-X25519 (algorithm 0x0120), which arrive with"
+            + " phase 2. A registry id is never redefined.",
         "Algorithms are addressed by the pair (id, role), suites by id. Algorithm ids and suite"
             + " ids are separate namespaces"
             + sharedNumberExample(registry)
             + ".",
         "The prose fields notes, purpose and usedFor are informative; a mirror of this registry"
-            + " must not compare them.");
+            + " must not compare them.",
+        "Values (JSON values, format 2) hold registry values that are not rows: "
+            + String.join(", ", VALUE_SECTIONS)
+            + ". Keys are lower camel case, integers are bytes or seconds, algorithm ids are"
+            + " 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a"
+            + " new key inside values does not raise formatVersion but needs a mirror sync.");
+  }
+
+  /**
+   * The key agreement note, split by role: the DH algorithms of the DH rows and, only if a row uses
+   * a KEM, the KEM algorithms of the KEM rows.
+   */
+  private static String keyAgreementNote(StringJoiner dhAlgorithms, StringJoiner kemAlgorithms) {
+    if (kemAlgorithms.length() == 0) {
+      return "Key agreement of every suite is a raw Diffie-Hellman whose shared secret always goes"
+          + " through the suite's KDF: algorithm "
+          + dhAlgorithms
+          + ". No suite uses a KEM yet (format 2 has the role KEM for the protocol-24 rows); in"
+          + " particular the X25519 DHKEM (0x0101 in SPEC-crypto-agility 2.2) is not shipped.";
+    }
+    String kemSentence =
+        "Key agreement of every KEM row is a KEM: algorithm " + kemAlgorithms + ".";
+    if (dhAlgorithms.length() == 0) {
+      return kemSentence;
+    }
+    return "Key agreement of every DH row is a raw Diffie-Hellman whose shared secret always goes"
+        + " through the suite's KDF: algorithm "
+        + dhAlgorithms
+        + ". "
+        + kemSentence;
   }
 
   /** The first suite whose number is also an algorithm's number, as an example clause, or "". */
@@ -192,7 +247,7 @@ public final class CryptoRegistry {
         .mapToObj(SuiteId::of)
         .filter(SuiteId::isTestOnly)
         .findFirst()
-        .orElseThrow();
+        .orElseThrow(() -> new IllegalStateException("SuiteId accepts no test-only suite id"));
   }
 
   /** The highest suite id {@link SuiteId#isTestOnly()} accepts. */
@@ -201,7 +256,7 @@ public final class CryptoRegistry {
         .mapToObj(SuiteId::of)
         .filter(SuiteId::isTestOnly)
         .findFirst()
-        .orElseThrow();
+        .orElseThrow(() -> new IllegalStateException("SuiteId accepts no test-only suite id"));
   }
 
   /**
@@ -228,6 +283,7 @@ public final class CryptoRegistry {
     sb.append("     Source: ").append(StandardSuites.class.getName()).append("\n");
     sb.append("     Regenerate: ").append(REGENERATE_COMMAND).append("\n");
     sb.append("     Verified by: im.redpanda.crypto.suite.CryptoRegistryTest\n");
+    sb.append("     Published rows: ").append(PUBLISHED_PATH).append(" (append-only, by hand)\n");
     sb.append("     Machine-readable twin: crypto-registry.json (format version ")
         .append(FORMAT_VERSION)
         .append(") -->\n\n");
@@ -268,9 +324,9 @@ public final class CryptoRegistry {
           .append(" | ")
           .append(suite.layer().name())
           .append(" | ")
-          .append(RegistryAlgorithms.ROLE_DH)
+          .append(RegistryAlgorithms.keyAgreementRowOf(suite).role())
           .append(" `")
-          .append(hex(RegistryAlgorithms.keyAgreementOf(suite).algId()))
+          .append(hex(RegistryAlgorithms.keyAgreementRowOf(suite).id()))
           .append("` | `")
           .append(hex(RegistryAlgorithms.aeadOf(suite).algId()))
           .append("` | `")
@@ -295,6 +351,18 @@ public final class CryptoRegistry {
         .append(" | ")
         .append(cell(signature.purpose()))
         .append(" |\n");
+
+    sb.append("\n## Values\n\n");
+    for (String section : VALUE_SECTIONS) {
+      Map<String, String> entries = valueSection(registry, section);
+      StringJoiner text = new StringJoiner(", ");
+      entries.forEach((name, value) -> text.add(name + " `" + value + "`"));
+      sb.append("- ")
+          .append(section)
+          .append(": ")
+          .append(entries.isEmpty() ? "none yet" : text.toString())
+          .append("\n");
+    }
     return sb.toString();
   }
 
@@ -350,9 +418,9 @@ public final class CryptoRegistry {
           .append(", \"layer\": ")
           .append(quote(suite.layer().name()))
           .append(", \"keyAgreement\": {\"role\": ")
-          .append(quote(RegistryAlgorithms.ROLE_DH))
+          .append(quote(RegistryAlgorithms.keyAgreementRowOf(suite).role()))
           .append(", \"algorithms\": [")
-          .append(quote(hex(RegistryAlgorithms.keyAgreementOf(suite).algId())))
+          .append(quote(hex(RegistryAlgorithms.keyAgreementRowOf(suite).id())))
           .append("]}, \"aead\": ")
           .append(quote(hex(RegistryAlgorithms.aeadOf(suite).algId())))
           .append(", \"kdf\": ")
@@ -377,14 +445,42 @@ public final class CryptoRegistry {
         .append(", \"usedFor\": ")
         .append(quote(signature.purpose()))
         .append("}\n");
-    sb.append("  ]\n");
+    sb.append("  ],\n");
+
+    StringJoiner values = new StringJoiner(", ", "{", "}");
+    for (String section : VALUE_SECTIONS) {
+      StringJoiner entries = new StringJoiner(", ", "{", "}");
+      valueSection(registry, section)
+          .forEach((name, value) -> entries.add(quote(name) + ": " + quote(value)));
+      values.add(quote(section) + ": " + entries);
+    }
+    sb.append("  \"values\": ").append(values).append("\n");
     sb.append("}\n");
     return sb.toString();
   }
 
+  /**
+   * The entries of one object of the {@code values} section, in file order; only {@code
+   * fixedPurpose} has entries so far (purpose to algorithm id).
+   */
+  private static Map<String, String> valueSection(SuiteRegistry registry, String section) {
+    Map<String, String> entries = new LinkedHashMap<>();
+    if (section.equals("fixedPurpose")) {
+      registry
+          .fixedPurposeDigests()
+          .forEach((purpose, digest) -> entries.put(purpose, hex(digest.algId())));
+    }
+    return entries;
+  }
+
   private static String nameOf(SuiteRegistry registry, AlgId algId) {
     // SuiteRegistry.Builder.build() guarantees a name for every algorithm a row uses.
-    return registry.algorithmName(algId).orElseThrow();
+    return registry
+        .algorithmName(algId)
+        .orElseThrow(
+            () ->
+                new IllegalStateException(
+                    "crypto registry: no name registered for algorithm " + hex(algId)));
   }
 
   private static String separator(int index, int size) {
