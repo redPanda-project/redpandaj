@@ -6,7 +6,9 @@ option java_package = "im.redpanda.crypto.proto";
 option java_multiple_files = true;
 option java_outer_classname = "CryptoProto";
 
-// Identity anchor and key bundle (SPEC-crypto-agility §3.2). Ids are unsigned 16-bit values.
+// Identity anchor and key bundle (SPEC-crypto-agility §3.2). Ids are unsigned 16-bit values: a parsed value
+// above 0xFFFF is rejected. Parsing keeps only the low 32 bits of a longer varint in a uint32 field,
+// so 0x1_0000_0181 on the wire reads as 0x0181.
 
 message TypedKey {
   uint32 alg_id = 1;
