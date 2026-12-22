@@ -39,6 +39,12 @@ public class App {
 
   private static final long SENTRY_FLUSH_TIMEOUT_MILLIS = 5_000;
 
+  /** Counted from the start of the shutdown; above the budget of {@link Server#shutdown}. */
+  private static final long SHUTDOWN_HALT_MILLIS = 10_000;
+
+  /** Tests shorten this; it is read when a shutdown begins. */
+  static volatile long shutdownHaltMillis = SHUTDOWN_HALT_MILLIS;
+
   public static void main(String[] args) throws IOException {
 
     System.out.println(
@@ -179,27 +185,9 @@ public class App {
             + " port: "
             + serverContext.getPort());
 
-    Runtime.getRuntime()
-        .addShutdownHook(
-            new Thread() {
-
-              @Override
-              public void run() {
-                final String orgName = Thread.currentThread().getName();
-                Thread.currentThread().setName(orgName + " - shutdownhook");
-                logger.info("started shutdownhook...");
-                try {
-                  Server.shutdown(serverContext);
-                  logger.info("shutdownhook done");
-                } finally {
-                  // TD222: log4j's own shutdown hook is disabled in log4j2.xml, so the logging
-                  // configuration stays alive for the whole shutdown (it used to be stopped ~2 ms
-                  // into this hook, which swallowed every line Server.shutdown() logged). Stopping
-                  // the context here, as the very last action, is what replaces it.
-                  LogManager.shutdown();
-                }
-              }
-            });
+    // until Server.startUpRoutines has restored them, a shutdown must not write the peers file
+    serverContext.getPeerList().setRestorePending(true);
+    registerShutdownHook(serverContext);
 
     // lets restart the server once in a while until we have stable releases...
     new ServerRestartJob(serverContext).start();
@@ -216,6 +204,59 @@ public class App {
     Log.init(serverContext);
 
     startPermanentJobsWithServerContext(serverContext);
+  }
+
+  /** The JVM shutdown hook and the watchdog which ends the process if the shutdown hangs. */
+  static void registerShutdownHook(ServerContext serverContext) {
+    Server.setOnShutdownBegin(
+        () -> armShutdownWatchdog(shutdownHaltMillis, () -> Runtime.getRuntime().halt(0)));
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> runShutdownHook(serverContext)));
+  }
+
+  private static void runShutdownHook(ServerContext serverContext) {
+    // first of all: this arms the watchdog, also if the logging below does not return
+    Server.beginShutdownClock();
+    Thread current = Thread.currentThread();
+    current.setName(current.getName() + " - shutdownhook");
+    try {
+      logger.info("started shutdownhook...");
+      Server.shutdown(serverContext);
+      logger.info("shutdownhook done");
+    } catch (RuntimeException | Error e) {
+      logger.error("shutdownhook failed", e);
+    } finally {
+      // TD222: log4j's own shutdown hook is disabled in log4j2.xml, so the logging
+      // configuration stays alive for the whole shutdown (it used to be stopped ~2 ms
+      // into this hook, which swallowed every line Server.shutdown() logged). Stopping
+      // the context here, as the very last action, is what replaces it.
+      LogManager.shutdown();
+    }
+  }
+
+  /**
+   * Ends the process by {@code halt} if it is still running after {@code millis}: on a hung disk
+   * logging can block too, so this depends on neither the logger nor the shutdown itself.
+   */
+  static Thread armShutdownWatchdog(long millis, Runnable halt) {
+    return Thread.ofPlatform()
+        .name("shutdown-watchdog")
+        .daemon()
+        .start(
+            () -> {
+              try {
+                Thread.sleep(millis);
+                // on a thread of its own: a blocked stderr must not hold up the halt
+                Thread note =
+                    Thread.ofPlatform()
+                        .daemon()
+                        .start(() -> System.err.println("shutdown hangs, halting the process"));
+                note.join(200);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              } finally {
+                halt.run();
+              }
+            });
   }
 
   private static void initServerNode(ServerContext serverContext) {
