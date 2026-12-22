@@ -32,7 +32,7 @@ public final class NodePolicy {
     logStart();
   }
 
-  private void logStart() {
+  private synchronized void logStart() {
     StoredPolicy stored = service.storedPolicy();
     String origin =
         stored == StoredPolicy.IN_USE ? "the stored policy" : "the baseline of the root";
