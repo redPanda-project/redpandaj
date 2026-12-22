@@ -306,6 +306,18 @@ class BundleContentTest {
     assertThat(anchor.tlv()).isEqualTo(ANCHOR.tlv());
   }
 
+  @Test
+  void theKeyAndSuiteListsCannotBeChanged() throws Exception {
+    BundleContent content = BundleContent.decode(REGISTRY, BUNDLE.bytes());
+
+    assertThatThrownBy(() -> content.sigKeys().clear())
+        .isInstanceOf(UnsupportedOperationException.class);
+    assertThatThrownBy(() -> content.kemKeys().clear())
+        .isInstanceOf(UnsupportedOperationException.class);
+    assertThatThrownBy(() -> content.suites().clear())
+        .isInstanceOf(UnsupportedOperationException.class);
+  }
+
   private static SuiteRegistry withMaxSigKeys(int maxSigKeys) {
     BundleLimits l = REGISTRY.bundleLimits();
     return SuiteRegistry.builder()
