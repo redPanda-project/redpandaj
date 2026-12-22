@@ -32,7 +32,19 @@ public final class PolicySigning {
    * @param signedPolicy the wire bytes
    * @param warnings what the operator should know
    */
-  public record Signed(byte[] signedPolicy, List<String> warnings) {}
+  public record Signed(byte[] signedPolicy, List<String> warnings) {
+
+    public Signed {
+      signedPolicy = signedPolicy.clone();
+      warnings = List.copyOf(warnings);
+    }
+
+    /** A copy. */
+    @Override
+    public byte[] signedPolicy() {
+      return signedPolicy.clone();
+    }
+  }
 
   private record Keys(
       RootSignatureSet algorithms, Map<AlgId, PrivateKey> secret, RootProfile root) {
@@ -80,7 +92,7 @@ public final class PolicySigning {
         && content.rules().stream().anyMatch(rule -> rule.state() == SuiteState.EXPERIMENTAL)) {
       warnings.add("EXPERIMENTAL suites are never used under a root that is not a testnet root");
     }
-    return new Signed(wire, List.copyOf(warnings));
+    return new Signed(wire, warnings);
   }
 
   /**
@@ -199,14 +211,15 @@ public final class PolicySigning {
       throw new IllegalArgumentException(
           "the epoch must be higher than that of the previous policy, " + before.get().epoch());
     }
+    Map<SuiteId, String> names = names(registry);
     Map<String, SuiteId> selectable = PolicyDraft.selectable(registry);
     for (Layer layer : Layer.values()) {
       int offered = 0;
-      for (String name : selectable.keySet()) {
-        SuiteId id = selectable.get(name);
-        if (!registry.shipped(layer).contains(id)) {
+      for (SuiteId id : registry.shipped(layer)) {
+        if (!selectable.containsValue(id)) {
           continue;
         }
+        String name = names.get(id);
         SuiteState state = stateOf(content, id);
         if (state == SuiteState.ACTIVE || state == SuiteState.PREFERRED) {
           offered++;
