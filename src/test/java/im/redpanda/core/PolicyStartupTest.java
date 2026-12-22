@@ -43,8 +43,14 @@ class PolicyStartupTest {
     return context;
   }
 
+  /** The choice of a build with the root switch in the given position. */
+  private static PolicyStartup.RootChoice switched(boolean active) {
+    return (embedded, injected) -> TestPolicies.chooseRoot(active, embedded, injected);
+  }
+
+  /** A build without a root of its own, whatever the switch of this one is. */
   private ServerContext start(String testRoot) {
-    return start(testRoot, PolicyStartup::chooseByTheSwitch);
+    return start(testRoot, switched(false));
   }
 
   private ServerContext start(String testRoot, PolicyStartup.RootChoice choose) {
@@ -147,14 +153,31 @@ class PolicyStartupTest {
           start(
               ignored,
               (fromResource, injected) -> {
-                assertThat(fromResource.get()).isEmpty();
-                return Optional.of(embedded);
+                assertThat(fromResource.get().isPresent())
+                    .isEqualTo(
+                        PolicyRootFile.class.getResource(PolicyRootFile.EMBEDDED_RESOURCE) != null);
+                return switched(true).apply(() -> Optional.of(embedded), injected);
               });
 
       assertThat(context.getNodePolicy().view().testnetRoot()).isFalse();
       assertThat(log.at(Level.WARN)).singleElement().asString().contains("ignoring the test root");
       assertThat(log.lines).noneMatch(line -> line.message().contains("TEST ROOT"));
     }
+  }
+
+  @Test
+  void theStartChoosesAsTheBuildSwitchSaysAndReadsOnlyThatRoot() {
+    Supplier<Optional<TrustedRoot>> chosen = () -> Optional.of(policies.trusted(1, new byte[] {1}));
+    Supplier<Optional<TrustedRoot>> other =
+        () -> {
+          throw new AssertionError("this root is not to be read");
+        };
+
+    assertThat(
+            EmbeddedRoot.ACTIVE
+                ? PolicyStartup.chooseByTheSwitch(chosen, other)
+                : PolicyStartup.chooseByTheSwitch(other, chosen))
+        .isPresent();
   }
 
   @Test

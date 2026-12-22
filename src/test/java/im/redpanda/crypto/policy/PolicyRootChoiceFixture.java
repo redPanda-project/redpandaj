@@ -12,7 +12,7 @@ public final class PolicyRootChoiceFixture {
   private PolicyRootChoiceFixture() {}
 
   public static Optional<TrustedRoot> chooseWithTheSwitchOff(Optional<TrustedRoot> root) {
-    return EmbeddedRoot.choose(false, Optional.empty(), root);
+    return EmbeddedRoot.choose(false, Optional::empty, () -> root);
   }
 
   public static Optional<TrustedRoot> updatesWithTheSwitchOn(Optional<TrustedRoot> root) {
@@ -26,6 +26,6 @@ public final class PolicyRootChoiceFixture {
 
   /** Allowed: these follow the build switch. */
   public static Optional<TrustedRoot> allowed(Optional<TrustedRoot> root) {
-    return EmbeddedRoot.forUpdates(EmbeddedRoot.choose(root, root));
+    return EmbeddedRoot.forUpdates(EmbeddedRoot.choose(() -> root, () -> root));
   }
 }

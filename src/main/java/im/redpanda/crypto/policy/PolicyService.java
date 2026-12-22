@@ -89,7 +89,8 @@ public final class PolicyService implements PolicyView {
    * touching the store. Otherwise costs at most one verification per signature of the root, plus
    * the cheap one again for a policy of the effective epoch, and after a failure of the store those
    * of a stored policy not seen before. A policy that failed is not remembered: the caller bounds
-   * the rate.
+   * the rate. It does so for a failing store too: while nothing can be stored, a policy that passes
+   * the checks of its header, signed or not, is enough for another attempt.
    *
    * @param signedPolicy a {@code SignedPolicy} from anybody
    */
@@ -187,14 +188,16 @@ public final class PolicyService implements PolicyView {
       return false;
     }
     unreadable = false;
-    storeUnknown = false;
     byte[] bytes = loaded.orElse(null);
     if (bytes != null
         && (Arrays.equals(bytes, judged)
             || pending != null && Arrays.equals(bytes, pending.signedPolicy()))) {
+      storeUnknown = false;
       return true;
     }
-    judged = bytes;
+    // until the bytes are judged, it stays unknown what is stored
+    storeUnknown = true;
+    judged = null;
     storedRejection = Optional.empty();
     unsupportedEpoch = 0;
     if (bytes == null) {
@@ -202,6 +205,8 @@ public final class PolicyService implements PolicyView {
     } else {
       judgeStored(bytes, atStart);
     }
+    judged = bytes;
+    storeUnknown = false;
     return true;
   }
 
@@ -212,7 +217,7 @@ public final class PolicyService implements PolicyView {
       storedRejection = Optional.of(result.decision());
       if (result.decision() == PolicyDecision.TOO_LARGE
           || result.decision() == PolicyDecision.MALFORMED) {
-        keepUnsupported(verifier.signedEpoch(bytes));
+        verifier.signed(bytes).ifPresent(this::keepUnsupported);
       }
       return;
     }
@@ -239,17 +244,18 @@ public final class PolicyService implements PolicyView {
   }
 
   /**
-   * Takes note of a stored policy this build cannot use; 0 means there is none. Unless the
-   * effective one is newer anyway, only a higher epoch may replace it.
+   * Takes note of a stored policy this build cannot use. Unless the effective one is newer anyway,
+   * only a higher epoch may replace it. Another policy of the effective epoch is a proof.
    */
-  private void keepUnsupported(long epoch) {
-    if (epoch == 0) {
-      return;
-    }
+  private void keepUnsupported(PolicyVerifier.Signed signed) {
+    long epoch = signed.epoch();
     if (epoch < current.epoch()) {
       stored = StoredPolicy.OUTDATED;
       storedRejection = Optional.empty();
       return;
+    }
+    if (epoch == current.epoch() && !Arrays.equals(signed.policy(), current.content().bytes())) {
+      watch.proven(epoch);
     }
     stored = StoredPolicy.UNSUPPORTED;
     unsupportedEpoch = epoch;

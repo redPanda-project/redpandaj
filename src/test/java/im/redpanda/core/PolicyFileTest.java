@@ -145,6 +145,39 @@ class PolicyFileTest {
   }
 
   @Test
+  void aFailureThatComesBackAfterARecoveryIsLoggedAgain() throws Exception {
+    PolicyFile store = store();
+    File file = store.file();
+    try (LogCapture log = new LogCapture(PolicyFile.class)) {
+      Files.writeString(file.toPath(), "not json");
+      store.load();
+      // recovered by a save that is read back
+      store.save(POLICY);
+      store.load();
+      Files.writeString(file.toPath(), "not json");
+      store.load();
+      assertThat(log.at(Level.WARN)).hasSize(2);
+      // recovered by the file being gone
+      assertThat(file.delete()).isTrue();
+      store.load();
+      Files.writeString(file.toPath(), "not json");
+      store.load();
+      assertThat(log.at(Level.WARN)).hasSize(3);
+
+      log.lines.clear();
+      assertThat(file.delete()).isTrue();
+      assertThat(file.mkdir()).isTrue();
+      assertThatThrownBy(() -> store.save(POLICY)).isInstanceOf(PolicyStoreException.class);
+      assertThat(file.delete()).isTrue();
+      store.save(POLICY);
+      assertThat(file.delete()).isTrue();
+      assertThat(file.mkdir()).isTrue();
+      assertThatThrownBy(() -> store.save(POLICY)).isInstanceOf(PolicyStoreException.class);
+      assertThat(log.at(Level.WARN)).hasSize(2);
+    }
+  }
+
+  @Test
   void aLeftOverTemporaryFileIsNeitherReadNorInTheWay() throws Exception {
     File tmp = new File(directory, "cryptoPolicy4711.json.tmp");
     Files.writeString(tmp.toPath(), "half written");

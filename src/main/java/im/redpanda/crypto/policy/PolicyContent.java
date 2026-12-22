@@ -19,6 +19,9 @@ import java.util.List;
  * <p><b>Not verified.</b> Decoding checks the form only: no signature, not the epoch floor and not
  * whether the root profile is the one a build trusts. Ids of suites and algorithms that this build
  * does not know are kept.
+ *
+ * <p>The form is never relaxed while builds that check the old form are running: to them a policy
+ * in a relaxed form is {@link PolicyDecision#MALFORMED}, which counts against whoever delivers it.
  */
 public final class PolicyContent {
 
