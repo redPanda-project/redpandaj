@@ -185,7 +185,6 @@ public class ListenConsole extends Thread {
           }
         }
       } else if (readLine.equals("e")) {
-        serverContext.getNodeStore().saveToDisk();
         Server.shutdown(serverContext);
         System.exit(0);
       } else if (readLine.equals("cg")) {
