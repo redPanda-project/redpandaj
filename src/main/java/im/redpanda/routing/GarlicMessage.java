@@ -178,6 +178,12 @@ public class GarlicMessage extends Flaschenpost {
     return nestedMessages;
   }
 
+  /**
+   * Encrypts the nested contents for the destination and sets the wire bytes as content.
+   *
+   * @throws IllegalStateException if the layer cannot be encrypted, e.g. the destination's
+   *     encryption key is degenerate; the {@link GeneralSecurityException} is the cause
+   */
   @Override
   protected void computeContent() {
 
@@ -244,9 +250,12 @@ public class GarlicMessage extends Flaschenpost {
       setContent(encryptedAndAuthenticatedBytes.array());
 
     } catch (GeneralSecurityException e) {
-      // Log.sentry already logs the throwable; the extra printStackTrace only duplicated it on
-      // stdout, outside log4j's file appender.
-      Log.sentry(e);
+      // Fail where the layer cannot be built (e.g. the destination's encryption key is
+      // degenerate) instead of leaving the content null for a later caller. The job that builds
+      // the message ends in Job.run(), which reports it and calls done(). A missing (null) key
+      // stays the NullPointerException of sealLayer: a programming error, not a bad key.
+      throw new IllegalStateException(
+          "cannot encrypt garlic message for destination " + destination, e);
     }
   }
 
