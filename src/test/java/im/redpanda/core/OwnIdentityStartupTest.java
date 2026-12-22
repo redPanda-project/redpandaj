@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assumptions.assumeThat;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import im.redpanda.App;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
+import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.ops.Job;
@@ -19,7 +20,15 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -83,23 +92,97 @@ class OwnIdentityStartupTest {
     assertThat(directory.list()).containsExactly(file.getName());
   }
 
-  /** The real algorithms: the job has to stay scheduled and renew on a later run. */
+  /** The real algorithms: the job has to stay scheduled and follow the clock on a later tick. */
   @Test
-  void theJobRunsHourlyAndRenewsOnALaterRun() {
+  void theJobLooksEveryMinuteAndFollowsACorrectedClock() throws Exception {
     ServerContext context = context(true);
-    AtomicLong clock = new AtomicLong(NOW);
+    AtomicLong clock = new AtomicLong(0);
     List<Job> jobs = new ArrayList<>();
     OwnIdentityStartup.start(context, directory, clock::get, jobs::add);
     Job job = jobs.get(0);
-    assertThat(job.getReRunDelay()).isEqualTo(Duration.ofHours(1).toMillis());
-
+    assertThat(job.getReRunDelay()).isEqualTo(Duration.ofMinutes(1).toMillis());
     job.run();
-    long first = context.getOwnIdentity().current().orElseThrow().content().seq();
-    clock.addAndGet(Duration.ofDays(16).toSeconds());
-    job.run();
+    long seq = content(context).seq();
 
-    assertThat(context.getOwnIdentity().current().orElseThrow().content().seq())
-        .isGreaterThan(first);
+    for (long time : new long[] {NOW, NOW + Duration.ofDays(200).toSeconds(), NOW}) {
+      clock.set(time);
+      job.run();
+
+      BundleContent content = content(context);
+      assertThat(content.seq()).isGreaterThan(seq);
+      assertThat(content.notAfter()).isEqualTo(time + Duration.ofDays(30).toSeconds());
+      seq = content.seq();
+    }
+
+    // nothing due: neither the file is touched nor anything logged
+    File file = new IdentityAnchorFile(directory, PORT).file();
+    Files.delete(file.toPath());
+    try (LogCapture log = new LogCapture()) {
+      job.run();
+      job.run();
+      assertThat(log.messages).isEmpty();
+    }
+    assertThat(file).doesNotExist();
+  }
+
+  private static BundleContent content(ServerContext context) {
+    return context.getOwnIdentity().current().orElseThrow().content();
+  }
+
+  /** The messages the wiring logs from this thread while the capture is open. */
+  private static final class LogCapture extends AbstractAppender implements AutoCloseable {
+    final List<String> messages = new CopyOnWriteArrayList<>();
+    private final long thread = Thread.currentThread().threadId();
+    private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
+
+    LogCapture() {
+      super("OwnIdentityStartupTestAppender", null, null, true, Property.EMPTY_ARRAY);
+      start();
+      LoggerConfig config = new LoggerConfig(OwnIdentityStartup.class.getName(), Level.ALL, false);
+      config.addAppender(this, Level.ALL, null);
+      context.getConfiguration().addLogger(OwnIdentityStartup.class.getName(), config);
+      context.updateLoggers();
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      if (event.getThreadId() == thread) {
+        messages.add(event.getMessage().getFormattedMessage());
+      }
+    }
+
+    @Override
+    public void close() {
+      context.getConfiguration().removeLogger(OwnIdentityStartup.class.getName());
+      context.updateLoggers();
+      stop();
+    }
+  }
+
+  @Test
+  void aFailureIsRetriedOnTheNextTickAndThenHourly() throws Exception {
+    File file = new IdentityAnchorFile(directory, PORT).file();
+    Files.writeString(file.toPath(), "not an identity");
+    List<Job> jobs = new ArrayList<>();
+    ServerContext context = context(true);
+    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add);
+    Job job = jobs.get(0);
+    try (LogCapture log = new LogCapture()) {
+      job.run();
+      job.run();
+      assertThat(log.messages).hasSize(2);
+
+      // repaired, but the next attempt is an hour after the second failure
+      Files.delete(file.toPath());
+      for (int tick = 1; tick < 60; tick++) {
+        job.run();
+      }
+      assertThat(log.messages).hasSize(2);
+      assertThat(file).doesNotExist();
+
+      job.run();
+    }
+    assertThat(context.getOwnIdentity().current()).isPresent();
   }
 
   @Test

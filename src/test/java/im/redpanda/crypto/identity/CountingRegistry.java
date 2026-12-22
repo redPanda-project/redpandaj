@@ -18,6 +18,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A registry whose verifiers record every call, with a fast fake in the place of SLH-DSA (same id
@@ -32,6 +33,9 @@ final class CountingRegistry {
 
   /** The bytes of every signature the fake member made. */
   final List<byte[]> signedByFake = new ArrayList<>();
+
+  /** The number of times the fake member rebuilt a key pair from its private key. */
+  final AtomicInteger rebuiltByFake = new AtomicInteger();
 
   /** Run once, inside the next verification. */
   Runnable duringNextVerify;
@@ -64,7 +68,8 @@ final class CountingRegistry {
 
   private SignatureSet.Member counting(SignatureSet.Member member) {
     boolean fake = member.algId().equals(AlgId.of(0x0210));
-    Signer signer = fake ? new FakeSigner(member.signer(), signedByFake) : member.signer();
+    Signer signer =
+        fake ? new FakeSigner(member.signer(), signedByFake, rebuiltByFake) : member.signer();
     Verifier real = member.verifier();
     Verifier verifier =
         new Verifier() {
@@ -115,7 +120,8 @@ final class CountingRegistry {
   }
 
   /** The private key is the seed, the public key its start. */
-  private record FakeSigner(Signer real, List<byte[]> signed) implements Signer {
+  private record FakeSigner(Signer real, List<byte[]> signed, AtomicInteger rebuilt)
+      implements Signer {
     @Override
     public AlgId algId() {
       return real.algId();
@@ -157,6 +163,7 @@ final class CountingRegistry {
 
     @Override
     public KeyPair keyPairFromPrivate(byte[] encodedPrivateKey) {
+      rebuilt.incrementAndGet();
       return deriveKeyPair(encodedPrivateKey, new byte[0]);
     }
 

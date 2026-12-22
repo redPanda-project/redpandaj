@@ -46,11 +46,13 @@ class OwnIdentityTest {
     int failAtSave;
     boolean keepWhenFailing;
     boolean unreadable;
+    int loads;
     Runnable duringNextSave;
     private int saves;
 
     @Override
     public Optional<IdentityState> load() throws StoreException {
+      loads++;
       if (unreadable) {
         throw new StoreException("unreadable");
       }
@@ -565,6 +567,44 @@ class OwnIdentityTest {
     assertThatThrownBy(identity()::refresh).isInstanceOf(StoreException.class);
 
     assertThat(store.saved).hasSize(saves);
+  }
+
+  @Test
+  void aRunWithNothingDueTouchesNoFileNoSignatureAndNoKey() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    int loads = store.loads;
+    int saves = store.saved.size();
+    int verifications = counting.verified.size();
+    int signatures = counting.signedByFake.size();
+    int rebuilt = counting.rebuiltByFake.get();
+
+    for (int minute = 1; minute <= 3; minute++) {
+      now = START + 60L * minute;
+      assertThat(identity.refresh()).isEmpty();
+    }
+
+    assertThat(store.loads).isEqualTo(loads);
+    assertThat(store.saved).hasSize(saves);
+    assertThat(counting.verified).hasSize(verifications);
+    assertThat(counting.signedByFake).hasSize(signatures);
+    assertThat(counting.rebuiltByFake).hasValue(rebuilt);
+  }
+
+  /** The same instance, so that nothing is checked anew by loading. */
+  @Test
+  void aBundleSignedWhileTheClockWasAheadIsReplacedOnceItIsRight() throws Exception {
+    now = START + 200 * DAY;
+    OwnIdentity identity = identity();
+    identity.refresh();
+    long ahead = content(identity).seq();
+
+    now = START;
+    assertThat(identity.current()).isEmpty();
+    assertThat(identity.refresh()).isPresent();
+
+    assertThat(content(identity).seq()).isEqualTo(ahead + 1);
+    receiver().verify(identity.current().orElseThrow().signedBundle());
   }
 
   /** The real algorithms; the one test that signs with SLH-DSA. */

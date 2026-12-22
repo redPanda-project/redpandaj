@@ -175,8 +175,9 @@ public final class BundleVerifier {
   /**
    * Takes over a stored snapshot, within the limits of this build. An entry whose retention has
    * passed or that is malformed is dropped. Bytes that do not match their entry, whose anchor
-   * signatures do not verify or that have expired leave the tombstone, so that a good copy is
-   * accepted and cached again. Identities that are already known are left as they are.
+   * signatures or proof of work do not verify or that have expired leave the tombstone, so that a
+   * good copy is accepted and cached again. Of an identity that is already known, also one that
+   * arrived while this method ran, the higher {@code seq} and the longer retention are kept.
    *
    * <p>Verifies the anchor signatures of up to {@code bundleCacheEntries} bundles, about 2 ms each:
    * never call it on the selector thread.
@@ -210,20 +211,29 @@ public final class BundleVerifier {
       return;
     }
     Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
-    if (known.containsKey(fingerprint)) {
-      return;
+    Known entry = current(fingerprint);
+    boolean newer = entry == null || stored.seq() > entry.seq;
+    if (entry == null) {
+      entry = new Known(fingerprint);
+      known.put(fingerprint, entry);
     }
-    Known entry = new Known(fingerprint);
-    entry.seq = stored.seq();
-    entry.bundleHash = ByteBuffer.wrap(bundleHash);
-    entry.keepUntil = stored.keepUntil();
-    known.put(fingerprint, entry);
-    if (usable == null) {
+    // its position depends on keepUntil, so it is taken out before that changes
+    unbury(entry);
+    if (stored.keepUntil() > entry.keepUntil) {
+      entry.keepUntil = stored.keepUntil();
+    }
+    if (newer) {
+      entry.seq = stored.seq();
+      entry.bundleHash = ByteBuffer.wrap(bundleHash);
+      if (usable == null) {
+        cache.remove(fingerprint);
+      } else {
+        cache.put(fingerprint, usable);
+      }
+    }
+    if (!cache.containsKey(fingerprint)) {
       bury(entry);
-      return;
-    }
-    cache.put(fingerprint, usable);
-    if (cache.size() > limits.bundleCacheEntries()) {
+    } else if (cache.size() > limits.bundleCacheEntries()) {
       evict(cache.keySet().iterator().next());
     }
   }
@@ -242,6 +252,7 @@ public final class BundleVerifier {
               && hash(bundle).equals(ByteBuffer.wrap(stored.bundleHash()));
       SignatureSet set = content.anchor().signatureSet();
       if (!matches
+          || !ProofOfWork.satisfies(registry, content.anchor().fingerprint(), content.powNonce())
           || !hasShapeOf(set, signed.anchorSigs())
           || !anchorSignaturesVerify(content, bundle, signed.anchorSigs())) {
         return null;
@@ -335,10 +346,7 @@ public final class BundleVerifier {
     }
     entry.seq = content.seq();
     entry.bundleHash = bundleHash;
-    if (entry.tombstone != null) {
-      tombstones.remove(entry.tombstone);
-      entry.tombstone = null;
-    }
+    unbury(entry);
     // never shorter: an older bundle that is valid longer must stay rejected
     if (content.notAfter() > entry.keepUntil) {
       entry.keepUntil = content.notAfter();
@@ -354,6 +362,13 @@ public final class BundleVerifier {
   private void evict(Fingerprint fingerprint) {
     cache.remove(fingerprint);
     bury(known.get(fingerprint));
+  }
+
+  private void unbury(Known entry) {
+    if (entry.tombstone != null) {
+      tombstones.remove(entry.tombstone);
+      entry.tombstone = null;
+    }
   }
 
   private void bury(Known entry) {
@@ -375,9 +390,7 @@ public final class BundleVerifier {
     }
     known.remove(fingerprint);
     cache.remove(fingerprint);
-    if (entry.tombstone != null) {
-      tombstones.remove(entry.tombstone);
-    }
+    unbury(entry);
     return null;
   }
 

@@ -18,7 +18,10 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class OwnIdentityStartup {
 
-  private static final long REFRESH_INTERVAL_MILLIS = 60L * 60L * 1000L;
+  private static final long REFRESH_INTERVAL_MILLIS = 60L * 1000L;
+
+  /** How many ticks apart the attempts are while refreshing keeps failing: one hour. */
+  private static final int TICKS_BETWEEN_RETRIES = 60;
 
   private OwnIdentityStartup() {}
 
@@ -49,11 +52,15 @@ public final class OwnIdentityStartup {
   }
 
   /**
-   * Signs off the selector thread, at once and then hourly. A failed run is retried by the next.
+   * Signs off the selector thread. Looks at once and then every minute whether a bundle is due, so
+   * that a corrected clock is followed soon; such a look costs next to nothing. A failed run is
+   * retried by the next one and, if that fails too, hourly.
    */
   private static final class RefreshJob extends Job {
 
     private final OwnIdentity identity;
+    private int failuresInARow;
+    private int ticksToSkip;
 
     private RefreshJob(ServerContext serverContext, OwnIdentity identity) {
       super(serverContext, REFRESH_INTERVAL_MILLIS, true);
@@ -67,9 +74,16 @@ public final class OwnIdentityStartup {
 
     @Override
     public void work() {
+      if (ticksToSkip > 0) {
+        ticksToSkip--;
+        return;
+      }
       try {
         identity.refresh().ifPresent(bundle -> log.info("new key bundle: {}", bundle));
+        failuresInARow = 0;
       } catch (GeneralSecurityException e) {
+        failuresInARow++;
+        ticksToSkip = failuresInARow == 1 ? 0 : TICKS_BETWEEN_RETRIES - 1;
         log.error("could not refresh the identity key bundle: {}", e.getMessage(), e);
       }
     }

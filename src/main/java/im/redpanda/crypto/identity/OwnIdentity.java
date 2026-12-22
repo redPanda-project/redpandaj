@@ -48,6 +48,12 @@ public final class OwnIdentity {
   /** What the store holds as far as this instance knows; guarded by {@link #refreshLock}. */
   private IdentityState state;
 
+  /**
+   * The keys of {@link #state} once it is complete, checked and stored, so that they are derived
+   * once only; guarded by {@link #refreshLock}.
+   */
+  private Keys keys;
+
   private volatile VerifiedBundle current;
 
   /** The identity of a node with the algorithms of this build. */
@@ -107,15 +113,8 @@ public final class OwnIdentity {
   }
 
   private Optional<String> refreshLocked() throws GeneralSecurityException {
-    if (state == null) {
-      state = store.load().orElse(null);
-    }
-    IdentityState complete = complete(state);
-    // checks everything that is kept, so a damaged state is never written back
-    Keys keys = keys(complete);
-    if (complete != state) {
-      store.save(complete);
-      state = complete;
+    if (keys == null) {
+      load();
     }
 
     VerifiedBundle stored = current;
@@ -144,6 +143,21 @@ public final class OwnIdentity {
     state = published;
     current = next;
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
+  }
+
+  /** Loads the state, creates what it lacks and derives its keys. */
+  private void load() throws GeneralSecurityException {
+    if (state == null) {
+      state = store.load().orElse(null);
+    }
+    IdentityState complete = complete(state);
+    // checks everything that is kept, so a damaged state is never written back
+    Keys checked = keys(complete);
+    if (complete != state) {
+      store.save(complete);
+      state = complete;
+    }
+    keys = checked;
   }
 
   /**

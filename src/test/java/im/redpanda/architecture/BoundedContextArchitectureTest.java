@@ -1966,6 +1966,25 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * Writing through the state file adapters would replace the node's identity as surely as writing
+   * the state itself: only the start of the node creates them.
+   */
+  static ArchRule identityFilesAreUsedByTheStartupOnly() {
+    String anchorFile = "im.redpanda.core.IdentityAnchorFile";
+    String cacheFile = "im.redpanda.core.KeyBundleCacheFile";
+    return noClasses()
+        .that(areNoneOf(anchorFile, cacheFile, "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of a state file of the identity",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().getName().equals(anchorFile)
+                        || access.getTargetOwner().getName().equals(cacheFile)))
+        .because("they are the node's identity and bundle cache on disk");
+  }
+
+  /**
    * Choosing the node's algorithms and signing belong to the start of the node, off the selector.
    */
   static ArchRule ownIdentityIsRunByItsStartupOnly() {
@@ -1992,6 +2011,7 @@ class BoundedContextArchitectureTest {
   @Test
   void theOwnIdentityStaysWithItsAdaptersInCore() {
     identityStateIsTouchedByItsStoreOnly().check(productionClasses());
+    identityFilesAreUsedByTheStartupOnly().check(productionClasses());
     ownIdentityIsRunByItsStartupOnly().check(productionClasses());
   }
 
@@ -2005,6 +2025,10 @@ class BoundedContextArchitectureTest {
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("OwnIdentityAccessFixture.anchorKeys")
         .hasMessageContaining("OwnIdentityAccessFixture.sigKeys");
+    assertThatThrownBy(() -> identityFilesAreUsedByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.overwrite")
+        .hasMessageContaining("KeyBundleCacheFile");
     assertThatThrownBy(() -> ownIdentityIsRunByItsStartupOnly().check(offender))
         .isInstanceOf(AssertionError.class)
         .hasMessageContaining("OwnIdentityAccessFixture.create")

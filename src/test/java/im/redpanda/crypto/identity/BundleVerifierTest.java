@@ -807,6 +807,154 @@ class BundleVerifierTest {
     assertThat(verifier.find(c.fingerprint())).isPresent();
   }
 
+  /** A bundle that arrives while the snapshot is verified does not push out a newer one. */
+  @Test
+  void restoreKeepsTheHigherSeqAlsoOverABundleThatArrivesMeanwhile() throws Exception {
+    Identity a = new Identity(1);
+    byte[] older = a.bundle(5, START + 20 * DAY);
+    byte[] newer = a.bundle(6);
+    verifier.verify(newer);
+    BundleCacheSnapshot snapshot = verifier.snapshot();
+    limits(8, 8, 8);
+    counting.duringNextVerify = () -> verifyOnAnotherThread(older);
+
+    verifier.restore(snapshot);
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(newer);
+    assertThat(verifier.snapshot().entries())
+        .singleElement()
+        .satisfies(
+            entry -> {
+              assertThat(entry.seq()).isEqualTo(6);
+              assertThat(entry.keepUntil()).isEqualTo(START + 20 * DAY);
+            });
+    assertRejected(older, Reason.SEQ_NOT_HIGHER, 0);
+  }
+
+  @Test
+  void restoreTakesTheLongerRetentionAlsoFromAnOlderEntry() throws Exception {
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5, START + 20 * DAY));
+    BundleCacheSnapshot older = verifier.snapshot();
+    limits(8, 8, 8);
+    byte[] newer = a.bundle(6);
+    verifier.verify(newer);
+
+    verifier.restore(older);
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(newer);
+    assertThat(verifier.snapshot().entries().get(0).seq()).isEqualTo(6);
+    assertThat(verifier.snapshot().entries().get(0).keepUntil()).isEqualTo(START + 20 * DAY);
+  }
+
+  /** A higher seq without usable bytes still drops the older cached bundle, also a tombstone. */
+  @Test
+  void restoreOfAHigherSeqWithoutBytesDropsTheOlderBundle() throws Exception {
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    limits(1, 8, 8);
+    verifier.verify(a.bundle(6));
+    verifier.verify(b.bundle(6));
+    List<BundleCacheSnapshot.Entry> withoutBytes =
+        verifier.snapshot().entries().stream()
+            .map(
+                e ->
+                    new BundleCacheSnapshot.Entry(
+                        e.fingerprint(), e.seq(), e.bundleHash(), e.keepUntil(), null))
+            .toList();
+    limits(1, 8, 8);
+    verifier.verify(a.bundle(5));
+    verifier.verify(b.bundle(5));
+
+    verifier.restore(new BundleCacheSnapshot(withoutBytes));
+
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(2, 0, 2, 0));
+    assertRejected(a.bundle(5), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(b.bundle(5), Reason.SEQ_NOT_HIGHER, 0);
+  }
+
+  @Test
+  void restoreEvictsWhenTheCacheIsAlreadyFull() throws Exception {
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    verifier.verify(a.bundle(5));
+    BundleCacheSnapshot snapshot = verifier.snapshot();
+    limits(1, 8, 8);
+    verifier.verify(b.bundle(5));
+
+    verifier.restore(snapshot);
+
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(2, 1, 1, 0));
+  }
+
+  @Test
+  void restoreKeepsNoUnsignedFields() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    BundleCacheSnapshot.Entry entry = verifier.snapshot().entries().get(0);
+    UnknownFieldSet extra =
+        UnknownFieldSet.newBuilder()
+            .addField(
+                99,
+                UnknownFieldSet.Field.newBuilder()
+                    .addLengthDelimited(ByteString.copyFromUtf8("unsigned"))
+                    .build())
+            .build();
+    byte[] padded =
+        SignedKeyBundle.parseFrom(wire).toBuilder().setUnknownFields(extra).build().toByteArray();
+    assertThat(padded).isNotEqualTo(wire);
+    limits(8, 8, 8);
+
+    verifier.restore(
+        new BundleCacheSnapshot(
+            List.of(
+                new BundleCacheSnapshot.Entry(
+                    entry.fingerprint(),
+                    entry.seq(),
+                    entry.bundleHash(),
+                    entry.keepUntil(),
+                    padded))));
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
+  }
+
+  @Test
+  void restoreVerifiesOutsideTheMonitor() throws Exception {
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5));
+    BundleCacheSnapshot snapshot = verifier.snapshot();
+    limits(8, 8, 8);
+    counting.duringNextVerify = () -> onAnotherThread(() -> verifier.find(a.fingerprint()));
+    counting.verified.clear();
+
+    verifier.restore(snapshot);
+
+    assertThat(counting.verified).containsExactly(ED25519, ML_DSA, SLH_DSA);
+  }
+
+  @Test
+  void restoreChecksTheProofOfWorkBeforeTheSignatures() throws Exception {
+    Identity a = new Identity(1);
+    byte[] content = a.content(5, NOT_AFTER);
+    byte[] noWork = withoutWork(a);
+    byte[] changed = edited(content, b -> b.setPowNonce(ByteString.copyFrom(noWork)));
+    byte[] wire = a.sign(changed);
+    byte[] hash = counting.registry.fixedPurposeDigest("negativeCache").orElseThrow().hash(changed);
+    counting.verified.clear();
+
+    verifier.restore(
+        new BundleCacheSnapshot(
+            List.of(
+                new BundleCacheSnapshot.Entry(a.fingerprint().bytes(), 5, hash, NOT_AFTER, wire))));
+
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertThat(verifier.snapshot().entries())
+        .singleElement()
+        .satisfies(entry -> assertThat(entry.signedBundle()).isNull());
+  }
+
   /** A nonce that is not a proof of work for this identity. */
   private byte[] withoutWork(Identity identity) {
     byte[] nonce = identity.nonce.clone();
