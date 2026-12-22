@@ -3,6 +3,7 @@ package im.redpanda.core;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import im.redpanda.core.PolicyTestSupport.LogCapture;
 import im.redpanda.crypto.policy.PolicyStore;
@@ -12,6 +13,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.List;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
@@ -53,7 +55,7 @@ class PolicyFileTest {
   }
 
   @Test
-  void contentThatCannotBeUnderstoodCountsAsNothingAndStays() throws Exception {
+  void contentThatCannotBeUnderstoodIsNoBytesAndStays() throws Exception {
     File file = store().file();
     String header = "{\"format\":\"redpanda-crypto-policy\",\"version\":1";
     for (String content :
@@ -63,16 +65,49 @@ class PolicyFileTest {
             "[]",
             "{}",
             "{\"format\":\"something-else\",\"version\":1,\"signedPolicy\":\"AQ==\"}",
-            "{\"format\":\"redpanda-crypto-policy\",\"version\":2,\"signedPolicy\":\"AQ==\"}",
             header + "}",
             header + ",\"signedPolicy\":null}",
             header + ",\"signedPolicy\":{}}",
             header + ",\"signedPolicy\":\"not base64!\"}")) {
       Files.writeString(file.toPath(), content);
 
-      assertThat(store().load()).as(content).isEmpty();
+      assertThat(store().load()).as(content).hasValueSatisfying(b -> assertThat(b).isEmpty());
 
       assertThat(Files.readString(file.toPath())).isEqualTo(content);
+    }
+  }
+
+  @Test
+  void thePolicyOfAnotherVersionOfTheFileIsStillHandedOver() throws Exception {
+    Files.writeString(
+        store().file().toPath(),
+        "{\"format\":\"redpanda-crypto-policy\",\"version\":2,\"signedPolicy\":\"AQ==\"}");
+    assertThat(store().load()).hasValueSatisfying(b -> assertThat(b).containsExactly(1));
+  }
+
+  @Test
+  void aPipeInPlaceOfTheFileIsAnErrorAndDoesNotBlock() throws Exception {
+    Process mkfifo = new ProcessBuilder("mkfifo", store().file().getPath()).start();
+    assumeThat(mkfifo.waitFor()).isZero();
+    assertTimeoutPreemptively(
+        Duration.ofSeconds(5),
+        () -> assertThatThrownBy(() -> store().load()).isInstanceOf(PolicyStoreException.class));
+  }
+
+  @Test
+  void everyCauseIsWarnedAboutOnceWhileWritingFails() throws Exception {
+    Files.writeString(store().file().toPath(), "not json");
+    // a directory with a file in it in the place of the temporary file: writing fails
+    File tmp = new File(directory, "cryptoPolicy4711.json.tmp");
+    assertThat(tmp.mkdir()).isTrue();
+    Files.writeString(new File(tmp, "x").toPath(), "x");
+    PolicyFile store = store();
+    try (LogCapture log = new LogCapture(PolicyFile.class)) {
+      for (int i = 0; i < 20; i++) {
+        assertThat(store.load()).isPresent();
+        assertThatThrownBy(() -> store.save(POLICY)).isInstanceOf(PolicyStoreException.class);
+      }
+      assertThat(log.at(Level.WARN)).hasSize(2);
     }
   }
 
@@ -83,24 +118,24 @@ class PolicyFileTest {
     assertThat(store().load()).hasValueSatisfying(b -> assertThat(b).isEqualTo(large));
 
     store().save(new byte[2 * PolicyStore.MAX_STORED_BYTES]);
-    assertThat(store().load()).isEmpty();
+    assertThat(store().load()).hasValueSatisfying(b -> assertThat(b).isEmpty());
     assertThat(store().file()).exists();
   }
 
   @Test
-  void theCauseOfAFailureIsLoggedOnceUntilTheStoreWorksAgain() throws Exception {
+  void theCauseOfAFailureIsLoggedOnceUntilItIsGone() throws Exception {
     PolicyFile store = store();
     assertThat(store.file().mkdir()).isTrue();
     try (LogCapture log = new LogCapture(PolicyFile.class)) {
       assertThatThrownBy(store::load).isInstanceOf(PolicyStoreException.class);
       assertThatThrownBy(() -> store.save(POLICY)).isInstanceOf(PolicyStoreException.class);
-      assertThat(log.at(Level.WARN))
-          .singleElement()
-          .asString()
-          .contains("cannot read", "IOException");
+      assertThat(log.at(Level.WARN)).hasSize(2);
+      assertThat(log.at(Level.WARN).get(0)).contains("not a regular file");
+      assertThat(log.at(Level.WARN).get(1)).contains("cannot write", "Exception");
 
       assertThat(store.file().delete()).isTrue();
       store.save(POLICY);
+      store.load();
       log.lines.clear();
       assertThat(store.file().delete()).isTrue();
       assertThat(store.file().mkdir()).isTrue();

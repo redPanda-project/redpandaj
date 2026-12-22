@@ -24,10 +24,10 @@ import java.util.Optional;
  *   <li>The epoch of an <i>unsupported</i> stored policy, which only a higher one replaces.
  * </ul>
  *
- * <p>A policy is stored before it takes effect and the stored epoch never decreases. The effective
- * epoch never decreases while the build stays the same. A baseline is not stored: after going back
- * to a build with an older baseline, the stored policy or that baseline applies until a peer
- * delivers the newer one.
+ * <p>A policy is stored before it takes effect and the stored epoch never decreases. Within one run
+ * the effective epoch never decreases; a restart starts from what the store then holds. A baseline
+ * is not stored: after going back to a build with an older baseline, the stored policy or that
+ * baseline applies until a peer delivers the newer one.
  *
  * <p>Thread safe. As a {@link PolicyView} it answers for the policy in effect at the moment of each
  * call; take {@link #current()} where several answers must agree. The constructor and {@link
@@ -47,6 +47,7 @@ public final class PolicyService implements PolicyView {
   // guarded by this
   private PolicyVerifier.Verified pending;
   private boolean storeUnknown = true;
+  private boolean unreadable; // the last read failed
   private byte[] judged; // the stored bytes the three fields below are about
   private StoredPolicy stored = StoredPolicy.NONE;
   private Optional<PolicyDecision> storedRejection = Optional.empty();
@@ -61,8 +62,7 @@ public final class PolicyService implements PolicyView {
     this.store = Objects.requireNonNull(store, "store");
     this.verifier = new PolicyVerifier(registry, root);
     this.testnetRoot = root.profile().testnet();
-    PolicyVerifier.Verification baseline =
-        verifier.verify(root.signedBaseline(), Optional.empty(), 0, watch);
+    PolicyVerifier.Verification baseline = verifier.verify(root.signedBaseline(), watch);
     this.current =
         applied(
             baseline
@@ -85,14 +85,29 @@ public final class PolicyService implements PolicyView {
    * effect. May also put a policy into effect that was not handed in, a pending or a stored one,
    * whatever the answer: compare {@link #current()}.
    *
-   * <p>Costs at most one verification per signature of the root, plus the cheap one again for a
-   * policy of the effective epoch, and after a failure of the store those of a stored policy not
-   * seen before. A policy that failed is not remembered: the caller bounds the rate.
+   * <p>What size, envelope, epoch range, epoch floor or root profile rule out is refused without
+   * touching the store. Otherwise costs at most one verification per signature of the root, plus
+   * the cheap one again for a policy of the effective epoch, and after a failure of the store those
+   * of a stored policy not seen before. A policy that failed is not remembered: the caller bounds
+   * the rate.
    *
    * @param signedPolicy a {@code SignedPolicy} from anybody
    */
-  public PolicyDecision accept(byte[] signedPolicy) {
-    byte[] wire = signedPolicy.clone();
+  public PolicyResult accept(byte[] signedPolicy) {
+    PolicyVerifier.Candidate candidate;
+    try {
+      candidate = verifier.screen(signedPolicy.clone());
+    } catch (PolicyException e) {
+      return new PolicyResult(e.decision(), 0);
+    }
+    return new PolicyResult(judge(candidate), candidate.epoch());
+  }
+
+  private PolicyDecision judge(PolicyVerifier.Candidate candidate) {
+    Optional<PolicyDecision> refused = verifier.refusedByHeader(candidate);
+    if (refused.isPresent()) {
+      return refused.get();
+    }
     long unsupported;
     synchronized (this) {
       if (!settle()) {
@@ -101,7 +116,7 @@ public final class PolicyService implements PolicyView {
       unsupported = unsupportedEpoch;
     }
     PolicyVerifier.Verification result =
-        verifier.verify(wire, Optional.of(current.content()), unsupported, watch);
+        verifier.verify(candidate, Optional.of(current.content()), unsupported, watch);
     if (result.verified().isEmpty()) {
       return result.decision();
     }
@@ -146,6 +161,7 @@ public final class PolicyService implements PolicyView {
       return false;
     }
     storeUnknown = false;
+    unreadable = false;
     current = applied(pending);
     pending = null;
     judged = wire;
@@ -167,10 +183,10 @@ public final class PolicyService implements PolicyView {
     try {
       loaded = store.load();
     } catch (PolicyStoreException e) {
-      judged = null;
-      stored = StoredPolicy.UNREADABLE;
+      unreadable = true;
       return false;
     }
+    unreadable = false;
     storeUnknown = false;
     byte[] bytes = loaded.orElse(null);
     if (bytes != null
@@ -190,7 +206,7 @@ public final class PolicyService implements PolicyView {
   }
 
   private void judgeStored(byte[] bytes, boolean atStart) {
-    PolicyVerifier.Verification result = verifier.verify(bytes, Optional.empty(), 0, watch);
+    PolicyVerifier.Verification result = verifier.verify(bytes, watch);
     if (result.verified().isEmpty()) {
       stored = StoredPolicy.REJECTED;
       storedRejection = Optional.of(result.decision());
@@ -222,9 +238,17 @@ public final class PolicyService implements PolicyView {
     stored = StoredPolicy.IN_USE;
   }
 
-  /** Takes note of a stored policy that only a higher epoch may replace; 0 means there is none. */
+  /**
+   * Takes note of a stored policy this build cannot use; 0 means there is none. Unless the
+   * effective one is newer anyway, only a higher epoch may replace it.
+   */
   private void keepUnsupported(long epoch) {
     if (epoch == 0) {
+      return;
+    }
+    if (epoch < current.epoch()) {
+      stored = StoredPolicy.OUTDATED;
+      storedRejection = Optional.empty();
       return;
     }
     stored = StoredPolicy.UNSUPPORTED;
@@ -244,17 +268,23 @@ public final class PolicyService implements PolicyView {
     return current.signedPolicy();
   }
 
+  /** The other policy of the highest epoch one was seen of, proven or only suspected. */
   public Optional<Equivocation> equivocation() {
     return watch.latest();
   }
 
+  /** The proof of the highest epoch; it stays when a later epoch is only suspected. */
+  public Optional<Equivocation> provenEquivocation() {
+    return watch.lastProof();
+  }
+
   public synchronized StoredPolicy storedPolicy() {
-    return stored;
+    return unreadable ? StoredPolicy.UNREADABLE : stored;
   }
 
   /** Why the stored policy is {@link StoredPolicy#REJECTED} or {@link StoredPolicy#UNSUPPORTED}. */
   public synchronized Optional<PolicyDecision> storedRejection() {
-    return storedRejection;
+    return unreadable ? Optional.empty() : storedRejection;
   }
 
   @Override

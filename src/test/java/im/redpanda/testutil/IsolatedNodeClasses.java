@@ -48,6 +48,12 @@ public final class IsolatedNodeClasses extends URLClassLoader {
     return new IsolatedNodeClasses(classPath, registration.toUri().toURL());
   }
 
+  /** The same copy, which also sees the test classes where {@code testClass} comes from. */
+  public IsolatedNodeClasses seeing(Class<?> testClass) {
+    addURL(locationOf(testClass));
+    return this;
+  }
+
   /**
    * Hides the named classes from the node's classes in this loader, the way a jar that lacks them
    * would: a node class that refers to one gets a {@link NoClassDefFoundError} on first use. Only

@@ -5,6 +5,7 @@ import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.ops.Settings;
 import java.util.Optional;
 
 /** Offends the rules about who uses the policy adapters and who hands a policy in. */
@@ -24,5 +25,21 @@ public final class PolicyAccessFixture {
 
   void accept(PolicyService service) {
     service.accept(new byte[0]);
+  }
+
+  String testRoot() {
+    return Settings.TEST_ROOT;
+  }
+
+  void replace(ServerContext serverContext) {
+    serverContext.setNodePolicy(null);
+  }
+
+  void startAgain(ServerContext serverContext) {
+    PolicyStartup.start(serverContext);
+  }
+
+  void startWithAChoiceOfItsOwn(ServerContext serverContext) {
+    PolicyStartup.start(serverContext, null, null, null, (embedded, injected) -> injected.get());
   }
 }

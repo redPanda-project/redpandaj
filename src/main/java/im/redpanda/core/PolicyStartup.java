@@ -9,7 +9,7 @@ import im.redpanda.ops.Settings;
 import java.io.File;
 import java.io.IOException;
 import java.util.Optional;
-import java.util.function.BinaryOperator;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
@@ -23,6 +23,12 @@ public final class PolicyStartup {
 
   private PolicyStartup() {}
 
+  /** Which of the two roots to trust. */
+  interface RootChoice {
+    Optional<TrustedRoot> apply(
+        Supplier<Optional<TrustedRoot>> embedded, Supplier<Optional<TrustedRoot>> injected);
+  }
+
   /**
    * @throws IllegalStateException if the root to trust or its baseline is unusable
    */
@@ -32,43 +38,41 @@ public final class PolicyStartup {
         new File(Settings.SAVE_DIR),
         Protocol24Suites::registry,
         () -> Settings.TEST_ROOT,
-        EmbeddedRoot.ACTIVE,
-        EmbeddedRoot::choose);
+        PolicyStartup::chooseByTheSwitch);
   }
 
   /**
    * @param testRootPath the path of a test root file, or null
-   * @param rootEmbedded {@link EmbeddedRoot#ACTIVE}
-   * @param choose {@link EmbeddedRoot#choose}, of the embedded and the injected root
+   * @param choose {@link #chooseByTheSwitch}
    */
   static void start(
       ServerContext serverContext,
       File directory,
       Supplier<SuiteRegistry> suites,
       Supplier<String> testRootPath,
-      boolean rootEmbedded,
-      BinaryOperator<Optional<TrustedRoot>> choose) {
+      RootChoice choose) {
     if (!serverContext.isProtocol24()) {
       return;
     }
     SuiteRegistry registry = suites.get();
     String path = testRootPath.get();
-    Optional<TrustedRoot> embedded = Optional.empty();
-    Optional<TrustedRoot> injected = Optional.empty();
-    if (rootEmbedded) {
-      if (path != null) {
-        log.warn("ignoring the test root {}: this build has its own root", path);
-      }
-      embedded = PolicyRootFile.embedded(registry);
-    } else if (path != null) {
-      injected = Optional.of(testRoot(registry, path));
+    AtomicBoolean testRootAsked = new AtomicBoolean();
+    Optional<TrustedRoot> root =
+        choose.apply(
+            () -> PolicyRootFile.embedded(registry),
+            () -> {
+              testRootAsked.set(true);
+              return Optional.ofNullable(path).map(p -> testRoot(registry, p));
+            });
+    boolean injected = path != null && testRootAsked.get();
+    if (path != null && !injected) {
+      log.warn("ignoring the test root {}: this build has its own root", path);
     }
-    Optional<TrustedRoot> root = choose.apply(embedded, injected);
     if (root.isEmpty()) {
       log.warn("no root to trust: running without a crypto policy");
       return;
     }
-    if (injected.isPresent()) {
+    if (injected) {
       log.warn(
           "TEST ROOT in use, profile {}, from {}: not for operation",
           root.get().profile().id(),
@@ -80,10 +84,18 @@ public final class PolicyStartup {
     try {
       service = new PolicyService(registry, root.get(), file);
     } catch (IllegalStateException e) {
-      String origin = injected.isPresent() ? "test root file " + path : "embedded root";
+      String origin = injected ? "test root file " + path : "embedded root";
       throw new IllegalStateException("cannot use the " + origin + ": " + e.getMessage(), e);
     }
     serverContext.setNodePolicy(new NodePolicy(service));
+  }
+
+  /** The one place that looks at {@link EmbeddedRoot#ACTIVE}: the other root is not even read. */
+  static Optional<TrustedRoot> chooseByTheSwitch(
+      Supplier<Optional<TrustedRoot>> embedded, Supplier<Optional<TrustedRoot>> injected) {
+    return EmbeddedRoot.choose(
+        EmbeddedRoot.ACTIVE ? embedded.get() : Optional.empty(),
+        EmbeddedRoot.ACTIVE ? Optional.empty() : injected.get());
   }
 
   private static TrustedRoot testRoot(SuiteRegistry registry, String path) {

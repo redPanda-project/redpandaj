@@ -47,6 +47,14 @@ final class PolicyVerifier {
     }
   }
 
+  /** A signed policy split and parsed, nothing about it judged yet. */
+  record Candidate(PolicyEnvelope envelope, byte[] bytes, CryptoPolicy message) {
+    /** The epoch it states, 0 if out of range. */
+    long epoch() {
+      return message.getEpoch() < 0 ? 0 : message.getEpoch();
+    }
+  }
+
   private final SuiteRegistry registry;
   private final RootProfile root;
   private final long minPolicyEpoch;
@@ -57,20 +65,58 @@ final class PolicyVerifier {
     this.minPolicyEpoch = root.minPolicyEpoch();
   }
 
+  /** Size, envelope and protobuf of a {@code SignedPolicy}. */
+  Candidate screen(byte[] wire) throws PolicyException {
+    PolicyEnvelope envelope = PolicyEnvelope.decode(registry, wire);
+    byte[] bytes = envelope.policy();
+    return new Candidate(envelope, bytes, PolicyContent.parse(bytes));
+  }
+
+  /** What epoch range, epoch floor and root profile alone rule out. */
+  Optional<PolicyDecision> refusedByHeader(Candidate candidate) {
+    CryptoPolicy message = candidate.message();
+    // uint64 on the wire: values from 2^63 are negative here
+    if (message.getEpoch() <= 0) {
+      return Optional.of(PolicyDecision.MALFORMED);
+    }
+    if (message.getEpoch() < minPolicyEpoch) {
+      return Optional.of(PolicyDecision.BELOW_FLOOR);
+    }
+    if (message.getRootProfile() != root.id()) {
+      return Optional.of(PolicyDecision.WRONG_ROOT);
+    }
+    return Optional.empty();
+  }
+
+  /** A policy on its own: everything, compared with no other. */
+  Verification verify(byte[] wire, EquivocationWatch watch) {
+    try {
+      Candidate candidate = screen(wire);
+      Optional<PolicyDecision> refused = refusedByHeader(candidate);
+      return refused.isPresent()
+          ? Verification.of(refused.get())
+          : verify(candidate, Optional.empty(), 0, watch);
+    } catch (PolicyException e) {
+      return Verification.of(e.decision());
+    }
+  }
+
   /**
-   * @param wire a {@code SignedPolicy}
+   * The rest of the checks, for a candidate that {@link #refusedByHeader} lets pass.
+   *
    * @param effective the policy in effect, empty to verify a policy on its own
    * @param unsupportedEpoch the epoch of a stored policy this build cannot use, 0 if there is none;
-   *     nothing up to it is verified
+   *     nothing up to it is verified except another policy of the effective epoch, which is only
+   *     reported
    * @param watch told about another policy of the effective epoch
    */
   Verification verify(
-      byte[] wire,
+      Candidate candidate,
       Optional<PolicyContent> effective,
       long unsupportedEpoch,
       EquivocationWatch watch) {
     try {
-      return judge(wire, effective, unsupportedEpoch, watch);
+      return judge(candidate, effective, unsupportedEpoch, watch);
     } catch (PolicyException e) {
       return Verification.of(e.decision());
     }
@@ -106,24 +152,14 @@ final class PolicyVerifier {
   }
 
   private Verification judge(
-      byte[] wire,
+      Candidate candidate,
       Optional<PolicyContent> effective,
       long unsupportedEpoch,
       EquivocationWatch watch)
       throws PolicyException {
-    PolicyEnvelope envelope = PolicyEnvelope.decode(registry, wire);
-    byte[] bytes = envelope.policy();
-    CryptoPolicy message = PolicyContent.parse(bytes);
-    // uint64 on the wire: values from 2^63 are negative here
-    if (message.getEpoch() <= 0) {
-      return Verification.of(PolicyDecision.MALFORMED);
-    }
-    if (message.getEpoch() < minPolicyEpoch) {
-      return Verification.of(PolicyDecision.BELOW_FLOOR);
-    }
-    if (message.getRootProfile() != root.id()) {
-      return Verification.of(PolicyDecision.WRONG_ROOT);
-    }
+    PolicyEnvelope envelope = candidate.envelope();
+    byte[] bytes = candidate.bytes();
+    CryptoPolicy message = candidate.message();
     boolean sameEpoch = false;
     if (effective.isPresent()) {
       PolicyContent current = effective.get();
@@ -135,7 +171,7 @@ final class PolicyVerifier {
     if (sameEpoch && Arrays.equals(bytes, effective.get().bytes())) {
       return Verification.of(PolicyDecision.SAME);
     }
-    if (message.getEpoch() <= unsupportedEpoch) {
+    if (!sameEpoch && message.getEpoch() <= unsupportedEpoch) {
       return Verification.of(PolicyDecision.SUPERSEDED);
     }
     PolicyContent content = PolicyContent.of(registry.policyLimits(), message, bytes);

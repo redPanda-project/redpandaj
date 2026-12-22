@@ -2,6 +2,7 @@ package im.redpanda.core;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import im.redpanda.crypto.policy.PolicyStore;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.suite.SuiteRegistry;
@@ -33,12 +34,24 @@ public final class PolicyRootFile {
 
   static final String EMBEDDED_RESOURCE = "/policy-root.json";
 
+  /**
+   * Room for a baseline of {@link PolicyStore#MAX_STORED_BYTES} as Base64 in JSON, and the keys.
+   */
+  private static final int MAX_FILE_BYTES = 2 * PolicyStore.MAX_STORED_BYTES;
+
   private PolicyRootFile() {}
 
   /**
    * @throws IOException if the file cannot be read or does not describe a root
    */
   static TrustedRoot read(SuiteRegistry registry, File file) throws IOException {
+    // reading a pipe would never return
+    if (!Files.isRegularFile(file.toPath())) {
+      throw new IOException(file + " is not a regular file");
+    }
+    if (Files.size(file.toPath()) > MAX_FILE_BYTES) {
+      throw new IOException(file + " is too large to describe a root");
+    }
     return parse(registry, Files.readAllBytes(file.toPath()));
   }
 
@@ -65,7 +78,9 @@ public final class PolicyRootFile {
   private static TrustedRoot parse(SuiteRegistry registry, byte[] content) throws IOException {
     JsonObject json = StateFormat.parse(content, FORMAT, VERSION);
     int profile = StateFormat.optInt(json, "rootProfile", -1);
+    requireWhole(json, "rootProfile");
     long minPolicyEpoch = StateFormat.optLong(json, "minPolicyEpoch", -1);
+    requireWhole(json, "minPolicyEpoch");
     List<byte[]> publicKeys = publicKeys(json);
     byte[] baseline = StateFormat.optBase64(json, "signedBaseline");
     if (baseline == null) {
@@ -76,6 +91,19 @@ public final class PolicyRootFile {
           RootProfile.of(registry, profile, publicKeys), minPolicyEpoch, baseline);
     } catch (IllegalArgumentException | InvalidKeyException e) {
       throw new IOException(e.getMessage(), e);
+    }
+  }
+
+  /** The number readers of {@link StateFormat} cut off a fraction. */
+  private static void requireWhole(JsonObject json, String member) throws IOException {
+    JsonElement element = json.get(member);
+    if (element == null || element.isJsonNull()) {
+      return;
+    }
+    try {
+      element.getAsBigDecimal().longValueExact();
+    } catch (ArithmeticException | NumberFormatException e) {
+      throw new IOException("member '" + member + "' is not a whole number", e);
     }
   }
 
