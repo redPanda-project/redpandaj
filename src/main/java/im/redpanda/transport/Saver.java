@@ -67,8 +67,15 @@ public class Saver {
    * the save was lost (the same class of bug as redpandaj#260 and REDPANDAJ-2DZ; every other
    * iteration site takes the lock). Only the snapshot is taken under the lock, the encoding and the
    * file I/O run without it.
+   *
+   * <p>While the peers of the last run are still to be restored ({@link
+   * PeerList#isRestorePending()}) the file is left as it is.
    */
   public static void savePeers(PeerList peerList) {
+    if (peerList.isRestorePending()) {
+      log.info("peers not restored yet, keeping the peers file");
+      return;
+    }
     savePeers(peerList.snapshot());
   }
 
