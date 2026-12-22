@@ -12,6 +12,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.ServerRestartJob;
+import im.redpanda.ops.Settings;
 import im.redpanda.ops.UpTimeReporterJob;
 import im.redpanda.ops.driver.ListenConsole;
 import im.redpanda.ops.driver.SaveJobs;
@@ -164,6 +165,7 @@ public class App {
     serverContext.setConnectionHandler(connectionHandler);
     int port = connectionHandler.bind();
     serverContext.setPort(port);
+    serverContext.setProtocol24(Settings.PROTOCOL_24);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));

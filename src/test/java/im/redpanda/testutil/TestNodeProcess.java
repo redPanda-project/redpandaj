@@ -40,6 +40,10 @@ public final class TestNodeProcess implements AutoCloseable {
     command.add("-Dredpanda.workdir=" + workDir.toAbsolutePath());
     command.add("-Dredpanda.knownNodes=" + knownNodes);
     command.add("-Dredpanda.minConnections=" + minConnections);
+    String protocol24 = System.getProperty("redpanda.protocol24");
+    if (protocol24 != null) {
+      command.add("-Dredpanda.protocol24=" + protocol24);
+    }
     command.add("-cp");
     command.add(System.getProperty("java.class.path"));
     command.add("im.redpanda.testutil.TestNodeLauncher");
