@@ -10,6 +10,11 @@ public enum StoredPolicy {
   OUTDATED,
   /** Not acceptable to this build; ignored and left where it is. */
   REJECTED,
+  /**
+   * Signed by the root, but beyond the limits or the form this build knows. It is not in effect and
+   * only a policy of a higher epoch replaces it.
+   */
+  UNSUPPORTED,
   /** It could not be read. */
   UNREADABLE
 }

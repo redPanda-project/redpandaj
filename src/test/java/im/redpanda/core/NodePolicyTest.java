@@ -103,6 +103,55 @@ class NodePolicyTest {
   }
 
   @Test
+  void aSuspicionAndItsProofAreOneLineEach() {
+    NodePolicy policy = new NodePolicy(service());
+    policy.accept(policies.signed(2));
+    byte[] other = policies.bytes(2, 1, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
+    byte[] mangled = policies.withBadSignature(other, TestPolicies.SLH_DSA);
+    try (LogCapture log = capture()) {
+      policy.accept(mangled);
+      policy.accept(mangled);
+      assertThat(log.at(Level.WARN)).singleElement().asString().contains("epoch 2");
+      assertThat(log.at(Level.ERROR)).isEmpty();
+      log.lines.clear();
+
+      policy.accept(policies.signed(other));
+      policy.accept(policies.signed(other));
+      policy.accept(mangled);
+      assertThat(log.at(Level.ERROR)).singleElement().asString().contains("epoch 2");
+      assertThat(log.at(Level.WARN)).isEmpty();
+    }
+  }
+
+  @Test
+  void aPolicyThatTakesEffectWithoutBeingAppliedByTheCallIsLogged() {
+    var rules = List.of(rule(L_H1, SuiteState.FORBIDDEN), rule(L_H2, SuiteState.SUNSET));
+    NodePolicy policy = new NodePolicy(service());
+    store.failSave = true;
+    policy.accept(policies.signed(2, rules));
+    store.failSave = false;
+    try (LogCapture log = capture()) {
+      assertThat(policy.accept(policies.signed(1))).isEqualTo(PolicyDecision.LOWER_EPOCH);
+      assertThat(log.at(Level.INFO)).containsExactly("crypto policy epoch 2 applied");
+      assertThat(log.at(Level.ERROR)).singleElement().asString().contains("update required");
+    }
+  }
+
+  @Test
+  void anUnsupportedStoredPolicyIsNamedAtTheStart() {
+    // more bytes than this build takes, signed for real
+    store.content = policies.beyondTheLimits(9, 0, 1 << 17);
+    PolicyService service = service();
+    try (LogCapture log = capture()) {
+      new NodePolicy(service);
+      assertThat(log.at(Level.WARN))
+          .singleElement()
+          .asString()
+          .contains("not supported", "TOO_LARGE", "kept");
+    }
+  }
+
+  @Test
   void anEquivocationWithTheBaselineIsReportedAtTheStart() {
     store.content = policies.signed(1, 1);
     PolicyService service = service();

@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
+import im.redpanda.core.PolicyTestSupport.LogCapture;
+import im.redpanda.crypto.policy.PolicyStore;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import java.io.File;
 import java.io.IOException;
@@ -11,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -70,6 +73,39 @@ class PolicyFileTest {
       assertThat(store().load()).as(content).isEmpty();
 
       assertThat(Files.readString(file.toPath())).isEqualTo(content);
+    }
+  }
+
+  @Test
+  void aPolicyBeyondTheLimitsOfThisBuildIsStillHandedOver() throws Exception {
+    byte[] large = new byte[PolicyStore.MAX_STORED_BYTES];
+    store().save(large);
+    assertThat(store().load()).hasValueSatisfying(b -> assertThat(b).isEqualTo(large));
+
+    store().save(new byte[2 * PolicyStore.MAX_STORED_BYTES]);
+    assertThat(store().load()).isEmpty();
+    assertThat(store().file()).exists();
+  }
+
+  @Test
+  void theCauseOfAFailureIsLoggedOnceUntilTheStoreWorksAgain() throws Exception {
+    PolicyFile store = store();
+    assertThat(store.file().mkdir()).isTrue();
+    try (LogCapture log = new LogCapture(PolicyFile.class)) {
+      assertThatThrownBy(store::load).isInstanceOf(PolicyStoreException.class);
+      assertThatThrownBy(() -> store.save(POLICY)).isInstanceOf(PolicyStoreException.class);
+      assertThat(log.at(Level.WARN))
+          .singleElement()
+          .asString()
+          .contains("cannot read", "IOException");
+
+      assertThat(store.file().delete()).isTrue();
+      store.save(POLICY);
+      log.lines.clear();
+      assertThat(store.file().delete()).isTrue();
+      assertThat(store.file().mkdir()).isTrue();
+      assertThatThrownBy(store::load).isInstanceOf(PolicyStoreException.class);
+      assertThat(log.at(Level.WARN)).hasSize(1);
     }
   }
 

@@ -11,7 +11,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.Layer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import org.junit.jupiter.api.Test;
 
 /** The receiver rules of the policy over start, updates and a failing store. */
@@ -102,7 +104,7 @@ class PolicyServiceTest {
     verified.clear();
     assertThat(service.accept(policies.signed(other))).isEqualTo(PolicyDecision.EQUIVOCATION);
     assertThat(verified).containsExactly(ED25519, ED25519, SLH_DSA);
-    assertThat(service.equivocation()).contains(new Equivocation(5));
+    assertThat(service.equivocation()).contains(new Equivocation(5, true));
 
     verified.clear();
     assertThat(service.accept(policies.signed(5, 2))).isEqualTo(PolicyDecision.EQUIVOCATION);
@@ -112,32 +114,54 @@ class PolicyServiceTest {
     assertThat(store.saves).containsExactly(five);
     // the next epoch ends it, the finding stays
     assertThat(service.accept(policies.signed(6))).isEqualTo(PolicyDecision.APPLIED);
-    assertThat(service.equivocation()).contains(new Equivocation(5));
+    assertThat(service.equivocation()).contains(new Equivocation(5, true));
   }
 
   @Test
-  void aFailedFullCheckIsSpentUntilTheNextEpoch() {
+  void aMangledCopySentFirstDoesNotSilenceTheSecondPolicy() {
     PolicyService service = start(5);
     byte[] other = policies.bytes(5, 1, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
     var verified = policies.counting.verified;
+
+    verified.clear();
+    assertThat(service.accept(policies.withBadSignature(other, SLH_DSA)))
+        .isEqualTo(PolicyDecision.BAD_SIGNATURE);
+    assertThat(verified).containsExactly(ED25519, ED25519, SLH_DSA);
+    assertThat(service.equivocation()).contains(new Equivocation(5, false));
+
+    assertThat(service.accept(policies.signed(other))).isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(service.equivocation()).contains(new Equivocation(5, true));
+  }
+
+  @Test
+  void theFullChecksOfAnEpochAreLimited() {
+    PolicyService service = start(5);
+    byte[] other = policies.bytes(5, 1, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
     byte[] halfSigned = policies.withBadSignature(other, SLH_DSA);
-
-    verified.clear();
-    assertThat(service.accept(halfSigned)).isEqualTo(PolicyDecision.BAD_SIGNATURE);
-    assertThat(verified).containsExactly(ED25519, ED25519, SLH_DSA);
-
-    for (byte[] again : List.of(halfSigned, policies.signed(other))) {
-      verified.clear();
-      assertThat(service.accept(again)).isEqualTo(PolicyDecision.EQUIVOCATION_UNCHECKED);
-      assertThat(verified).containsExactly(ED25519);
+    var verified = policies.counting.verified;
+    for (int i = 0; i < EquivocationWatch.MAX_FULL_CHECKS_PER_EPOCH; i++) {
+      assertThat(service.accept(halfSigned)).isEqualTo(PolicyDecision.BAD_SIGNATURE);
     }
-    assertThat(service.equivocation()).isEmpty();
 
-    service.accept(policies.signed(6));
     verified.clear();
-    assertThat(service.accept(policies.signed(6, 1))).isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(service.accept(halfSigned)).isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(verified).containsExactly(ED25519);
+    assertThat(service.equivocation()).contains(new Equivocation(5, false));
+  }
+
+  @Test
+  void aProofOfOneEpochSaysNothingAboutTheNext() {
+    PolicyService service = start(5);
+    service.accept(policies.signed(5, 1));
+    service.accept(policies.signed(6));
+    byte[] other = policies.bytes(6, 1, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
+    var verified = policies.counting.verified;
+
+    verified.clear();
+    assertThat(service.accept(policies.withBadSignature(other, SLH_DSA)))
+        .isEqualTo(PolicyDecision.BAD_SIGNATURE);
     assertThat(verified).containsExactly(ED25519, ED25519, SLH_DSA);
-    assertThat(service.equivocation()).contains(new Equivocation(6));
+    assertThat(service.equivocation()).contains(new Equivocation(6, false));
   }
 
   @Test
@@ -215,7 +239,7 @@ class PolicyServiceTest {
     store.content = stored.clone();
     PolicyService service = start(2);
     assertThat(service.signedPolicy()).containsExactly(stored);
-    assertThat(service.equivocation()).contains(new Equivocation(2));
+    assertThat(service.equivocation()).contains(new Equivocation(2, true));
     var verified = policies.counting.verified;
     verified.clear();
     assertThat(service.accept(policies.signed(2))).isEqualTo(PolicyDecision.EQUIVOCATION);
@@ -243,7 +267,7 @@ class PolicyServiceTest {
   }
 
   @Test
-  void anUnreadableStoreIsReadAgainBeforeAnythingIsWritten() {
+  void anUnreadableStoreIsReadAgainBeforeAnythingIsVerified() {
     byte[] nine = policies.signed(9);
     store.content = nine.clone();
     store.failLoad = true;
@@ -252,7 +276,10 @@ class PolicyServiceTest {
     assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.UNREADABLE);
 
     byte[] three = policies.signed(3);
+    var verified = policies.counting.verified;
+    verified.clear();
     assertThat(service.accept(three)).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(verified).isEmpty();
     assertThat(service.epoch()).isEqualTo(1);
     assertThat(store.saves).isEmpty();
 
@@ -260,8 +287,49 @@ class PolicyServiceTest {
     assertThat(service.accept(three)).isEqualTo(PolicyDecision.LOWER_EPOCH);
     assertThat(service.epoch()).isEqualTo(9);
     assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.IN_USE);
-    assertThat(store.content).containsExactly(nine);
-    assertThat(store.saves).isEmpty();
+    assertThat(store.saves).containsExactly(nine);
+  }
+
+  @Test
+  void aStoreThatDoesNotWriteCostsNoSecondVerification() {
+    PolicyService service = start(1);
+    byte[] three = policies.signed(3);
+    byte[] two = policies.signed(2);
+    store.failSave = true;
+    assertThat(service.accept(three)).isEqualTo(PolicyDecision.NOT_STORED);
+
+    var verified = policies.counting.verified;
+    verified.clear();
+    for (int i = 0; i < 50; i++) {
+      assertThat(service.accept(three)).isEqualTo(PolicyDecision.NOT_STORED);
+      assertThat(service.accept(two)).isEqualTo(PolicyDecision.NOT_STORED);
+    }
+    assertThat(verified).isEmpty();
+    assertThat(service.epoch()).isEqualTo(1);
+
+    store.failSave = false;
+    assertThat(service.accept(two)).isEqualTo(PolicyDecision.LOWER_EPOCH);
+    assertThat(service.epoch()).isEqualTo(3);
+    assertThat(store.content).containsExactly(three);
+    // only the older one, which is judged by its epoch, was looked at
+    assertThat(verified).isEmpty();
+  }
+
+  @Test
+  void aRejectedStoredPolicyIsNotVerifiedAgainWhileTheStoreDoesNotWrite() {
+    store.content = policies.withBadSignature(bytesOfEpoch(9), SLH_DSA);
+    PolicyService service = start(1);
+    store.failSave = true;
+    service.accept(policies.signed(3));
+
+    var verified = policies.counting.verified;
+    verified.clear();
+    assertThat(service.accept(policies.signed(3))).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(verified).isEmpty();
+  }
+
+  private byte[] bytesOfEpoch(long epoch) {
+    return policies.bytes(epoch, 0, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
   }
 
   @Test
@@ -274,10 +342,51 @@ class PolicyServiceTest {
 
     store.failSave = false;
     int loads = store.loads;
-    assertThat(service.accept(two)).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(service.accept(two)).isEqualTo(PolicyDecision.SAME);
+    assertThat(service.epoch()).isEqualTo(2);
     assertThat(store.loads).isEqualTo(loads + 1);
     service.accept(policies.signed(3));
     assertThat(store.loads).isEqualTo(loads + 1);
+  }
+
+  @Test
+  void whatWasWrittenButNotConfirmedIsWrittenAgainBeforeItApplies() {
+    PolicyService service = start(1);
+    byte[] six = policies.signed(6);
+    byte[] seven = policies.signed(7);
+    service.accept(six);
+    store.failSave = true;
+    store.writeBeforeFailing = true;
+    assertThat(service.accept(seven)).isEqualTo(PolicyDecision.NOT_STORED);
+
+    AppliedPolicy before = service.current();
+    assertThat(service.accept(seven)).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(service.current()).isSameAs(before);
+    assertThat(service.epoch()).isEqualTo(6);
+
+    store.failSave = false;
+    int saves = store.saves.size();
+    assertThat(service.accept(seven)).isEqualTo(PolicyDecision.SAME);
+    assertThat(service.epoch()).isEqualTo(7);
+    assertThat(store.saves).hasSize(saves + 1);
+  }
+
+  @Test
+  void aNewerPolicyFoundByReadingAgainIsWrittenAgainBeforeItApplies() {
+    byte[] nine = policies.signed(9);
+    store.content = nine.clone();
+    store.failLoad = true;
+    PolicyService service = start(1);
+
+    store.failLoad = false;
+    store.failSave = true;
+    assertThat(service.accept(policies.signed(3))).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(service.epoch()).isEqualTo(1);
+
+    store.failSave = false;
+    assertThat(service.accept(policies.signed(3))).isEqualTo(PolicyDecision.LOWER_EPOCH);
+    assertThat(service.epoch()).isEqualTo(9);
+    assertThat(store.saves).containsExactly(nine);
   }
 
   @Test
@@ -294,7 +403,111 @@ class PolicyServiceTest {
     assertThat(service.epoch()).isEqualTo(8);
     assertThat(service.accept(eight)).isEqualTo(PolicyDecision.SAME);
     assertThat(store.content).containsExactly(eight);
-    assertThat(store.saves).hasSize(1);
+  }
+
+  @Test
+  void anUnsupportedStoredPolicyIsOnlyReplacedByANewerOne() {
+    int tooManyRules = SUITES.policyLimits().maxRules() + 1;
+    int tooManyBytes = SUITES.policyLimits().maxSignedPolicyBytes();
+    for (byte[] nine :
+        List.of(
+            policies.beyondTheLimits(9, tooManyRules, 0),
+            policies.beyondTheLimits(9, 0, tooManyBytes))) {
+      store.content = nine.clone();
+      store.saves.clear();
+      PolicyService service = start(2);
+      assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.UNSUPPORTED);
+      assertThat(service.storedRejection()).contains(PolicyDecision.TOO_LARGE);
+      assertThat(service.epoch()).isEqualTo(2);
+
+      var verified = policies.counting.verified;
+      for (long epoch : new long[] {4, 9}) {
+        byte[] older = policies.signed(epoch);
+        verified.clear();
+        assertThat(service.accept(older)).isEqualTo(PolicyDecision.SUPERSEDED);
+        assertThat(verified).isEmpty();
+      }
+      assertThat(store.content).containsExactly(nine);
+
+      assertThat(service.accept(policies.signed(10))).isEqualTo(PolicyDecision.APPLIED);
+      assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.IN_USE);
+      assertThat(service.storedRejection()).isEmpty();
+    }
+  }
+
+  @Test
+  void aDamagedStoredPolicyDoesNotHoldTheNodeBack() {
+    byte[] nine = policies.beyondTheLimits(9, SUITES.policyLimits().maxRules() + 1, 0);
+    nine[nine.length - 1] ^= 1;
+    store.content = nine;
+    PolicyService service = start(2);
+    assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.REJECTED);
+    assertThat(service.accept(policies.signed(4))).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(service.storedRejection()).isEmpty();
+  }
+
+  @Test
+  void nothingUnsignedIsKeptOrPassedOn() {
+    PolicyService service = start(1);
+    byte[] two = policies.signed(2);
+    // an unknown field 15 behind the envelope
+    byte[] padded = Arrays.copyOf(two, two.length + 3);
+    padded[two.length] = 0x7A;
+    padded[two.length + 1] = 1;
+
+    assertThat(service.accept(padded)).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(store.content).containsExactly(two);
+    assertThat(service.signedPolicy()).containsExactly(two);
+  }
+
+  @Test
+  void theCallerCannotChangeWhatIsBeingAccepted() {
+    PolicyService service = start(1);
+    store.failSave = true;
+    service.accept(policies.signed(2));
+    store.failSave = false;
+    byte[] three = policies.signed(3);
+    byte[] handedIn = three.clone();
+    // the pending write runs inside accept, before the input is looked at
+    store.duringSave = () -> Arrays.fill(handedIn, (byte) 0);
+
+    assertThat(service.accept(handedIn)).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(service.signedPolicy()).containsExactly(three);
+  }
+
+  @Test
+  void anOlderPolicyIsNotWrittenOverANewerOneByAnotherThread() throws Exception {
+    PolicyService service = start(1);
+    byte[] five = policies.signed(5);
+    byte[] six = policies.signed(6);
+    CountDownLatch saving = new CountDownLatch(1);
+    CountDownLatch goOn = new CountDownLatch(1);
+    Thread first = new Thread(() -> service.accept(five));
+    store.duringSave =
+        () -> {
+          if (Thread.currentThread() == first) {
+            saving.countDown();
+            try {
+              goOn.await();
+            } catch (InterruptedException e) {
+              throw new IllegalStateException(e);
+            }
+          }
+        };
+    first.start();
+    saving.await();
+    Thread second = new Thread(() -> service.accept(six));
+    second.start();
+    // until it either waits for the first one or has overtaken it
+    while (second.isAlive() && second.getState() != Thread.State.BLOCKED) {
+      Thread.onSpinWait();
+    }
+    goOn.countDown();
+    first.join();
+    second.join();
+
+    assertThat(store.content).containsExactly(six);
+    assertThat(service.epoch()).isEqualTo(6);
   }
 
   @Test
@@ -305,7 +518,7 @@ class PolicyServiceTest {
     List<PolicyDecision> meanwhile = new ArrayList<>();
     policies.counting.duringNextVerify = () -> meanwhile.add(service.accept(six));
 
-    assertThat(service.accept(five)).isEqualTo(PolicyDecision.LOWER_EPOCH);
+    assertThat(service.accept(five)).isEqualTo(PolicyDecision.SUPERSEDED);
     assertThat(meanwhile).containsExactly(PolicyDecision.APPLIED);
     assertThat(service.epoch()).isEqualTo(6);
     assertThat(store.saves).containsExactly(six);
@@ -318,7 +531,7 @@ class PolicyServiceTest {
     byte[] second = policies.signed(5, 1);
     policies.counting.duringNextVerify = () -> service.accept(first);
     assertThat(service.accept(second)).isEqualTo(PolicyDecision.EQUIVOCATION);
-    assertThat(service.equivocation()).contains(new Equivocation(5));
+    assertThat(service.equivocation()).contains(new Equivocation(5, true));
     assertThat(store.saves).containsExactly(first);
 
     byte[] six = policies.signed(6);

@@ -69,7 +69,7 @@ class PolicyVerificationOrderTest {
     SignedPolicy.Builder many =
         SignedPolicy.newBuilder().setPolicy(ByteString.copyFrom(broken(1, 1)));
     IntStream.range(1, 10).forEach(i -> many.addRootSigs(Signature.newBuilder().setAlgId(i)));
-    assertRefused(many.build().toByteArray(), PolicyDecision.MALFORMED);
+    assertRefused(many.build().toByteArray(), PolicyDecision.TOO_LARGE);
   }
 
   @Test
@@ -152,17 +152,18 @@ class PolicyVerificationOrderTest {
 
   @Test
   void onlyWhatTheSenderDidCountsAgainstIt() {
+    List<PolicyDecision> always =
+        List.of(
+            PolicyDecision.MALFORMED, PolicyDecision.SIGNATURE_SHAPE, PolicyDecision.BAD_SIGNATURE);
+    List<PolicyDecision> afterAHigherClaim =
+        List.of(PolicyDecision.LOWER_EPOCH, PolicyDecision.BELOW_FLOOR);
     for (PolicyDecision decision : PolicyDecision.values()) {
-      assertThat(decision.countsAgainstSender())
+      assertThat(decision.countsAgainstSender(false))
           .as(decision.name())
-          .isEqualTo(
-              !List.of(
-                      PolicyDecision.APPLIED,
-                      PolicyDecision.SAME,
-                      PolicyDecision.EQUIVOCATION,
-                      PolicyDecision.EQUIVOCATION_UNCHECKED,
-                      PolicyDecision.NOT_STORED)
-                  .contains(decision));
+          .isEqualTo(always.contains(decision));
+      assertThat(decision.countsAgainstSender(true))
+          .as(decision.name())
+          .isEqualTo(always.contains(decision) || afterAHigherClaim.contains(decision));
     }
   }
 }

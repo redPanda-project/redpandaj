@@ -1,6 +1,9 @@
 package im.redpanda.crypto.policy;
 
 import im.redpanda.crypto.proto.CryptoPolicy;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.MalformedCryptoMessageException;
+import im.redpanda.crypto.proto.SignedPolicy;
 import im.redpanda.crypto.suite.RootPurpose;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.util.Arrays;
@@ -8,9 +11,9 @@ import java.util.Optional;
 
 /**
  * Judges a signed policy against one trusted root, cheapest check first: size, envelope, protobuf,
- * epoch range, epoch floor, root profile, comparison with the effective policy, content, form of
- * the signatures, signatures (the cheap one first). Nothing is verified cryptographically before
- * the last step.
+ * epoch range, epoch floor, root profile, comparison with the effective and the unsupported stored
+ * policy, content, form of the signatures, signatures (the cheap one first). Nothing is verified
+ * cryptographically before the last step.
  */
 final class PolicyVerifier {
 
@@ -57,18 +60,56 @@ final class PolicyVerifier {
   /**
    * @param wire a {@code SignedPolicy}
    * @param effective the policy in effect, empty to verify a policy on its own
+   * @param unsupportedEpoch the epoch of a stored policy this build cannot use, 0 if there is none;
+   *     nothing up to it is verified
    * @param watch told about another policy of the effective epoch
    */
-  Verification verify(byte[] wire, Optional<PolicyContent> effective, EquivocationWatch watch) {
+  Verification verify(
+      byte[] wire,
+      Optional<PolicyContent> effective,
+      long unsupportedEpoch,
+      EquivocationWatch watch) {
     try {
-      return judge(wire, effective, watch);
+      return judge(wire, effective, unsupportedEpoch, watch);
     } catch (PolicyException e) {
       return Verification.of(e.decision());
     }
   }
 
+  /**
+   * The epoch of a policy that this root signed, whatever this build makes of its content: the
+   * limits of the registry do not apply, only {@link PolicyStore#MAX_STORED_BYTES}. For the stored
+   * policy only.
+   *
+   * @return 0 if it is not such a policy
+   */
+  long signedEpoch(byte[] wire) {
+    if (wire.length > PolicyStore.MAX_STORED_BYTES) {
+      return 0;
+    }
+    try {
+      SignedPolicy envelope = CryptoProtoCodec.parseSignedPolicy(wire);
+      byte[] bytes = envelope.getPolicy().toByteArray();
+      CryptoPolicy message = PolicyContent.parse(bytes);
+      if (message.getEpoch() > 0
+          && message.getRootProfile() == root.id()
+          && root.verify(
+              RootPurpose.POLICY,
+              bytes,
+              CryptoProtoCodec.signatureBlock(envelope.getRootSigsList()))) {
+        return message.getEpoch();
+      }
+      return 0;
+    } catch (MalformedCryptoMessageException | PolicyException e) {
+      return 0;
+    }
+  }
+
   private Verification judge(
-      byte[] wire, Optional<PolicyContent> effective, EquivocationWatch watch)
+      byte[] wire,
+      Optional<PolicyContent> effective,
+      long unsupportedEpoch,
+      EquivocationWatch watch)
       throws PolicyException {
     PolicyEnvelope envelope = PolicyEnvelope.decode(registry, wire);
     byte[] bytes = envelope.policy();
@@ -94,6 +135,9 @@ final class PolicyVerifier {
     if (sameEpoch && Arrays.equals(bytes, effective.get().bytes())) {
       return Verification.of(PolicyDecision.SAME);
     }
+    if (message.getEpoch() <= unsupportedEpoch) {
+      return Verification.of(PolicyDecision.SUPERSEDED);
+    }
     PolicyContent content = PolicyContent.of(registry.policyLimits(), message, bytes);
     if (!root.hasShape(envelope.rootSigs())) {
       return Verification.of(PolicyDecision.SIGNATURE_SHAPE);
@@ -111,20 +155,16 @@ final class PolicyVerifier {
   private PolicyDecision secondOfItsEpoch(
       PolicyContent content, PolicyEnvelope envelope, EquivocationWatch watch) {
     byte[] bytes = envelope.policy();
-    // without the key of the cheap signature nobody can spend the full check
     if (!root.verifyCheapest(RootPurpose.POLICY, bytes, envelope.rootSigs())) {
       return PolicyDecision.BAD_SIGNATURE;
     }
-    if (watch.isFound(content.epoch())) {
-      return PolicyDecision.EQUIVOCATION;
+    // reported from here on: a mangled copy sent first must not silence the genuine one
+    if (watch.suspect(content.epoch())) {
+      if (!root.verify(RootPurpose.POLICY, bytes, envelope.rootSigs())) {
+        return PolicyDecision.BAD_SIGNATURE;
+      }
+      watch.proven(content.epoch());
     }
-    if (!watch.claim(content.epoch())) {
-      return PolicyDecision.EQUIVOCATION_UNCHECKED;
-    }
-    if (!root.verify(RootPurpose.POLICY, bytes, envelope.rootSigs())) {
-      return PolicyDecision.BAD_SIGNATURE;
-    }
-    watch.found(content.epoch());
     return PolicyDecision.EQUIVOCATION;
   }
 }

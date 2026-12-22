@@ -3,35 +3,48 @@ package im.redpanda.crypto.policy;
 import java.util.Optional;
 
 /**
- * Bounds the work another policy of the effective epoch can cause: one full verification per epoch.
- * Thread safe. The effective epoch never decreases, so neither do the epochs kept here.
+ * What is known about other policies of an effective epoch, for the highest epoch one was seen of.
+ * It bounds the full verifications they can cause. Thread safe.
  */
 final class EquivocationWatch {
 
-  private long checked;
-  private long found;
+  static final int MAX_FULL_CHECKS_PER_EPOCH = 4;
 
-  /** Claims the one full verification of an epoch; false if it is spent. */
-  synchronized boolean claim(long epoch) {
-    if (epoch <= checked) {
+  private long epoch;
+  private int fullChecks;
+  private boolean proven;
+
+  /**
+   * Records a policy whose cheap signature over other bytes of the epoch is valid.
+   *
+   * @return whether to verify it in full, which then counts against the budget of the epoch
+   */
+  synchronized boolean suspect(long suspected) {
+    advance(suspected);
+    if (suspected < epoch || proven || fullChecks == MAX_FULL_CHECKS_PER_EPOCH) {
       return false;
     }
-    checked = epoch;
+    fullChecks++;
     return true;
   }
 
-  synchronized void found(long epoch) {
-    if (epoch > found) {
-      found = epoch;
+  /** Records a second, fully verified policy of the epoch. */
+  synchronized void proven(long shared) {
+    advance(shared);
+    if (shared == epoch) {
+      proven = true;
     }
   }
 
-  synchronized boolean isFound(long epoch) {
-    return found == epoch;
+  private void advance(long seen) {
+    if (seen > epoch) {
+      epoch = seen;
+      fullChecks = 0;
+      proven = false;
+    }
   }
 
-  /** The latest one. */
   synchronized Optional<Equivocation> latest() {
-    return found == 0 ? Optional.empty() : Optional.of(new Equivocation(found));
+    return epoch == 0 ? Optional.empty() : Optional.of(new Equivocation(epoch, proven));
   }
 }
