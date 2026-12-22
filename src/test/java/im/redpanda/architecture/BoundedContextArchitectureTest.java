@@ -78,6 +78,8 @@ import im.redpanda.crypto.policy.Equivocation;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.PolicyRootChoiceFixture;
+import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyStoreException;
@@ -133,6 +135,7 @@ import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.EntryPointUntypedFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
+import im.redpanda.transport.RootProfileIntrospectionFixture;
 import im.redpanda.transport.SuiteHandOverFixture;
 import im.redpanda.transport.TransportBypassFixture;
 import im.redpanda.transport.TransportCodeByNameFixture;
@@ -1837,6 +1840,74 @@ class BoundedContextArchitectureTest {
         .because(
             "suites and the registry are composed in im.redpanda.crypto.suite and nowhere else"
                 + " (MS-CA §8.2); constructor calls and constructor references are both covered");
+  }
+
+  /**
+   * T219: the variants of the root choice that take the switch position as an argument exist for
+   * tests. Production code outside {@code EmbeddedRoot} asks the ones that follow the build switch.
+   */
+  static ArchRule theRootSwitchPositionIsChosenByEmbeddedRootOnly() {
+    DescribedPredicate<JavaAccess<?>> takesThePosition =
+        DescribedPredicate.describe(
+            "EmbeddedRoot.choose/forUpdates(boolean, ..)",
+            access ->
+                member(EmbeddedRoot.class, "choose", "forUpdates").test(access)
+                    && access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget target
+                    && !target.getRawParameterTypes().isEmpty()
+                    && target.getRawParameterTypes().get(0).isEquivalentTo(boolean.class));
+    return noClasses()
+        .that()
+        .doNotHaveFullyQualifiedName(EmbeddedRoot.class.getName())
+        .should()
+        .accessTargetWhere(takesThePosition)
+        .because("only the build switch decides which root a build trusts (T219)");
+  }
+
+  @Test
+  void theRootSwitchPositionIsNotChosenByCallers() {
+    theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(productionClasses());
+  }
+
+  @Test
+  void rootChoiceRule_rejectsACallerThatPicksTheSwitchPosition() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(PolicyRootChoiceFixture.class, EmbeddedRoot.class);
+
+    assertThatThrownBy(() -> theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootChoiceFixture.chooseWithTheSwitchOff")
+        .hasMessageContaining("PolicyRootChoiceFixture.updatesWithTheSwitchOn")
+        .hasMessageContaining("PolicyRootChoiceFixture.chooserByReference")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("PolicyRootChoiceFixture.allowed"));
+  }
+
+  @Test
+  void introspectionRule_rejectsAskingARootProfileWhatItIs() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(RootProfileIntrospectionFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(() -> protocolCodeDoesNotAskASuiteWhatItIs().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("RootProfileIntrospectionFixture.nameOfAProfile")
+        .hasMessageContaining("RootProfileIntrospectionFixture.algorithmsOfAProfile");
+  }
+
+  @Test
+  void entryPointRule_rejectsAnEntryPointThatHandsOutARootProfile() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(PolicyRootHolderFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(
+            () ->
+                entryPointsKeepTheirSuiteToThemselves(
+                        List.of(PolicyRootHolderFixture.class.getName()))
+                    .check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootHolderFixture.published")
+        .hasMessageContaining("PolicyRootHolderFixture.profile()");
   }
 
   /**
