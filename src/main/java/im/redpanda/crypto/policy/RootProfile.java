@@ -5,13 +5,10 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.suite.RootPurpose;
 import im.redpanda.crypto.suite.RootSignatureSet;
-import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.InvalidKeyException;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /** A root profile bound to the public keys a build trusts. Immutable. */
 public final class RootProfile {
@@ -38,18 +35,7 @@ public final class RootProfile {
         registry
             .rootProfile(id)
             .orElseThrow(() -> new IllegalArgumentException("unknown root profile: " + id));
-    List<SignatureSet.Member> members = algorithms.members();
-    Objects.requireNonNull(publicKeysAscending, "publicKeysAscending");
-    if (publicKeysAscending.size() != members.size()) {
-      throw new IllegalArgumentException(
-          "root profile " + id + " needs " + members.size() + " public keys");
-    }
-    Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
-    for (int i = 0; i < members.size(); i++) {
-      SignatureSet.Member member = members.get(i);
-      keys.put(member.algId(), member.verifier().publicKey(publicKeysAscending.get(i)));
-    }
-    return new RootProfile(algorithms, keys);
+    return new RootProfile(algorithms, algorithms.publicKeys(publicKeysAscending));
   }
 
   public int id() {
@@ -60,7 +46,11 @@ public final class RootProfile {
     return algorithms.testnet();
   }
 
-  /** See {@link RootSignatureSet#verify}. */
+  /**
+   * See {@link RootSignatureSet#verify}. The profile id is not compared: for a {@link
+   * RootPurpose#POLICY} message the caller must require that its {@code root_profile} equals {@link
+   * #id()}.
+   */
   public boolean verify(RootPurpose purpose, byte[] message, SignatureBlock block) {
     return algorithms.verify(keys, purpose, message, block);
   }

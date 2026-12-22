@@ -4,11 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SignatureBlock;
+import im.redpanda.crypto.Signer;
+import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.policy.TestRoots;
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -164,6 +168,35 @@ class RootSignatureSetTest {
   void noPublicMethodHandsOutASignatureSet() {
     assertThat(RootSignatureSet.class.getMethods())
         .noneMatch(method -> method.getReturnType() == SignatureSet.class);
+  }
+
+  @Test
+  void encodedKeysBecomeHandlesInProfileOrder() throws Exception {
+    CountingRootRegistry fake = new CountingRootRegistry(true);
+    RootSignatureSet root = fake.profile(TESTNET);
+    List<byte[]> privateKeys = PRIVATE_KEYS.values().stream().map(PrivateKey::bytes).toList();
+    Map<AlgId, KeyPair> pairs = root.keyPairs(privateKeys);
+    Map<AlgId, PublicKey> publicKeys = root.publicKeys(TestRoots.TESTNET.encodedPublicKeys());
+
+    assertThat(pairs.keySet()).containsExactly(ED25519, SLH_DSA);
+    assertThat(publicKeys.keySet()).containsExactly(ED25519, SLH_DSA);
+    for (AlgId id : root.algIds()) {
+      assertThat(pairs.get(id).publicKey().bytes()).isEqualTo(publicKeys.get(id).bytes());
+    }
+    assertThatThrownBy(() -> root.keyPairs(privateKeys.subList(0, 1)))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> root.keyPairs(List.of(privateKeys.get(0), new byte[1])))
+        .isInstanceOf(InvalidKeyException.class);
+  }
+
+  @Test
+  void noPublicMethodHandsOutASignerOrVerifier() {
+    assertThat(RootSignatureSet.class.getMethods())
+        .noneMatch(
+            method ->
+                method.getGenericReturnType().getTypeName().contains(".SignatureSet$Member")
+                    || method.getReturnType() == Signer.class
+                    || method.getReturnType() == Verifier.class);
   }
 
   @Test

@@ -5,6 +5,7 @@ import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.RootMembers;
 import im.redpanda.crypto.suite.SignatureSet;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
@@ -39,7 +40,7 @@ public final class TestRoots {
     private TestRoot(String name, int profileId) {
       this.profileId = profileId;
       List<SignatureSet.Member> members =
-          Protocol24Suites.registry().rootProfile(profileId).orElseThrow().members();
+          RootMembers.of(Protocol24Suites.registry().rootProfile(profileId).orElseThrow());
       for (int i = 0; i < members.size(); i++) {
         var signer = members.get(i).signer();
         byte[] seed =

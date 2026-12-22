@@ -1,10 +1,13 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SignatureBlock;
 import java.security.InvalidKeyException;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -14,8 +17,9 @@ import java.util.Objects;
  * verify.
  *
  * <p><b>Signed bytes</b>: the ASCII prefix of the {@link RootPurpose} followed by the message, with
- * no algorithm id list and no context, because the profile id is part of the signed message. They
- * differ from those of a {@link SignatureSet}; this class offers no way to sign or verify those.
+ * no algorithm id list and no context. For {@link RootPurpose#POLICY} that is enough because the
+ * profile id is part of the signed message. The bytes differ from those of a {@link SignatureSet},
+ * and no signer or verifier of a member is handed out.
  *
  * <p>Members are verified in ascending {@code AlgId} order, Ed25519 before SLH-DSA, stopping at the
  * first failure. Immutable and safe for concurrent use.
@@ -65,8 +69,52 @@ public final class RootSignatureSet {
   }
 
   /** The members, ascending by {@code AlgId}. */
-  public List<SignatureSet.Member> members() {
+  List<SignatureSet.Member> members() {
     return set.members();
+  }
+
+  /**
+   * The key handles of encoded public keys, keyed by algorithm.
+   *
+   * @param encodedAscending one encoded key per member, ascending by {@code AlgId}
+   * @throws IllegalArgumentException if the number of keys is wrong
+   * @throws InvalidKeyException if a key is not a valid key of its algorithm
+   */
+  public Map<AlgId, PublicKey> publicKeys(List<byte[]> encodedAscending)
+      throws InvalidKeyException {
+    requireOnePerMember(encodedAscending, "public");
+    Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
+    for (int i = 0; i < set.members().size(); i++) {
+      SignatureSet.Member member = set.members().get(i);
+      keys.put(member.algId(), member.verifier().publicKey(encodedAscending.get(i)));
+    }
+    return Collections.unmodifiableMap(keys);
+  }
+
+  /**
+   * The key pairs of encoded private keys, keyed by algorithm.
+   *
+   * @param encodedAscending one encoded private key per member, ascending by {@code AlgId}
+   * @throws IllegalArgumentException if the number of keys is wrong
+   * @throws InvalidKeyException if a key is not a valid key of its algorithm
+   */
+  public Map<AlgId, KeyPair> keyPairs(List<byte[]> encodedAscending) throws InvalidKeyException {
+    requireOnePerMember(encodedAscending, "private");
+    Map<AlgId, KeyPair> keys = new LinkedHashMap<>();
+    for (int i = 0; i < set.members().size(); i++) {
+      SignatureSet.Member member = set.members().get(i);
+      keys.put(member.algId(), member.signer().keyPairFromPrivate(encodedAscending.get(i)));
+    }
+    return Collections.unmodifiableMap(keys);
+  }
+
+  private void requireOnePerMember(List<byte[]> keys, String kind) {
+    Objects.requireNonNull(keys, "keys");
+    int needed = set.members().size();
+    if (keys.size() != needed) {
+      throw new IllegalArgumentException(
+          "root profile " + profileId + " needs " + needed + " " + kind + " keys");
+    }
   }
 
   /**
