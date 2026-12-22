@@ -24,8 +24,10 @@ Reference verdicts of Ed25519 (`0x0201`) signature verification, shared with the
 file is a byte-identical copy from the repository `redpanda-mobile`, directory
 `packages/redpanda_light_client/test/crypto_core/vectors/bc/`; the scripts that write it
 (`gen_ed25519_verify_cases.py` for the cases, `Ed25519Verdicts.java` for the verdicts) and how to
-run them are there. It was made with BouncyCastle 1.85 (`producer`: `java-bc-1.85`). The node's
-BouncyCastle version may move on; the verdicts must stay.
+run them are there. It was made with BouncyCastle 1.85 (`producer`: `java-bc-1.85`). If the test
+turns red after a BouncyCastle upgrade, do not just regenerate the file here: a changed verdict has
+to be decided for node and app together. Then the file is regenerated in `redpanda-mobile` and
+copied here again, with its new SHA-256 and counts.
 
 SHA-256: `c0feb57aadc783e96af54087c6a811d77b93b524d8276c6a6fbb4088a6f17f7a`
 
