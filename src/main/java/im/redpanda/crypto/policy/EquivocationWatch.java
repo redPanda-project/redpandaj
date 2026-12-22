@@ -3,8 +3,8 @@ package im.redpanda.crypto.policy;
 import java.util.Optional;
 
 /**
- * What is known about other policies of an effective epoch, for the highest epoch one was seen of.
- * It bounds the full verifications they can cause. Thread safe.
+ * What is known about other policies of an effective epoch: the highest epoch one was seen of,
+ * whose full verifications it bounds, and the highest epoch with a proof. Thread safe.
  */
 final class EquivocationWatch {
 
@@ -12,7 +12,7 @@ final class EquivocationWatch {
 
   private long epoch;
   private int fullChecks;
-  private boolean proven;
+  private long provenEpoch;
 
   /**
    * Records a policy whose cheap signature over other bytes of the epoch is valid.
@@ -21,7 +21,7 @@ final class EquivocationWatch {
    */
   synchronized boolean suspect(long suspected) {
     advance(suspected);
-    if (suspected < epoch || proven || fullChecks == MAX_FULL_CHECKS_PER_EPOCH) {
+    if (suspected < epoch || provenEpoch == epoch || fullChecks == MAX_FULL_CHECKS_PER_EPOCH) {
       return false;
     }
     fullChecks++;
@@ -31,8 +31,8 @@ final class EquivocationWatch {
   /** Records a second, fully verified policy of the epoch. */
   synchronized void proven(long shared) {
     advance(shared);
-    if (shared == epoch) {
-      proven = true;
+    if (shared > provenEpoch) {
+      provenEpoch = shared;
     }
   }
 
@@ -40,11 +40,17 @@ final class EquivocationWatch {
     if (seen > epoch) {
       epoch = seen;
       fullChecks = 0;
-      proven = false;
     }
   }
 
   synchronized Optional<Equivocation> latest() {
-    return epoch == 0 ? Optional.empty() : Optional.of(new Equivocation(epoch, proven));
+    return epoch == 0
+        ? Optional.empty()
+        : Optional.of(new Equivocation(epoch, provenEpoch == epoch));
+  }
+
+  /** The proof of the highest epoch; a later suspicion does not remove it. */
+  synchronized Optional<Equivocation> lastProof() {
+    return provenEpoch == 0 ? Optional.empty() : Optional.of(new Equivocation(provenEpoch, true));
   }
 }
