@@ -42,6 +42,15 @@ public record PolicyDraft(long epoch, List<Rule> rules, List<String> signatureSe
    *     appears twice, or the result is not a policy a receiver decodes
    */
   public PolicyContent toContent(SuiteRegistry registry, int rootProfile, long issuedAt) {
+    return toContent(registry, rootProfile, issuedAt, true);
+  }
+
+  /**
+   * @param complete whether every selectable suite must be named; the built-in baseline, which a
+   *     first policy is compared with, need not name the suites of a later registry
+   */
+  PolicyContent toContent(
+      SuiteRegistry registry, int rootProfile, long issuedAt, boolean complete) {
     if (epoch < 1) {
       throw new IllegalArgumentException("the epoch must be at least 1");
     }
@@ -63,10 +72,13 @@ public record PolicyDraft(long epoch, List<Rule> rules, List<String> signatureSe
         throw new IllegalArgumentException("suite named twice: " + quoted(rule.suite()));
       }
       named.add(rule.suite());
+      if (rule.sunsetHint() < 0) {
+        throw new IllegalArgumentException("negative sunsetHint of suite " + quoted(rule.suite()));
+      }
       resolved.add(new SuiteRule(id, state(rule), rule.sunsetHint()));
     }
     for (String name : selectable.keySet()) {
-      if (!named.contains(name)) {
+      if (complete && !named.contains(name)) {
         throw new IllegalArgumentException("no rule for suite " + quoted(name));
       }
     }

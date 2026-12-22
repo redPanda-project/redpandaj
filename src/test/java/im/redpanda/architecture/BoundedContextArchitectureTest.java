@@ -4121,10 +4121,15 @@ class BoundedContextArchitectureTest {
               members(PolicyDraft.Rule.class, "<init>(String, String, long)"),
               members(
                   PolicySigning.class,
-                  "sign(SuiteRegistry, int, List, PolicyDraft, long, Optional)",
+                  "sign(SuiteRegistry, RootKeys, Request)",
                   "verify(SuiteRegistry, int, List, byte[])",
                   "describe(SuiteRegistry, byte[])"),
-              members(PolicySigning.Signed.class, "signedPolicy()", "warnings()"))
+              members(PolicySigning.RootKeys.class, "<init>(int, List, List)"),
+              members(
+                  PolicySigning.Request.class,
+                  "<init>(PolicyDraft, long, Optional, Optional, boolean, PolicyDraft, boolean)"),
+              members(
+                  PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 
