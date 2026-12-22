@@ -54,7 +54,13 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .contains("(format version 2)")
         .endsWith(
-            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: S-C"
+            "\n## Values\n\n- limits: signedKeyBundleMaxBytes 57344, powNonceBytes 8,"
+                + " powLeadingZeroBits 8, bundleMaxKemKeys 8, bundleMaxSigKeys 8,"
+                + " bundleMaxAnchorSigs 8, bundleMaxSuites 16, nodeBundleCacheMaxEntries 256,"
+                + " nodeBundleTombstoneMaxEntries 65536, nodeBundleNegativeCacheMaxEntries 4096\n"
+                + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
+                + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600\n"
+                + "- signatureSets: S-C"
                 + " [`0x0201`], S-H [`0x0201` `0x0203`]\n- anchorSets: anchor-node-v1 [`0x0201`"
                 + " `0x0203` `0x0210`]\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
                 + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion"
@@ -126,9 +132,17 @@ class CryptoRegistryTest {
     assertThat(root.getAsJsonObject("values").keySet())
         .containsExactly("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
     JsonObject values = root.getAsJsonObject("values");
-    for (String section : List.of("limits", "lifetimes")) {
-      assertThat(values.getAsJsonObject(section).keySet()).isEmpty();
-    }
+    assertThat(values.getAsJsonObject("limits").toString())
+        .isEqualTo(
+            "{\"signedKeyBundleMaxBytes\":57344,\"powNonceBytes\":8,\"powLeadingZeroBits\":8,"
+                + "\"bundleMaxKemKeys\":8,\"bundleMaxSigKeys\":8,\"bundleMaxAnchorSigs\":8,"
+                + "\"bundleMaxSuites\":16,\"nodeBundleCacheMaxEntries\":256,"
+                + "\"nodeBundleTombstoneMaxEntries\":65536,"
+                + "\"nodeBundleNegativeCacheMaxEntries\":4096}");
+    assertThat(values.getAsJsonObject("lifetimes").toString())
+        .isEqualTo(
+            "{\"bundleMaxLifetimeSeconds\":2592000,\"bundleNotAfterToleranceSeconds\":86400,"
+                + "\"bundleRenewAfterSeconds\":1296000,\"nodeBundleNegativeCacheSeconds\":600}");
     JsonObject signatureSets = values.getAsJsonObject("signatureSets");
     assertThat(signatureSets.keySet()).containsExactly("S-C", "S-H");
     assertThat(signatureSets.get("S-C").toString()).isEqualTo("[\"0x0201\"]");
@@ -349,7 +363,13 @@ class CryptoRegistryTest {
         .endsWith(
             "Set names are a namespace of their own, apart from the signature scheme: the"
                 + " signature set S-C (rp-sig-v1) is not the signature scheme S-C (raw).");
-    assertThat(notes).hasSize(12);
+    assertThat(notes.get(12))
+        .startsWith("Identity key bundles")
+        .contains("powNonceBytes is an exact length")
+        .endsWith(
+            "bundleRenewAfterSeconds is a rule for the issuer of a bundle only; no receiver"
+                + " checks it.");
+    assertThat(notes).hasSize(13);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
@@ -423,6 +443,30 @@ class CryptoRegistryTest {
               && List.of("L-H1", "L-H2").contains(suite.get("name").getAsString());
       assertThat(role).as(suite.get("name").getAsString()).isEqualTo(kemLink ? "KEM" : "DH");
     }
+  }
+
+  /** The numbers are read from the registry the code uses, not written down a second time. */
+  @Test
+  void theLimitsAndLifetimesFollowTheRegistry() {
+    SuiteRegistry other =
+        SuiteRegistry.builder()
+            .from(standard)
+            .bundleLimits(
+                new BundleLimits(
+                    101, 103, 107, 61, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163))
+            .build();
+
+    JsonObject values =
+        JsonParser.parseString(CryptoRegistry.renderJson(other))
+            .getAsJsonObject()
+            .getAsJsonObject("values");
+
+    assertThat(numbers(values.getAsJsonObject("limits")))
+        .containsExactly(101L, 109L, 113L, 127L, 131L, 137L, 139L, 149L, 151L, 157L);
+    assertThat(numbers(values.getAsJsonObject("lifetimes"))).containsExactly(103L, 107L, 61L, 163L);
+    // no component is left out
+    assertThat(values.getAsJsonObject("limits").size() + values.getAsJsonObject("lifetimes").size())
+        .isEqualTo(BundleLimits.class.getRecordComponents().length);
   }
 
   /** The two bounds in the file are exactly the range {@code SuiteId.isTestOnly()} accepts. */
@@ -562,6 +606,10 @@ class CryptoRegistryTest {
       assertThat(lengths.get(name).getAsInt()).as(name).isEqualTo(namesAndValues[i + 1]);
     }
     assertThat(lengths.keySet()).containsExactlyElementsOf(expectedNames);
+  }
+
+  private static List<Long> numbers(JsonObject section) {
+    return section.entrySet().stream().map(entry -> entry.getValue().getAsLong()).toList();
   }
 
   private static List<String> ids(JsonArray rows) {
