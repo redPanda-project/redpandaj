@@ -31,8 +31,9 @@ import org.junit.jupiter.api.Test;
  * row are fine — rows leave the registry (L-P23 at the flag day), their lines stay. Whether a line
  * was edited or deleted since an earlier release is not checked here.
  *
- * <p>A root profile has one line per id, like a suite. A policy limit has one line per published
- * value: the current value needs its line, and no line of that name may be above it.
+ * <p>A root profile has one line per id, like a suite, and one per name: the generated files map
+ * the name to the id, so a published name never gets another id. A policy limit has one line per
+ * published value: the current value needs its line, and no line of that name may be above it.
  */
 class PublishedRowsTest {
 
@@ -166,6 +167,30 @@ class PublishedRowsTest {
         .containsExactly(
             "registry row not in the ledger: rootprofile 0x0001 root-v1 |"
                 + " algorithms=0x0201,0x0210");
+  }
+
+  /** A published root profile name keeps its id, also once its row has left the registry. */
+  @Test
+  void aRootProfileNameUnderAnotherIdIsCaught() throws IOException {
+    String current = "rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210";
+    String moved = "rootprofile 0x0002 root-v1 | algorithms=0x0201,0x0210";
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add(moved);
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines rootprofile root-v1: '" + current + "' and '" + moved + "'");
+
+    String retired = "rootprofile 0x0002 root-old | algorithms=0x0201,0x0210";
+    String reused = "rootprofile 0x0003 root-old | algorithms=0x0201,0x0210";
+    lines = new ArrayList<>(ledger());
+    lines.add(retired);
+    assertThat(problems(standard, lines)).isEmpty();
+    lines.add(reused);
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines rootprofile root-old: '" + retired + "' and '" + reused + "'");
   }
 
   /** Each policy limit is checked on its own: no published value may exceed the current one. */
@@ -530,6 +555,7 @@ class PublishedRowsTest {
     List<String> problems = new ArrayList<>();
     Map<String, String> byKey = new HashMap<>();
     Set<String> seenLines = new HashSet<>();
+    Map<String, String> byProfileName = new HashMap<>();
     List<String> limits = new ArrayList<>();
     for (String line : ledger) {
       if (LIMIT_LINE.matcher(line).matches()) {
@@ -552,6 +578,21 @@ class PublishedRowsTest {
       String previous = byKey.putIfAbsent(key, line);
       if (previous != null) {
         problems.add("ledger redefines " + key + ": '" + previous + "' and '" + line + "'");
+      }
+      Matcher profile = PROFILE_LINE.matcher(line);
+      if (profile.matches()) {
+        String named = byProfileName.putIfAbsent(profile.group(3), line);
+        // a second line of one id is reported above already
+        if (named != null && previous == null) {
+          problems.add(
+              "ledger redefines rootprofile "
+                  + profile.group(3)
+                  + ": '"
+                  + named
+                  + "' and '"
+                  + line
+                  + "'");
+        }
       }
     }
     for (String row : rows(registry)) {

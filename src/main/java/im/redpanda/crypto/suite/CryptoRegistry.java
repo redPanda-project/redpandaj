@@ -61,8 +61,8 @@ import java.util.stream.IntStream;
  * or two lines for one (id, role) or suite id. So a row of this registry cannot change its name or
  * composition under a published id. Whether a line was edited or deleted relative to an earlier
  * release is not checked (that needs the previous release's ledger); rows may leave the registry,
- * their lines stay. The ledger also has one line per root profile id, and one per published value
- * of a policy limit: a limit is never below any of its lines.
+ * their lines stay. The ledger also has one line per root profile, whose id and name are each
+ * unique, and one per published value of a policy limit: a limit is never below any of its lines.
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
