@@ -16,8 +16,8 @@ import org.junit.jupiter.api.Test;
  * and fails with a {@link NullPointerException}, as it did when the code called BouncyCastle
  * directly (commit {@code 0bcb045}). Without the explicit checks the key agreement port would
  * answer with its checked {@code InvalidKeyException}, which the callers treat as "bad packet from
- * the network": a quiet drop in {@code GarlicRouter} and {@code GarlicMessage.parseContent}, a
- * Sentry report in {@code GarlicMessage.computeContent}.
+ * the network": a quiet drop in {@code GarlicRouter} and {@code GarlicMessage.parseContent}, an
+ * {@code IllegalStateException} for a bad key in {@code GarlicMessage.computeContent}.
  */
 class RoutingLayerNullKeyTest {
 
