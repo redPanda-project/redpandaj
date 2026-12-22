@@ -122,8 +122,8 @@ public final class BundleVerifier {
     if (cached != null) {
       return cached;
     }
-    // the bytes of an evicted bundle passed the proof of work when they were first accepted
-    if (!sameAsKnown && !ProofOfWork.satisfies(registry, fingerprint, content.powNonce())) {
+    // also for a known hash: a tombstone taken over by restore() does not vouch for the work
+    if (!ProofOfWork.satisfies(registry, fingerprint, content.powNonce())) {
       throw new BundleException(Reason.PROOF_OF_WORK);
     }
     checkAnchorSignatures(content, bundle, signed.anchorSigs(), wireHash);

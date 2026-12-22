@@ -8,6 +8,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.security.GeneralSecurityException;
+import java.util.Optional;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 
@@ -22,6 +23,12 @@ public final class OwnIdentityStartup {
 
   /** How many ticks apart the attempts are while refreshing keeps failing: one hour. */
   private static final int TICKS_BETWEEN_RETRIES = 60;
+
+  /** How many bundles can be signed on consecutive ticks. */
+  private static final int SIGNATURE_BURST = 4;
+
+  /** After how many ticks one more bundle may be signed: one hour. */
+  private static final int TICKS_PER_SIGNATURE = 60;
 
   private OwnIdentityStartup() {}
 
@@ -48,23 +55,36 @@ public final class OwnIdentityStartup {
     if (Files.notExists(file.file().toPath(), LinkOption.NOFOLLOW_LINKS)) {
       log.warn("no identity anchor at {}: a new identity will be created", file.file());
     }
-    executor.accept(new RefreshJob(serverContext, identity));
+    executor.accept(refreshJob(serverContext, identity::refresh));
+  }
+
+  /** {@link OwnIdentity#refresh()}; replaced in the tests of the job's pacing. */
+  interface Refresh {
+    Optional<String> run() throws GeneralSecurityException;
+  }
+
+  static Job refreshJob(ServerContext serverContext, Refresh refresh) {
+    return new RefreshJob(serverContext, refresh);
   }
 
   /**
    * Signs off the selector thread. Looks at once and then every minute whether a bundle is due, so
    * that a corrected clock is followed soon; such a look costs next to nothing. A failed run is
-   * retried by the next one and, if that fails too, hourly.
+   * retried by the next one and, if that fails too, hourly. A clock that keeps jumping would make a
+   * bundle due on every tick, so after {@value #SIGNATURE_BURST} signatures only one more is made
+   * per hour. Both are counted in ticks, not with that clock.
    */
   private static final class RefreshJob extends Job {
 
-    private final OwnIdentity identity;
+    private final Refresh refresh;
     private int failuresInARow;
     private int ticksToSkip;
+    private int signaturesLeft = SIGNATURE_BURST;
+    private int ticksTowardsNextSignature;
 
-    private RefreshJob(ServerContext serverContext, OwnIdentity identity) {
+    private RefreshJob(ServerContext serverContext, Refresh refresh) {
       super(serverContext, REFRESH_INTERVAL_MILLIS, true);
-      this.identity = identity;
+      this.refresh = refresh;
     }
 
     @Override
@@ -74,18 +94,44 @@ public final class OwnIdentityStartup {
 
     @Override
     public void work() {
+      earnSignature();
       if (ticksToSkip > 0) {
         ticksToSkip--;
         return;
       }
-      try {
-        identity.refresh().ifPresent(bundle -> log.info("new key bundle: {}", bundle));
-        failuresInARow = 0;
-      } catch (GeneralSecurityException e) {
-        failuresInARow++;
-        ticksToSkip = failuresInARow == 1 ? 0 : TICKS_BETWEEN_RETRIES - 1;
-        log.error("could not refresh the identity key bundle: {}", e.getMessage(), e);
+      if (signaturesLeft == 0) {
+        return;
       }
+      try {
+        Optional<String> signed = refresh.run();
+        failuresInARow = 0;
+        signed.ifPresent(
+            bundle -> {
+              signaturesLeft--;
+              log.info("new key bundle: {}", bundle);
+            });
+      } catch (GeneralSecurityException e) {
+        backOff();
+        log.error("could not refresh the identity key bundle: {}", e.getMessage(), e);
+      } catch (RuntimeException e) {
+        backOff();
+        // reported by Job
+        throw e;
+      }
+    }
+
+    private void earnSignature() {
+      if (signaturesLeft == SIGNATURE_BURST) {
+        ticksTowardsNextSignature = 0;
+      } else if (++ticksTowardsNextSignature == TICKS_PER_SIGNATURE) {
+        ticksTowardsNextSignature = 0;
+        signaturesLeft++;
+      }
+    }
+
+    private void backOff() {
+      failuresInARow++;
+      ticksToSkip = failuresInARow == 1 ? 0 : TICKS_BETWEEN_RETRIES - 1;
     }
   }
 }

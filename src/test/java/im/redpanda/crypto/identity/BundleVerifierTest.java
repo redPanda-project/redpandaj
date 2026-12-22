@@ -953,6 +953,10 @@ class BundleVerifierTest {
     assertThat(verifier.snapshot().entries())
         .singleElement()
         .satisfies(entry -> assertThat(entry.signedBundle()).isNull());
+
+    // the tombstone knows these bytes, which does not spare them the proof of work
+    assertRejected(wire, Reason.PROOF_OF_WORK, 0);
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
   }
 
   /** A nonce that is not a proof of work for this identity. */

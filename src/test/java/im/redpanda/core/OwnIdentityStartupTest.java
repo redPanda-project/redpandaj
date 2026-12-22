@@ -20,7 +20,10 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -114,6 +117,11 @@ class OwnIdentityStartupTest {
       seq = content.seq();
     }
 
+    // an hour of ticks, so that the job may sign again if it wanted to
+    for (int tick = 0; tick < 60; tick++) {
+      job.run();
+    }
+
     // nothing due: neither the file is touched nor anything logged
     File file = new IdentityAnchorFile(directory, PORT).file();
     Files.delete(file.toPath());
@@ -183,6 +191,95 @@ class OwnIdentityStartupTest {
       job.run();
     }
     assertThat(context.getOwnIdentity().current()).isPresent();
+  }
+
+  @Test
+  void aClockThatKeepsJumpingDoesNotMakeTheNodeSignAllDay() {
+    AtomicLong clock = new AtomicLong();
+    AtomicLong signedAt = new AtomicLong();
+    List<Integer> signedAtTick = new ArrayList<>();
+    AtomicInteger tick = new AtomicInteger();
+    // signs when the clock is half a lifetime away from the last signature, as a node does
+    Job job =
+        OwnIdentityStartup.refreshJob(
+            context(true),
+            () -> {
+              if (Math.abs(clock.get() - signedAt.get()) < Duration.ofDays(15).toSeconds()) {
+                return Optional.empty();
+              }
+              signedAt.set(clock.get());
+              signedAtTick.add(tick.get());
+              return Optional.of("signed");
+            });
+
+    for (; tick.get() < 1440; tick.incrementAndGet()) {
+      clock.set(tick.get() % 2 == 0 ? NOW : NOW + Duration.ofDays(200).toSeconds());
+      job.run();
+    }
+
+    assertThat(signedAtTick).startsWith(0, 1, 2, 3);
+    assertThat(signedAtTick).hasSizeBetween(20, 4 + 24);
+    // after the first four, each one had to wait for its own hour
+    for (int i = 4; i < signedAtTick.size(); i++) {
+      assertThat(signedAtTick.get(i)).isGreaterThanOrEqualTo(60 * (i - 3));
+    }
+
+    // one correction of the clock is followed within the minute after a quiet spell
+    clock.set(signedAt.get());
+    for (int quiet = 0; quiet < 240; quiet++) {
+      job.run();
+    }
+    clock.set(signedAt.get() + Duration.ofDays(200).toSeconds());
+    int before = signedAtTick.size();
+    job.run();
+    assertThat(signedAtTick).hasSize(before + 1);
+  }
+
+  @Test
+  void anyFailureBacksOffAndASuccessStartsAfresh() {
+    for (Exception failure :
+        List.of(new StoreException("disk full"), new IllegalStateException("exhausted"))) {
+      AtomicInteger attempts = new AtomicInteger();
+      AtomicBoolean failing = new AtomicBoolean(true);
+      Job job =
+          OwnIdentityStartup.refreshJob(
+              context(true),
+              () -> {
+                attempts.incrementAndGet();
+                if (!failing.get()) {
+                  return Optional.empty();
+                }
+                if (failure instanceof RuntimeException unchecked) {
+                  throw unchecked;
+                }
+                throw (StoreException) failure;
+              });
+
+      // at once, on the next tick, then hourly, also after the third failure
+      run(job, 2);
+      assertThat(attempts).hasValue(2);
+      for (int hour = 1; hour <= 3; hour++) {
+        run(job, 59);
+        assertThat(attempts).hasValue(1 + hour);
+        run(job, 1);
+        assertThat(attempts).hasValue(2 + hour);
+      }
+
+      failing.set(false);
+      run(job, 60);
+      assertThat(attempts).hasValue(6);
+
+      // a single failure much later is retried on the next tick again
+      failing.set(true);
+      run(job, 2);
+      assertThat(attempts).as(failure.toString()).hasValue(8);
+    }
+  }
+
+  private static void run(Job job, int ticks) {
+    for (int i = 0; i < ticks; i++) {
+      job.run();
+    }
   }
 
   @Test

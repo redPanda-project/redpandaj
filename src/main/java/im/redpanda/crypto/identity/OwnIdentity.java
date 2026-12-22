@@ -145,18 +145,19 @@ public final class OwnIdentity {
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
   }
 
-  /** Loads the state, creates what it lacks and derives its keys. */
+  /**
+   * Loads the state, creates what it lacks and derives its keys. Nothing is kept unless all of that
+   * works, so the next attempt reads the store again.
+   */
   private void load() throws GeneralSecurityException {
-    if (state == null) {
-      state = store.load().orElse(null);
-    }
-    IdentityState complete = complete(state);
+    IdentityState stored = store.load().orElse(null);
+    IdentityState complete = complete(stored);
     // checks everything that is kept, so a damaged state is never written back
     Keys checked = keys(complete);
-    if (complete != state) {
+    if (complete != stored) {
       store.save(complete);
-      state = complete;
     }
+    state = complete;
     keys = checked;
   }
 

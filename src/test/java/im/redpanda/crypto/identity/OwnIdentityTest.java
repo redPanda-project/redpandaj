@@ -365,6 +365,64 @@ class OwnIdentityTest {
     }
   }
 
+  @Test
+  void aRepairedStateIsReadAgainByTheSameInstance() throws Exception {
+    identity().refresh();
+    IdentityState full = store.state;
+    byte[] wrongNonce = full.powNonce();
+    wrongNonce[7]--;
+    IdentityState broken = state(full, wrongNonce, full.seq(), full.sigKeys());
+    store.state = broken;
+    int saves = store.saved.size();
+    OwnIdentity identity = identity();
+    assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+    assertThat(store.saved).hasSize(saves);
+    assertThat(store.state).isSameAs(broken);
+
+    store.state = full;
+    identity.refresh();
+
+    assertThat(identity.current().orElseThrow().signedBundle()).isEqualTo(full.signedBundle());
+  }
+
+  /** Keys that could not be stored are not used by the instance that goes on running. */
+  @Test
+  void theSameInstanceSignsOnlyWithStoredKeysAfterTheFirstSaveFailed() throws Exception {
+    OwnIdentity identity = identity();
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+
+    identity.refresh();
+
+    assertPublishesTheStoredKeys(identity);
+
+    IdentityState full = store.state;
+    store.state =
+        new IdentityState(
+            full.anchorKeys(),
+            full.powNonce(),
+            full.seq(),
+            full.sigKeys(),
+            List.of(),
+            full.signedBundle());
+    OwnIdentity upgraded = identity();
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(upgraded::refresh).isInstanceOf(StoreException.class);
+
+    upgraded.refresh();
+
+    assertThat(store.state.kemKeys()).hasSize(1);
+    assertPublishesTheStoredKeys(upgraded);
+  }
+
+  /** A restarted node finds the published bundle to match the keys in the store. */
+  private void assertPublishesTheStoredKeys(OwnIdentity identity) throws Exception {
+    OwnIdentity restarted = identity();
+    assertThat(restarted.refresh()).isEmpty();
+    assertThat(restarted.current().orElseThrow().signedBundle())
+        .isEqualTo(identity.current().orElseThrow().signedBundle());
+  }
+
   private static IdentityState state(
       IdentityState from, byte[] powNonce, long seq, List<byte[]> sigKeys) {
     return new IdentityState(
