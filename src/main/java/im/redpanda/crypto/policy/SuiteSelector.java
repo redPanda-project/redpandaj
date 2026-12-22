@@ -23,8 +23,8 @@ public final class SuiteSelector {
     return policy.acceptanceOrder(layer).stream().filter(offered::contains).findFirst();
   }
 
-  /** The check both sides repeat after authentication. */
-  public static boolean stillAcceptable(SuiteId selected, PolicyView policy) {
-    return policy.accepts(selected);
+  /** The check both sides repeat after authentication, for the layer the suite was selected for. */
+  public static boolean stillAcceptable(SuiteId selected, PolicyView policy, Layer layer) {
+    return policy.acceptanceOrder(layer).contains(selected);
   }
 }

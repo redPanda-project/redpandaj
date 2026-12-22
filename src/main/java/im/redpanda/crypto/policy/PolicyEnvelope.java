@@ -49,7 +49,7 @@ public final class PolicyEnvelope {
       SignedPolicy message = CryptoProtoCodec.parseSignedPolicy(wire);
       // before any entry is translated; a root profile is a signature set
       if (message.getRootSigsCount() > registry.policyLimits().maxSigSetAlgorithms()) {
-        throw new PolicyException(PolicyDecision.MALFORMED);
+        throw new PolicyException(PolicyDecision.TOO_LARGE);
       }
       return new PolicyEnvelope(
           message.getPolicy().toByteArray(),
