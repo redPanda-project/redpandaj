@@ -1,6 +1,7 @@
 package im.redpanda.testutil;
 
 import im.redpanda.core.LocalSettings;
+import im.redpanda.core.OwnIdentityStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadRefreshJob;
@@ -141,6 +142,7 @@ public final class TestNodeLauncher {
     new UpTimeReporterJob(serverContext).start();
     new ServerRestartJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
+    OwnIdentityStartup.start(serverContext);
   }
 
   private static void waitForStopSignal() throws IOException {

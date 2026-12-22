@@ -63,9 +63,13 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.identity.BundleCacheSnapshot;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentityLibraryFixture;
+import im.redpanda.crypto.identity.IdentityState;
+import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
@@ -3747,7 +3751,29 @@ class BoundedContextArchitectureTest {
               members(PrivateKey.class, "bytes()"),
               // KademliaId.fromFingerprint cuts the routing id from a fingerprint
               members(Fingerprint.class, "bytes()"),
-              members(BcProviderRegistration.class, "ensureRegistered()"))
+              members(BcProviderRegistration.class, "ensureRegistered()"),
+              // T218: OwnIdentityStartup runs the node's own identity; the two state file adapters
+              // in core map the port types, whose keys are opaque bytes, to JSON and back
+              members(OwnIdentity.class, "forNode(UnixClock, IdentityStore)", "refresh()"),
+              members(
+                  IdentityState.class,
+                  "<init>(List, byte[], long, List, List, byte[])",
+                  "anchorKeys()",
+                  "powNonce()",
+                  "seq()",
+                  "sigKeys()",
+                  "kemKeys()",
+                  "signedBundle()"),
+              members(BundleCacheSnapshot.class, "<init>(List)", "entries()"),
+              members(
+                  BundleCacheSnapshot.Entry.class,
+                  "<init>(byte[], long, byte[], long, byte[])",
+                  "fingerprint()",
+                  "seq()",
+                  "bundleHash()",
+                  "keepUntil()",
+                  "signedBundle()"),
+              members(StoreException.class, "<init>(String)", "<init>(String, Throwable)"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

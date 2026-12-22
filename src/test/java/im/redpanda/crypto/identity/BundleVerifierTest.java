@@ -487,6 +487,86 @@ class BundleVerifierTest {
     assertThat(verifier.verify(wire).signedBundle()).isEqualTo(other);
   }
 
+  @Test
+  void aSnapshotRestoresCachedBundlesAndTombstonesWithoutVerifying() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    byte[] wireA = a.bundle(5);
+    byte[] wireB = b.bundle(5);
+    verifier.verify(wireA);
+    verifier.verify(wireB);
+    BundleCacheSnapshot snapshot = verifier.snapshot();
+    counting.verified.clear();
+
+    BundleVerifier restarted = new BundleVerifier(counting.registry, () -> now, ids -> true);
+    restarted.restore(snapshot);
+    verifier = restarted;
+
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertThat(verifier.find(b.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wireB);
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(b.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(wireB)).isZero();
+    assertThat(accepted(wireA)).isEqualTo(3);
+  }
+
+  @Test
+  void restoreDropsWhatHasExpiredAndKeepsTheTombstoneOfUnusableBytes() throws Exception {
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    Identity c = new Identity(3);
+    verifier.verify(a.bundle(5, START + DAY));
+    verifier.verify(b.bundle(5));
+    verifier.verify(c.bundle(5, START + 20 * DAY));
+    // c's newer bundle expires before the older one would
+    verifier.verify(c.bundle(6, START + DAY));
+    List<BundleCacheSnapshot.Entry> entries = new ArrayList<>();
+    for (BundleCacheSnapshot.Entry entry : verifier.snapshot().entries()) {
+      byte[] wire = entry.signedBundle();
+      if (new Fingerprint(entry.fingerprint()).equals(b.fingerprint())) {
+        wire = new byte[] {1, 2, 3};
+      }
+      entries.add(
+          new BundleCacheSnapshot.Entry(
+              entry.fingerprint(), entry.seq(), entry.bundleHash(), entry.keepUntil(), wire));
+    }
+    entries.add(new BundleCacheSnapshot.Entry(new byte[3], 1, new byte[32], START + DAY, null));
+    now = START + 2 * DAY;
+
+    BundleVerifier restarted = new BundleVerifier(counting.registry, () -> now, ids -> true);
+    restarted.restore(new BundleCacheSnapshot(entries));
+    verifier = restarted;
+    counting.verified.clear();
+
+    assertThat(verifier.snapshot().entries())
+        .hasSize(2)
+        .allMatch(entry -> entry.signedBundle() == null);
+    assertRejected(b.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(c.bundle(5), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(a.bundle(4))).isEqualTo(3);
+  }
+
+  @Test
+  void restoreKeepsToTheLimits() throws Exception {
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    Identity c = new Identity(3);
+    verifier.verify(a.bundle(5));
+    verifier.verify(b.bundle(5));
+    verifier.verify(c.bundle(5));
+    BundleCacheSnapshot snapshot = verifier.snapshot();
+
+    limits(1, 1, 8);
+    verifier.restore(snapshot);
+
+    assertThat(verifier.snapshot().entries())
+        .hasSize(2)
+        .extracting(entry -> entry.signedBundle() != null)
+        .containsExactly(false, true);
+    assertThat(verifier.find(c.fingerprint())).isPresent();
+  }
+
   /** The real registry and algorithms; the one test that signs with SLH-DSA. */
   @Test
   void aBundleOfTheShippedAlgorithms() throws Exception {

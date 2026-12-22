@@ -69,8 +69,8 @@ public class Settings {
    * Runtime switch for protocol 24 (T218). On: the node speaks protocol 24 only. Off (the default):
    * protocol 23 only. There is no per-connection choice between the two.
    *
-   * <p>The switch has no effect yet. Later steps first use it to create the node's own identity
-   * anchor and key bundle; the wire protocol follows after that. Do not turn it on in operation.
+   * <p>So far it only makes the node create and maintain its own identity anchor and key bundle;
+   * the wire protocol follows later. Do not turn it on in operation.
    *
    * <p>Set via the system property {@code redpanda.protocol24} or the environment variable {@code
    * REDPANDA_PROTOCOL24} ({@code true} or {@code false}), with the same precedence as {@link

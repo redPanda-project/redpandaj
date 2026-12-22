@@ -10,8 +10,10 @@ import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -139,6 +141,88 @@ public final class BundleVerifier {
     return Optional.of(cached);
   }
 
+  /** What is known about other identities now, for a {@link BundleCacheStore}. */
+  public synchronized BundleCacheSnapshot snapshot() {
+    List<BundleCacheSnapshot.Entry> entries = new ArrayList<>();
+    for (Known entry : tombstones.values()) {
+      entries.add(snapshotEntry(entry, null));
+    }
+    // the values of an access-ordered map, so that reading them does not change the order
+    for (VerifiedBundle verified : cache.values()) {
+      entries.add(snapshotEntry(known.get(verified.fingerprint()), verified.signedBundle()));
+    }
+    return new BundleCacheSnapshot(entries);
+  }
+
+  private static BundleCacheSnapshot.Entry snapshotEntry(Known entry, byte[] signedBundle) {
+    return new BundleCacheSnapshot.Entry(
+        entry.fingerprint.bytes(),
+        entry.seq,
+        entry.bundleHash.array(),
+        entry.keepUntil,
+        signedBundle);
+  }
+
+  /**
+   * Takes over a stored snapshot, within the limits of this build. An entry whose retention has
+   * passed or that is malformed is dropped. Bytes that no longer match their entry, or have
+   * expired, leave the tombstone. Signatures are not verified again: the store is the node's own.
+   * Identities that are already known are left as they are.
+   */
+  public synchronized void restore(BundleCacheSnapshot snapshot) {
+    long now = clock.unixSeconds();
+    for (BundleCacheSnapshot.Entry stored : snapshot.entries()) {
+      byte[] fingerprintBytes = stored.fingerprint();
+      byte[] bundleHash = stored.bundleHash();
+      if (fingerprintBytes.length != Fingerprint.LENGTH
+          || bundleHash.length != digest.length()
+          || stored.seq() <= 0
+          || stored.keepUntil() <= now) {
+        continue;
+      }
+      Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
+      if (known.containsKey(fingerprint)) {
+        continue;
+      }
+      Known entry = new Known(fingerprint);
+      entry.seq = stored.seq();
+      entry.bundleHash = ByteBuffer.wrap(bundleHash);
+      entry.keepUntil = stored.keepUntil();
+      known.put(fingerprint, entry);
+      VerifiedBundle usable = restored(entry, stored.signedBundle(), now);
+      if (usable == null) {
+        bury(entry);
+        continue;
+      }
+      cache.put(fingerprint, usable);
+      if (cache.size() > limits.bundleCacheEntries()) {
+        evict(cache.keySet().iterator().next());
+      }
+    }
+  }
+
+  /** The stored bytes of an entry, or null if they are unusable. */
+  private VerifiedBundle restored(Known entry, byte[] wire, long now) {
+    if (wire == null) {
+      return null;
+    }
+    try {
+      SignedBundle signed = SignedBundle.decode(registry, wire);
+      byte[] bundle = signed.bundle();
+      BundleContent content = BundleContent.decode(registry, bundle);
+      boolean matches =
+          content.anchor().fingerprint().equals(entry.fingerprint)
+              && content.seq() == entry.seq
+              && content.notAfter() <= entry.keepUntil
+              && content.notAfter() > now
+              && hash(bundle).equals(entry.bundleHash)
+              && hasShapeOf(content.anchor().signatureSet(), signed.anchorSigs());
+      return matches ? new VerifiedBundle(content, wire) : null;
+    } catch (BundleException e) {
+      return null;
+    }
+  }
+
   /** Rule (c) and {@code not_after}: what depends on the policy and the time. */
   private void checkValidNow(BundleContent content) throws BundleException {
     if (!policy.acceptsSigSet(content.sigKeys().stream().map(PublicKey::algId).toList())) {
@@ -222,7 +306,10 @@ public final class BundleVerifier {
   /** Drops the bytes and keeps the tombstone. */
   private void evict(Fingerprint fingerprint) {
     cache.remove(fingerprint);
-    Known entry = known.get(fingerprint);
+    bury(known.get(fingerprint));
+  }
+
+  private void bury(Known entry) {
     entry.tombstone = new Expiry(entry.keepUntil, serials++);
     tombstones.put(entry.tombstone, entry);
     long now = clock.unixSeconds();

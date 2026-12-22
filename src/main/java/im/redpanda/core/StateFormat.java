@@ -8,10 +8,19 @@ import im.redpanda.ops.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Shared plumbing of the explicit on-disk state format (T117, DDD review §5).
@@ -198,6 +207,47 @@ public final class StateFormat {
       } catch (IOException e) {
         Log.put("could not delete temporary state file " + tmpFile + ": " + e, 20);
       }
+    }
+  }
+
+  /**
+   * Like {@link #writeAtomically} for files that hold private keys: the temporary file {@code file
+   * + ".tmp"} is readable and writable by its owner only from the moment it exists, one left over
+   * from a crash is removed first, and the directory is fsynced after the rename so that the new
+   * file is durable when this returns. Where the file system has no POSIX permissions, neither
+   * applies.
+   */
+  public static void writeOwnerOnly(File file, byte[] bytes) throws IOException {
+    Path target = file.toPath().toAbsolutePath();
+    Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+    boolean posix = target.getFileSystem().supportedFileAttributeViews().contains("posix");
+    FileAttribute<?>[] ownerOnly =
+        posix
+            ? new FileAttribute<?>[] {
+              PosixFilePermissions.asFileAttribute(
+                  Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE))
+            }
+            : new FileAttribute<?>[0];
+    Files.deleteIfExists(tmp);
+    try {
+      try (FileChannel out =
+          FileChannel.open(
+              tmp, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), ownerOnly)) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining()) {
+          out.write(buffer);
+        }
+        out.force(true);
+      }
+      Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      if (posix) {
+        try (FileChannel directory =
+            FileChannel.open(Objects.requireNonNull(target.getParent()), StandardOpenOption.READ)) {
+          directory.force(true);
+        }
+      }
+    } finally {
+      Files.deleteIfExists(tmp);
     }
   }
 }
