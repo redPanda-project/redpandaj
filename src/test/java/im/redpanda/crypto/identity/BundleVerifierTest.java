@@ -65,6 +65,7 @@ class BundleVerifierTest {
                 real.powLeadingZeroBits(),
                 real.maxKemKeys(),
                 real.maxSigKeys(),
+                real.maxAnchorSigs(),
                 real.maxSuites(),
                 cache,
                 tombstones,
@@ -110,6 +111,7 @@ class BundleVerifierTest {
     byte[] sign(byte[] content) {
       try {
         return SignedBundle.encode(
+            counting.registry,
             content,
             anchor
                 .signatureSet()
@@ -557,7 +559,9 @@ class BundleVerifierTest {
   private static byte[] withSignatures(byte[] wire, List<SignatureBlock.Entry> entries)
       throws Exception {
     return SignedBundle.encode(
-        SignedKeyBundle.parseFrom(wire).getBundle().toByteArray(), new SignatureBlock(entries));
+        Protocol24Suites.registry(),
+        SignedKeyBundle.parseFrom(wire).getBundle().toByteArray(),
+        new SignatureBlock(entries));
   }
 
   private static byte[] corrupted(byte[] wire, int member) throws Exception {

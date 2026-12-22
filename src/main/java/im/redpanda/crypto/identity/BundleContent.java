@@ -75,11 +75,17 @@ public final class BundleContent {
     ascending(sigKeys).forEach(key -> message.addSigKeys(CryptoProtoCodec.toProto(key)));
     ascending(kemKeys).forEach(key -> message.addKemKeys(CryptoProtoCodec.toProto(key)));
     suites.forEach(suite -> message.addSuites(CryptoProtoCodec.wireValue(suite)));
+    BundleContent content;
     try {
-      return decode(registry, message.build().toByteArray());
+      content = decode(registry, message.build().toByteArray());
     } catch (BundleException e) {
       throw new IllegalArgumentException(e.getMessage(), e);
     }
+    // a receiver skips them, a sender must not publish what it cannot name itself
+    if (content.kemKeys.size() != kemKeys.size()) {
+      throw new IllegalArgumentException("kem key of an unknown algorithm");
+    }
+    return content;
   }
 
   private static List<PublicKey> ascending(List<PublicKey> keys) {

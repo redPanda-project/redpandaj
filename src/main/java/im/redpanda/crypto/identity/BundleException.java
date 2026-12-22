@@ -12,6 +12,8 @@ public final class BundleException extends GeneralSecurityException {
     TOO_LARGE,
     /** Not protobuf, an id beyond 16 bits, or a signature block out of order. */
     MALFORMED,
+    /** More {@code anchor_sigs} than the registry allows. */
+    ANCHOR_SIG_COUNT,
     /** The {@code identity_tlv} ends inside an entry. */
     ANCHOR_MALFORMED,
     ANCHOR_ORDER,
