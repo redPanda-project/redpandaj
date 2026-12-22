@@ -3,10 +3,12 @@ package im.redpanda.crypto.policy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.suite.CountingRootRegistry;
 import im.redpanda.crypto.suite.RootPurpose;
 import java.security.InvalidKeyException;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -14,6 +16,8 @@ import org.junit.jupiter.api.Test;
 class RootProfileTest {
 
   private static final byte[] MESSAGE = {1, 2, 3};
+  private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId SLH_DSA = AlgId.of(0x0210);
 
   private final CountingRootRegistry fake = new CountingRootRegistry(true);
 
@@ -40,6 +44,34 @@ class RootProfileTest {
     assertThat(testnet.verify(RootPurpose.POLICY, MESSAGE, block)).isTrue();
     assertThat(production.verifyCheapest(RootPurpose.POLICY, MESSAGE, block)).isFalse();
     assertThat(production.verify(RootPurpose.POLICY, MESSAGE, block)).isFalse();
+  }
+
+  @Test
+  void onlyTheFullCheckLooksAtTheSecondSignature() throws Exception {
+    RootProfile testnet = profile(TestRoots.TESTNET);
+    List<SignatureBlock.Entry> entries = new ArrayList<>(sign(TestRoots.TESTNET).entries());
+    byte[] signature = entries.get(1).signature();
+    signature[0] ^= 1;
+    entries.set(1, new SignatureBlock.Entry(entries.get(1).algId(), signature));
+    SignatureBlock block = new SignatureBlock(entries);
+
+    assertThat(testnet.hasShape(block)).isTrue();
+    assertThat(testnet.verifyCheapest(RootPurpose.POLICY, MESSAGE, block)).isTrue();
+    assertThat(fake.verified).containsExactly(ED25519);
+    fake.verified.clear();
+    assertThat(testnet.verify(RootPurpose.POLICY, MESSAGE, block)).isFalse();
+    assertThat(fake.verified).containsExactly(ED25519, SLH_DSA);
+  }
+
+  @Test
+  void aBlockWithAMissingSignatureHasNotTheShape() throws Exception {
+    RootProfile testnet = profile(TestRoots.TESTNET);
+    SignatureBlock block = new SignatureBlock(List.of(sign(TestRoots.TESTNET).entries().get(0)));
+
+    assertThat(testnet.hasShape(block)).isFalse();
+    assertThat(testnet.verifyCheapest(RootPurpose.POLICY, MESSAGE, block)).isFalse();
+    assertThat(testnet.verify(RootPurpose.POLICY, MESSAGE, block)).isFalse();
+    assertThat(fake.verified).isEmpty();
   }
 
   @Test

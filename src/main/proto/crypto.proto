@@ -53,6 +53,9 @@ message SignedKeyBundle {
 
 // Crypto policy (SPEC-crypto-agility §6.1).
 
+// A state this build does not know counts as FORBIDDEN. Generated readers report it differently per
+// language, as unrecognized or as an unknown field 2 of the SuiteRule next to the default value;
+// the receiver has to tell this apart itself. A missing state is EXPERIMENTAL.
 enum SuiteState {
   EXPERIMENTAL = 0;
   ACTIVE = 1;
