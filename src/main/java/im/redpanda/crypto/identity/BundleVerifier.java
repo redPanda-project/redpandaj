@@ -31,6 +31,10 @@ import java.util.TreeMap;
  *
  * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} blocks for as long
  * as that takes: never call it on the selector thread.
+ *
+ * <p>The work is not limited here: threads that deliver the same bytes at once each verify them,
+ * and every bundle with a new identity and proof of work is verified in full. The caller must bound
+ * the number of concurrent calls and the rate per peer.
  */
 public final class BundleVerifier {
 
@@ -79,8 +83,9 @@ public final class BundleVerifier {
   }
 
   /**
-   * Verifies {@code SignedKeyBundle} bytes from the other side and caches the result. For a bundle
-   * that is already cached under another outer encoding the cached one is returned.
+   * Verifies {@code SignedKeyBundle} bytes from the other side and caches the result. The cached
+   * bytes are encoded anew from the signed field and the verified signatures, so that nothing
+   * unsigned is kept or passed on. For a bundle that is already cached the cached one is returned.
    *
    * @throws BundleException with the reason of the rejection
    */
@@ -119,7 +124,8 @@ public final class BundleVerifier {
       throw new BundleException(Reason.PROOF_OF_WORK);
     }
     checkAnchorSignatures(content, bundle, signed.anchorSigs(), wireHash);
-    return accept(new VerifiedBundle(content, wire), bundleHash);
+    byte[] kept = SignedBundle.encode(registry, bundle, signed.anchorSigs());
+    return accept(new VerifiedBundle(content, kept), bundleHash);
   }
 
   /** The cached bundle of this identity, if it is acceptable now. */
@@ -185,11 +191,15 @@ public final class BundleVerifier {
     return true;
   }
 
-  /** Stores a verified bundle unless a newer one arrived while its signatures were verified. */
+  /**
+   * Stores a verified bundle unless, while its signatures were verified, a newer one arrived, it
+   * expired or the policy changed.
+   */
   private synchronized VerifiedBundle accept(VerifiedBundle verified, ByteBuffer bundleHash)
       throws BundleException {
     Fingerprint fingerprint = verified.fingerprint();
     BundleContent content = verified.content();
+    checkValidNow(content);
     Known entry = current(fingerprint);
     if (entry == null) {
       entry = new Known(fingerprint);
@@ -265,6 +275,13 @@ public final class BundleVerifier {
     if (failed.size() > limits.negativeCacheEntries()) {
       failed.remove(failed.keySet().iterator().next());
     }
+  }
+
+  /** How many entries the stores hold, for the tests of their bookkeeping. */
+  record Sizes(int known, int cached, int tombstones, int negative) {}
+
+  synchronized Sizes sizes() {
+    return new Sizes(known.size(), cache.size(), tombstones.size(), failed.size());
   }
 
   private ByteBuffer hash(byte[] bytes) {

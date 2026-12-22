@@ -219,7 +219,8 @@ class BundleVerifierTest {
 
     verifier.verify(new Identity(1).bundle(5));
 
-    assertThat(asked).containsExactly(List.of(ED25519, ML_DSA));
+    // before the signatures are verified and again when the bundle is stored
+    assertThat(asked).containsExactly(List.of(ED25519, ML_DSA), List.of(ED25519, ML_DSA));
   }
 
   @Test
@@ -336,8 +337,128 @@ class BundleVerifierTest {
     counting.verified.clear();
 
     assertThat(other).isNotEqualTo(wire);
-    assertThat(verifier.verify(other).signedBundle()).isEqualTo(other);
+    assertThat(verifier.verify(other).signedBundle()).isEqualTo(wire);
     assertThat(counting.verified).hasSize(3);
+  }
+
+  @Test
+  void unsignedFieldsAreNotKept() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    SignedKeyBundle message = SignedKeyBundle.parseFrom(wire);
+    var sigs = message.getAnchorSigs().toBuilder();
+    sigs.setSigs(0, sigs.getSigs(0).toBuilder().setUnknownFields(unknownField(7)));
+    byte[] padded =
+        withUnknownField(message.toBuilder().setAnchorSigs(sigs).build().toByteArray(), 1);
+
+    assertThat(padded.length).isGreaterThan(wire.length);
+    assertThat(verifier.verify(padded).signedBundle()).isEqualTo(wire);
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
+  }
+
+  /** The signed field is kept as it came, also with a field this build does not know. */
+  @Test
+  void theSignedFieldIsKeptByteForByte() throws Exception {
+    Identity a = new Identity(1);
+    byte[] content = edited(a.content(5, NOT_AFTER), b -> b.setUnknownFields(unknownField(1)));
+
+    byte[] kept = verifier.verify(a.sign(content)).signedBundle();
+
+    assertThat(SignedKeyBundle.parseFrom(kept).getBundle().toByteArray()).isEqualTo(content);
+  }
+
+  @Test
+  void theSizeLimitIsInclusive() throws Exception {
+    byte[] wire = new Identity(1).bundle(5);
+    int max = counting.registry.bundleLimits().maxSignedBundleBytes();
+    // tag and length of the padding field take four bytes
+    byte[] padded = withPadding(wire, max - wire.length - 4);
+    assertThat(padded).hasSize(max);
+
+    assertThat(accepted(padded)).isEqualTo(3);
+  }
+
+  @Test
+  void theCheapChecksRunInTheirOrder() throws Exception {
+    Identity a = new Identity(1);
+    byte[] noWork = a.nonce.clone();
+    do {
+      noWork[0]++;
+    } while (ProofOfWork.satisfies(counting.registry, a.fingerprint(), noWork));
+    Consumer<KeyBundle.Builder> spoil = b -> b.setPowNonce(ByteString.copyFrom(noWork));
+    byte[] expiredWithoutWork = a.sign(edited(a.content(5, START), spoil));
+    byte[] withoutWork = a.sign(edited(a.content(5, NOT_AFTER), spoil));
+    byte[] withoutWorkAndTwoSignatures =
+        withSignatures(withoutWork, entries(withoutWork).subList(0, 2));
+
+    policyAccepts = false;
+    assertRejected(expiredWithoutWork, Reason.SIG_SET, 0);
+    policyAccepts = true;
+    assertRejected(expiredWithoutWork, Reason.EXPIRED, 0);
+    assertRejected(withoutWorkAndTwoSignatures, Reason.PROOF_OF_WORK, 0);
+  }
+
+  @Test
+  void thePolicyIsAskedAgainAfterTheVerification() throws Exception {
+    Identity a = new Identity(1);
+    counting.duringNextVerify = () -> policyAccepts = false;
+
+    assertRejected(a.bundle(5), Reason.SIG_SET, 3);
+
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
+  }
+
+  @Test
+  void theTimeIsCheckedAgainAfterTheVerification() throws Exception {
+    Identity a = new Identity(1);
+    counting.duringNextVerify = () -> now = NOT_AFTER;
+
+    assertRejected(a.bundle(5), Reason.EXPIRED, 3);
+
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
+  }
+
+  @Test
+  void aCorruptedCopyOfACachedBundleTakesNoPlaceInTheNegativeCache() throws Exception {
+    limits(8, 8, 1);
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    byte[] bad = corrupted(new Identity(2).bundle(1), 0);
+    assertRejected(bad, Reason.ANCHOR_SIGNATURE, 1);
+
+    assertThat(accepted(corrupted(wire, 2))).isZero();
+
+    assertRejected(bad, Reason.KNOWN_BAD, 0);
+  }
+
+  @Test
+  void aBundleThatFailsAgainIsRememberedAsTheNewest() throws Exception {
+    limits(8, 8, 2);
+    byte[] first = corrupted(new Identity(1).bundle(1), 0);
+    byte[] second = corrupted(new Identity(2).bundle(1), 0);
+    byte[] third = corrupted(new Identity(3).bundle(1), 0);
+    assertRejected(first, Reason.ANCHOR_SIGNATURE, 1);
+    now += 1;
+    assertRejected(second, Reason.ANCHOR_SIGNATURE, 1);
+    now += 599;
+    assertRejected(first, Reason.ANCHOR_SIGNATURE, 1);
+
+    assertRejected(third, Reason.ANCHOR_SIGNATURE, 1);
+
+    assertRejected(first, Reason.KNOWN_BAD, 0);
+  }
+
+  @Test
+  void anEvictionAlsoDropsTheExpiredTombstones() throws Exception {
+    limits(1, 8, 8);
+    verifier.verify(new Identity(1).bundle(1, START + DAY));
+    verifier.verify(new Identity(2).bundle(1));
+    now = START + DAY;
+
+    verifier.verify(new Identity(3).bundle(1));
+
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(2, 1, 1, 0));
   }
 
   @Test
@@ -484,9 +605,16 @@ class BundleVerifierTest {
     Identity a = new Identity(1);
     byte[] wire = a.bundle(5);
     byte[] other = withUnknownField(wire, 1);
-    counting.duringNextVerify = () -> verifyOnAnotherThread(other);
+    List<VerifiedBundle> first = new ArrayList<>();
+    counting.duringNextVerify =
+        () -> {
+          verifyOnAnotherThread(other);
+          first.add(verifier.find(a.fingerprint()).orElseThrow());
+        };
 
-    assertThat(verifier.verify(wire).signedBundle()).isEqualTo(other);
+    VerifiedBundle second = verifier.verify(wire);
+
+    assertThat(second).isSameAs(first.get(0));
   }
 
   /** The real registry and algorithms; the one test that signs with SLH-DSA. */
@@ -572,12 +700,26 @@ class BundleVerifierTest {
     return withSignatures(wire, entries);
   }
 
+  private static UnknownFieldSet unknownField(int value) {
+    return UnknownFieldSet.newBuilder()
+        .addField(15, UnknownFieldSet.Field.newBuilder().addVarint(value).build())
+        .build();
+  }
+
   private static byte[] withUnknownField(byte[] wire, int value) throws Exception {
     return SignedKeyBundle.parseFrom(wire).toBuilder()
-        .setUnknownFields(
-            UnknownFieldSet.newBuilder()
-                .addField(15, UnknownFieldSet.Field.newBuilder().addVarint(value).build())
-                .build())
+        .setUnknownFields(unknownField(value))
+        .build()
+        .toByteArray();
+  }
+
+  private static byte[] withPadding(byte[] wire, int length) throws Exception {
+    var field =
+        UnknownFieldSet.Field.newBuilder()
+            .addLengthDelimited(ByteString.copyFrom(new byte[length]))
+            .build();
+    return SignedKeyBundle.parseFrom(wire).toBuilder()
+        .setUnknownFields(UnknownFieldSet.newBuilder().addField(15, field).build())
         .build()
         .toByteArray();
   }
