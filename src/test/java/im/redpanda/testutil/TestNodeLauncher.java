@@ -2,6 +2,7 @@ package im.redpanda.testutil;
 
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.OwnIdentityStartup;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadRefreshJob;
@@ -64,6 +65,8 @@ public final class TestNodeLauncher {
     serverContext.setPort(port);
     // property redpanda.protocol24 / REDPANDA_PROTOCOL24; off unless the test run sets it
     serverContext.setProtocol24(Settings.PROTOCOL_24);
+    // as in App; redpanda.testRoot gives a test run its own root
+    PolicyStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(port));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));

@@ -23,7 +23,8 @@ public final class NodePolicy {
 
   // guarded by this
   private AppliedPolicy reported;
-  private long reportedEquivocation;
+  private long reportedSuspicion;
+  private long reportedProof;
   private boolean storeFailureReported;
 
   NodePolicy(PolicyService service) {
@@ -41,6 +42,11 @@ public final class NodePolicy {
     if (stored == StoredPolicy.REJECTED) {
       log.warn(
           "the stored crypto policy is not acceptable ({}); it is ignored and kept",
+          service.storedRejection().map(Enum::name).orElse("unknown"));
+    } else if (stored == StoredPolicy.UNSUPPORTED) {
+      log.warn(
+          "the stored crypto policy is signed by the root but not supported by this build ({}); it"
+              + " is kept, and only a newer epoch replaces it",
           service.storedRejection().map(Enum::name).orElse("unknown"));
     } else if (stored == StoredPolicy.UNREADABLE) {
       log.warn("the crypto policy file cannot be read; it is read again before any write");
@@ -63,7 +69,7 @@ public final class NodePolicy {
   }
 
   private synchronized void report(PolicyDecision decision) {
-    // not only on APPLIED: reading the store again may change the policy as well
+    // whatever the answer says: a pending or a stored policy may have taken effect as well
     AppliedPolicy current = service.current();
     if (current != reported) {
       reported = current;
@@ -75,21 +81,35 @@ public final class NodePolicy {
     if (decision == PolicyDecision.NOT_STORED) {
       if (!storeFailureReported) {
         storeFailureReported = true;
-        log.warn("a newer crypto policy could not be stored and is not applied");
+        log.warn("the crypto policy store failed; no newer policy is applied");
       }
     } else if (decision != PolicyDecision.APPLIED) {
       log.debug("crypto policy not applied: {}", decision);
     }
   }
 
+  /** One line per epoch for the suspicion and one for the proof. */
   private void reportEquivocation() {
-    Optional<Equivocation> equivocation = service.equivocation();
-    if (equivocation.isPresent() && equivocation.get().epoch() != reportedEquivocation) {
-      reportedEquivocation = equivocation.get().epoch();
-      log.error(
-          "two different, validly signed crypto policies of epoch {} exist; keeping the one in"
-              + " effect, a new epoch is needed",
-          reportedEquivocation);
+    Optional<Equivocation> seen = service.equivocation();
+    if (seen.isEmpty()) {
+      return;
+    }
+    long epoch = seen.get().epoch();
+    if (seen.get().proven()) {
+      if (epoch != reportedProof) {
+        reportedProof = epoch;
+        reportedSuspicion = epoch;
+        log.error(
+            "two different, validly signed crypto policies of epoch {} exist; keeping the one in"
+                + " effect, a new epoch is needed",
+            epoch);
+      }
+    } else if (epoch != reportedSuspicion) {
+      reportedSuspicion = epoch;
+      log.warn(
+          "another crypto policy of epoch {} with a valid first root signature has been seen; not"
+              + " all of its signatures have verified",
+          epoch);
     }
   }
 

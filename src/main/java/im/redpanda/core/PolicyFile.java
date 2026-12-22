@@ -25,7 +25,13 @@ public final class PolicyFile implements PolicyStore {
   static final String FORMAT = "redpanda-crypto-policy";
   static final int VERSION = 1;
 
+  /** Room for a policy of {@link PolicyStore#MAX_STORED_BYTES} as Base64 in JSON. */
+  private static final long MAX_FILE_BYTES = 2L * MAX_STORED_BYTES;
+
   private final File file;
+
+  // guarded by this
+  private boolean failureLogged;
 
   public PolicyFile(File directory, int port) {
     this.file = new File(directory, "cryptoPolicy" + port + ".json");
@@ -36,7 +42,17 @@ public final class PolicyFile implements PolicyStore {
   }
 
   @Override
-  public Optional<byte[]> load() throws PolicyStoreException {
+  public synchronized Optional<byte[]> load() throws PolicyStoreException {
+    try {
+      Optional<byte[]> loaded = read();
+      failureLogged = false;
+      return loaded;
+    } catch (PolicyStoreException e) {
+      throw logged(e);
+    }
+  }
+
+  private Optional<byte[]> read() throws PolicyStoreException {
     // notExists, not !exists: a file that cannot even be looked at is not an absent one
     if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
       return Optional.empty();
@@ -46,6 +62,10 @@ public final class PolicyFile implements PolicyStore {
     }
     byte[] content;
     try {
+      if (Files.size(file.toPath()) > MAX_FILE_BYTES) {
+        log.warn("{} is too large to be a policy, ignoring it; the file is kept", file);
+        return Optional.empty();
+      }
       content = Files.readAllBytes(file.toPath());
     } catch (IOException e) {
       throw new PolicyStoreException("cannot read " + file, e);
@@ -67,7 +87,29 @@ public final class PolicyFile implements PolicyStore {
   }
 
   @Override
-  public void save(byte[] signedPolicy) throws PolicyStoreException {
+  public synchronized void save(byte[] signedPolicy) throws PolicyStoreException {
+    try {
+      write(signedPolicy);
+      failureLogged = false;
+    } catch (PolicyStoreException e) {
+      throw logged(e);
+    }
+  }
+
+  /** Logs the cause of a failure, once until the store works again. */
+  private PolicyStoreException logged(PolicyStoreException failure) {
+    if (!failureLogged) {
+      failureLogged = true;
+      Throwable cause = failure.getCause();
+      log.warn(
+          "crypto policy store: {}{}",
+          failure.getMessage(),
+          cause == null ? "" : " (" + cause + ")");
+    }
+    return failure;
+  }
+
+  private void write(byte[] signedPolicy) throws PolicyStoreException {
     JsonObject json = StateFormat.document(FORMAT, VERSION);
     json.addProperty("signedPolicy", StateFormat.base64(signedPolicy));
     try {

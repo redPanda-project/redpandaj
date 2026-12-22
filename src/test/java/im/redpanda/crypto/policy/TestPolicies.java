@@ -1,8 +1,14 @@
 package im.redpanda.crypto.policy;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.proto.CryptoPolicy;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.SigSet;
+import im.redpanda.crypto.proto.SignedPolicy;
 import im.redpanda.crypto.suite.CountingRootRegistry;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.RootPurpose;
@@ -98,6 +104,32 @@ public final class TestPolicies {
       entries.add(new SignatureBlock.Entry(entry.algId(), signature));
     }
     return wrap(policy, new SignatureBlock(entries));
+  }
+
+  /** A policy of this root that is beyond the limits of this build, signed for real. */
+  public byte[] beyondTheLimits(long epoch, int rules, int padding) {
+    CryptoPolicy.Builder message =
+        CryptoPolicy.newBuilder()
+            .setRootProfile(root.profileId())
+            .setEpoch(epoch)
+            .addNodeSigSets(SigSet.newBuilder().addAlgIds(0x0201));
+    for (int i = 0; i < rules; i++) {
+      message.addRules(im.redpanda.crypto.proto.SuiteRule.newBuilder().setSuiteId(0x7000 + i));
+    }
+    message.setUnknownFields(
+        UnknownFieldSet.newBuilder()
+            .addField(
+                99,
+                UnknownFieldSet.Field.newBuilder()
+                    .addLengthDelimited(ByteString.copyFrom(new byte[padding]))
+                    .build())
+            .build());
+    byte[] bytes = message.build().toByteArray();
+    return SignedPolicy.newBuilder()
+        .setPolicy(ByteString.copyFrom(bytes))
+        .addAllRootSigs(CryptoProtoCodec.signatures(sign(bytes)))
+        .build()
+        .toByteArray();
   }
 
   public TrustedRoot trusted(long minPolicyEpoch, byte[] signedBaseline) {

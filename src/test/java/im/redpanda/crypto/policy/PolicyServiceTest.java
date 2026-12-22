@@ -9,13 +9,7 @@ import static im.redpanda.crypto.policy.TestPolicies.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import com.google.protobuf.ByteString;
-import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.crypto.Layer;
-import im.redpanda.crypto.proto.CryptoPolicy;
-import im.redpanda.crypto.proto.CryptoProtoCodec;
-import im.redpanda.crypto.proto.SigSet;
-import im.redpanda.crypto.proto.SignedPolicy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -411,38 +405,14 @@ class PolicyServiceTest {
     assertThat(store.content).containsExactly(eight);
   }
 
-  /** A policy of this root that is beyond the limits of this build, signed for real. */
-  private byte[] beyondTheLimits(long epoch, int rules, int padding) {
-    CryptoPolicy.Builder message =
-        CryptoPolicy.newBuilder()
-            .setRootProfile(policies.root.profileId())
-            .setEpoch(epoch)
-            .addNodeSigSets(SigSet.newBuilder().addAlgIds(0x0201));
-    for (int i = 0; i < rules; i++) {
-      message.addRules(im.redpanda.crypto.proto.SuiteRule.newBuilder().setSuiteId(0x7000 + i));
-    }
-    message.setUnknownFields(
-        UnknownFieldSet.newBuilder()
-            .addField(
-                99,
-                UnknownFieldSet.Field.newBuilder()
-                    .addLengthDelimited(ByteString.copyFrom(new byte[padding]))
-                    .build())
-            .build());
-    byte[] bytes = message.build().toByteArray();
-    return SignedPolicy.newBuilder()
-        .setPolicy(ByteString.copyFrom(bytes))
-        .addAllRootSigs(CryptoProtoCodec.signatures(policies.sign(bytes)))
-        .build()
-        .toByteArray();
-  }
-
   @Test
   void anUnsupportedStoredPolicyIsOnlyReplacedByANewerOne() {
     int tooManyRules = SUITES.policyLimits().maxRules() + 1;
     int tooManyBytes = SUITES.policyLimits().maxSignedPolicyBytes();
     for (byte[] nine :
-        List.of(beyondTheLimits(9, tooManyRules, 0), beyondTheLimits(9, 0, tooManyBytes))) {
+        List.of(
+            policies.beyondTheLimits(9, tooManyRules, 0),
+            policies.beyondTheLimits(9, 0, tooManyBytes))) {
       store.content = nine.clone();
       store.saves.clear();
       PolicyService service = start(2);
@@ -467,7 +437,7 @@ class PolicyServiceTest {
 
   @Test
   void aDamagedStoredPolicyDoesNotHoldTheNodeBack() {
-    byte[] nine = beyondTheLimits(9, SUITES.policyLimits().maxRules() + 1, 0);
+    byte[] nine = policies.beyondTheLimits(9, SUITES.policyLimits().maxRules() + 1, 0);
     nine[nine.length - 1] ^= 1;
     store.content = nine;
     PolicyService service = start(2);
