@@ -125,6 +125,8 @@ public final class BundleVerifier {
     }
     checkAnchorSignatures(content, bundle, signed.anchorSigs(), wireHash);
     byte[] kept = SignedBundle.encode(registry, bundle, signed.anchorSigs());
+    // the policy may have changed meanwhile; asked here, outside the monitor
+    checkSigSet(content);
     return accept(new VerifiedBundle(content, kept), bundleHash);
   }
 
@@ -147,9 +149,17 @@ public final class BundleVerifier {
 
   /** Rule (c) and {@code not_after}: what depends on the policy and the time. */
   private void checkValidNow(BundleContent content) throws BundleException {
+    checkSigSet(content);
+    checkNotAfter(content);
+  }
+
+  private void checkSigSet(BundleContent content) throws BundleException {
     if (!policy.acceptsSigSet(content.sigKeys().stream().map(PublicKey::algId).toList())) {
       throw new BundleException(Reason.SIG_SET);
     }
+  }
+
+  private void checkNotAfter(BundleContent content) throws BundleException {
     long now = clock.unixSeconds();
     if (now >= content.notAfter()) {
       throw new BundleException(Reason.EXPIRED);
@@ -192,14 +202,14 @@ public final class BundleVerifier {
   }
 
   /**
-   * Stores a verified bundle unless, while its signatures were verified, a newer one arrived, it
-   * expired or the policy changed.
+   * Stores a verified bundle unless, while its signatures were verified, a newer one arrived or it
+   * expired.
    */
   private synchronized VerifiedBundle accept(VerifiedBundle verified, ByteBuffer bundleHash)
       throws BundleException {
     Fingerprint fingerprint = verified.fingerprint();
     BundleContent content = verified.content();
-    checkValidNow(content);
+    checkNotAfter(content);
     Known entry = current(fingerprint);
     if (entry == null) {
       entry = new Known(fingerprint);

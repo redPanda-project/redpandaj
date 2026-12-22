@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 
@@ -168,10 +169,7 @@ class BundleVerifierTest {
         0);
     assertRejected(a.sign(edited(content, b -> b.clearSigKeys())), Reason.SIG_KEY_COUNT, 0);
     assertRejected(a.sign(edited(content, b -> b.setSeq(0))), Reason.SEQ, 0);
-    byte[] noWork = a.nonce.clone();
-    do {
-      noWork[0]++;
-    } while (ProofOfWork.satisfies(counting.registry, a.fingerprint(), noWork));
+    byte[] noWork = withoutWork(a);
     assertRejected(
         a.sign(edited(content, b -> b.setPowNonce(ByteString.copyFrom(noWork)))),
         Reason.PROOF_OF_WORK,
@@ -356,11 +354,41 @@ class BundleVerifierTest {
     assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
   }
 
-  /** The signed field is kept as it came, also with a field this build does not know. */
+  @Test
+  void thePolicyIsAskedOutsideTheMonitor() throws Exception {
+    AtomicInteger asked = new AtomicInteger();
+    verifier =
+        new BundleVerifier(
+            counting.registry,
+            () -> now,
+            ids -> {
+              // would time out if the caller held the monitor, which sizes() takes
+              onAnotherThread(() -> verifier.sizes());
+              asked.incrementAndGet();
+              return true;
+            });
+    Identity a = new Identity(1);
+
+    verifier.verify(a.bundle(5));
+    assertThat(verifier.find(a.fingerprint())).isPresent();
+
+    assertThat(asked).hasValue(3);
+  }
+
+  /**
+   * The signed field is kept as it came: with a field this build does not know and in another order
+   * than protobuf writes.
+   */
   @Test
   void theSignedFieldIsKeptByteForByte() throws Exception {
     Identity a = new Identity(1);
-    byte[] content = edited(a.content(5, NOT_AFTER), b -> b.setUnknownFields(unknownField(1)));
+    byte[] known = a.content(5, NOT_AFTER);
+    byte[] seqLast =
+        concat(
+            edited(known, b -> b.clearSeq()),
+            KeyBundle.newBuilder().setSeq(5).build().toByteArray());
+    byte[] content = concat(seqLast, unknownFieldBytes(1));
+    assertThat(KeyBundle.parseFrom(content).toByteArray()).isNotEqualTo(content);
 
     byte[] kept = verifier.verify(a.sign(content)).signedBundle();
 
@@ -381,10 +409,7 @@ class BundleVerifierTest {
   @Test
   void theCheapChecksRunInTheirOrder() throws Exception {
     Identity a = new Identity(1);
-    byte[] noWork = a.nonce.clone();
-    do {
-      noWork[0]++;
-    } while (ProofOfWork.satisfies(counting.registry, a.fingerprint(), noWork));
+    byte[] noWork = withoutWork(a);
     Consumer<KeyBundle.Builder> spoil = b -> b.setPowNonce(ByteString.copyFrom(noWork));
     byte[] expiredWithoutWork = a.sign(edited(a.content(5, START), spoil));
     byte[] withoutWork = a.sign(edited(a.content(5, NOT_AFTER), spoil));
@@ -485,6 +510,14 @@ class BundleVerifierTest {
     assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
     assertRejected(new Identity(3).bundle(1, START), Reason.EXPIRED, 0);
     assertRejected(new byte[] {1, 2, 3}, Reason.MALFORMED, 0);
+    Identity c = new Identity(4);
+    byte[] noWork = withoutWork(c);
+    assertRejected(
+        c.sign(edited(c.content(1, NOT_AFTER), b -> b.setPowNonce(ByteString.copyFrom(noWork)))),
+        Reason.PROOF_OF_WORK,
+        0);
+    policyAccepts = false;
+    assertRejected(new Identity(5).bundle(1), Reason.SIG_SET, 0);
 
     assertRejected(bad, Reason.KNOWN_BAD, 0);
   }
@@ -617,6 +650,15 @@ class BundleVerifierTest {
     assertThat(second).isSameAs(first.get(0));
   }
 
+  /** A nonce that is not a proof of work for this identity. */
+  private byte[] withoutWork(Identity identity) {
+    byte[] nonce = identity.nonce.clone();
+    do {
+      nonce[0]++;
+    } while (ProofOfWork.satisfies(counting.registry, identity.fingerprint(), nonce));
+    return nonce;
+  }
+
   /** The real registry and algorithms; the one test that signs with SLH-DSA. */
   @Test
   void aBundleOfTheShippedAlgorithms() throws Exception {
@@ -639,24 +681,27 @@ class BundleVerifierTest {
 
   private void verifyOnAnotherThread(byte[] wire) {
     List<Exception> failure = new ArrayList<>();
-    Thread thread =
-        new Thread(
-            () -> {
-              try {
-                verifier.verify(wire);
-              } catch (BundleException e) {
-                failure.add(e);
-              }
-            });
+    onAnotherThread(
+        () -> {
+          try {
+            verifier.verify(wire);
+          } catch (BundleException e) {
+            failure.add(e);
+          }
+        });
+    assertThat(failure).isEmpty();
+  }
+
+  private static void onAnotherThread(Runnable task) {
+    Thread thread = new Thread(task);
     thread.start();
     try {
-      // would time out if signatures were verified under the monitor
+      // would time out if the task waited for a monitor that the caller holds
       thread.join(10_000);
     } catch (InterruptedException e) {
       throw new IllegalStateException(e);
     }
     assertThat(thread.isAlive()).isFalse();
-    assertThat(failure).isEmpty();
   }
 
   /** The number of signature verifications an accepted bundle took. */
@@ -706,6 +751,16 @@ class BundleVerifierTest {
         .build();
   }
 
+  private static byte[] unknownFieldBytes(int value) {
+    return KeyBundle.newBuilder().setUnknownFields(unknownField(value)).build().toByteArray();
+  }
+
+  private static byte[] concat(byte[] head, byte[] tail) {
+    byte[] both = Arrays.copyOf(head, head.length + tail.length);
+    System.arraycopy(tail, 0, both, head.length, tail.length);
+    return both;
+  }
+
   private static byte[] withUnknownField(byte[] wire, int value) throws Exception {
     return SignedKeyBundle.parseFrom(wire).toBuilder()
         .setUnknownFields(unknownField(value))
@@ -738,8 +793,6 @@ class BundleVerifierTest {
             .setAnchorSigs(sigs.toBuilder().removeSigs(0))
             .build()
             .toByteArray();
-    byte[] both = Arrays.copyOf(head, head.length + tail.length);
-    System.arraycopy(tail, 0, both, head.length, tail.length);
-    return both;
+    return concat(head, tail);
   }
 }
