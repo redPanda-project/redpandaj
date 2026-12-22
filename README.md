@@ -122,6 +122,20 @@ mvn -Pe2e verify
 
 Protocol/test notes live under [`docs/protocol/`](docs/protocol/).
 
+A test fork that runs longer than `surefire.timeout` (unit tests) or `failsafe.timeout` (E2E) seconds is killed and the build fails with `There was a timeout in the fork`. Surefire writes a thread dump of the killed fork to `target/surefire-reports/*.dump` (`target/failsafe-reports/` for E2E); CI prints these files when a test step fails.
+
+### CI and the `latest` release
+
+`.github/workflows/maven.yml` runs `build`, then `e2e`, then `publish`. `publish` only runs on pushes to `main`/`develop` and only after both `build` and `e2e` passed, so the `latest` release is always a commit that passed the E2E suite. It rebuilds the jar, runs `FatJarCryptoProviderIT` against exactly that jar and uploads it.
+
+If an E2E flake or a Maven Central error (e.g. HTTP 429) stops the run before `publish`:
+
+- Open the workflow run in GitHub Actions and use **Re-run jobs → Re-run failed jobs**. GitHub re-runs the failed job and every job that depends on it (here `publish`, which was skipped), on the same commit; the jobs that already passed are not run again.
+- The re-run publishes only if the run's commit is still the tip of its branch (`main`, or `develop` for a `develop` run). `publish` checks this with `git ls-remote` right before it touches the release; the `latest` tag is created on exactly that commit (`--target`).
+- If a newer commit was pushed in the meantime, the re-run builds but skips the release (a notice in the job log names both commits, and the job stays green); the newer commit's own run publishes `latest`. So re-running an old run can never replace a newer release with an older jar.
+- If the branch tip cannot be read (e.g. a GitHub outage), `publish` fails instead of publishing blindly; re-run it later.
+- Do not remove `e2e` from `needs:` of `publish` to get a release out, and do not upload a locally built jar to `latest` by hand; re-running is enough (possible for 30 days after the run).
+
 ---
 
 ## Project history (short)
