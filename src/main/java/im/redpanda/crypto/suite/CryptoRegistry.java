@@ -254,13 +254,14 @@ public final class CryptoRegistry {
             + " bundleMaxLifetimeSeconds + bundleNotAfterToleranceSeconds. bundleRenewAfterSeconds"
             + " is a rule for the issuer of a bundle only; no receiver checks it.",
         "values.rootProfiles (SPEC-crypto-agility 7) maps the name of a root profile to its id,"
-            + " its algorithm ids and its use. Ids 1..0x7FFF are the rotation, 0x8000 and above"
-            + " are testnet profiles, 0 is invalid. Every member signs a crypto policy over \""
+            + " its algorithm ids and its use. Ids 1..0x7FFF are the rotation, 0x8000..0xFFFF"
+            + " are testnet profiles, every other value is invalid. Every member signs a crypto policy over \""
             + new String(RootPurpose.POLICY.signedBytes(new byte[0]), StandardCharsets.US_ASCII)
             + "\" || policy bytes, without the id list and context of "
             + SignatureSet.ENCODING
             + ". The values.limits whose names contain policy or Policy are the limits of a signed"
-            + " policy; none is ever lowered below a published value, and a published root profile"
+            + " policy; policyMaxSigSetAlgorithms bounds both the algorithms of one node signature"
+            + " set and the entries of root_sigs. None of these limits is ever lowered below a published value, and a published root profile"
             + " id is never redefined.");
   }
 

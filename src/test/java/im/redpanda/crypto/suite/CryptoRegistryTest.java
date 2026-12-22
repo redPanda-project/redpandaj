@@ -383,7 +383,11 @@ class CryptoRegistryTest {
                 + " checks it.");
     assertThat(notes.get(13))
         .startsWith("values.rootProfiles")
-        .contains("Ids 1..0x7FFF are the rotation, 0x8000 and above are testnet profiles")
+        .contains(
+            "Ids 1..0x7FFF are the rotation, 0x8000..0xFFFF are testnet profiles, every other"
+                + " value is invalid.")
+        .contains("policyMaxSigSetAlgorithms bounds both")
+        .contains("the entries of root_sigs")
         .contains("over \"rp-policy-v1\" || policy bytes");
     assertThat(notes).hasSize(14);
 
