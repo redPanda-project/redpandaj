@@ -12,13 +12,13 @@ import java.util.List;
 /**
  * Translates between the messages of {@code crypto.proto} and the types of {@code
  * im.redpanda.crypto}. What is checked: that the bytes parse as protobuf, that a translated id is
- * at most 0xFFFF, and that a translated signature block is strictly ascending; a failure is a
+ * at most 0xFFFF, and that a translated list of signatures is strictly ascending; a failure is a
  * {@link MalformedCryptoMessageException}.
  *
- * <p>Nothing else is checked here. The caller bounds the size of its input, and the range of {@code
- * seq} and {@code not_after} is checked by the bundle decoder in {@code crypto.identity}. The id
- * check sees the value protobuf parsed: for a {@code uint32} field protobuf keeps only the low 32
- * bits of a longer varint, so 0x1_0000_0181 on the wire reads as 0x0181.
+ * <p>Nothing else is checked here. The caller bounds the size of its input, and the value ranges of
+ * the messages ({@code seq}, {@code not_after}, {@code epoch}) are not looked at. The id check sees
+ * the value protobuf parsed: for a {@code uint32} field protobuf keeps only the low 32 bits of a
+ * longer varint, so 0x1_0000_0181 on the wire reads as 0x0181.
  */
 public final class CryptoProtoCodec {
 
@@ -38,6 +38,24 @@ public final class CryptoProtoCodec {
       return SignedKeyBundle.parseFrom(bytes);
     } catch (InvalidProtocolBufferException e) {
       throw new MalformedCryptoMessageException("not a SignedKeyBundle", e);
+    }
+  }
+
+  public static CryptoPolicy parseCryptoPolicy(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    try {
+      return CryptoPolicy.parseFrom(bytes);
+    } catch (InvalidProtocolBufferException e) {
+      throw new MalformedCryptoMessageException("not a CryptoPolicy", e);
+    }
+  }
+
+  public static SignedPolicy parseSignedPolicy(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    try {
+      return SignedPolicy.parseFrom(bytes);
+    } catch (InvalidProtocolBufferException e) {
+      throw new MalformedCryptoMessageException("not a SignedPolicy", e);
     }
   }
 
@@ -77,8 +95,14 @@ public final class CryptoProtoCodec {
 
   public static im.redpanda.crypto.SignatureBlock fromProto(SignatureBlock block)
       throws MalformedCryptoMessageException {
+    return signatureBlock(block.getSigsList());
+  }
+
+  /** The block of a {@code repeated Signature} field, which must be strictly ascending. */
+  public static im.redpanda.crypto.SignatureBlock signatureBlock(List<Signature> signatures)
+      throws MalformedCryptoMessageException {
     List<im.redpanda.crypto.SignatureBlock.Entry> entries = new ArrayList<>();
-    for (Signature signature : block.getSigsList()) {
+    for (Signature signature : signatures) {
       entries.add(
           new im.redpanda.crypto.SignatureBlock.Entry(
               algId(signature.getAlgId()), signature.getSig().toByteArray()));
@@ -91,14 +115,20 @@ public final class CryptoProtoCodec {
   }
 
   public static SignatureBlock toProto(im.redpanda.crypto.SignatureBlock block) {
-    SignatureBlock.Builder builder = SignatureBlock.newBuilder();
+    return SignatureBlock.newBuilder().addAllSigs(signatures(block)).build();
+  }
+
+  /** The entries of a block as the values of a {@code repeated Signature} field. */
+  public static List<Signature> signatures(im.redpanda.crypto.SignatureBlock block) {
+    List<Signature> signatures = new ArrayList<>();
     for (im.redpanda.crypto.SignatureBlock.Entry entry : block.entries()) {
-      builder.addSigs(
+      signatures.add(
           Signature.newBuilder()
               .setAlgId(wireValue(entry.algId()))
-              .setSig(ByteString.copyFrom(entry.signature())));
+              .setSig(ByteString.copyFrom(entry.signature()))
+              .build());
     }
-    return builder.build();
+    return signatures;
   }
 
   private static ByteBuffer idBytes(int wire) throws MalformedCryptoMessageException {

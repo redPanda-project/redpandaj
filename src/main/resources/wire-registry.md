@@ -79,6 +79,11 @@ First byte of a decrypted garlic layer, inside a `FLASCHENPOST_V2` (142) packet.
 | `crypto.proto` | message | `Signature` |
 | `crypto.proto` | message | `SignatureBlock` |
 | `crypto.proto` | message | `SignedKeyBundle` |
+| `crypto.proto` | enum | `SuiteState` |
+| `crypto.proto` | message | `SuiteRule` |
+| `crypto.proto` | message | `SigSet` |
+| `crypto.proto` | message | `CryptoPolicy` |
+| `crypto.proto` | message | `SignedPolicy` |
 | `outbound.proto` | enum | `Status` |
 | `outbound.proto` | message | `RegisterOhRequest` |
 | `outbound.proto` | message | `RegisterOhResponse` |

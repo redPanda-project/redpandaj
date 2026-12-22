@@ -84,12 +84,93 @@ class CryptoProtoCodecTest {
   }
 
   @Test
+  void signedPolicyRoundTrips() throws Exception {
+    CryptoPolicy policy =
+        CryptoPolicy.newBuilder()
+            .setRootProfile(1)
+            .setEpoch(Long.MAX_VALUE)
+            .setIssuedAt(1_800_000_000L)
+            .addRules(
+                SuiteRule.newBuilder()
+                    .setSuiteId(0x0181)
+                    .setState(SuiteState.SUNSET)
+                    .setSunsetHint(1_900_000_000L))
+            .addNodeSigSets(SigSet.newBuilder().addAlgIds(1).addAlgIds(0x0181))
+            .build();
+    im.redpanda.crypto.SignatureBlock rootSigs = CryptoProtoCodec.fromProto(block(1, 0xFFFF));
+    SignedPolicy signed =
+        SignedPolicy.newBuilder()
+            .setPolicy(policy.toByteString())
+            .addAllRootSigs(CryptoProtoCodec.signatures(rootSigs))
+            .build();
+
+    SignedPolicy parsed = CryptoProtoCodec.parseSignedPolicy(signed.toByteArray());
+
+    assertThat(parsed).isEqualTo(signed);
+    assertThat(CryptoProtoCodec.parseCryptoPolicy(parsed.getPolicy().toByteArray()))
+        .isEqualTo(policy);
+    assertThat(CryptoProtoCodec.signatureBlock(parsed.getRootSigsList())).isEqualTo(rootSigs);
+  }
+
+  @Test
+  void rootSignaturesWithAWideIdOrOutOfOrderAreRejected() {
+    for (int[] algIds : new int[][] {{0x10000}, {1, -1}, {2, 1}, {1, 1}}) {
+      assertThatThrownBy(() -> CryptoProtoCodec.signatureBlock(block(algIds).getSigsList()))
+          .isInstanceOf(MalformedCryptoMessageException.class);
+    }
+  }
+
+  @Test
+  void anUnknownSuiteStateKeepsItsNumber() throws Exception {
+    // field 4 (rules), 2 bytes: field 2 (state) = 9
+    byte[] newer = HexFormat.of().parseHex("22021009");
+
+    SuiteRule rule = CryptoProtoCodec.parseCryptoPolicy(newer).getRules(0);
+
+    assertThat(rule.getState()).isEqualTo(SuiteState.UNRECOGNIZED);
+    assertThat(rule.getStateValue()).isEqualTo(9);
+  }
+
+  @Test
+  void handWrittenPolicyBytesReadIntoTheirFields() throws Exception {
+    HexFormat hex = HexFormat.of();
+
+    CryptoPolicy policy =
+        CryptoProtoCodec.parseCryptoPolicy(
+            hex.parseHex("080110021803" + "2206080410021805" + "2a030a0106"));
+    SignedPolicy signed =
+        CryptoProtoCodec.parseSignedPolicy(hex.parseHex("0a0107" + "12050801120108"));
+
+    assertThat(policy)
+        .isEqualTo(
+            CryptoPolicy.newBuilder()
+                .setRootProfile(1)
+                .setEpoch(2)
+                .setIssuedAt(3)
+                .addRules(
+                    SuiteRule.newBuilder()
+                        .setSuiteId(4)
+                        .setState(SuiteState.PREFERRED)
+                        .setSunsetHint(5))
+                .addNodeSigSets(SigSet.newBuilder().addAlgIds(6))
+                .build());
+    assertThat(signed.getPolicy()).isEqualTo(ByteString.copyFrom(new byte[] {7}));
+    assertThat(signed.getRootSigsList())
+        .containsExactly(
+            Signature.newBuilder().setAlgId(1).setSig(ByteString.copyFrom(new byte[] {8})).build());
+  }
+
+  @Test
   void bytesThatAreNoProtobufAreRejected() {
     byte[] truncated = {0x0A, 0x05, 1};
 
     assertThatThrownBy(() -> CryptoProtoCodec.parseKeyBundle(truncated))
         .isInstanceOf(MalformedCryptoMessageException.class);
     assertThatThrownBy(() -> CryptoProtoCodec.parseSignedKeyBundle(truncated))
+        .isInstanceOf(MalformedCryptoMessageException.class);
+    assertThatThrownBy(() -> CryptoProtoCodec.parseCryptoPolicy(truncated))
+        .isInstanceOf(MalformedCryptoMessageException.class);
+    assertThatThrownBy(() -> CryptoProtoCodec.parseSignedPolicy(truncated))
         .isInstanceOf(MalformedCryptoMessageException.class);
   }
 
@@ -130,6 +211,21 @@ class CryptoProtoCodecTest {
     assertThat(fields(SignatureBlock.getDescriptor())).containsExactly("1 repeated Signature sigs");
     assertThat(fields(SignedKeyBundle.getDescriptor()))
         .containsExactly("1 bytes bundle", "2 SignatureBlock anchor_sigs");
+    assertThat(SuiteState.getDescriptor().getValues())
+        .map(value -> value.getNumber() + " " + value.getName())
+        .containsExactly("0 EXPERIMENTAL", "1 ACTIVE", "2 PREFERRED", "3 SUNSET", "4 FORBIDDEN");
+    assertThat(fields(SuiteRule.getDescriptor()))
+        .containsExactly("1 uint32 suite_id", "2 enum state", "3 uint64 sunset_hint");
+    assertThat(fields(SigSet.getDescriptor())).containsExactly("1 repeated uint32 alg_ids");
+    assertThat(fields(CryptoPolicy.getDescriptor()))
+        .containsExactly(
+            "1 uint32 root_profile",
+            "2 uint64 epoch",
+            "3 uint64 issued_at",
+            "4 repeated SuiteRule rules",
+            "5 repeated SigSet node_sig_sets");
+    assertThat(fields(SignedPolicy.getDescriptor()))
+        .containsExactly("1 bytes policy", "2 repeated Signature root_sigs");
   }
 
   private static List<String> fields(Descriptor message) {
