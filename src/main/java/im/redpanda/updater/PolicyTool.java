@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.io.PrintStream;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,27 +24,22 @@ import java.util.Set;
  * policies. It generates no keys and never prints one; no message repeats the content of a file or
  * the value of an option.
  *
- * <pre>
- * java -cp redpanda.jar im.redpanda.updater.PolicyTool sign --draft &lt;file|baseline&gt;
- *     --keys &lt;file&gt; --out &lt;file&gt; [--previous &lt;signed policy&gt; | --first]
- *     [--allow-signature-break]
- * java -cp redpanda.jar im.redpanda.updater.PolicyTool show --policy &lt;file&gt; [--root &lt;file&gt;]
- * </pre>
+ * <p>The options of {@code sign} and {@code show} are listed in the usage text.
  *
- * <p><b>How a policy is signed.</b> The first one with a key file takes {@code --first}, or {@code
- * --previous} if an earlier one exists elsewhere. Every signed policy is recorded in {@code <key
- * file>.last-policy} before it is written to {@code --out}. From then on that record is the
- * predecessor: {@code --first} is refused and {@code --previous}, if given, must be that policy. A
- * run whose draft says what the record says hands out the recorded bytes again, so a run can be
- * repeated. <b>The record belongs to the key file</b>: move it along with the key file and back it
- * up. Without it, or with an old one, the tool can sign a second policy of an epoch, which nodes
- * cannot resolve. {@code <key file>.lock} keeps two runs apart. To change the root, sign with the
- * new key file and {@code --first}.
+ * <p><b>The log.</b> Every signed policy is recorded in {@code policy-log-<profile>-<hash of the
+ * public keys>.bin} before it is written to {@code --out}, beside the key file (symbolic links
+ * resolved) or in the {@code --log} directory; {@code .lock} beside it keeps two runs apart. A new
+ * epoch must be higher than the recorded one, and a run whose draft says what the log says hands
+ * out the recorded bytes again. <b>Keep the log and back it up</b>: without it, or with an old one,
+ * the tool can sign a second policy of an epoch, which nodes cannot resolve. The name follows the
+ * keys, so a renamed or copied key file in the same directory finds it; a key file used from
+ * several places needs one {@code --log}. A validly signed {@code --previous} above the recorded
+ * epoch shows that the log is old, and takes its place.
  *
  * <p>The key file is {@code {"format":"redpanda-root-keys","version":1,"rootProfile":32769,
  * "privateKeys":["..."],"publicKeys":["..."]}} with one Base64 key per algorithm of the profile,
- * ascending by algorithm. {@code --root} takes a {@code redpanda-policy-root} file, of which only
- * the profile and the public keys are read. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
+ * ascending by algorithm. Of a {@code redpanda-policy-root} file only the profile, the public keys
+ * and {@code minPolicyEpoch} are read. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
  */
 public final class PolicyTool {
 
@@ -61,18 +57,27 @@ public final class PolicyTool {
 
   private static final String FIRST = "--first";
   private static final String BREAK = "--allow-signature-break";
+  private static final String RESERVE = "--allow-reserve-set";
+  private static final Set<String> FLAGS = Set.of(FIRST, BREAK, RESERVE);
 
   private static final String USAGE =
       """
       usage: PolicyTool sign --draft <file|baseline> --keys <file> --out <file>
-                             [--previous <signed policy> | --first] [--allow-signature-break]
+                 [--first | --previous <signed policy> [--previous-root <root file>]]
+                 [--root <root file>] [--log <directory>]
+                 [--allow-reserve-set] [--allow-signature-break]
              PolicyTool show --policy <file> [--root <root file>]
-      sign records each policy in <key file>.last-policy before writing --out. Keep that record with
-      the key file and back it up: it is what stops a second policy of the same epoch. A repeated
-      run hands out the recorded policy again. --first or --previous is needed while there is no
-      record. No private key is ever printed.""";
+      sign records each policy before writing --out, in policy-log-<profile>-<key hash>.bin beside
+      the key file or in --log. Keep that log: it stops a second policy of an epoch. A repeated run
+      hands out the recorded policy again. --first or --previous is needed while there is no log.
+        --previous       the policy nodes have; else the recorded one counts as distributed
+        --previous-root  the root of --previous if another one signed it (only without a log)
+        --root           the keys must be those of this root, the epoch not below its minimum
+        --allow-reserve-set      accept a weaker node signature set beside the present ones
+        --allow-signature-break  stop accepting a node signature set
+      No private key is ever printed.""";
 
-  private record RootFile(int rootProfile, List<byte[]> publicKeys) {}
+  private record RootFile(PolicySigning.PublicRoot keys, long minPolicyEpoch) {}
 
   private final SuiteRegistry registry;
   private final PrintStream out;
@@ -119,7 +124,7 @@ public final class PolicyTool {
     for (int i = 1; i < args.length; i++) {
       String name = args[i];
       String value = "";
-      if (!name.equals(FIRST) && !name.equals(BREAK)) {
+      if (!FLAGS.contains(name)) {
         if (!name.startsWith("--") || i + 1 == args.length || args[i + 1].startsWith("--")) {
           return Optional.empty();
         }
@@ -135,8 +140,20 @@ public final class PolicyTool {
   private static boolean isSign(Map<String, String> options) {
     Set<String> names = options.keySet();
     return !(names.contains(FIRST) && names.contains("--previous"))
+        && (names.contains("--previous") || !names.contains("--previous-root"))
         && names.containsAll(List.of("--draft", "--keys", "--out"))
-        && Set.of("--draft", "--keys", "--out", "--previous", FIRST, BREAK).containsAll(names);
+        && Set.of(
+                "--draft",
+                "--keys",
+                "--out",
+                "--previous",
+                "--previous-root",
+                "--root",
+                "--log",
+                FIRST,
+                BREAK,
+                RESERVE)
+            .containsAll(names);
   }
 
   private static boolean isShow(Map<String, String> options) {
@@ -148,11 +165,32 @@ public final class PolicyTool {
     String target = options.get("--out");
     PolicyToolFiles.requireNewTarget("--out", target);
     PolicyDraft draft = draft(options.get("--draft"));
-    PolicySigning.Signed signed;
     String keyFile = options.get("--keys");
-    try (PolicyToolFiles.KeyLock lock = PolicyToolFiles.lock("--keys", keyFile)) {
-      PolicySigning.RootKeys keys = keys(keyFile);
-      String previous = options.get("--previous");
+    PolicySigning.RootKeys keys = keys(keyFile);
+    long minEpoch = 0;
+    if (options.containsKey("--root")) {
+      RootFile root = root("--root", options.get("--root"));
+      if (!sameKeys(keys, root.keys())) {
+        throw new Failure("the keys are not those of the root file given with --root");
+      }
+      minEpoch = root.minPolicyEpoch();
+    }
+    Optional<PolicySigning.PublicRoot> previousRoot = Optional.empty();
+    if (options.containsKey("--previous-root")) {
+      previousRoot = Optional.of(root("--previous-root", options.get("--previous-root")).keys());
+    }
+    Optional<byte[]> previous = Optional.empty();
+    if (options.containsKey("--previous")) {
+      previous = Optional.of(PolicyToolFiles.read("--previous", options.get("--previous")));
+    }
+    PolicySigning.Signed signed;
+    try (PolicyToolFiles.Log log =
+        PolicyToolFiles.log(
+            "--keys", keyFile, options.get("--log"), keys.rootProfile(), keys.publicKeys())) {
+      Optional<byte[]> lastSigned = log.lastSigned();
+      if (previous.isPresent() && previousRoot.isEmpty() && lastSigned.isPresent()) {
+        lastSigned = Optional.of(newer(log, keys, lastSigned.get(), previous.get()));
+      }
       signed =
           PolicySigning.sign(
               registry,
@@ -160,26 +198,65 @@ public final class PolicyTool {
               new PolicySigning.Request(
                   draft,
                   clock.instant().getEpochSecond(),
-                  previous == null
-                      ? Optional.empty()
-                      : Optional.of(PolicyToolFiles.read("--previous", previous)),
-                  lock.lastSigned(),
+                  previous,
+                  previousRoot,
+                  lastSigned,
                   options.containsKey(FIRST),
                   draft(BASELINE),
+                  minEpoch,
+                  options.containsKey(RESERVE),
                   options.containsKey(BREAK)));
       signed.warnings().forEach(warning -> err.println("warning: " + warning));
       // recorded before anybody can get hold of it
       if (!signed.alreadySigned()) {
-        lock.record(signed.signedPolicy());
+        log.record(signed.signedPolicy());
       }
     }
-    PolicyToolFiles.writeNew("--out", target, signed.signedPolicy());
+    try {
+      PolicyToolFiles.writeNew("--out", target, signed.signedPolicy());
+    } catch (Failure e) {
+      throw new Failure(e.getMessage() + "; recorded; run again with another --out");
+    }
     PolicySigning.describe(registry, signed.signedPolicy()).forEach(out::println);
     if (signed.alreadySigned()) {
       out.println("already signed: these are the bytes of the earlier run");
     }
     out.println("written to the file given with --out");
     return DONE;
+  }
+
+  /**
+   * The newer of the recorded and the previous policy. A previous one above the record proves the
+   * record old; it is recorded at once, so that it stays the floor whatever this run does.
+   */
+  private byte[] newer(
+      PolicyToolFiles.Log log, PolicySigning.RootKeys keys, byte[] recorded, byte[] previous)
+      throws Failure {
+    PolicySigning.PublicRoot own =
+        new PolicySigning.PublicRoot(keys.rootProfile(), keys.publicKeys());
+    long last = PolicySigning.signedEpoch(registry, own, recorded);
+    long given = PolicySigning.signedEpoch(registry, own, previous);
+    if (last == 0 || given <= last) {
+      return recorded;
+    }
+    err.println(
+        "warning: the log is old: it has epoch "
+            + last
+            + ", --previous is signed with these keys and has epoch "
+            + given
+            + "; that one is recorded and followed");
+    log.record(previous);
+    return previous;
+  }
+
+  private static boolean sameKeys(PolicySigning.RootKeys keys, PolicySigning.PublicRoot root) {
+    boolean same =
+        keys.rootProfile() == root.rootProfile()
+            && keys.publicKeys().size() == root.publicKeys().size();
+    for (int i = 0; same && i < root.publicKeys().size(); i++) {
+      same = Arrays.equals(keys.publicKeys().get(i), root.publicKeys().get(i));
+    }
+    return same;
   }
 
   private int show(Map<String, String> options) throws Failure {
@@ -190,10 +267,21 @@ public final class PolicyTool {
       out.println("root signatures: not checked");
       return DONE;
     }
-    RootFile root = root(rootFile);
-    boolean valid = PolicySigning.verify(registry, root.rootProfile(), root.publicKeys(), policy);
+    RootFile root = root("--root", rootFile);
+    boolean valid =
+        PolicySigning.verify(registry, root.keys().rootProfile(), root.keys().publicKeys(), policy);
     out.println("root signatures: " + (valid ? "valid" : "INVALID"));
-    return valid ? DONE : FAILED;
+    if (!valid) {
+      return FAILED;
+    }
+    if (PolicySigning.signedEpoch(registry, root.keys(), policy) < root.minPolicyEpoch()) {
+      out.println(
+          "epoch BELOW the minPolicyEpoch of the root, "
+              + root.minPolicyEpoch()
+              + ": nodes with this root reject it");
+      return FAILED;
+    }
+    return DONE;
   }
 
   private PolicySigning.RootKeys keys(String file) throws Failure {
@@ -215,15 +303,23 @@ public final class PolicyTool {
     }
   }
 
-  /** Of a root file only what verifying needs; the node reads and checks the rest. */
-  private static RootFile root(String file) throws Failure {
-    byte[] content = PolicyToolFiles.read("--root", file);
+  /** Of a root file only what this tool needs; the node reads and checks the rest. */
+  private static RootFile root(String option, String file) throws Failure {
+    byte[] content = PolicyToolFiles.read(option, file);
     try {
       JsonObject json = PolicyToolFiles.document(content, ROOT_FORMAT, VERSION);
-      return new RootFile(profile(json), PolicyToolFiles.base64List(json, "publicKeys"));
+      return new RootFile(
+          new PolicySigning.PublicRoot(
+              profile(json), PolicyToolFiles.base64List(json, "publicKeys")),
+          PolicyToolFiles.number(json.get("minPolicyEpoch")));
     } catch (IOException | RuntimeException e) {
       throw new Failure(
-          "cannot read the root file: not a " + ROOT_FORMAT + " file of version " + VERSION);
+          "cannot read the file given with "
+              + option
+              + ": not a "
+              + ROOT_FORMAT
+              + " file of version "
+              + VERSION);
     }
   }
 

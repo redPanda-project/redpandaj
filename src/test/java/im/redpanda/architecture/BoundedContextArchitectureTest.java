@@ -4268,11 +4268,22 @@ class BoundedContextArchitectureTest {
                   PolicySigning.class,
                   "sign(SuiteRegistry, RootKeys, Request)",
                   "verify(SuiteRegistry, int, List, byte[])",
+                  "signedEpoch(SuiteRegistry, PublicRoot, byte[])",
                   "describe(SuiteRegistry, byte[])"),
-              members(PolicySigning.RootKeys.class, "<init>(int, List, List)"),
+              members(
+                  PolicySigning.RootKeys.class,
+                  "<init>(int, List, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
+              members(
+                  PolicySigning.PublicRoot.class,
+                  "<init>(int, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
               members(
                   PolicySigning.Request.class,
-                  "<init>(PolicyDraft, long, Optional, Optional, boolean, PolicyDraft, boolean)"),
+                  "<init>(PolicyDraft, long, Optional, Optional, Optional, boolean, PolicyDraft,"
+                      + " long, boolean, boolean)"),
               members(
                   PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"))
           .flatMap(list -> list)
