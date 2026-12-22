@@ -13,6 +13,7 @@ import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Utils;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import java.io.IOException;
@@ -28,6 +29,7 @@ import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -130,9 +132,56 @@ public class ConnectionHandler extends Thread {
 
   /**
    * At most one log line per this interval summarizes the connections the per-source limit closed
-   * (T211), so a source that keeps hitting the limit cannot fill the log.
+   * (T211), so a source that keeps hitting the limit cannot fill the log. The same interval paces
+   * the summary of handshakes closed by the cap on half-open handshakes.
    */
   static final long INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS = 60_000;
+
+  /**
+   * How many inbound handshakes one IPv4 address (or an IPv6 form that carries one, see {@link
+   * SourceRateLimiter#sourceOf}) may have half-open at the same time (T211). A handshake is
+   * half-open from {@code accept()} until it completes or ends; when an address that already has
+   * this many accepts another connection, its oldest half-open handshake is closed without an
+   * answer and the new one goes on. See {@link SourceConcurrencyCap}.
+   *
+   * <p>The per-source rate limit bounds how fast a source opens connections, not how many it holds:
+   * a handshake that never answers stays open until the reaper in {@code PeerJobs} closes it, 10 to
+   * 15 seconds later. At the sustained rate of {@link #INBOUND_HANDSHAKE_REFILL_PER_SECOND} (2 a
+   * second) one address therefore holds 20 to 30 half-open handshakes, below the cap; it reaches 32
+   * only with a burst out of {@link #INBOUND_HANDSHAKE_BURST}, and then the cap is what bounds it.
+   *
+   * <p>What the per-key caps guarantee for {@link Settings#MAX_INBOUND_CONNECTIONS} (200, refused
+   * at {@code >=}): that budget counts every selector key, the server socket and up to {@link
+   * Settings#MAX_CONNECTIONS} (50) of the node's own peer connections included, so about 149 keys
+   * are left for half-open handshakes and light clients. One source alone (32 for an address, 48
+   * for a /48) cannot use them up, nor can four addresses (128). Five addresses or four /48s can;
+   * for that case the budget does not refuse while an inbound handshake is half-open: a new
+   * connection the per-source limit grants takes the place of the oldest half-open handshake of all
+   * sources (see {@code setupAcceptedChannel}).
+   *
+   * <p>Legitimate use stays far below it. Measured demand: in the local lab (5 nodes and 2 apps,
+   * all connecting from 127.0.0.1) a node accepts at most 6 connections a minute, about 20 a minute
+   * across the network, and a handshake completes within milliseconds; a node never has more than
+   * its 6 lab neighbours half-open from 127.0.0.1, even right after a restart. A restart storm of,
+   * say, 40 apps behind one NAT is within {@link #INBOUND_HANDSHAKE_BURST}, and their handshakes
+   * complete in well under a second, so they are not all half-open at the same moment; should more
+   * than 32 of them be, the oldest ones are closed and reconnect after their backoff.
+   */
+  static final int INBOUND_HALF_OPEN_PER_IPV4 = 32;
+
+  /**
+   * How many inbound handshakes all native IPv6 addresses of one /48 together may have half-open at
+   * the same time (T211); see {@link #INBOUND_HALF_OPEN_PER_IPV4}.
+   *
+   * <p>Without it one /48 that rotates through its /64s at the full {@link
+   * #INBOUND_HANDSHAKE_AGGREGATE_REFILL_PER_SECOND} (16 a second) and never answers holds 160 to
+   * 240 half-open handshakes, the whole of {@link Settings#MAX_INBOUND_CONNECTIONS} (200). With the
+   * cap it holds at most 48, at the sustained rate as well as in a burst; for several /48s see
+   * {@link #INBOUND_HALF_OPEN_PER_IPV4}. More than for one IPv4 address because a /48 is shared by
+   * many subscribers (homes with a /56 each, a mobile pool with a /64 per device); still far above
+   * the handful of handshakes that are half-open at once at the measured demand.
+   */
+  static final int INBOUND_HALF_OPEN_PER_IPV6_48 = 48;
 
   public static ArrayList<PeerInHandshake> peerInHandshakes = new ArrayList<>();
   @Getter private ReentrantLock peerInHandshakesLock = new ReentrantLock(false);
@@ -157,8 +206,29 @@ public class ConnectionHandler extends Thread {
   /** Whether a summary line was logged yet; selector thread only. */
   private boolean inboundRejectLogged;
 
+  /**
+   * Cap on half-open inbound handshakes per IPv4 address and per IPv6 /48 (T211): acquired right
+   * after the per-source limit grants a connection, released in {@link #removePeerInHandshake}, the
+   * one place every end of a handshake goes through.
+   */
+  private final SourceConcurrencyCap<PeerInHandshake> halfOpenHandshakes;
+
+  /** Handshakes the cap on half-open handshakes closed since the last summary; selector thread. */
+  private long evictedHalfOpenSinceLastLog;
+
+  /** {@code System.nanoTime()} of the last eviction summary line; selector thread only. */
+  private long lastHalfOpenEvictionLogNanos;
+
+  /** Whether an eviction summary line was logged yet; selector thread only. */
+  private boolean halfOpenEvictionLogged;
+
   public ConnectionHandler(ServerContext serverContext, boolean startFurther) {
     this(serverContext, startFurther, newInboundHandshakeLimiter(System::nanoTime));
+  }
+
+  /** The cap on half-open inbound handshakes with the default numbers (T211). */
+  static <H> SourceConcurrencyCap<H> newHalfOpenHandshakeCap() {
+    return new SourceConcurrencyCap<>(INBOUND_HALF_OPEN_PER_IPV4, INBOUND_HALF_OPEN_PER_IPV6_48);
   }
 
   /** The per-source limit on inbound connections with the default numbers (T211). */
@@ -177,10 +247,25 @@ public class ConnectionHandler extends Thread {
       ServerContext serverContext,
       boolean startFurther,
       SourceRateLimiter inboundHandshakeLimiter) {
+    this(serverContext, startFurther, inboundHandshakeLimiter, newHalfOpenHandshakeCap());
+  }
+
+  /** With the given limits on inbound connections, for tests. */
+  ConnectionHandler(
+      ServerContext serverContext,
+      boolean startFurther,
+      SourceRateLimiter inboundHandshakeLimiter,
+      SourceConcurrencyCap<PeerInHandshake> halfOpenHandshakes) {
     this.startFurther = startFurther;
     this.serverContext = serverContext;
     this.peerList = serverContext.getPeerList();
     this.inboundHandshakeLimiter = inboundHandshakeLimiter;
+    this.halfOpenHandshakes = halfOpenHandshakes;
+  }
+
+  /** The cap on half-open inbound handshakes, for tests. */
+  SourceConcurrencyCap<PeerInHandshake> getHalfOpenHandshakeCap() {
+    return halfOpenHandshakes;
   }
 
   static {
@@ -570,8 +655,17 @@ public class ConnectionHandler extends Thread {
       // MAX_CONNECTIONS. Soft-eviction was rejected: picking and disconnecting a victim on the
       // selector thread touches peer write locks (the T87 lock-order hazard) for a state that only
       // an attack reaches. Returning with success == false lets the finally close the channel.
+      // (That concerns established peers; a half-open handshake has no Peer and no write lock.)
+      //
+      // T211: a full budget only refuses while no inbound handshake is half-open. Otherwise the new
+      // connection, once the per-source limit grants it, takes the place of the oldest half-open
+      // inbound handshake of all sources (below), so that several sources that keep their
+      // handshakes half-open cannot lock everyone else out. The check comes first: a connection
+      // refused here costs its source no token, and one the per-source limit refuses evicts
+      // nothing.
       int registeredSockets = selector.keys().size();
-      if (registeredSockets >= Settings.MAX_INBOUND_CONNECTIONS) {
+      boolean budgetFull = registeredSockets >= Settings.MAX_INBOUND_CONNECTIONS;
+      if (budgetFull && halfOpenHandshakes.openHandles() == 0) {
         Log.put(
             "inbound connection rejected: socket budget exhausted ("
                 + registeredSockets
@@ -582,21 +676,6 @@ public class ConnectionHandler extends Thread {
         return;
       }
 
-      // T211: per-source limit, after the global budget (a connection refused there anyway costs
-      // its source no token) and before anything else is done for this connection. Over the limit
-      // the channel is closed by the finally below: nothing is written, no handshake state exists.
-      // A null address (the peer already reset the connection) is handled further down.
-      InetAddress source = socketChannel.socket().getInetAddress();
-      if (source != null) {
-        SourceRateLimiter.Decision decision = inboundHandshakeLimiter.acquire(source);
-        if (decision != SourceRateLimiter.Decision.GRANTED) {
-          noteInboundRejectedBySourceLimit(source, decision);
-          return;
-        }
-      }
-
-      socketChannel.configureBlocking(false);
-
       // null if the peer already reset the connection — routine for scanners, so handle it as a
       // normal outcome instead of an exception; the finally below still closes the channel
       InetAddress remoteAddress = socketChannel.socket().getInetAddress();
@@ -605,13 +684,42 @@ public class ConnectionHandler extends Thread {
         return;
       }
 
+      // T211: per-source limit, after the global budget (a connection refused there anyway costs
+      // its source no token) and before anything else is done for this connection. Over the limit
+      // the channel is closed by the finally below: nothing is written, no handshake state exists.
+      SourceRateLimiter.Decision decision = inboundHandshakeLimiter.acquire(remoteAddress);
+      if (decision != SourceRateLimiter.Decision.GRANTED) {
+        noteInboundRejectedBySourceLimit(remoteAddress, decision);
+        return;
+      }
+
       String ip = remoteAddress.getHostAddress();
+      peerInHandshake = new PeerInHandshake(ip, socketChannel);
+
+      // T211: cap on half-open handshakes per IPv4 address and per IPv6 /48. A source at its cap
+      // loses its oldest half-open handshake, the new one goes on. With the budget full, one
+      // half-open handshake gives way in any case: the oldest of this source if it is at its cap,
+      // else the oldest of all sources (none only if the reaper ended them all in the meantime,
+      // which freed their sockets anyway). From here on every way out ends in
+      // removePeerInHandshake (the finally below on failure), which gives the slot back.
+      Optional<SourceConcurrencyCap.Eviction<PeerInHandshake>> eviction =
+          budgetFull
+              ? halfOpenHandshakes.acquireInPlaceOfOldest(remoteAddress, peerInHandshake)
+              : halfOpenHandshakes
+                  .acquire(remoteAddress, peerInHandshake)
+                  .map(
+                      evicted ->
+                          new SourceConcurrencyCap.Eviction<>(
+                              evicted, SourceConcurrencyCap.EvictionReason.KEY_CAP));
+      eviction.ifPresent(evicted -> evictHalfOpenHandshake(evicted, remoteAddress));
+
+      socketChannel.configureBlocking(false);
+
       Log.put("incoming connection from ip: " + ip, 12);
 
       selector.wakeup();
       SelectionKey newKey = socketChannel.register(selector, SelectionKey.OP_READ);
 
-      peerInHandshake = new PeerInHandshake(ip, socketChannel);
       addPeerInHandshake(peerInHandshake);
 
       // may throw RuntimeException on a partial handshake write
@@ -660,6 +768,78 @@ public class ConnectionHandler extends Thread {
     rejectedInboundSinceLastLog = 0;
     lastInboundRejectLogNanos = now;
     inboundRejectLogged = true;
+  }
+
+  /**
+   * Ends a half-open handshake that gave way to a new one: the oldest of a source that went over
+   * its cap on half-open handshakes, or the oldest of all sources while the inbound socket budget
+   * is full. Cancels its key, closes its socket without an answer (like a quiet drop) and removes
+   * it, then counts it for the summary line.
+   */
+  private void evictHalfOpenHandshake(
+      SourceConcurrencyCap.Eviction<PeerInHandshake> eviction, InetAddress source) {
+    PeerInHandshake evicted = eviction.handle();
+    SelectionKey evictedKey = evicted.getKey();
+    if (evictedKey != null) {
+      evictedKey.cancel();
+    }
+    try {
+      evicted.getSocketChannel().close();
+    } catch (IOException e) {
+      logger.debug("could not close an evicted half-open handshake", e);
+    }
+    removePeerInHandshake(evicted);
+    noteHalfOpenHandshakeEvicted(
+        eviction.reason() == SourceConcurrencyCap.EvictionReason.KEY_CAP
+            ? describeHalfOpenCap(source)
+            : describeInboundBudget());
+  }
+
+  /**
+   * Counts a handshake closed by the cap on half-open handshakes and logs a summary at most once
+   * per {@link #INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first one right away, later ones
+   * with the next eviction after the interval has passed.
+   */
+  private void noteHalfOpenHandshakeEvicted(String reason) {
+    evictedHalfOpenSinceLastLog++;
+    long now = System.nanoTime();
+    if (halfOpenEvictionLogged
+        && now - lastHalfOpenEvictionLogNanos
+            < INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS * 1_000_000L) {
+      return;
+    }
+    logger.warn(
+        "half-open handshake cap: closed {} oldest half-open handshake(s) since the last report"
+            + " (latest for {})",
+        evictedHalfOpenSinceLastLog,
+        reason);
+    evictedHalfOpenSinceLastLog = 0;
+    lastHalfOpenEvictionLogNanos = now;
+    halfOpenEvictionLogged = true;
+  }
+
+  /** Why the oldest half-open handshake of all sources was closed. */
+  static String describeInboundBudget() {
+    return "the inbound socket budget of "
+        + Settings.MAX_INBOUND_CONNECTIONS
+        + " sockets, full: the oldest half-open handshake of all sources";
+  }
+
+  /** The key of {@code source} in the cap on half-open handshakes, with that key's cap. */
+  String describeHalfOpenCap(InetAddress source) {
+    int cap = halfOpenHandshakes.capOf(source);
+    if (SourceRateLimiter.sourceOf(source).ipv6()) {
+      return "the /48 "
+          + SourceRateLimiter.aggregateOf(source)
+          + ", cap "
+          + cap
+          + " half-open handshakes per /48";
+    }
+    return "the source "
+        + SourceRateLimiter.sourceOf(source)
+        + ", cap "
+        + cap
+        + " half-open handshakes per IPv4 address";
   }
 
   /** Which level of the per-source limit refused {@code source}, with that level's limits. */
@@ -762,7 +942,7 @@ public class ConnectionHandler extends Thread {
 
         if (!connected) {
           Log.put("connection could not be established...", 150);
-          key.cancel();
+          closeHandshake(key);
           return;
         }
 
@@ -779,7 +959,7 @@ public class ConnectionHandler extends Thread {
         int read = peerInHandshake.getSocketChannel().read(allocate);
         if (read == -1) {
           System.out.println("peer disconnected...");
-          key.cancel();
+          closeHandshake(key);
           return;
         } else if (read == 0) {
           System.out.println("read zero bytes...");
@@ -910,37 +1090,58 @@ public class ConnectionHandler extends Thread {
 
     } catch (IOException e) {
       Log.put("caught io exception in handshake...", 20);
-      key.cancel();
+      closeHandshake(key);
     } catch (PeerProtocolException e) {
       // A peer that completed the v23 handshake but then sent a malformed first GCM frame (bogus
       // length/nonce/tag, REDPANDAJ-2DX) is expected hostile-network noise (port scanners,
       // non-conformant or stale clients), not an application bug. Drop the half-open connection
       // quietly instead of reporting a Sentry error on every occurrence.
       Log.put("malformed first encrypted frame, dropping handshake: " + e.getMessage(), 20);
-      key.cancel();
-      if (key.attachment() instanceof PeerInHandshake pih) {
-        try {
-          pih.getSocketChannel().close();
-        } catch (IOException ignored) {
-          // already tearing down this handshake
-        }
-      }
+      closeHandshake(key);
     } catch (Exception e) {
       Log.put("Handshake failed with throwable...", 5);
       Log.sentry(e);
-      key.cancel();
+      closeHandshake(key);
     } finally {
       removeHandshakeIfClosed(key);
     }
   }
 
   /**
-   * Every rejection on the handshake path closes the socket: a public key that does not match the
-   * announced KademliaId or does not decode, a degenerate ephemeral key, a wrong first encrypted
-   * command, an unsupported protocol version, a connection to ourselves. Such a handshake is over,
-   * so it leaves {@link #peerInHandshakes} in the same event instead of waiting for the reaper in
-   * {@code PeerJobs}. A completed handshake is no longer the key's attachment (it was handed to its
-   * {@link Peer} and removed in {@link #setupConnection}).
+   * Ends a handshake on the selector thread: cancels its key and, while the socket still belongs to
+   * the handshake, closes it. Once a {@link Peer} has taken the socket over, only the key is
+   * cancelled, as before: normally the key then carries that peer, but if {@link #setupConnection}
+   * fails between {@link Peer#setupConnectionForPeer} and re-attaching the key, the key still
+   * carries the handshake while the peer already owns the socket.
+   */
+  static void closeHandshake(SelectionKey key) {
+    key.cancel();
+    if (key.attachment() instanceof PeerInHandshake peerInHandshake
+        && !isOwnedByItsPeer(peerInHandshake)) {
+      try {
+        peerInHandshake.getSocketChannel().close();
+      } catch (IOException ignored) {
+        // already tearing down this handshake
+      }
+    }
+  }
+
+  /** Whether the handshake's {@link Peer} has taken its socket over. */
+  private static boolean isOwnedByItsPeer(PeerInHandshake peerInHandshake) {
+    Peer peer = peerInHandshake.getPeer();
+    return peer != null && peer.getSocketChannel() == peerInHandshake.getSocketChannel();
+  }
+
+  /**
+   * Every end of a handshake on this path closes its socket: a public key that does not match the
+   * announced KademliaId or does not decode, a degenerate ephemeral key, a wrong or malformed first
+   * encrypted command, an unsupported protocol version, a connection to ourselves, and also (via
+   * {@link #closeHandshake}) end of stream, an {@link IOException}, any other exception and an
+   * outbound connect that failed. Such a handshake is over, so it leaves {@link #peerInHandshakes}
+   * and gives its slot in the cap on half-open handshakes back in the same event, through {@link
+   * #removePeerInHandshake}, instead of waiting for the reaper in {@code PeerJobs}. A handshake
+   * that goes on keeps its open socket and stays. A completed handshake is no longer the key's
+   * attachment (it was handed to its {@link Peer} and removed in {@link #setupConnection}).
    */
   private void removeHandshakeIfClosed(SelectionKey key) {
     if (key.attachment() instanceof PeerInHandshake peerInHandshake
@@ -1429,10 +1630,19 @@ public class ConnectionHandler extends Thread {
     }
   }
 
+  /**
+   * The one place a handshake ends in: removes it from {@link #peerInHandshakes} and gives its slot
+   * in the cap on half-open handshakes back (T211). Called on completion ({@link
+   * #setupConnection}), on every rejection ({@link #removeHandshakeIfClosed}), on a failed accept,
+   * on eviction and by the reaper in {@code PeerJobs}. Idempotent: removing a handshake that is not
+   * in the list, or releasing a slot that is not held (an outbound handshake, an evicted one, one
+   * removed before), does nothing.
+   */
   public void removePeerInHandshake(PeerInHandshake peerInHandshake) {
     peerInHandshakesLock.lock();
     try {
       peerInHandshakes.remove(peerInHandshake);
+      halfOpenHandshakes.release(peerInHandshake);
     } finally {
       peerInHandshakesLock.unlock();
     }

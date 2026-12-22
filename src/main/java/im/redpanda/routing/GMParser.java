@@ -17,7 +17,6 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerList;
 import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.locks.Lock;
@@ -287,7 +286,7 @@ public class GMParser {
           String jsonString = new String(kadContent.getContent());
           NodeInfoModel nodeInfoModel = NodeInfoModel.importFromString(jsonString);
           List<GMEntryPointModel> entryPoints = nodeInfoModel.getEntryPoints();
-          Collections.shuffle(entryPoints);
+          SecureShuffle.shuffle(entryPoints);
 
           for (GMEntryPointModel entryPoint : entryPoints) {
             // REDPANDAJ-2EH/TD032: the JSON is attacker-controlled, so the array may contain null

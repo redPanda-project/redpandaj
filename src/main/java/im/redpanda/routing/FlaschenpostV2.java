@@ -289,6 +289,18 @@ public final class FlaschenpostV2 {
         kdf.extract(ephemeralPublicKey, sharedSecret), HKDF_INFO, suite.aead().keyLength());
   }
 
+  /**
+   * The values the layer's sender fixed inside the authenticated layer: {@code
+   * [ephemeral_pub][nonce]} (lengths from the suite). Both feed the AEAD (key derivation salt and
+   * nonce). Used as the layer dedup key in {@link GarlicRouter}.
+   */
+  byte[] layerReplayKey() {
+    byte[] key = new byte[ephemeralPub.length + nonce.length];
+    System.arraycopy(ephemeralPub, 0, key, 0, ephemeralPub.length);
+    System.arraycopy(nonce, 0, key, ephemeralPub.length, nonce.length);
+    return key;
+  }
+
   public int getPacketId() {
     return packetId;
   }

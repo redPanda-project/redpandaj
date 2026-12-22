@@ -170,7 +170,9 @@ class ConnectionHandlerSourceLimitTest {
 
   @Test
   void theDefaultLimitLetsALabFullOfLocalConnectionsThrough() throws Exception {
-    // the same storm through the real accept path with the production clock
+    // the same storm through the real accept path with the production clock; none of these
+    // handshakes completes here, so beyond the cap on half-open handshakes the oldest ones are
+    // closed again (ConnectionHandlerHalfOpenCapTest), which is not what this test is about
     ConnectionHandler defaults =
         new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
@@ -178,10 +180,11 @@ class ConnectionHandlerSourceLimitTest {
       for (int i = 0; i < 40; i++) {
         clients.add(SocketChannel.open(serverChannel.getLocalAddress()));
         SocketChannel accepted = serverChannel.accept();
-        int before = ConnectionHandler.peerInHandshakes.size();
         defaults.setupAcceptedChannel(accepted);
         assertThat(accepted.isOpen()).as("connection %d", i).isTrue();
-        created.add(ConnectionHandler.peerInHandshakes.get(before));
+        PeerInHandshake peerInHandshake = ConnectionHandler.peerInHandshakes.getLast();
+        assertThat(peerInHandshake.getSocketChannel()).isSameAs(accepted);
+        created.add(peerInHandshake);
       }
     }
   }
