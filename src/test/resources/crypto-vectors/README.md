@@ -358,6 +358,15 @@ receiver of this file ships; `0100` is the LINK row without a KEM), `roots`, `po
 | `signedPolicy` | The serialized `SignedPolicy` |
 | `effect` | What a receiver of this root makes of the policy, below |
 
+The root keys sign `signedBytesPrefix ‖ policy` as it is: no context and no AlgId list in front.
+Ed25519 is pure RFC 8032. SLH-DSA is pure FIPS 205 SLH-DSA (the external `slh_sign` /
+`slh_verify`, not `HashSLH-DSA` and not `slh_sign_internal` / `slh_verify_internal`) with an empty
+FIPS 205 context string: the message given to the internal functions is
+`M' = 0x00 ‖ 0x00 ‖ signedBytes`. A library that only exposes the internal variant must be given
+`M'`, not `signedBytes`. In the case `ed25519-signature-rp-sig-v1` the signature is one over the
+`rp-sig-v1` bytes of `signature-block-S-*.json` with context `"policy"`, the AlgIds `0201`, `0210`
+and the `policy` bytes as the message.
+
 A verifier need not reproduce the signatures.
 
 `effect` has `testnet`, `states` (the state of every shipped suite), `offer` and `accept` (per
@@ -420,6 +429,12 @@ a signature set that is empty, not strictly ascending or has an id above `0xFFFF
 `root_profile` outside its range as `WRONG_ROOT`: it compares the value with its own root before it
 looks at the content.
 
+The first fault found decides. In the envelope the number of `root_sigs` is judged before their
+ids. In the content: first `issued_at` and a missing `node_sig_sets` (both malformed; the ranges
+of `epoch` and `root_profile` are judged earlier), then the number of `rules` and of
+`node_sig_sets` (too large), then the rules one by one, then the signature sets one by one, each of
+them first as empty (malformed), then as too large, then its ids in their order (malformed).
+
 | Limit | Value |
 | --- | --- |
 | `SignedPolicy` | at most 40960 bytes |
@@ -441,8 +456,8 @@ looks at the content.
 | `root_profile` is that of the receiver's root | `WRONG_ROOT` |
 | `epoch` is not below the effective one | `LOWER_EPOCH` |
 | Same epoch and the same `policy` bytes: nothing changes, signatures are not looked at | `SAME` |
-| `epoch` is above that of a stored policy the receiver cannot use; one older than the effective policy is merely outdated and blocks nothing (no case) | `SUPERSEDED` |
-| Content and limits | `MALFORMED`, `TOO_LARGE` |
+| `epoch` is above that of a stored policy the receiver cannot use, except for another policy of the effective epoch, which goes on to the next rows; a stored one older than the effective policy is merely outdated and blocks nothing (no case) | `SUPERSEDED` |
+| Content and limits, in the order given under "Content and limits" | `MALFORMED`, `TOO_LARGE` |
 | Exactly one signature of the right length per algorithm of the root profile | `SIGNATURE_SHAPE` |
 | The signatures, ascending by AlgId: Ed25519 first, SLH-DSA only if it verified | `BAD_SIGNATURE` |
 
@@ -494,8 +509,9 @@ they start; `[]` means that no signature is looked at. A verification of the sam
 the same policy a second time (the cheap check of a second policy of an epoch, then the full one)
 is listed once. The test of a verifier has to record its verifications.
 
-`countsAgainstSender` is the judgement for a sender that had announced a higher epoch than the
-delivered one.
+`countsAgainstSender` is the judgement for two senders: `higherAnnounced` for one that had
+announced a higher epoch than the delivered one, `deliveredAnnounced` for one that had announced
+exactly the delivered one (an epoch that could not be read is 0: nothing announced).
 
 `expect`, `verified` and `countsAgainstSender` are binding. `reason` is the name of the Java
 outcome; binding is only the row of "Judging the sender" it belongs to.
