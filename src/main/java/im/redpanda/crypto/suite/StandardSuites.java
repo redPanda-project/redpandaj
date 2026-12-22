@@ -141,6 +141,7 @@ final class StandardSuites {
           8,
           8,
           8,
+          8,
           16,
           256,
           65536,

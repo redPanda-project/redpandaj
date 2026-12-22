@@ -341,6 +341,6 @@ public final class OwnIdentity {
                 keys.suites())
             .bytes();
     return SignedBundle.encode(
-        bundle, anchorSet.sign(keys.anchorKeys(), SIGNATURE_CONTEXT, bundle));
+        registry, bundle, anchorSet.sign(keys.anchorKeys(), SIGNATURE_CONTEXT, bundle));
   }
 }

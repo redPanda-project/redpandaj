@@ -11,9 +11,14 @@ import java.util.List;
 
 /**
  * Translates between the messages of {@code crypto.proto} and the types of {@code
- * im.redpanda.crypto}. Whatever the other side controls fails with {@link
- * MalformedCryptoMessageException}. Sizes and counts are not checked here; the caller bounds its
- * input.
+ * im.redpanda.crypto}. What is checked: that the bytes parse as protobuf, that a translated id is
+ * at most 0xFFFF, and that a translated signature block is strictly ascending; a failure is a
+ * {@link MalformedCryptoMessageException}.
+ *
+ * <p>Nothing else is checked here. The caller bounds the size of its input, and the range of {@code
+ * seq} and {@code not_after} is checked by the bundle decoder in {@code crypto.identity}. The id
+ * check sees the value protobuf parsed: for a {@code uint32} field protobuf keeps only the low 32
+ * bits of a longer varint, so 0x1_0000_0181 on the wire reads as 0x0181.
  */
 public final class CryptoProtoCodec {
 
