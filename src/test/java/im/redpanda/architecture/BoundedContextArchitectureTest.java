@@ -4317,6 +4317,7 @@ class BoundedContextArchitectureTest {
               members(
                   PolicySigning.class,
                   "sign(SuiteRegistry, RootKeys, Request)",
+                  "requireKeys(SuiteRegistry, RootKeys)",
                   "verify(SuiteRegistry, int, List, byte[])",
                   "signedEpoch(SuiteRegistry, PublicRoot, byte[])",
                   "describe(SuiteRegistry, byte[])"),
