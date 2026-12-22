@@ -5,8 +5,8 @@ import java.util.List;
 
 /**
  * Port: rule (c) of SPEC-crypto-agility §3.2, which operational signature sets the receiver's
- * policy accepts. The answer may change over time. {@link BundleVerifier} also asks while it holds
- * its monitor: an implementation answers at once and does not call back into it.
+ * policy accepts. The answer may change over time. {@link BundleVerifier} asks outside its monitor,
+ * so an implementation may take a lock of its own.
  */
 public interface SigSetPolicy {
 
