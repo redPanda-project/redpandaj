@@ -50,4 +50,4 @@
 - lifetimes: none yet
 - signatureSets: none yet
 - anchorSets: none yet
-- fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`
+- fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion `0x0501`

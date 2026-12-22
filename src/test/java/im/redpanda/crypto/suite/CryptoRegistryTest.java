@@ -57,7 +57,8 @@ class CryptoRegistryTest {
         .endsWith(
             "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: none"
                 + " yet\n- anchorSets: none yet\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
-                + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`\n");
+                + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion"
+                + " `0x0501`\n");
   }
 
   /**
@@ -128,11 +129,13 @@ class CryptoRegistryTest {
     }
     JsonObject fixedPurpose = values.getAsJsonObject("fixedPurpose");
     assertThat(fixedPurpose.keySet())
-        .containsExactly("fingerprint", "proofOfWork", "negativeCache", "updateDigest");
+        .containsExactly(
+            "fingerprint", "proofOfWork", "negativeCache", "updateDigest", "nodeSeedExpansion");
     assertThat(fixedPurpose.get("fingerprint").getAsString()).isEqualTo("0x0501");
     assertThat(fixedPurpose.get("proofOfWork").getAsString()).isEqualTo("0x0501");
     assertThat(fixedPurpose.get("negativeCache").getAsString()).isEqualTo("0x0501");
     assertThat(fixedPurpose.get("updateDigest").getAsString()).isEqualTo("0x0502");
+    assertThat(fixedPurpose.get("nodeSeedExpansion").getAsString()).isEqualTo("0x0501");
     assertThat(root.get("phase").getAsInt()).isEqualTo(1);
     assertThat(root.get("generatedFrom").getAsString()).isEqualTo(StandardSuites.class.getName());
     assertThat(root.getAsJsonArray("notes").toString())

@@ -29,9 +29,22 @@
 
         <sonar.organization>redpanda-project</sonar.organization>
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
+        <!-- Ignore the test-only reliability rules S5845/S5783 (false positives here) in test sources only; production code stays fully analysed. -->
+        <sonar.issue.ignore.multicriteria>e1,e2</sonar.issue.ignore.multicriteria>
+        <sonar.issue.ignore.multicriteria.e1.ruleKey>java:S5845</sonar.issue.ignore.multicriteria.e1.ruleKey>
+        <sonar.issue.ignore.multicriteria.e1.resourceKey>src/test/java/**/*</sonar.issue.ignore.multicriteria.e1.resourceKey>
+        <sonar.issue.ignore.multicriteria.e2.ruleKey>java:S5783</sonar.issue.ignore.multicriteria.e2.ruleKey>
+        <sonar.issue.ignore.multicriteria.e2.resourceKey>src/test/java/**/*</sonar.issue.ignore.multicriteria.e2.resourceKey>
 
         <!-- Default empty argLine so @{argLine} resolves even when Jacoco is inactive -->
         <argLine></argLine>
+
+        <!-- Kill a hung test fork instead of letting it block CI until the job timeout. Read by
+             surefire/failsafe as forkedProcessTimeoutInSeconds; with reuseForks the clock runs
+             from the fork's first test class to its last, so this bounds the whole test phase.
+             Local unit run: ~40 s on 8 cores. Override with -Dsurefire.timeout=... -->
+        <surefire.timeout>600</surefire.timeout>
+        <failsafe.timeout>1800</failsafe.timeout>
     </properties>
 
     <dependencyManagement>
