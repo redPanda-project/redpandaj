@@ -35,10 +35,21 @@ class Protocol24SuitesTest {
 
   @Test
   void bundleLimits() {
-    assertThat(registry.bundleLimits())
-        .isEqualTo(
-            new BundleLimits(
-                57344, 2592000, 86400, 1296000, 8, 8, 8, 8, 16, 256, 65536, 4096, 600));
+    BundleLimits limits = registry.bundleLimits();
+    assertThat(limits.maxSignedBundleBytes()).isEqualTo(57344);
+    assertThat(limits.maxLifetimeSeconds()).isEqualTo(2592000);
+    assertThat(limits.notAfterToleranceSeconds()).isEqualTo(86400);
+    assertThat(limits.renewAfterSeconds()).isEqualTo(1296000);
+    assertThat(limits.powNonceLength()).isEqualTo(8);
+    assertThat(limits.powLeadingZeroBits()).isEqualTo(8);
+    assertThat(limits.maxKemKeys()).isEqualTo(8);
+    assertThat(limits.maxSigKeys()).isEqualTo(8);
+    assertThat(limits.maxAnchorSigs()).isEqualTo(8);
+    assertThat(limits.maxSuites()).isEqualTo(16);
+    assertThat(limits.bundleCacheEntries()).isEqualTo(256);
+    assertThat(limits.tombstoneEntries()).isEqualTo(65536);
+    assertThat(limits.negativeCacheEntries()).isEqualTo(4096);
+    assertThat(limits.negativeCacheSeconds()).isEqualTo(600);
     assertThat(TestSuites.registry().bundleLimits()).isEqualTo(registry.bundleLimits());
     SuiteRegistry without =
         SuiteRegistry.builder()
@@ -46,5 +57,40 @@ class Protocol24SuitesTest {
             .algorithm(registry.signature().signer().algId(), "Ed25519 (RFC 8032)")
             .build();
     assertThatThrownBy(without::bundleLimits).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void implausibleBundleLimitsAreRefused() {
+    // renewal not below the lifetime
+    assertRefused(100, 100, 8, 8, 8);
+    // nothing may be zero or negative
+    assertRefused(100, 0, 8, 8, 8);
+    assertRefused(100, 50, 8, 8, 0);
+    assertRefused(100, 50, 8, 8, -1);
+    // a proof of work that no search can deliver
+    assertRefused(100, 50, 7, 8, 8);
+    assertRefused(100, 50, 8, 257, 8);
+  }
+
+  private static void assertRefused(
+      long lifetime, long renewAfter, int nonceLength, int zeroBits, int maxSuites) {
+    assertThatThrownBy(
+            () ->
+                new BundleLimits(
+                    1,
+                    lifetime,
+                    1,
+                    renewAfter,
+                    nonceLength,
+                    zeroBits,
+                    1,
+                    1,
+                    1,
+                    maxSuites,
+                    1,
+                    1,
+                    1,
+                    1))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }

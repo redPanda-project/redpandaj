@@ -25,13 +25,24 @@ public final class SignedBundle {
     this.anchorSigs = anchorSigs;
   }
 
-  /** The wire bytes of a bundle and its anchor signatures. */
-  public static byte[] encode(byte[] bundle, SignatureBlock anchorSigs) {
-    return SignedKeyBundle.newBuilder()
-        .setBundle(ByteString.copyFrom(bundle))
-        .setAnchorSigs(CryptoProtoCodec.toProto(anchorSigs))
-        .build()
-        .toByteArray();
+  /**
+   * The wire bytes of a bundle and its anchor signatures.
+   *
+   * @throws IllegalArgumentException if a receiver would not split the result
+   */
+  public static byte[] encode(SuiteRegistry registry, byte[] bundle, SignatureBlock anchorSigs) {
+    byte[] wire =
+        SignedKeyBundle.newBuilder()
+            .setBundle(ByteString.copyFrom(bundle))
+            .setAnchorSigs(CryptoProtoCodec.toProto(anchorSigs))
+            .build()
+            .toByteArray();
+    try {
+      decode(registry, wire);
+    } catch (BundleException e) {
+      throw new IllegalArgumentException(e.getMessage(), e);
+    }
+    return wire;
   }
 
   /** Splits wire bytes from the other side; the size is checked before anything is parsed. */
@@ -41,6 +52,10 @@ public final class SignedBundle {
     }
     try {
       SignedKeyBundle message = CryptoProtoCodec.parseSignedKeyBundle(wire);
+      // before any entry is translated
+      if (message.getAnchorSigs().getSigsCount() > registry.bundleLimits().maxAnchorSigs()) {
+        throw new BundleException(Reason.ANCHOR_SIG_COUNT);
+      }
       return new SignedBundle(
           message.getBundle().toByteArray(), CryptoProtoCodec.fromProto(message.getAnchorSigs()));
     } catch (MalformedCryptoMessageException e) {

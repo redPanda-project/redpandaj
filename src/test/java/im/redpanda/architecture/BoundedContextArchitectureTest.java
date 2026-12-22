@@ -65,6 +65,7 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.identity.IdByValueFixture;
 import im.redpanda.crypto.identity.IdentityLibraryFixture;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.proto.CryptoProto;
@@ -86,6 +87,7 @@ import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol23Suites$DollarFixture;
+import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.Suite;
@@ -1900,6 +1902,36 @@ class BoundedContextArchitectureTest {
           "im.redpanda.routing.ReverseGarlic", // builds the reply onion
           "im.redpanda.transport.PeerInHandshake"); // the link suite of a handshake
 
+  /**
+   * The classes outside {@code crypto.suite} that refer to {@code Protocol24Suites}: none so far.
+   * The codecs and rules of {@code crypto.identity} get the registry as a parameter.
+   */
+  private static final List<String> PROTOCOL_24_ENTRY_POINTS = List.of();
+
+  /**
+   * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
+   * the two formats whose entries are ordered by that number. Anywhere else the number would let
+   * code branch on an algorithm or a suite by value (§8.2).
+   */
+  private static final List<String> ID_CODECS =
+      List.of(
+          "im.redpanda.crypto.identity.BundleContent",
+          "im.redpanda.crypto.identity.IdentityAnchor",
+          "im.redpanda.crypto.proto.CryptoProtoCodec");
+
+  static ArchRule idsBecomeNumbersInTheIdCodecsOnly() {
+    return noClasses()
+        .that(
+            DescribedPredicate.describe(
+                "are not an id codec",
+                (JavaClass javaClass) -> !ID_CODECS.contains(javaClass.getName())))
+        .should()
+        .accessTargetWhere(member(CryptoProtoCodec.class, "wireValue", "algId", "suiteId"))
+        .because(
+            "an AlgId or SuiteId as a number is for wire formats only (MS-CA §8.2); add a codec"
+                + " to ID_CODECS on purpose");
+  }
+
   /** Codecs that take their suite as a parameter (PLAN §2.9) and so must never be entry points. */
   private static final List<String> SUITE_PARAMETERISED_CODECS =
       List.of(
@@ -1913,6 +1945,10 @@ class BoundedContextArchitectureTest {
    * class.
    */
   static SortedSet<String> classesThatPickTheirSuiteThemselves(JavaClasses classes) {
+    return classesThatName(Protocol23Suites.class, classes);
+  }
+
+  private static SortedSet<String> classesThatName(Class<?> accessor, JavaClasses classes) {
     SortedSet<String> result = new TreeSet<>();
     for (JavaClass javaClass : classes) {
       if (javaClass.getPackageName().equals("im.redpanda.crypto.suite")) {
@@ -1920,8 +1956,7 @@ class BoundedContextArchitectureTest {
       }
       boolean namesTheAccessor =
           javaClass.getDirectDependenciesFromSelf().stream()
-              .anyMatch(
-                  dependency -> dependency.getTargetClass().isEquivalentTo(Protocol23Suites.class));
+              .anyMatch(dependency -> dependency.getTargetClass().isEquivalentTo(accessor));
       if (namesTheAccessor) {
         JavaClass topLevel = javaClass;
         while (topLevel.getEnclosingClass().isPresent()) {
@@ -2842,6 +2877,37 @@ class BoundedContextArchitectureTest {
     assertThat(classesThatPickTheirSuiteThemselves(offender))
         .as("the fixture is found; the codec and crypto.suite itself are not")
         .containsExactly(RoutingCryptoFixture.class.getName());
+  }
+
+  @Test
+  void onlyThePinnedClassesPickTheirProtocol24SuiteThemselves() {
+    assertThat(classesThatName(Protocol24Suites.class, productionClasses()))
+        .as(
+            "classes outside crypto.suite that refer to Protocol24Suites: pass the registry or the"
+                + " set down, or add the class to PROTOCOL_24_ENTRY_POINTS on purpose")
+        .containsExactlyElementsOf(PROTOCOL_24_ENTRY_POINTS);
+  }
+
+  @Test
+  void protocol24Rule_seesACryptoClassThatPicksItsRegistry() {
+    assertThat(classesThatName(Protocol24Suites.class, cryptoClassesWith(IdByValueFixture.class)))
+        .containsExactly(IdByValueFixture.class.getName());
+  }
+
+  @Test
+  void idsBecomeNumbersInTheIdCodecsOnlyInProduction() {
+    idsBecomeNumbersInTheIdCodecsOnly().check(productionClasses());
+  }
+
+  @Test
+  void idNumberRule_rejectsACryptoClassThatBranchesOnTheNumberOfAnId() {
+    JavaClasses offender = cryptoClassesWith(IdByValueFixture.class);
+
+    assertThatThrownBy(() -> idsBecomeNumbersInTheIdCodecsOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(IdByValueFixture.class.getName())
+        .hasMessageContaining("wireValue")
+        .hasMessageContaining("algId");
   }
 
   @Test
