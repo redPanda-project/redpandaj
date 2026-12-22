@@ -1,0 +1,273 @@
+package im.redpanda.crypto.identity;
+
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Digest;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.SignatureBlock;
+import im.redpanda.crypto.identity.BundleException.Reason;
+import im.redpanda.crypto.suite.BundleLimits;
+import im.redpanda.crypto.suite.SignatureSet;
+import im.redpanda.crypto.suite.SuiteRegistry;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+
+/**
+ * Verifies the key bundles of other identities and keeps the verified ones in memory
+ * (SPEC-crypto-agility §3.2), cheapest check first (rule (d)). Three bounded stores, sized by the
+ * registry's {@link BundleLimits}:
+ *
+ * <ul>
+ *   <li>the cache of verified bundles, least recently used first out;
+ *   <li>per fingerprint the highest {@code seq} and the hash of its signed {@code bundle} field,
+ *       kept until the latest {@code not_after} accepted from it, also after the bytes were evicted
+ *       (a tombstone);
+ *   <li>the negative cache: hashes of {@code SignedKeyBundle} bytes with a bad anchor signature.
+ * </ul>
+ *
+ * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} blocks for as long
+ * as that takes: never call it on the selector thread.
+ */
+public final class BundleVerifier {
+
+  private static final byte[] SIGNATURE_CONTEXT =
+      SignedBundle.SIGNATURE_CONTEXT.getBytes(StandardCharsets.US_ASCII);
+
+  /** Position of a tombstone: earliest {@code until} first, {@code serial} makes it unique. */
+  private record Expiry(long until, long serial) {}
+
+  private static final class Known {
+    private final Fingerprint fingerprint;
+    private long seq;
+    private ByteBuffer bundleHash;
+    private long keepUntil;
+
+    /** Its key in {@link #tombstones} while its bytes are not cached, else null. */
+    private Expiry tombstone;
+
+    private Known(Fingerprint fingerprint) {
+      this.fingerprint = fingerprint;
+    }
+  }
+
+  private final SuiteRegistry registry;
+  private final UnixClock clock;
+  private final SigSetPolicy policy;
+  private final BundleLimits limits;
+  private final Digest digest;
+
+  private final Map<Fingerprint, Known> known = new LinkedHashMap<>();
+  private final LinkedHashMap<Fingerprint, VerifiedBundle> cache =
+      new LinkedHashMap<>(16, 0.75f, true);
+  private final TreeMap<Expiry, Known> tombstones =
+      new TreeMap<>(
+          Comparator.comparing(Expiry::until, Comparator.naturalOrder())
+              .thenComparing(Expiry::serial, Comparator.naturalOrder()));
+  private final LinkedHashMap<ByteBuffer, Expiry> failed = new LinkedHashMap<>();
+  private long serials;
+
+  public BundleVerifier(SuiteRegistry registry, UnixClock clock, SigSetPolicy policy) {
+    this.registry = registry;
+    this.clock = clock;
+    this.policy = policy;
+    this.limits = registry.bundleLimits();
+    this.digest = registry.fixedPurposeDigest("negativeCache").orElseThrow();
+  }
+
+  /**
+   * Verifies {@code SignedKeyBundle} bytes from the other side and caches the result. For a bundle
+   * that is already cached under another outer encoding the cached one is returned.
+   *
+   * @throws BundleException with the reason of the rejection
+   */
+  public VerifiedBundle verify(byte[] signedBundle) throws BundleException {
+    if (signedBundle.length > limits.maxSignedBundleBytes()) {
+      throw new BundleException(Reason.TOO_LARGE);
+    }
+    byte[] wire = signedBundle.clone();
+    ByteBuffer wireHash = hash(wire);
+    rejectKnownBad(wireHash);
+    SignedBundle signed = SignedBundle.decode(registry, wire);
+    byte[] bundle = signed.bundle();
+    BundleContent content = BundleContent.decode(registry, bundle);
+    Fingerprint fingerprint = content.anchor().fingerprint();
+    ByteBuffer bundleHash = hash(bundle);
+
+    boolean sameAsKnown = false;
+    VerifiedBundle cached = null;
+    synchronized (this) {
+      Known previous = current(fingerprint);
+      if (previous != null) {
+        sameAsKnown = previous.bundleHash.equals(bundleHash);
+        if (sameAsKnown) {
+          cached = cache.get(fingerprint);
+        } else if (content.seq() <= previous.seq) {
+          throw new BundleException(Reason.SEQ_NOT_HIGHER);
+        }
+      }
+    }
+    checkValidNow(content);
+    if (cached != null) {
+      return cached;
+    }
+    // the bytes of an evicted bundle passed the proof of work when they were first accepted
+    if (!sameAsKnown && !ProofOfWork.satisfies(registry, fingerprint, content.powNonce())) {
+      throw new BundleException(Reason.PROOF_OF_WORK);
+    }
+    checkAnchorSignatures(content, bundle, signed.anchorSigs(), wireHash);
+    return accept(new VerifiedBundle(content, wire), bundleHash);
+  }
+
+  /** The cached bundle of this identity, if it is acceptable now. */
+  public Optional<VerifiedBundle> find(Fingerprint fingerprint) {
+    VerifiedBundle cached;
+    synchronized (this) {
+      cached = current(fingerprint) == null ? null : cache.get(fingerprint);
+    }
+    if (cached == null) {
+      return Optional.empty();
+    }
+    try {
+      checkValidNow(cached.content());
+    } catch (BundleException e) {
+      return Optional.empty();
+    }
+    return Optional.of(cached);
+  }
+
+  /** Rule (c) and {@code not_after}: what depends on the policy and the time. */
+  private void checkValidNow(BundleContent content) throws BundleException {
+    if (!policy.acceptsSigSet(content.sigKeys().stream().map(PublicKey::algId).toList())) {
+      throw new BundleException(Reason.SIG_SET);
+    }
+    long now = clock.unixSeconds();
+    if (now >= content.notAfter()) {
+      throw new BundleException(Reason.EXPIRED);
+    }
+    // subtracted, so that no not_after up to 2^63-1 overflows
+    if (content.notAfter() - now
+        > limits.maxLifetimeSeconds() + limits.notAfterToleranceSeconds()) {
+      throw new BundleException(Reason.NOT_AFTER_TOO_FAR);
+    }
+  }
+
+  private void checkAnchorSignatures(
+      BundleContent content, byte[] bundle, SignatureBlock block, ByteBuffer wireHash)
+      throws BundleException {
+    SignatureSet set = content.anchor().signatureSet();
+    if (!hasShapeOf(set, block)) {
+      throw new BundleException(Reason.ANCHOR_SIGNATURE_SHAPE);
+    }
+    Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
+    content.anchor().keys().forEach(key -> keys.put(key.algId(), key));
+    // verifies ascending by AlgId, which is cheapest first for the anchor sets, and stops at the
+    // first failure
+    if (!set.verify(keys, SIGNATURE_CONTEXT, bundle, block)) {
+      rememberFailed(wireHash);
+      throw new BundleException(Reason.ANCHOR_SIGNATURE);
+    }
+  }
+
+  private static boolean hasShapeOf(SignatureSet set, SignatureBlock block) {
+    if (!set.algIds().equals(block.algIds())) {
+      return false;
+    }
+    for (int i = 0; i < set.members().size(); i++) {
+      if (block.entries().get(i).signature().length
+          != set.members().get(i).verifier().signatureLength()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Stores a verified bundle unless a newer one arrived while its signatures were verified. */
+  private synchronized VerifiedBundle accept(VerifiedBundle verified, ByteBuffer bundleHash)
+      throws BundleException {
+    Fingerprint fingerprint = verified.fingerprint();
+    BundleContent content = verified.content();
+    Known entry = current(fingerprint);
+    if (entry == null) {
+      entry = new Known(fingerprint);
+      known.put(fingerprint, entry);
+    } else if (entry.bundleHash.equals(bundleHash)) {
+      VerifiedBundle cached = cache.get(fingerprint);
+      if (cached != null) {
+        return cached;
+      }
+    } else if (content.seq() <= entry.seq) {
+      throw new BundleException(Reason.SEQ_NOT_HIGHER);
+    }
+    entry.seq = content.seq();
+    entry.bundleHash = bundleHash;
+    if (entry.tombstone != null) {
+      tombstones.remove(entry.tombstone);
+      entry.tombstone = null;
+    }
+    // never shorter: an older bundle that is valid longer must stay rejected
+    if (content.notAfter() > entry.keepUntil) {
+      entry.keepUntil = content.notAfter();
+    }
+    cache.put(fingerprint, verified);
+    if (cache.size() > limits.bundleCacheEntries()) {
+      evict(cache.keySet().iterator().next());
+    }
+    return verified;
+  }
+
+  /** Drops the bytes and keeps the tombstone. */
+  private void evict(Fingerprint fingerprint) {
+    cache.remove(fingerprint);
+    Known entry = known.get(fingerprint);
+    entry.tombstone = new Expiry(entry.keepUntil, serials++);
+    tombstones.put(entry.tombstone, entry);
+    long now = clock.unixSeconds();
+    while (!tombstones.isEmpty()
+        && (tombstones.size() > limits.tombstoneEntries()
+            || tombstones.firstKey().until() <= now)) {
+      known.remove(tombstones.remove(tombstones.firstKey()).fingerprint);
+    }
+  }
+
+  /** The entry of an identity; one whose retention has passed is dropped. */
+  private Known current(Fingerprint fingerprint) {
+    Known entry = known.get(fingerprint);
+    if (entry == null || clock.unixSeconds() < entry.keepUntil) {
+      return entry;
+    }
+    known.remove(fingerprint);
+    cache.remove(fingerprint);
+    if (entry.tombstone != null) {
+      tombstones.remove(entry.tombstone);
+    }
+    return null;
+  }
+
+  private synchronized void rejectKnownBad(ByteBuffer wireHash) throws BundleException {
+    Expiry expiry = failed.get(wireHash);
+    if (expiry != null && clock.unixSeconds() < expiry.until()) {
+      throw new BundleException(Reason.KNOWN_BAD);
+    }
+  }
+
+  /**
+   * Only failed signature verifications are remembered: cheap rejections would let anyone flush the
+   * cache, and those for time, {@code seq} or rule (c) may not hold later.
+   */
+  private synchronized void rememberFailed(ByteBuffer wireHash) {
+    failed.remove(wireHash);
+    failed.put(wireHash, new Expiry(clock.unixSeconds() + limits.negativeCacheSeconds(), 0));
+    // insertion order is expiry order, so the oldest goes first
+    if (failed.size() > limits.negativeCacheEntries()) {
+      failed.remove(failed.keySet().iterator().next());
+    }
+  }
+
+  private ByteBuffer hash(byte[] bytes) {
+    return ByteBuffer.wrap(digest.hash(bytes));
+  }
+}

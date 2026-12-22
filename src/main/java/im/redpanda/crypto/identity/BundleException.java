@@ -29,7 +29,19 @@ public final class BundleException extends GeneralSecurityException {
     KEM_KEY_ORDER,
     KEM_KEY,
     SUITE_COUNT,
-    SUITE_DUPLICATE
+    SUITE_DUPLICATE,
+    /** These exact bytes failed their signature verification before. */
+    KNOWN_BAD,
+    /** A bundle with this {@code seq} or a higher one is already known. */
+    SEQ_NOT_HIGHER,
+    /** Rule (c): the policy does not accept the algorithms of the {@code sig_keys}. */
+    SIG_SET,
+    EXPIRED,
+    NOT_AFTER_TOO_FAR,
+    PROOF_OF_WORK,
+    /** The anchor signatures are not one of the right length per anchor key. */
+    ANCHOR_SIGNATURE_SHAPE,
+    ANCHOR_SIGNATURE
   }
 
   private final Reason reason;

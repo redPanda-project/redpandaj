@@ -1,0 +1,599 @@
+package im.redpanda.crypto.identity;
+
+import static im.redpanda.crypto.identity.TestIdentity.HOP_KEY;
+import static im.redpanda.crypto.identity.TestIdentity.SIG_KEYS;
+import static im.redpanda.crypto.identity.TestIdentity.SUITES;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.SignatureBlock;
+import im.redpanda.crypto.identity.BundleException.Reason;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.SignedKeyBundle;
+import im.redpanda.crypto.suite.BundleLimits;
+import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.SignatureSet;
+import im.redpanda.crypto.suite.SuiteRegistry;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.Test;
+
+class BundleVerifierTest {
+
+  private static final AlgId ED25519 = AlgId.of(0x0201);
+  private static final AlgId ML_DSA = AlgId.of(0x0203);
+  private static final AlgId SLH_DSA = AlgId.of(0x0210);
+
+  private static final long DAY = 24 * 60 * 60;
+  private static final long START = 1_800_000_000L;
+  private static final long NOT_AFTER = START + 10 * DAY;
+
+  private long now = START;
+  private boolean policyAccepts = true;
+
+  private CountingRegistry counting;
+  private BundleVerifier verifier;
+
+  BundleVerifierTest() {
+    limits(8, 8, 8);
+  }
+
+  /** Small stores; everything else as in the registry. */
+  private void limits(int cache, int tombstones, int negative) {
+    BundleLimits real = Protocol24Suites.registry().bundleLimits();
+    counting =
+        new CountingRegistry(
+            new BundleLimits(
+                real.maxSignedBundleBytes(),
+                real.maxLifetimeSeconds(),
+                real.notAfterToleranceSeconds(),
+                real.renewAfterSeconds(),
+                real.powNonceLength(),
+                real.powLeadingZeroBits(),
+                real.maxKemKeys(),
+                real.maxSigKeys(),
+                real.maxSuites(),
+                cache,
+                tombstones,
+                negative,
+                real.negativeCacheSeconds()));
+    verifier = new BundleVerifier(counting.registry, () -> now, ids -> policyAccepts);
+  }
+
+  /** An anchor of its own per number, with the keys that sign for it. */
+  private final class Identity {
+    final Map<AlgId, PrivateKey> privateKeys = new LinkedHashMap<>();
+    final IdentityAnchor anchor;
+    final byte[] nonce;
+
+    Identity(int number) {
+      this(counting.registry, number);
+    }
+
+    Identity(SuiteRegistry registry, int number) {
+      List<PublicKey> publicKeys = new ArrayList<>();
+      for (SignatureSet.Member member :
+          registry.anchorSet("anchor-node-v1").orElseThrow().members()) {
+        byte[] seed = new byte[member.signer().seedLength()];
+        Arrays.fill(seed, (byte) number);
+        var pair = member.signer().deriveKeyPair(seed, new byte[0]);
+        privateKeys.put(member.algId(), pair.privateKey());
+        publicKeys.add(pair.publicKey());
+      }
+      this.anchor = IdentityAnchor.of(registry, publicKeys);
+      this.nonce = ProofOfWork.search(registry, anchor.fingerprint());
+    }
+
+    Fingerprint fingerprint() {
+      return anchor.fingerprint();
+    }
+
+    byte[] content(long seq, long notAfter) {
+      return BundleContent.encode(
+              counting.registry, anchor, nonce, seq, notAfter, SIG_KEYS, List.of(HOP_KEY), SUITES)
+          .bytes();
+    }
+
+    byte[] sign(byte[] content) {
+      try {
+        return SignedBundle.encode(
+            content,
+            anchor
+                .signatureSet()
+                .sign(privateKeys, "key bundle".getBytes(StandardCharsets.US_ASCII), content));
+      } catch (InvalidKeyException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    byte[] bundle(long seq) {
+      return sign(content(seq, NOT_AFTER));
+    }
+
+    byte[] bundle(long seq, long notAfter) {
+      return sign(content(seq, notAfter));
+    }
+  }
+
+  @Test
+  void aValidBundleIsVerifiedOnceCheapestSignatureFirst() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+
+    VerifiedBundle verified = verifier.verify(wire);
+
+    assertThat(counting.verified).containsExactly(ED25519, ML_DSA, SLH_DSA);
+    assertThat(verified.fingerprint()).isEqualTo(a.fingerprint());
+    assertThat(verified.content().seq()).isEqualTo(5);
+    assertThat(verified.signedBundle()).isEqualTo(wire);
+    assertThat(verifier.find(a.fingerprint())).contains(verified);
+
+    assertThat(accepted(wire)).isZero();
+    assertThat(Protocol24Suites.nodeAnchorSet().algIds()).containsExactly(ED25519, ML_DSA, SLH_DSA);
+  }
+
+  @Test
+  void cheapRejectionsVerifyNoSignature() throws Exception {
+    Identity a = new Identity(1);
+    byte[] content = a.content(5, NOT_AFTER);
+
+    assertRejected(new byte[57345], Reason.TOO_LARGE, 0);
+    assertRejected(new byte[] {1, 2, 3}, Reason.MALFORMED, 0);
+    // rule (a): the first anchor key twice
+    byte[] tlv = a.anchor.tlv();
+    ByteBuffer twice = ByteBuffer.allocate(36 + tlv.length).put(tlv, 0, 36).put(tlv);
+    assertRejected(
+        a.sign(edited(content, b -> b.setIdentityTlv(ByteString.copyFrom(twice.array())))),
+        Reason.ANCHOR_ORDER,
+        0);
+    // rule (b): only Ed25519
+    assertRejected(
+        a.sign(edited(content, b -> b.setIdentityTlv(ByteString.copyFrom(tlv, 0, 36)))),
+        Reason.ANCHOR_SET,
+        0);
+    assertRejected(a.sign(edited(content, b -> b.clearSigKeys())), Reason.SIG_KEY_COUNT, 0);
+    assertRejected(a.sign(edited(content, b -> b.setSeq(0))), Reason.SEQ, 0);
+    byte[] noWork = a.nonce.clone();
+    do {
+      noWork[0]++;
+    } while (ProofOfWork.satisfies(counting.registry, a.fingerprint(), noWork));
+    assertRejected(
+        a.sign(edited(content, b -> b.setPowNonce(ByteString.copyFrom(noWork)))),
+        Reason.PROOF_OF_WORK,
+        0);
+  }
+
+  @Test
+  void aSignatureBlockOfAnotherShapeIsRejectedUnverified() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    List<SignatureBlock.Entry> entries = entries(wire);
+
+    byte[] missing = withSignatures(wire, entries.subList(0, 2));
+    List<SignatureBlock.Entry> shortened = new ArrayList<>(entries);
+    shortened.set(2, new SignatureBlock.Entry(SLH_DSA, new byte[29791]));
+
+    assertRejected(missing, Reason.ANCHOR_SIGNATURE_SHAPE, 0);
+    assertRejected(withSignatures(wire, shortened), Reason.ANCHOR_SIGNATURE_SHAPE, 0);
+    // not remembered as failed: the same answer again, not KNOWN_BAD
+    assertRejected(missing, Reason.ANCHOR_SIGNATURE_SHAPE, 0);
+  }
+
+  @Test
+  void ruleCIsNotRemembered() throws Exception {
+    byte[] wire = new Identity(1).bundle(5);
+    policyAccepts = false;
+
+    assertRejected(wire, Reason.SIG_SET, 0);
+
+    policyAccepts = true;
+    assertThat(accepted(wire)).isEqualTo(3);
+  }
+
+  @Test
+  void theSigSetPolicySeesTheAlgorithmsOfTheSigKeys() throws Exception {
+    List<List<AlgId>> asked = new ArrayList<>();
+    verifier =
+        new BundleVerifier(
+            counting.registry,
+            () -> now,
+            ids -> {
+              asked.add(ids);
+              return true;
+            });
+
+    verifier.verify(new Identity(1).bundle(5));
+
+    assertThat(asked).containsExactly(List.of(ED25519, ML_DSA));
+  }
+
+  @Test
+  void aCachedBundleIsCheckedAgainForPolicyAndTime() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+
+    policyAccepts = false;
+    assertRejected(wire, Reason.SIG_SET, 0);
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+
+    policyAccepts = true;
+    now = NOT_AFTER - 1;
+    assertThat(accepted(wire)).isZero();
+    assertThat(verifier.find(a.fingerprint())).isPresent();
+
+    now = NOT_AFTER;
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertRejected(wire, Reason.EXPIRED, 0);
+  }
+
+  @Test
+  void boundsOfNotAfter() throws Exception {
+    long latest = START + 31 * DAY;
+
+    assertRejected(new Identity(1).bundle(1, START), Reason.EXPIRED, 0);
+    assertRejected(new Identity(2).bundle(1, latest + 1), Reason.NOT_AFTER_TOO_FAR, 0);
+    assertRejected(new Identity(3).bundle(1, Long.MAX_VALUE), Reason.NOT_AFTER_TOO_FAR, 0);
+    assertThat(accepted(new Identity(4).bundle(1, START + 1))).isEqualTo(3);
+    assertThat(accepted(new Identity(5).bundle(1, latest))).isEqualTo(3);
+  }
+
+  @Test
+  void seqMustRise() throws Exception {
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5));
+    counting.verified.clear();
+
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(a.bundle(5, NOT_AFTER + 1), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(a.bundle(6))).isEqualTo(3);
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().content().seq()).isEqualTo(6);
+  }
+
+  @Test
+  void aBadSignatureStopsAtOnceAndIsRemembered() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+
+    for (int member = 0; member < 3; member++) {
+      byte[] bad = corrupted(wire, member);
+      assertRejected(bad, Reason.ANCHOR_SIGNATURE, member + 1);
+      assertRejected(bad, Reason.KNOWN_BAD, 0);
+    }
+
+    assertThat(accepted(wire)).isEqualTo(3);
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
+  }
+
+  @Test
+  void aCorruptedCopyLeavesTheCachedBytes() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    counting.verified.clear();
+
+    // the same signed field: answered from the cache, whatever the signatures look like
+    assertThat(verifier.verify(corrupted(wire, 2)).signedBundle()).isEqualTo(wire);
+
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
+  }
+
+  @Test
+  void anEvictedBundleIsAcceptedAgainAndCachedAgain() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    verifier.verify(new Identity(2).bundle(1));
+    counting.verified.clear();
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(wire)).isEqualTo(3);
+    assertThat(verifier.find(a.fingerprint())).isPresent();
+    assertThat(accepted(wire)).isZero();
+  }
+
+  @Test
+  void anEvictedBundleWithABadSignatureIsRejectedAndRemembered() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    verifier.verify(new Identity(2).bundle(1));
+    counting.verified.clear();
+
+    assertRejected(corrupted(wire, 2), Reason.ANCHOR_SIGNATURE, 3);
+    assertRejected(corrupted(wire, 2), Reason.KNOWN_BAD, 0);
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertThat(accepted(wire)).isEqualTo(3);
+  }
+
+  @Test
+  void anEvictedBundleIsAcceptedInAnyOuterEncoding() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    verifier.verify(new Identity(2).bundle(1));
+    byte[] other = withUnknownField(splitSignatures(wire), 1);
+    counting.verified.clear();
+
+    assertThat(other).isNotEqualTo(wire);
+    assertThat(verifier.verify(other).signedBundle()).isEqualTo(other);
+    assertThat(counting.verified).hasSize(3);
+  }
+
+  @Test
+  void reencodingABadBundleCostsTheVerificationsUpToTheFailureEachTime() throws Exception {
+    Identity a = new Identity(1);
+    byte[] bad = corrupted(a.bundle(5), 0);
+    byte[] badLast = corrupted(a.bundle(5), 2);
+    assertRejected(bad, Reason.ANCHOR_SIGNATURE, 1);
+    assertRejected(badLast, Reason.ANCHOR_SIGNATURE, 3);
+
+    assertRejected(withUnknownField(bad, 1), Reason.ANCHOR_SIGNATURE, 1);
+    assertRejected(withUnknownField(badLast, 1), Reason.ANCHOR_SIGNATURE, 3);
+  }
+
+  @Test
+  void cheapRejectionsDoNotFlushTheNegativeCache() throws Exception {
+    limits(8, 8, 1);
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5));
+    byte[] bad = corrupted(new Identity(2).bundle(1), 0);
+    counting.verified.clear();
+    assertRejected(bad, Reason.ANCHOR_SIGNATURE, 1);
+
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(new Identity(3).bundle(1, START), Reason.EXPIRED, 0);
+    assertRejected(new byte[] {1, 2, 3}, Reason.MALFORMED, 0);
+
+    assertRejected(bad, Reason.KNOWN_BAD, 0);
+  }
+
+  @Test
+  void theNegativeCacheIsBoundedAndExpires() throws Exception {
+    limits(8, 8, 2);
+    byte[] first = corrupted(new Identity(1).bundle(1), 0);
+    byte[] second = corrupted(new Identity(2).bundle(1), 0);
+    byte[] third = corrupted(new Identity(3).bundle(1), 0);
+    assertRejected(first, Reason.ANCHOR_SIGNATURE, 1);
+    assertRejected(second, Reason.ANCHOR_SIGNATURE, 1);
+    assertRejected(third, Reason.ANCHOR_SIGNATURE, 1);
+
+    assertRejected(second, Reason.KNOWN_BAD, 0);
+    assertRejected(third, Reason.KNOWN_BAD, 0);
+    assertRejected(first, Reason.ANCHOR_SIGNATURE, 1);
+
+    now += 599;
+    assertRejected(third, Reason.KNOWN_BAD, 0);
+    now += 1;
+    assertRejected(third, Reason.ANCHOR_SIGNATURE, 1);
+  }
+
+  @Test
+  void theCacheDropsTheLeastRecentlyUsedBundle() throws Exception {
+    limits(2, 8, 8);
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    Identity c = new Identity(3);
+    verifier.verify(a.bundle(1));
+    verifier.verify(b.bundle(1));
+    assertThat(verifier.find(a.fingerprint())).isPresent();
+
+    verifier.verify(c.bundle(1));
+
+    assertThat(verifier.find(a.fingerprint())).isPresent();
+    assertThat(verifier.find(b.fingerprint())).isEmpty();
+    assertThat(verifier.find(c.fingerprint())).isPresent();
+  }
+
+  @Test
+  void anOlderLongerBundleStaysRejectedAfterTheNewerOneExpired() throws Exception {
+    Identity a = new Identity(1);
+    byte[] older = a.bundle(1, START + 20 * DAY);
+    verifier.verify(a.bundle(2, START + 30 * DAY));
+    verifier.verify(a.bundle(3, START + DAY));
+    counting.verified.clear();
+
+    now = START + 2 * DAY;
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertRejected(older, Reason.SEQ_NOT_HIGHER, 0);
+
+    // the retention is the latest not_after ever accepted
+    now = START + 30 * DAY - 1;
+    assertRejected(a.bundle(1, START + 40 * DAY), Reason.SEQ_NOT_HIGHER, 0);
+    now = START + 30 * DAY;
+    assertThat(accepted(a.bundle(1, START + 40 * DAY))).isEqualTo(3);
+  }
+
+  @Test
+  void theTombstonesAreBoundedAndTheEarliestGoesFirst() throws Exception {
+    limits(1, 2, 8);
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    Identity c = new Identity(3);
+    verifier.verify(a.bundle(5, START + 2 * DAY));
+    verifier.verify(b.bundle(5, START + DAY));
+    verifier.verify(c.bundle(5, START + 3 * DAY));
+    // a, b and c are tombstones now, one too many: b has the earliest retention
+    verifier.verify(new Identity(4).bundle(1));
+    counting.verified.clear();
+
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertRejected(c.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(b.bundle(4))).isEqualTo(3);
+  }
+
+  @Test
+  void anExpiredTombstoneIsForgotten() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5, START + DAY));
+    verifier.verify(new Identity(2).bundle(1));
+    counting.verified.clear();
+
+    now = START + DAY - 1;
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    now = START + DAY;
+    assertThat(accepted(a.bundle(4))).isEqualTo(3);
+  }
+
+  @Test
+  void aHigherSeqAcceptedDuringTheVerificationWins() throws Exception {
+    Identity a = new Identity(1);
+    byte[] five = a.bundle(5);
+    byte[] six = a.bundle(6);
+    counting.duringNextVerify = () -> verifyOnAnotherThread(six);
+
+    assertRejected(five, Reason.SEQ_NOT_HIGHER, 6);
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().content().seq()).isEqualTo(6);
+  }
+
+  @Test
+  void anotherContentWithTheSameSeqAcceptedDuringTheVerificationWins() throws Exception {
+    Identity a = new Identity(1);
+    byte[] other = a.bundle(5, NOT_AFTER + 1);
+    counting.duringNextVerify = () -> verifyOnAnotherThread(other);
+
+    assertRejected(a.bundle(5), Reason.SEQ_NOT_HIGHER, 6);
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(other);
+  }
+
+  @Test
+  void theSameContentAcceptedDuringTheVerificationIsReturned() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    byte[] other = withUnknownField(wire, 1);
+    counting.duringNextVerify = () -> verifyOnAnotherThread(other);
+
+    assertThat(verifier.verify(wire).signedBundle()).isEqualTo(other);
+  }
+
+  /** The real registry and algorithms; the one test that signs with SLH-DSA. */
+  @Test
+  void aBundleOfTheShippedAlgorithms() throws Exception {
+    SuiteRegistry real = Protocol24Suites.registry();
+    Identity a = new Identity(real, 9);
+    byte[] content =
+        BundleContent.encode(
+                real, a.anchor, a.nonce, 1, NOT_AFTER, SIG_KEYS, List.of(HOP_KEY), SUITES)
+            .bytes();
+    byte[] wire = a.sign(content);
+    BundleVerifier shipped = new BundleVerifier(real, () -> now, ids -> true);
+
+    assertThat(wire.length).isBetween(38_000, 42_000);
+    assertThatThrownBy(() -> shipped.verify(corrupted(wire, 2)))
+        .isInstanceOfSatisfying(
+            BundleException.class, e -> assertThat(e.reason()).isEqualTo(Reason.ANCHOR_SIGNATURE));
+    assertThat(shipped.verify(wire).signedBundle()).isEqualTo(wire);
+    assertThat(shipped.find(a.fingerprint())).isPresent();
+  }
+
+  private void verifyOnAnotherThread(byte[] wire) {
+    List<Exception> failure = new ArrayList<>();
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                verifier.verify(wire);
+              } catch (BundleException e) {
+                failure.add(e);
+              }
+            });
+    thread.start();
+    try {
+      // would time out if signatures were verified under the monitor
+      thread.join(10_000);
+    } catch (InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+    assertThat(thread.isAlive()).isFalse();
+    assertThat(failure).isEmpty();
+  }
+
+  /** The number of signature verifications an accepted bundle took. */
+  private int accepted(byte[] wire) throws BundleException {
+    int before = counting.verified.size();
+    verifier.verify(wire);
+    return counting.verified.size() - before;
+  }
+
+  private void assertRejected(byte[] wire, Reason reason, int verifications) {
+    int before = counting.verified.size();
+    assertThatThrownBy(() -> verifier.verify(wire))
+        .isInstanceOfSatisfying(
+            BundleException.class, e -> assertThat(e.reason()).isEqualTo(reason));
+    assertThat(counting.verified.size() - before).as("verifications").isEqualTo(verifications);
+  }
+
+  private static byte[] edited(byte[] content, Consumer<KeyBundle.Builder> edit) throws Exception {
+    KeyBundle.Builder builder = KeyBundle.parseFrom(content).toBuilder();
+    edit.accept(builder);
+    return builder.build().toByteArray();
+  }
+
+  private static List<SignatureBlock.Entry> entries(byte[] wire) throws Exception {
+    return CryptoProtoCodec.fromProto(SignedKeyBundle.parseFrom(wire).getAnchorSigs()).entries();
+  }
+
+  private static byte[] withSignatures(byte[] wire, List<SignatureBlock.Entry> entries)
+      throws Exception {
+    return SignedBundle.encode(
+        SignedKeyBundle.parseFrom(wire).getBundle().toByteArray(), new SignatureBlock(entries));
+  }
+
+  private static byte[] corrupted(byte[] wire, int member) throws Exception {
+    List<SignatureBlock.Entry> entries = new ArrayList<>(entries(wire));
+    byte[] signature = entries.get(member).signature();
+    signature[0] ^= 1;
+    entries.set(member, new SignatureBlock.Entry(entries.get(member).algId(), signature));
+    return withSignatures(wire, entries);
+  }
+
+  private static byte[] withUnknownField(byte[] wire, int value) throws Exception {
+    return SignedKeyBundle.parseFrom(wire).toBuilder()
+        .setUnknownFields(
+            UnknownFieldSet.newBuilder()
+                .addField(15, UnknownFieldSet.Field.newBuilder().addVarint(value).build())
+                .build())
+        .build()
+        .toByteArray();
+  }
+
+  /** {@code anchor_sigs} given as two fields, which protobuf merges. */
+  private static byte[] splitSignatures(byte[] wire) throws Exception {
+    SignedKeyBundle message = SignedKeyBundle.parseFrom(wire);
+    var sigs = message.getAnchorSigs();
+    byte[] head =
+        message.toBuilder()
+            .setAnchorSigs(sigs.toBuilder().clearSigs().addSigs(sigs.getSigs(0)))
+            .build()
+            .toByteArray();
+    byte[] tail =
+        SignedKeyBundle.newBuilder()
+            .setAnchorSigs(sigs.toBuilder().removeSigs(0))
+            .build()
+            .toByteArray();
+    byte[] both = Arrays.copyOf(head, head.length + tail.length);
+    System.arraycopy(tail, 0, both, head.length, tail.length);
+    return both;
+  }
+}
