@@ -14,7 +14,8 @@ public interface PolicyStore {
   /**
    * The stored {@code SignedPolicy}, not verified.
    *
-   * @return empty if nothing usable is stored
+   * @return empty if nothing is stored. Something that is there but holds no readable policy is no
+   *     bytes at all, so that it is judged and reported as rejected
    * @throws PolicyStoreException if it cannot be read just now, so that it is unknown what is
    *     stored
    */

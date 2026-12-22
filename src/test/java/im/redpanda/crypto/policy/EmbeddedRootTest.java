@@ -20,12 +20,37 @@ class EmbeddedRootTest {
 
   @Test
   void thePublicChoiceFollowsTheBuildSwitch() {
-    assertThat(EmbeddedRoot.choose(EMBEDDED, INJECTED)).isEqualTo(INJECTED);
-    assertThat(EmbeddedRoot.choose(EMBEDDED, Optional.empty())).isEmpty();
+    boolean on = EmbeddedRoot.ACTIVE;
+    assertThat(EmbeddedRoot.choose(EMBEDDED, INJECTED)).isEqualTo(on ? EMBEDDED : INJECTED);
+    assertThat(EmbeddedRoot.choose(EMBEDDED, Optional.empty()))
+        .isEqualTo(on ? EMBEDDED : Optional.empty());
     assertThat(EmbeddedRoot.class.getMethods())
         .filteredOn(method -> method.getName().equals("choose"))
         .singleElement()
         .satisfies(method -> assertThat(method.getParameterCount()).isEqualTo(2));
+  }
+
+  @Test
+  void theUpdateRootFollowsTheBuildSwitch() {
+    assertThat(EmbeddedRoot.forUpdates(EMBEDDED))
+        .isEqualTo(EmbeddedRoot.ACTIVE ? EMBEDDED : Optional.empty());
+    assertThat(EmbeddedRoot.class.getMethods())
+        .filteredOn(method -> method.getName().equals("forUpdates"))
+        .singleElement()
+        .satisfies(method -> assertThat(method.getParameterCount()).isEqualTo(1));
+  }
+
+  @Test
+  void offNoRootVerifiesUpdates() {
+    assertThat(EmbeddedRoot.forUpdates(false, EMBEDDED)).isEmpty();
+    assertThat(EmbeddedRoot.forUpdates(false, Optional.empty())).isEmpty();
+  }
+
+  @Test
+  void onOnlyTheEmbeddedRootVerifiesUpdates() {
+    assertThat(EmbeddedRoot.forUpdates(true, EMBEDDED)).isEqualTo(EMBEDDED);
+    assertThatThrownBy(() -> EmbeddedRoot.forUpdates(true, Optional.empty()))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test

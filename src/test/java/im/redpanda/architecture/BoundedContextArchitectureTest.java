@@ -42,6 +42,7 @@ import im.redpanda.App;
 import im.redpanda.App$DollarFixture;
 import im.redpanda.CompositionRootCryptoFixture;
 import im.redpanda.core.PolicyAccessFixture;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.ReflectionHomeFixture;
 import im.redpanda.core.WireRegistry;
 import im.redpanda.core.WireRegistry$DollarFixture;
@@ -79,6 +80,9 @@ import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.PolicyResult;
+import im.redpanda.crypto.policy.PolicyRootChoiceFixture;
+import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicySigning;
@@ -135,6 +139,7 @@ import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.EntryPointUntypedFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
+import im.redpanda.transport.RootProfileIntrospectionFixture;
 import im.redpanda.transport.SuiteHandOverFixture;
 import im.redpanda.transport.TransportBypassFixture;
 import im.redpanda.transport.TransportCodeByNameFixture;
@@ -1842,6 +1847,74 @@ class BoundedContextArchitectureTest {
   }
 
   /**
+   * T219: the variants of the root choice that take the switch position as an argument exist for
+   * tests. Production code outside {@code EmbeddedRoot} asks the ones that follow the build switch.
+   */
+  static ArchRule theRootSwitchPositionIsChosenByEmbeddedRootOnly() {
+    DescribedPredicate<JavaAccess<?>> takesThePosition =
+        DescribedPredicate.describe(
+            "EmbeddedRoot.choose/forUpdates(boolean, ..)",
+            access ->
+                member(EmbeddedRoot.class, "choose", "forUpdates").test(access)
+                    && access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget target
+                    && !target.getRawParameterTypes().isEmpty()
+                    && target.getRawParameterTypes().get(0).isEquivalentTo(boolean.class));
+    return noClasses()
+        .that()
+        .doNotHaveFullyQualifiedName(EmbeddedRoot.class.getName())
+        .should()
+        .accessTargetWhere(takesThePosition)
+        .because("only the build switch decides which root a build trusts (T219)");
+  }
+
+  @Test
+  void theRootSwitchPositionIsNotChosenByCallers() {
+    theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(productionClasses());
+  }
+
+  @Test
+  void rootChoiceRule_rejectsACallerThatPicksTheSwitchPosition() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(PolicyRootChoiceFixture.class, EmbeddedRoot.class);
+
+    assertThatThrownBy(() -> theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootChoiceFixture.chooseWithTheSwitchOff")
+        .hasMessageContaining("PolicyRootChoiceFixture.updatesWithTheSwitchOn")
+        .hasMessageContaining("PolicyRootChoiceFixture.chooserByReference")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("PolicyRootChoiceFixture.allowed"));
+  }
+
+  @Test
+  void introspectionRule_rejectsAskingARootProfileWhatItIs() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(RootProfileIntrospectionFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(() -> protocolCodeDoesNotAskASuiteWhatItIs().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("RootProfileIntrospectionFixture.nameOfAProfile")
+        .hasMessageContaining("RootProfileIntrospectionFixture.algorithmsOfAProfile");
+  }
+
+  @Test
+  void entryPointRule_rejectsAnEntryPointThatHandsOutARootProfile() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(PolicyRootHolderFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(
+            () ->
+                entryPointsKeepTheirSuiteToThemselves(
+                        List.of(PolicyRootHolderFixture.class.getName()))
+                    .check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootHolderFixture.published")
+        .hasMessageContaining("PolicyRootHolderFixture.profile()");
+  }
+
+  /**
    * §8.2 "access to {@code StandardSuites} is forbidden outside {@code crypto.suite}": the compiler
    * enforces it as long as the class is package-private, so that is what is pinned. (The spec also
    * lets the composition root in; with the {@code AlgorithmProvider} SPI of PLAN §2.3 it has no
@@ -2076,9 +2149,62 @@ class BoundedContextArchitectureTest {
                     List.of(
                             "im.redpanda.crypto.policy.TrustedRoot",
                             "im.redpanda.crypto.policy.EmbeddedRoot",
+                            "im.redpanda.crypto.policy.RootProfile",
+                            "im.redpanda.crypto.policy.PolicyService",
                             "im.redpanda.core.PolicyRootFile",
+                            "im.redpanda.core.PolicyStartup",
                             "im.redpanda.core.NodePolicy")
                         .contains(javaClass.getName())));
+  }
+
+  /** The test root setting and the wiring of the policy stay with the start of the node. */
+  static ArchRule thePolicyIsWiredByTheStartupOnly() {
+    String startup = "im.redpanda.core.PolicyStartup";
+    return noClasses()
+        .that(areNoneOf(startup, "im.redpanda.ops.Settings"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is the test root setting, the policy of the context or a start with choices",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String name = access.getName();
+                  return owner.equals("im.redpanda.ops.Settings") && name.equals("TEST_ROOT")
+                      || owner.equals("im.redpanda.core.ServerContext")
+                          && name.equals("setNodePolicy")
+                      || isStartOfThePolicy(access)
+                          && !(access.getOriginOwner().getName().equals("im.redpanda.App")
+                              && parameterCount(access) == 1);
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
+  private static boolean isStartOfThePolicy(JavaAccess<?> access) {
+    return access.getTargetOwner().getName().equals("im.redpanda.core.PolicyStartup")
+        && access.getName().equals("start");
+  }
+
+  private static int parameterCount(JavaAccess<?> access) {
+    return ((AccessTarget.CodeUnitAccessTarget) access.getTarget()).getRawParameterTypes().size();
+  }
+
+  private static List<String> targetsOf(Class<?> type) {
+    return productionClasses().get(type.getName()).getAccessesFromSelf().stream()
+        .map(access -> access.getTargetOwner().getSimpleName() + "." + access.getName())
+        .toList();
+  }
+
+  @Test
+  void theStartOfTheNodeWiresThePolicy() {
+    // no test sees these calls: the switch is off on main and the other tests pass their own
+    assertThat(targetsOf(App.class))
+        .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+    assertThat(targetsOf(PolicyStartup.class))
+        .contains(
+            "PolicyStartup.chooseByTheSwitch",
+            "EmbeddedRoot.choose",
+            "Settings.TEST_ROOT",
+            "Protocol24Suites.registry");
   }
 
   @Test
@@ -2086,6 +2212,7 @@ class BoundedContextArchitectureTest {
     policyFilesAndRootChoiceAreUsedByTheStartupOnly().check(productionClasses());
     policiesAreAcceptedThroughNodePolicyOnly().check(productionClasses());
     theUpdaterDoesNotKnowThePolicyRoot().check(productionClasses());
+    thePolicyIsWiredByTheStartupOnly().check(productionClasses());
   }
 
   @Test
@@ -2106,7 +2233,16 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("TrustedRoot")
         .hasMessageContaining("EmbeddedRoot")
         .hasMessageContaining("PolicyRootFile")
-        .hasMessageContaining("NodePolicy");
+        .hasMessageContaining("NodePolicy")
+        .hasMessageContaining("RootProfile")
+        .hasMessageContaining("PolicyService")
+        .hasMessageContaining("PolicyStartup");
+    assertThatThrownBy(() -> thePolicyIsWiredByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.testRoot")
+        .hasMessageContaining("PolicyAccessFixture.replace")
+        .hasMessageContaining("PolicyAccessFixture.startAgain")
+        .hasMessageContaining("PolicyAccessFixture.startWithAChoiceOfItsOwn");
   }
 
   private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
@@ -4092,13 +4228,22 @@ class BoundedContextArchitectureTest {
                   "accept(byte[])",
                   "current()",
                   "equivocation()",
+                  "provenEquivocation()",
                   "signedPolicy()",
                   "storedPolicy()",
                   "storedRejection()",
                   "unusableLayers()"),
               members(AppliedPolicy.class, "epoch()"),
               members(Equivocation.class, "epoch()", "proven()"),
-              members(PolicyDecision.class, "APPLIED", "NOT_STORED"),
+              members(PolicyResult.class, "decision()"),
+              members(
+                  PolicyDecision.class,
+                  "APPLIED",
+                  "BELOW_FLOOR",
+                  "MALFORMED",
+                  "NOT_STORED",
+                  "TOO_LARGE",
+                  "WRONG_ROOT"),
               members(
                   StoredPolicy.class,
                   "IN_USE",

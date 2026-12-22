@@ -44,7 +44,7 @@ class BundlePolicyWiringTest {
                 0,
                 TestPolicies.baselineRules(),
                 List.of(List.of(TestPolicies.ED25519, TestPolicies.SLH_DSA))));
-    assertThat(service.accept(stricter)).isEqualTo(PolicyDecision.APPLIED);
+    assertThat(service.accept(stricter).decision()).isEqualTo(PolicyDecision.APPLIED);
 
     assertThat(verifier.find(fingerprint)).isEmpty();
   }

@@ -65,6 +65,19 @@ public final class StateFormat {
    *     format/version — the caller regenerates in all of these cases
    */
   public static JsonObject parse(byte[] json, String format, int version) throws IOException {
+    JsonObject root = parseAnyVersion(json, format);
+    // optInt rather than getAsInt: a version member that is JSON null, a string or an object must
+    // read as "unreadable file", not as an unchecked exception escaping a method that declares
+    // IOException.
+    if (optInt(root, VERSION_KEY, -1) != version) {
+      throw new IOException(
+          "expected " + format + " version " + version + " but found " + root.get(VERSION_KEY));
+    }
+    return root;
+  }
+
+  /** Like {@link #parse} for a file whose members every version keeps: only the format counts. */
+  static JsonObject parseAnyVersion(byte[] json, String format) throws IOException {
     final JsonElement parsed;
     try {
       parsed = JsonParser.parseString(new String(json, StandardCharsets.UTF_8));
@@ -78,13 +91,6 @@ public final class StateFormat {
     String actualFormat = optString(root, FORMAT_KEY);
     if (!format.equals(actualFormat)) {
       throw new IOException("expected format '" + format + "' but found '" + actualFormat + "'");
-    }
-    // optInt rather than getAsInt: a version member that is JSON null, a string or an object must
-    // read as "unreadable file", not as an unchecked exception escaping a method that declares
-    // IOException.
-    if (optInt(root, VERSION_KEY, -1) != version) {
-      throw new IOException(
-          "expected " + format + " version " + version + " but found " + root.get(VERSION_KEY));
     }
     return root;
   }

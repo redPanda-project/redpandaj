@@ -32,7 +32,7 @@ class PolicyVerificationOrderTest {
 
   private void assertRefused(byte[] wire, PolicyDecision expected, AlgId... verified) {
     policies.counting.verified.clear();
-    assertThat(service.accept(wire)).isEqualTo(expected);
+    assertThat(service.accept(wire).decision()).isEqualTo(expected);
     assertThat(policies.counting.verified).containsExactly(verified);
     assertThat(store.saves).isEmpty();
     assertThat(service.signedPolicy()).containsExactly(baseline);
@@ -155,15 +155,52 @@ class PolicyVerificationOrderTest {
     List<PolicyDecision> always =
         List.of(
             PolicyDecision.MALFORMED, PolicyDecision.SIGNATURE_SHAPE, PolicyDecision.BAD_SIGNATURE);
-    List<PolicyDecision> afterAHigherClaim =
+    List<PolicyDecision> ifMoreWasAnnounced =
         List.of(PolicyDecision.LOWER_EPOCH, PolicyDecision.BELOW_FLOOR);
     for (PolicyDecision decision : PolicyDecision.values()) {
-      assertThat(decision.countsAgainstSender(false))
+      PolicyResult result = new PolicyResult(decision, 5);
+      for (long claimed : new long[] {0, 4, 5}) {
+        assertThat(result.countsAgainstSender(claimed))
+            .as(decision.name())
+            .isEqualTo(always.contains(decision));
+      }
+      assertThat(result.countsAgainstSender(6))
           .as(decision.name())
-          .isEqualTo(always.contains(decision));
-      assertThat(decision.countsAgainstSender(true))
-          .as(decision.name())
-          .isEqualTo(always.contains(decision) || afterAHigherClaim.contains(decision));
+          .isEqualTo(always.contains(decision) || ifMoreWasAnnounced.contains(decision));
     }
+  }
+
+  @Test
+  void theResultTellsTheEpochThePolicyStates() {
+    assertThat(service.accept(new byte[] {-1, -1, -1}).epoch()).isZero();
+    assertThat(service.accept(unsigned(broken(1, -1))).epoch()).isZero();
+    assertThat(service.accept(unsigned(broken(1, FLOOR - 1))).epoch()).isEqualTo(FLOOR - 1);
+    assertThat(service.accept(policies.signed(EFFECTIVE - 1)).epoch()).isEqualTo(EFFECTIVE - 1);
+    assertThat(service.accept(policies.signed(EFFECTIVE + 1)))
+        .isEqualTo(new PolicyResult(PolicyDecision.APPLIED, EFFECTIVE + 1));
+  }
+
+  @Test
+  void whatTheHeaderRulesOutDoesNotTouchAStoreThatFails() {
+    MemoryPolicyStore failing = new MemoryPolicyStore();
+    PolicyService stuck = new PolicyService(SUITES, policies.trusted(FLOOR, baseline), failing);
+    failing.failSave = true;
+    stuck.accept(policies.signed(EFFECTIVE + 1));
+    int loads = failing.loads;
+    failing.duringSave =
+        () -> {
+          throw new AssertionError("written");
+        };
+
+    for (byte[] garbage :
+        List.of(
+            new byte[SUITES.policyLimits().maxSignedPolicyBytes() + 1],
+            new byte[] {-1},
+            unsigned(broken(1, -1)),
+            unsigned(broken(0x8001, FLOOR - 1)),
+            unsigned(broken(1, EFFECTIVE + 2)))) {
+      assertThat(stuck.accept(garbage).decision()).isNotEqualTo(PolicyDecision.NOT_STORED);
+    }
+    assertThat(failing.loads).isEqualTo(loads);
   }
 }

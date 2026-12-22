@@ -4,17 +4,24 @@ import static im.redpanda.core.PolicyTestSupport.rootFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.gson.JsonObject;
 import im.redpanda.core.PolicyTestSupport.LogCapture;
 import im.redpanda.crypto.policy.EmbeddedRoot;
+import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyService;
+import im.redpanda.crypto.policy.PolicyStore;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import java.io.File;
 import java.nio.file.Files;
+import java.util.List;
 import java.util.Optional;
-import java.util.function.BinaryOperator;
+import java.util.function.Supplier;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,14 +44,13 @@ class PolicyStartupTest {
   }
 
   private ServerContext start(String testRoot) {
-    return start(testRoot, false, EmbeddedRoot::choose);
+    return start(testRoot, PolicyStartup::chooseByTheSwitch);
   }
 
-  private ServerContext start(
-      String testRoot, boolean embedded, BinaryOperator<Optional<TrustedRoot>> choose) {
+  private ServerContext start(String testRoot, PolicyStartup.RootChoice choose) {
     ServerContext context = context(true);
     PolicyStartup.start(
-        context, directory, () -> policies.counting.registry, () -> testRoot, embedded, choose);
+        context, directory, () -> policies.counting.registry, () -> testRoot, choose);
     return context;
   }
 
@@ -66,7 +72,6 @@ class PolicyStartupTest {
         () -> {
           throw new AssertionError("test root setting");
         },
-        false,
         (embedded, injected) -> {
           throw new AssertionError("choose");
         });
@@ -141,10 +146,8 @@ class PolicyStartupTest {
       ServerContext context =
           start(
               ignored,
-              true,
               (fromResource, injected) -> {
-                assertThat(fromResource).isEmpty();
-                assertThat(injected).isEmpty();
+                assertThat(fromResource.get()).isEmpty();
                 return Optional.of(embedded);
               });
 
@@ -157,7 +160,7 @@ class PolicyStartupTest {
   @Test
   void anAppliedPolicyHoldsAfterARestart() throws Exception {
     String path = testRoot(policies, 1);
-    assertThat(start(path).getNodePolicy().accept(policies.signed(4)))
+    assertThat(start(path).getNodePolicy().accept(policies.signed(4)).decision())
         .isEqualTo(PolicyDecision.APPLIED);
 
     ServerContext restarted = start(path);
@@ -178,5 +181,70 @@ class PolicyStartupTest {
     assertThat(restarted.getNodePolicy().view().epoch()).isEqualTo(2);
     assertThat(Files.readAllBytes(file.toPath())).isEqualTo(stored);
     assertThat(start(testRoot(policies, 1)).getNodePolicy().view().epoch()).isEqualTo(4);
+  }
+
+  @Test
+  void anOlderPolicyDoesNotReplaceTheOneInAFileOfAnotherVersion() throws Exception {
+    String path = testRoot(policies, 1);
+    start(path).getNodePolicy().accept(policies.signed(9));
+    File file = new PolicyFile(directory, PORT).file();
+    Files.writeString(
+        file.toPath(), Files.readString(file.toPath()).replace("\"version\":1", "\"version\":2"));
+
+    ServerContext restarted = start(path);
+
+    assertThat(restarted.getNodePolicy().view().epoch()).isEqualTo(9);
+    assertThat(restarted.getNodePolicy().accept(policies.signed(4)).decision())
+        .isEqualTo(PolicyDecision.LOWER_EPOCH);
+  }
+
+  @Test
+  void aTestRootFileThatIsTooLargeOrHasAFractionStopsTheStart() throws Exception {
+    File large = new File(rootDirectory, "large");
+    Files.write(large.toPath(), new byte[2 * PolicyStore.MAX_STORED_BYTES + 1]);
+    assertThatThrownBy(() -> start(large.getPath()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("too large");
+
+    for (String member : List.of("rootProfile", "minPolicyEpoch")) {
+      JsonObject json = PolicyTestSupport.rootJson(TestRoots.TESTNET, 1, policies.signed(1));
+      json.addProperty(member, json.get(member).getAsInt() + 0.5);
+      File fraction = PolicyTestSupport.write(new File(rootDirectory, member), json);
+      assertThatThrownBy(() -> start(fraction.getPath()))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("not a whole number");
+    }
+  }
+
+  /** A build whose switch is on has to embed a root that is usable; one without it needs none. */
+  private static void requireUsableRoot(
+      SuiteRegistry registry, boolean active, Supplier<Optional<TrustedRoot>> embedded) {
+    if (!active) {
+      return;
+    }
+    TrustedRoot root =
+        embedded.get().orElseThrow(() -> new IllegalStateException("no root is embedded"));
+    new PolicyService(registry, root, new MemoryPolicyStore());
+  }
+
+  @Test
+  void theRootThisBuildEmbedsIsUsableIfItsSwitchIsOn() {
+    SuiteRegistry registry = Protocol24Suites.registry();
+    requireUsableRoot(registry, EmbeddedRoot.ACTIVE, () -> PolicyRootFile.embedded(registry));
+  }
+
+  @Test
+  void theCheckOfTheEmbeddedRootCatchesAMissingOneAndABadBaseline() {
+    SuiteRegistry registry = policies.counting.registry;
+    requireUsableRoot(registry, false, Optional::empty);
+    requireUsableRoot(registry, true, () -> Optional.of(policies.trusted(1, policies.signed(1))));
+    assertThatThrownBy(() -> requireUsableRoot(registry, true, Optional::empty))
+        .isInstanceOf(IllegalStateException.class);
+    byte[] foreign = new TestPolicies(TestRoots.PRODUCTION).signed(1);
+    assertThatThrownBy(
+            () ->
+                requireUsableRoot(registry, true, () -> Optional.of(policies.trusted(1, foreign))))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("WRONG_ROOT");
   }
 }
