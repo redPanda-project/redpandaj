@@ -4,6 +4,7 @@ import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.ops.Job;
 import im.redpanda.ops.Log;
+import im.redpanda.ops.Settings;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -12,7 +13,7 @@ public class RequestPeerListJob extends Job {
   private static final Logger logger = LogManager.getLogger();
 
   public RequestPeerListJob(ServerContext serverContext) {
-    super(serverContext, 1000L * 30L * 1L, true);
+    super(serverContext, Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS, true);
   }
 
   @Override

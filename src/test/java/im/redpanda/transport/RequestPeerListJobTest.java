@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
+import im.redpanda.ops.Settings;
 import java.nio.ByteBuffer;
 import java.security.Security;
 import org.junit.jupiter.api.Test;
@@ -40,5 +41,25 @@ class RequestPeerListJobTest {
 
     assertThat(peer.writeBuffer.position()).isEqualTo(1);
     assertThat(peer.writeBuffer.get(0)).isEqualTo(im.redpanda.core.Command.REQUEST_PEERLIST);
+  }
+
+  @Test
+  void runsEveryThirtySecondsUnlessConfigured() {
+    ServerContext ctx = ServerContext.buildDefaultServerContext();
+
+    assertThat(new RequestPeerListJob(ctx).getReRunDelay()).isEqualTo(30_000L);
+  }
+
+  @Test
+  void takesTheConfiguredInterval() {
+    long previous = Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS;
+    Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS = 2_000L;
+    try {
+      ServerContext ctx = ServerContext.buildDefaultServerContext();
+
+      assertThat(new RequestPeerListJob(ctx).getReRunDelay()).isEqualTo(2_000L);
+    } finally {
+      Settings.PEER_LIST_REQUEST_INTERVAL_MILLIS = previous;
+    }
   }
 }

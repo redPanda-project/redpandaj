@@ -63,6 +63,42 @@ public class Settings {
     return DEFAULT_MIN_CONNECTIONS;
   }
 
+  static final long DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS = 30_000L;
+
+  private static final String PEER_LIST_REQUEST_INTERVAL_PROPERTY =
+      "redpanda.peerListRequestIntervalMillis";
+
+  /**
+   * How often a node asks one of its peers for that peer's peer list ({@code RequestPeerListJob}).
+   * Overridable without rebuilding via the system property {@code
+   * redpanda.peerListRequestIntervalMillis}, so that a local test network connects up quickly; a
+   * blank, unparsable or non-positive value falls back to the default.
+   */
+  public static long PEER_LIST_REQUEST_INTERVAL_MILLIS = readPeerListRequestIntervalMillis();
+
+  static long readPeerListRequestIntervalMillis() {
+    String configured = System.getProperty(PEER_LIST_REQUEST_INTERVAL_PROPERTY);
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
+    }
+    try {
+      long parsed = Long.parseLong(configured.trim());
+      if (parsed > 0) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with the non-positive case
+    }
+    System.err.println(
+        "ignoring invalid peer list request interval '"
+            + configured
+            + "' (-D"
+            + PEER_LIST_REQUEST_INTERVAL_PROPERTY
+            + ", expected a positive number of milliseconds), using "
+            + DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS);
+    return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
+  }
+
   public static int MAX_CONNECTIONS = 50;
 
   /**
