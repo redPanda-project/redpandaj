@@ -33,6 +33,9 @@ public final class CountingRootRegistry {
   /** The bytes every member was asked to sign, in order. */
   public final List<byte[]> signed = new ArrayList<>();
 
+  /** Run once, inside the next verification. */
+  public Runnable duringNextVerify;
+
   public final SuiteRegistry registry;
 
   public CountingRootRegistry(boolean fakeSlhDsa) {
@@ -135,6 +138,11 @@ public final class CountingRootRegistry {
           @Override
           public boolean verify(PublicKey key, byte[] message, byte[] signature) {
             verified.add(algId());
+            Runnable hook = duringNextVerify;
+            duringNextVerify = null;
+            if (hook != null) {
+              hook.run();
+            }
             return fake
                 ? Arrays.equals(signature, fakeSignature(key.bytes(), message, signature.length))
                 : check.verify(key, message, signature);
