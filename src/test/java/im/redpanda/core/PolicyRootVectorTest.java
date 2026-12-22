@@ -6,7 +6,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
-import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import java.io.File;
 import java.io.InputStream;
@@ -35,7 +34,11 @@ class PolicyRootVectorTest {
     context.setProtocol24(true);
 
     PolicyStartup.start(
-        context, directory, Protocol24Suites::registry, file::getPath, false, EmbeddedRoot::choose);
+        context,
+        directory,
+        Protocol24Suites::registry,
+        file::getPath,
+        PolicyStartup::chooseByTheSwitch);
 
     JsonObject baseline;
     try (InputStreamReader in =

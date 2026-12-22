@@ -11,6 +11,7 @@ import im.redpanda.identity.crypt.Base58;
 import im.redpanda.ops.Settings;
 import im.redpanda.updater.Updater;
 import java.io.File;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -21,6 +22,12 @@ import org.junit.jupiter.api.io.TempDir;
 class MainBuildBehavesAsBeforeTest {
 
   private static final int PORT = 4713;
+
+  private static final List<String> OPERATOR_ONLY =
+      List.of(
+          "im.redpanda.updater.PolicyTool",
+          "im.redpanda.crypto.policy.PolicySigning",
+          "im.redpanda.crypto.policy.PolicyDraft");
 
   @TempDir File directory;
 
@@ -50,6 +57,26 @@ class MainBuildBehavesAsBeforeTest {
   }
 
   @Test
+  void theNodeNeverRunsTheOperatorTool() {
+    assertThat(
+            new ClassFileImporter()
+                .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
+                .importPackages("im.redpanda"))
+        .filteredOn(type -> !OPERATOR_ONLY.contains(topLevel(type.getName())))
+        .isNotEmpty()
+        .allSatisfy(
+            type ->
+                assertThat(type.getDirectDependenciesFromSelf())
+                    .extracting(dependency -> topLevel(dependency.getTargetClass().getName()))
+                    .doesNotContainAnyElementsOf(OPERATOR_ONLY));
+  }
+
+  private static String topLevel(String className) {
+    int inner = className.indexOf('$');
+    return inner < 0 ? className : className.substring(0, inner);
+  }
+
+  @Test
   void theUpdaterVerifiesAgainstItsKeyAsBeforeAndKnowsNothingOfTheRoot() throws Exception {
     NodeId expected =
         NodeId.importPublic(Base58.decode(Updater.PUBLIC_SIGNING_KEY_OF_CORE_DEVELOPERS));
@@ -60,9 +87,8 @@ class MainBuildBehavesAsBeforeTest {
                 .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
                 .importPackagesOf(Updater.class))
         .isNotEmpty()
-        // the operator's command line tool; the node never runs it
-        .filteredOn(
-            type -> !type.getName().startsWith(Updater.class.getPackageName() + ".PolicyTool"))
+        // the operator's command line tool; see theNodeNeverRunsTheOperatorTool
+        .filteredOn(type -> !OPERATOR_ONLY.contains(topLevel(type.getName())))
         .allSatisfy(
             type ->
                 assertThat(type.getDirectDependenciesFromSelf())

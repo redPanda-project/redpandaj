@@ -3,10 +3,13 @@ package im.redpanda.core;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.Equivocation;
 import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.StoredPolicy;
+import java.util.EnumSet;
 import java.util.Optional;
+import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -26,6 +29,7 @@ public final class NodePolicy {
   private long reportedSuspicion;
   private long reportedProof;
   private boolean storeFailureReported;
+  private final Set<StoredPolicy> reportedStored = EnumSet.noneOf(StoredPolicy.class);
 
   NodePolicy(PolicyService service) {
     this.service = service;
@@ -38,6 +42,23 @@ public final class NodePolicy {
     String origin =
         stored == StoredPolicy.IN_USE ? "the stored policy" : "the baseline of the root";
     log.info("crypto policy epoch {} in effect, from {}", reported.epoch(), origin);
+    reportStored(stored);
+    if (stored == StoredPolicy.NONE) {
+      log.info("no crypto policy stored");
+    } else if (stored == StoredPolicy.IN_USE) {
+      log.info("the stored crypto policy is in use");
+    }
+    reportEquivocation();
+    reportUnusableLayers();
+  }
+
+  /** Says once per state what keeps the stored policy from being used. */
+  private void reportStored(StoredPolicy stored) {
+    if (stored == StoredPolicy.NONE
+        || stored == StoredPolicy.IN_USE
+        || !reportedStored.add(stored)) {
+      return;
+    }
     // no switch: protocol code does not switch over the types of the crypto core
     if (stored == StoredPolicy.REJECTED) {
       log.warn(
@@ -52,20 +73,14 @@ public final class NodePolicy {
       log.warn("the crypto policy file cannot be read; it is read again before any write");
     } else if (stored == StoredPolicy.OUTDATED) {
       log.info("the stored crypto policy is older and not used");
-    } else if (stored == StoredPolicy.NONE) {
-      log.info("no crypto policy stored");
-    } else {
-      log.info("the stored crypto policy is in use");
     }
-    reportEquivocation();
-    reportUnusableLayers();
   }
 
   /** See {@link PolicyService#accept}. */
-  public PolicyDecision accept(byte[] signedPolicy) {
-    PolicyDecision decision = service.accept(signedPolicy);
-    report(decision);
-    return decision;
+  public PolicyResult accept(byte[] signedPolicy) {
+    PolicyResult result = service.accept(signedPolicy);
+    report(result.decision());
+    return result;
   }
 
   private synchronized void report(PolicyDecision decision) {
@@ -73,43 +88,48 @@ public final class NodePolicy {
     AppliedPolicy current = service.current();
     if (current != reported) {
       reported = current;
-      storeFailureReported = false;
+      reportedStored.clear();
       log.info("crypto policy epoch {} applied", current.epoch());
       reportUnusableLayers();
     }
+    reportStored(service.storedPolicy());
     reportEquivocation();
     if (decision == PolicyDecision.NOT_STORED) {
       if (!storeFailureReported) {
         storeFailureReported = true;
         log.warn("the crypto policy store failed; no newer policy is applied");
       }
-    } else if (decision != PolicyDecision.APPLIED) {
+      return;
+    }
+    // some answers are given without touching the store and say nothing about it
+    if (decision != PolicyDecision.TOO_LARGE
+        && decision != PolicyDecision.MALFORMED
+        && decision != PolicyDecision.BELOW_FLOOR
+        && decision != PolicyDecision.WRONG_ROOT) {
+      storeFailureReported = false;
+    }
+    if (decision != PolicyDecision.APPLIED) {
       log.debug("crypto policy not applied: {}", decision);
     }
   }
 
-  /** One line per epoch for the suspicion and one for the proof. */
+  /** One line per epoch for the suspicion and one for the proof, both errors. */
   private void reportEquivocation() {
-    Optional<Equivocation> seen = service.equivocation();
-    if (seen.isEmpty()) {
-      return;
+    Optional<Equivocation> proof = service.provenEquivocation();
+    if (proof.isPresent() && proof.get().epoch() != reportedProof) {
+      reportedProof = proof.get().epoch();
+      log.error(
+          "two different, validly signed crypto policies of epoch {} exist; keeping the one in"
+              + " effect, a new epoch is needed",
+          reportedProof);
     }
-    long epoch = seen.get().epoch();
-    if (seen.get().proven()) {
-      if (epoch != reportedProof) {
-        reportedProof = epoch;
-        reportedSuspicion = epoch;
-        log.error(
-            "two different, validly signed crypto policies of epoch {} exist; keeping the one in"
-                + " effect, a new epoch is needed",
-            epoch);
-      }
-    } else if (epoch != reportedSuspicion) {
-      reportedSuspicion = epoch;
-      log.warn(
+    Optional<Equivocation> seen = service.equivocation();
+    if (seen.isPresent() && !seen.get().proven() && seen.get().epoch() != reportedSuspicion) {
+      reportedSuspicion = seen.get().epoch();
+      log.error(
           "another crypto policy of epoch {} with a valid first root signature has been seen; not"
               + " all of its signatures have verified",
-          epoch);
+          reportedSuspicion);
     }
   }
 

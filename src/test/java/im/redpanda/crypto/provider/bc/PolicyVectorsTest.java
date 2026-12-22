@@ -19,6 +19,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.KeyPair;
@@ -29,7 +30,9 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.PolicyContent;
 import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyEnvelope;
+import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.SuiteRule;
@@ -45,6 +48,7 @@ import im.redpanda.crypto.suite.RootPurpose;
 import im.redpanda.crypto.suite.RootSignatureSet;
 import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -92,6 +96,21 @@ class PolicyVectorsTest {
   private static final int EVERYTHING = 3;
   private static final int UPDATE_REQUIRED = 4;
   private static final int PRODUCTION_POLICY = 5;
+  private static final int RULE_ORDER = 6;
+  private static final int EXPERIMENTAL_FIRST = 7;
+
+  /** The verifications a case starts, in order, one repeated over the same policy named once. */
+  private enum Checks {
+    NONE(),
+    CHEAP(ED25519),
+    BOTH(ED25519, SLH_DSA);
+
+    private final int[] algIds;
+
+    Checks(int... algIds) {
+      this.algIds = algIds;
+    }
+  }
 
   private static SuiteRegistry suites() {
     return Protocol24Suites.registry();
@@ -113,6 +132,34 @@ class PolicyVectorsTest {
       bytes += resource(file).getBytes(StandardCharsets.UTF_8).length;
     }
     assertThat(bytes).isLessThan(700 * 1024);
+  }
+
+  @Test
+  void theFirstPolicyIsTheBaselineThisBuildShips() throws Exception {
+    JsonObject draft;
+    try (InputStream in =
+        PolicyVectorsTest.class.getResourceAsStream("/crypto-policy-baseline.json")) {
+      draft =
+          JsonParser.parseString(new String(in.readAllBytes(), StandardCharsets.UTF_8))
+              .getAsJsonObject();
+    }
+    List<PolicyDraft.Rule> rules = new ArrayList<>();
+    for (JsonElement element : draft.getAsJsonArray("rules")) {
+      JsonObject rule = element.getAsJsonObject();
+      assertThat(rule.keySet()).containsExactlyInAnyOrder("suite", "state");
+      rules.add(
+          new PolicyDraft.Rule(
+              rule.get("suite").getAsString(), rule.get("state").getAsString(), 0));
+    }
+    PolicyDraft baseline =
+        new PolicyDraft(
+            draft.get("epoch").getAsLong(),
+            rules,
+            strings(draft.getAsJsonArray("nodeSignatureSets")));
+    JsonObject first =
+        parse(POLICY_FILE).getAsJsonArray("policies").get(BASELINE).getAsJsonObject();
+    assertThat(hex(first, "policy"))
+        .isEqualTo(baseline.toContent(suites(), PROFILES[TESTNET], ISSUED_AT).bytes());
   }
 
   @Test
@@ -222,6 +269,11 @@ class PolicyVectorsTest {
           expect = "reject";
           reason = e.getMessage().substring(e.getMessage().lastIndexOf(' ') + 1);
         }
+        PolicyResult judged =
+            new PolicyResult(PolicyDecision.valueOf(reason), base.get("epoch").getAsLong());
+        assertThat(judged.countsAgainstSender(Long.MAX_VALUE))
+            .as(name)
+            .isEqualTo(c.get("countsAgainstSender").getAsBoolean());
       } else {
         JsonObject held = policies.get(c.get("effective").getAsInt()).getAsJsonObject();
         byte[] effective = hex(held, "signedPolicy");
@@ -229,7 +281,11 @@ class PolicyVectorsTest {
             new PolicyService(
                 suites(), new TrustedRoot(profile, floor, effective), new MemoryPolicyStore());
         counting.verified.clear();
-        PolicyDecision decision = service.accept(wire);
+        PolicyResult result = service.accept(wire);
+        PolicyDecision decision = result.decision();
+        assertThat(result.countsAgainstSender(Long.MAX_VALUE))
+            .as(name)
+            .isEqualTo(c.get("countsAgainstSender").getAsBoolean());
         reason = decision.name();
         expect =
             switch (decision) {
@@ -245,16 +301,13 @@ class PolicyVectorsTest {
 
       assertThat(expect).as(name).isEqualTo(c.get("expect").getAsString());
       assertThat(reason).as(name).isEqualTo(c.get("reason").getAsString());
-      assertThat(counting.verified.isEmpty())
+      // the order counts: the costly signature only after the cheap one
+      assertThat(counting.verified.stream().distinct().toList())
           .as(name + " " + counting.verified)
-          .isEqualTo(c.get("beforeSignatures").getAsBoolean());
-      // the costly signature only after the cheap one
-      if (!counting.verified.isEmpty()) {
-        assertThat(counting.verified.get(0)).as(name).isEqualTo(AlgId.of(ED25519));
-      }
-      if (name.endsWith("damaged-signature-0201") || name.startsWith("ed25519-signature-")) {
-        assertThat(counting.verified).as(name).containsExactly(AlgId.of(ED25519));
-      }
+          .isEqualTo(
+              strings(c.getAsJsonArray("verified")).stream()
+                  .map(id -> AlgId.of(Integer.parseInt(id, 16)))
+                  .toList());
     }
     assertThat(sizeCases).isEqualTo(3);
     assertThat(names).doesNotHaveDuplicates();
@@ -326,6 +379,12 @@ class PolicyVectorsTest {
     json.addProperty("maxRules", limits.maxRules());
     json.addProperty("maxSigSets", limits.maxSigSets());
     json.addProperty("maxSigSetAlgorithms", limits.maxSigSetAlgorithms());
+    // the root signatures are one signature set
+    json.addProperty("maxRootSigs", limits.maxSigSetAlgorithms());
+    JsonObject signatureBytes = new JsonObject();
+    signatureBytes.addProperty("0201", new BcEd25519().signatureLength());
+    signatureBytes.addProperty("0210", new BcSlhDsaSha2256s().signatureLength());
+    json.add("signatureBytes", signatureBytes);
     return json;
   }
 
@@ -478,7 +537,8 @@ class PolicyVectorsTest {
             "everything",
             "epoch 3: every state, unknown suite ids, the unknown state 9, unknown algorithm ids,"
                 + " eight signature sets, unknown and repeated fields in the signed bytes, 64"
-                + " rules, a set of 8 algorithms",
+                + " rules, one without a suite id, a set of 8 algorithms, no issued_at, 100"
+                + " nested groups",
             everything(),
             effect(
                 TESTNET,
@@ -550,6 +610,61 @@ class PolicyVectorsTest {
                 List.of(sigSet(true, 0x0201, 0x0203)),
                 List.of(
                     selection("LINK", null, 0x0112), selection("LINK", "0111", 0x0112, 0x0111)))));
+    result.add(
+        sign(
+            keys,
+            result.size(),
+            TESTNET,
+            "rule-order",
+            "epoch 4: in LINK and ONION two suites of one state, the higher suite id first",
+            encode(
+                TESTNET,
+                4,
+                List.of(
+                    rule(0x0112, SuiteState.ACTIVE),
+                    rule(0x0111, SuiteState.ACTIVE),
+                    rule(0x0202, SuiteState.PREFERRED),
+                    rule(0x0201, SuiteState.PREFERRED),
+                    rule(0x0301, SuiteState.PREFERRED)),
+                sH),
+            effect(
+                TESTNET,
+                states("FORBIDDEN", "ACTIVE", "ACTIVE", "PREFERRED", "PREFERRED", "PREFERRED"),
+                layers(ids(0x0112, 0x0111), ids(0x0202, 0x0201), ids(0x0301)),
+                layers(ids(0x0112, 0x0111), ids(0x0202, 0x0201), ids(0x0301)),
+                List.of(),
+                List.of(sigSet(true, 0x0201, 0x0203)),
+                List.of(
+                    selection("LINK", "0112", 0x0111, 0x0112),
+                    selection("ONION", "0202", 0x0201, 0x0202)))));
+    result.add(
+        sign(
+            keys,
+            result.size(),
+            TESTNET,
+            "experimental-first",
+            "epoch 5: in LINK and ONION the EXPERIMENTAL rule stands ahead of the other one",
+            encode(
+                TESTNET,
+                5,
+                List.of(
+                    rule(0x0111, SuiteState.EXPERIMENTAL),
+                    rule(0x0112, SuiteState.SUNSET),
+                    rule(0x0202, SuiteState.EXPERIMENTAL),
+                    rule(0x0201, SuiteState.ACTIVE),
+                    rule(0x0301, SuiteState.PREFERRED)),
+                sH),
+            effect(
+                TESTNET,
+                states(
+                    "FORBIDDEN", "EXPERIMENTAL", "SUNSET", "ACTIVE", "EXPERIMENTAL", "PREFERRED"),
+                layers(ids(0x0111), ids(0x0201, 0x0202), ids(0x0301)),
+                layers(ids(0x0112, 0x0111), ids(0x0201, 0x0202), ids(0x0301)),
+                List.of("LINK"),
+                List.of(sigSet(true, 0x0201, 0x0203)),
+                List.of(
+                    selection("LINK", "0112", 0x0111, 0x0112),
+                    selection("ONION", "0201", 0x0202, 0x0201)))));
     return result;
   }
 
@@ -601,7 +716,10 @@ class PolicyVectorsTest {
     List<byte[]> parts = new ArrayList<>();
     // root_profile and epoch twice: the last one counts
     parts.add(HEX.parseHex("0801" + "08818002" + "1001" + "1003"));
-    parts.add(concat(HEX.parseHex("18"), varint(ISSUED_AT)));
+    // no issued_at; the signed bytes start their own nesting count
+    parts.add(nestedGroups(100));
+    // a rule without suite_id is one for the id 0
+    parts.add(ruleField(HEX.parseHex("1001")));
     // L-P23 PREFERRED
     parts.add(ruleField(HEX.parseHex("0880021002")));
     // L-H1: SUNSET, sunset_hint, then field 2 with wire type 2 and an unknown field 15
@@ -629,7 +747,7 @@ class PolicyVectorsTest {
     parts.add(ruleField(concat(HEX.parseHex("08"), varint(0x7f02), HEX.parseHex("1002"))));
     parts.add(ruleField(concat(HEX.parseHex("08"), varint(0xff01), HEX.parseHex("1001"))));
     parts.add(ruleField(concat(HEX.parseHex("08"), varint(0x7f03), HEX.parseHex("1009"))));
-    for (int i = 9; i < suites().policyLimits().maxRules(); i++) {
+    for (int i = 10; i < suites().policyLimits().maxRules(); i++) {
       parts.add(ruleField(concat(HEX.parseHex("08"), varint(0x7000 + i), HEX.parseHex("1001"))));
     }
     parts.add(sigSetField(0x0201, 0x0203));
@@ -876,7 +994,7 @@ class PolicyVectorsTest {
         Integer effective,
         int policy,
         PolicyDecision reason,
-        boolean beforeSignatures,
+        Checks checks,
         String description,
         JsonObject... edits) {
       JsonObject c = new JsonObject();
@@ -892,19 +1010,37 @@ class PolicyVectorsTest {
               ? "apply"
               : reason == PolicyDecision.SAME ? "same" : "reject");
       c.addProperty("reason", reason.name());
-      c.addProperty("beforeSignatures", beforeSignatures);
+      c.add("verified", stringArray(ids(checks.algIds)));
+      c.addProperty("countsAgainstSender", countsAgainstSender(reason));
       c.addProperty("description", description);
       cases.add(c);
     }
 
+    /** For a sender that announced a higher epoch than the delivered one. */
+    private static boolean countsAgainstSender(PolicyDecision reason) {
+      return switch (reason) {
+        case MALFORMED, SIGNATURE_SHAPE, BAD_SIGNATURE, LOWER_EPOCH, BELOW_FLOOR -> true;
+        default -> false;
+      };
+    }
+
     /** A testnet receiver, floor 1, that has the baseline and gets an edited next policy. */
     void apply(String name, String description, JsonObject... edits) {
-      add(name, TESTNET, 1, BASELINE, SWITCH, PolicyDecision.APPLIED, false, description, edits);
+      add(
+          name,
+          TESTNET,
+          1,
+          BASELINE,
+          SWITCH,
+          PolicyDecision.APPLIED,
+          Checks.BOTH,
+          description,
+          edits);
     }
 
     /** The same receiver: rejected before any signature is verified. */
     void early(String name, PolicyDecision reason, String description, JsonObject... edits) {
-      add(name, TESTNET, 1, BASELINE, SWITCH, reason, true, description, edits);
+      add(name, TESTNET, 1, BASELINE, SWITCH, reason, Checks.NONE, description, edits);
     }
   }
 
@@ -930,7 +1066,7 @@ class PolicyVectorsTest {
         BASELINE,
         EVERYTHING,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "64 rules, 8 signature sets, a set of 8 algorithms, unknown and repeated fields");
     c.add(
         "epoch-above-2-to-53",
@@ -939,7 +1075,7 @@ class PolicyVectorsTest {
         EVERYTHING,
         UPDATE_REQUIRED,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "epoch 2^53 + 1 over epoch 3");
     c.add(
         "first-policy",
@@ -948,7 +1084,7 @@ class PolicyVectorsTest {
         null,
         BASELINE,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "no policy in effect yet");
     c.add(
         "at-the-floor",
@@ -957,7 +1093,7 @@ class PolicyVectorsTest {
         null,
         SWITCH,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "epoch 2 with floor 2");
     c.add(
         "at-the-floor-above-2-to-53",
@@ -966,7 +1102,7 @@ class PolicyVectorsTest {
         null,
         UPDATE_REQUIRED,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "epoch and floor 2^53 + 1");
     c.add(
         "production-profile",
@@ -975,7 +1111,7 @@ class PolicyVectorsTest {
         null,
         PRODUCTION_POLICY,
         PolicyDecision.APPLIED,
-        false,
+        Checks.BOTH,
         "a policy of profile 1 at a receiver of profile 1");
 
     c.apply(
@@ -1038,7 +1174,7 @@ class PolicyVectorsTest {
         BASELINE,
         BASELINE,
         PolicyDecision.SAME,
-        true,
+        Checks.NONE,
         "the policy in effect again");
     c.add(
         "same-with-unsigned-field",
@@ -1047,7 +1183,7 @@ class PolicyVectorsTest {
         BASELINE,
         BASELINE,
         PolicyDecision.SAME,
-        true,
+        Checks.NONE,
         "the same signed bytes, an unknown field in the envelope",
         base.append(HEX.parseHex("7a03aabbcc")));
     c.add(
@@ -1057,7 +1193,7 @@ class PolicyVectorsTest {
         BASELINE,
         BASELINE,
         PolicyDecision.SAME,
-        true,
+        Checks.NONE,
         "the same signed bytes: the signatures are not looked at",
         base.damage(1));
     c.add(
@@ -1067,7 +1203,7 @@ class PolicyVectorsTest {
         BASELINE,
         BASELINE,
         PolicyDecision.SAME,
-        true,
+        Checks.NONE,
         "the same signed bytes without any root_sigs",
         change(base.policy().end(), base.bytes().length - base.policy().end(), new byte[0]));
     c.add(
@@ -1077,8 +1213,19 @@ class PolicyVectorsTest {
         SWITCH,
         SWITCH,
         PolicyDecision.SAME,
-        true,
+        Checks.NONE,
         "epoch 2 in effect, floor 2");
+
+    c.add(
+        "same-with-duplicate-signature",
+        TESTNET,
+        1,
+        BASELINE,
+        BASELINE,
+        PolicyDecision.MALFORMED,
+        Checks.NONE,
+        "the same signed bytes, the Ed25519 entry twice: the envelope is judged first",
+        change(base.entries().get(0).end(), 0, base.entry(0)));
 
     c.add(
         "equivocation",
@@ -1087,7 +1234,7 @@ class PolicyVectorsTest {
         SWITCH,
         OTHER_SWITCH,
         PolicyDecision.EQUIVOCATION,
-        false,
+        Checks.BOTH,
         "another signed policy of the effective epoch: the effective one stays");
     c.add(
         "equivocation-other-order",
@@ -1096,7 +1243,7 @@ class PolicyVectorsTest {
         OTHER_SWITCH,
         SWITCH,
         PolicyDecision.EQUIVOCATION,
-        false,
+        Checks.BOTH,
         "the other one of the two is in effect");
     c.add(
         "same-epoch-damaged-signature-0201",
@@ -1105,7 +1252,7 @@ class PolicyVectorsTest {
         SWITCH,
         OTHER_SWITCH,
         PolicyDecision.BAD_SIGNATURE,
-        false,
+        Checks.CHEAP,
         "another policy of the effective epoch, the Ed25519 signature damaged",
         c.wire(OTHER_SWITCH).damage(0));
     c.add(
@@ -1115,7 +1262,7 @@ class PolicyVectorsTest {
         SWITCH,
         OTHER_SWITCH,
         PolicyDecision.BAD_SIGNATURE,
-        false,
+        Checks.BOTH,
         "another policy of the effective epoch, the SLH-DSA signature damaged",
         c.wire(OTHER_SWITCH).damage(1));
     c.add(
@@ -1125,7 +1272,7 @@ class PolicyVectorsTest {
         SWITCH,
         OTHER_SWITCH,
         PolicyDecision.SIGNATURE_SHAPE,
-        true,
+        Checks.NONE,
         "another policy of the effective epoch without its SLH-DSA entry",
         c.wire(OTHER_SWITCH).dropEntry(1));
 
@@ -1136,7 +1283,7 @@ class PolicyVectorsTest {
         SWITCH,
         BASELINE,
         PolicyDecision.LOWER_EPOCH,
-        true,
+        Checks.NONE,
         "epoch 1 while epoch 2 is in effect");
     byte[] big = c.policy(UPDATE_REQUIRED);
     c.add(
@@ -1146,7 +1293,7 @@ class PolicyVectorsTest {
         UPDATE_REQUIRED,
         UPDATE_REQUIRED,
         PolicyDecision.LOWER_EPOCH,
-        true,
+        Checks.NONE,
         "epoch 2^53 while 2^53 + 1 is in effect: the two are equal as doubles",
         c.signedBytes(UPDATE_REQUIRED, replaceVarint(big, 0x10, BIG_EPOCH - 1)));
     c.add(
@@ -1156,7 +1303,7 @@ class PolicyVectorsTest {
         UPDATE_REQUIRED,
         UPDATE_REQUIRED,
         PolicyDecision.BAD_SIGNATURE,
-        false,
+        Checks.CHEAP,
         "epoch 2^53 + 2 over 2^53 + 1, under the old signatures",
         c.signedBytes(UPDATE_REQUIRED, replaceVarint(big, 0x10, BIG_EPOCH + 1)));
     c.add(
@@ -1166,7 +1313,7 @@ class PolicyVectorsTest {
         SWITCH,
         BASELINE,
         PolicyDecision.BELOW_FLOOR,
-        true,
+        Checks.NONE,
         "epoch 1 with floor 2 (the floor is checked before the effective epoch)");
     c.add(
         "one-below-floor",
@@ -1175,7 +1322,7 @@ class PolicyVectorsTest {
         null,
         SWITCH,
         PolicyDecision.BELOW_FLOOR,
-        true,
+        Checks.NONE,
         "epoch 2 with floor 3 and no policy in effect");
     c.add(
         "one-below-floor-above-2-to-53",
@@ -1184,7 +1331,7 @@ class PolicyVectorsTest {
         null,
         UPDATE_REQUIRED,
         PolicyDecision.BELOW_FLOOR,
-        true,
+        Checks.NONE,
         "epoch 2^53 + 1 with floor 2^53 + 2");
 
     c.add(
@@ -1194,7 +1341,7 @@ class PolicyVectorsTest {
         BASELINE,
         PRODUCTION_POLICY,
         PolicyDecision.WRONG_ROOT,
-        true,
+        Checks.NONE,
         "a policy of profile 1 at a testnet receiver");
     c.add(
         "testnet-policy-at-production",
@@ -1203,7 +1350,7 @@ class PolicyVectorsTest {
         null,
         SWITCH,
         PolicyDecision.WRONG_ROOT,
-        true,
+        Checks.NONE,
         "a testnet policy at a receiver of profile 1");
     c.add(
         "other-root-lower-epoch",
@@ -1212,7 +1359,7 @@ class PolicyVectorsTest {
         PRODUCTION_POLICY,
         BASELINE,
         PolicyDecision.WRONG_ROOT,
-        true,
+        Checks.NONE,
         "the root is judged before the epoch comparison");
     c.add(
         "floor-before-root",
@@ -1221,7 +1368,7 @@ class PolicyVectorsTest {
         null,
         PRODUCTION_POLICY,
         PolicyDecision.BELOW_FLOOR,
-        true,
+        Checks.NONE,
         "another root and below the floor");
 
     byte[] policy = c.policy(SWITCH);
@@ -1247,7 +1394,7 @@ class PolicyVectorsTest {
         SWITCH,
         SWITCH,
         PolicyDecision.MALFORMED,
-        true,
+        Checks.NONE,
         "epoch = 0 with floor 2: the range is judged before the floor",
         c.signedBytes(SWITCH, replaceVarint(policy, 0x10, 0)));
     c.early(
@@ -1267,7 +1414,7 @@ class PolicyVectorsTest {
         BASELINE,
         SWITCH,
         PolicyDecision.BAD_SIGNATURE,
-        false,
+        Checks.CHEAP,
         "epoch = 2^63 - 1 is in range; the signatures are those of epoch 2",
         c.signedBytes(SWITCH, replaceVarint(policy, 0x10, Long.MAX_VALUE)));
     c.early(
@@ -1295,7 +1442,7 @@ class PolicyVectorsTest {
           BASELINE,
           SWITCH,
           PolicyDecision.BAD_SIGNATURE,
-          false,
+          i == 0 ? Checks.CHEAP : Checks.BOTH,
           "the last byte of one signature XOR 01",
           next.damage(i));
     }
@@ -1345,11 +1492,13 @@ class PolicyVectorsTest {
         PolicyDecision.SIGNATURE_SHAPE,
         "the SLH-DSA signature without its last byte",
         signatureLength(next, 1, slh, -1));
+    IdentityVectorsTest.Field entry = next.entries().get(0);
+    IdentityVectorsTest.Field algId = field(next.bytes(), entry.start());
     c.early(
         "signature-id-above-u16",
         PolicyDecision.MALFORMED,
-        "an entry with alg_id 0x10000 appended",
-        next.append(smallEntry(0x10000)));
+        "alg_id of the Ed25519 entry = 0x10201, whose low 16 bits are Ed25519",
+        next.inEntry(0, entry.start() + 1, algId.end() - entry.start() - 1, varint(0x10201)));
     byte[] six = new byte[0];
     for (int i = 0; i < 6; i++) {
       six = concat(six, smallEntry(0x7f01 + i));
@@ -1398,7 +1547,7 @@ class PolicyVectorsTest {
                 BASELINE,
                 SWITCH,
                 PolicyDecision.BAD_SIGNATURE,
-                false,
+                Checks.CHEAP,
                 descriptions.get(name),
                 change(ed.start(), ed.end() - ed.start(), signature)));
   }
@@ -1469,7 +1618,7 @@ class PolicyVectorsTest {
         BASELINE,
         EVERYTHING,
         PolicyDecision.TOO_LARGE,
-        true,
+        Checks.NONE,
         "65 rules",
         c.signedBytes(
             EVERYTHING, addToPolicy(full, ruleField(concat(HEX.parseHex("08"), varint(0x6000))))));
@@ -1480,7 +1629,7 @@ class PolicyVectorsTest {
         BASELINE,
         EVERYTHING,
         PolicyDecision.TOO_LARGE,
-        true,
+        Checks.NONE,
         "9 signature sets",
         c.signedBytes(EVERYTHING, addToPolicy(full, sigSetField(0x7f20))));
     c.early(
@@ -1524,13 +1673,23 @@ class PolicyVectorsTest {
         "a tag with wire type 7 at the end of the signed bytes",
         c.signedBytes(SWITCH, addToPolicy(policy, HEX.parseHex("7f"))));
     c.add(
+        "same-epoch-suite-twice",
+        TESTNET,
+        1,
+        SWITCH,
+        SWITCH,
+        PolicyDecision.MALFORMED,
+        Checks.NONE,
+        "other signed bytes of the effective epoch with a suite twice: no signature is looked at",
+        c.signedBytes(SWITCH, addToPolicy(policy, ruleField(HEX.parseHex("0891021001")))));
+    c.add(
         "lower-epoch-before-content",
         TESTNET,
         1,
         SWITCH,
         BASELINE,
         PolicyDecision.LOWER_EPOCH,
-        true,
+        Checks.NONE,
         "a lower epoch with a suite twice: the epochs are compared before the content",
         c.signedBytes(
             BASELINE, addToPolicy(c.policy(BASELINE), ruleField(HEX.parseHex("0891021001")))));

@@ -26,7 +26,6 @@ import im.redpanda.crypto.suite.RootPurpose;
 import im.redpanda.crypto.suite.Suite;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.PrintWriter;
@@ -134,13 +133,13 @@ class PolicyToolTest {
         .toList();
   }
 
-  private static String keyJson(int profile, List<String> keys) {
-    StringJoiner quoted = new StringJoiner("\",\"", "[\"", "\"]");
-    keys.forEach(quoted::add);
+  private static String keyJson(int profile, List<String> privateKeys, List<String> publicKeys) {
     return "{\"format\":\"redpanda-root-keys\",\"version\":1,\"rootProfile\":"
         + profile
         + ",\"privateKeys\":"
-        + quoted
+        + jsonList(privateKeys)
+        + ",\"publicKeys\":"
+        + jsonList(publicKeys)
         + "}";
   }
 
@@ -152,9 +151,40 @@ class PolicyToolTest {
   }
 
   private Path keys(TestRoots.TestRoot root) throws IOException {
-    return file(
-        "test-root-keys-" + root.profileId() + ".json",
-        keyJson(root.profileId(), base64Keys(root)));
+    return file("test-root-keys-" + root.profileId() + ".json", keyJson(root, base64Keys(root)));
+  }
+
+  private static List<String> base64PublicKeys(TestRoots.TestRoot root) {
+    return root.encodedPublicKeys().stream()
+        .map(key -> Base64.getEncoder().encodeToString(key))
+        .toList();
+  }
+
+  private static String keyJson(TestRoots.TestRoot root, List<String> privateKeys) {
+    return keyJson(root.profileId(), privateKeys, base64PublicKeys(root));
+  }
+
+  private static String rootJson(TestRoots.TestRoot root, List<String> publicKeys) {
+    return "{\"format\":\"redpanda-policy-root\",\"version\":1,\"rootProfile\":"
+        + root.profileId()
+        + ",\"minPolicyEpoch\":1,\"publicKeys\":"
+        + jsonList(publicKeys)
+        + "}";
+  }
+
+  private Path recordOf(TestRoots.TestRoot root) throws IOException {
+    return Path.of(keys(root).toRealPath() + ".last-policy");
+  }
+
+  /** As if the test root had never signed. */
+  private void forget(TestRoots.TestRoot root) throws IOException {
+    Files.deleteIfExists(recordOf(root));
+  }
+
+  private static String jsonList(List<String> values) {
+    StringJoiner quoted = new StringJoiner("\",\"", "[\"", "\"]");
+    values.forEach(quoted::add);
+    return quoted.toString();
   }
 
   private static String draftJson(long epoch, List<String> rules, String... sets) {
@@ -204,6 +234,7 @@ class PolicyToolTest {
   private Path first(SuiteRegistry suites, String draft) throws IOException {
     Path target = directory.resolve("first.bin");
     Files.deleteIfExists(target);
+    forget(TestRoots.TESTNET);
     int code =
         run(
             suites,
@@ -251,7 +282,7 @@ class PolicyToolTest {
             "--out",
             target);
     assertThat(code).as(text(err)).isZero();
-    assertThat(text(err)).isEmpty();
+    assertThat(text(err)).startsWith("warning: no policy is recorded");
     byte[] signed = Files.readAllBytes(target);
 
     PolicyService service =
@@ -299,7 +330,12 @@ class PolicyToolTest {
 
   @Test
   void showListsThePolicyAndChecksItAgainstKeys() throws Exception {
-    Path policy = first(registry, draftJson(7, BASE, "S-H", "S-C"));
+    Path policy = directory.resolve("shown.bin");
+    assertThat(
+            signWithRecord(
+                draftJson(7, BASE, "S-H", "S-C"), policy, "--first", "--allow-signature-break"))
+        .as(text(err))
+        .isZero();
 
     assertThat(run(registry, "show", "--policy", policy)).isZero();
     assertThat(text(out))
@@ -313,13 +349,18 @@ class PolicyToolTest {
             "  S-C",
             "root signatures: not checked");
 
-    assertThat(run(registry, "show", "--policy", policy, "--keys", keys(TestRoots.TESTNET)))
-        .isZero();
+    TestRoots.TestRoot root = TestRoots.TESTNET;
+    Path own = file("root.json", rootJson(root, base64PublicKeys(root)));
+    assertThat(run(registry, "show", "--policy", policy, "--root", own)).as(text(err)).isZero();
     assertThat(text(out)).contains("root signatures: valid");
 
-    assertThat(run(registry, "show", "--policy", policy, "--keys", keys(TestRoots.PRODUCTION)))
-        .isEqualTo(1);
+    Path other = file("other-root.json", rootJson(root, base64PublicKeys(TestRoots.PRODUCTION)));
+    assertThat(run(registry, "show", "--policy", policy, "--root", other)).isEqualTo(1);
     assertThat(text(out)).contains("root signatures: INVALID");
+
+    assertThat(run(registry, "show", "--policy", policy, "--root", keys(root))).isEqualTo(1);
+    assertThat(text(err)).contains("cannot read the root file");
+    assertNoKeyIn(text(out) + text(err));
   }
 
   @Test
@@ -364,9 +405,13 @@ class PolicyToolTest {
   void theEpochMustRise() throws Exception {
     Path previous = first(registry, draftJson(5, BASE, "S-H"));
 
-    assertRefused(previous, draftJson(5, BASE, "S-H"), "epoch must be higher");
+    String sameEpoch = draftJson(5, with(BASE, "L-H2 SUNSET"), "S-H");
+    assertRefused(previous, sameEpoch, "epoch must be higher");
     assertRefused(previous, draftJson(4, BASE, "S-H"), "epoch must be higher");
     assertRefused(previous, draftJson(0, BASE, "S-H"), "epoch must be at least 1");
+    // the same without a record
+    forget(TestRoots.TESTNET);
+    assertRefused(previous, sameEpoch, "epoch must be higher");
   }
 
   @Test
@@ -400,6 +445,12 @@ class PolicyToolTest {
         wide,
         previous,
         draftJson(2, with(BASE, "L-X1 ACTIVE", "L-X2 ACTIVE"), "S-H"),
+        "more than 3 LINK suites");
+    // a testnet root offers experimental suites as well
+    assertRefused(
+        wide,
+        previous,
+        draftJson(2, with(BASE, "L-X1 ACTIVE", "L-X2 EXPERIMENTAL"), "S-H"),
         "more than 3 LINK suites");
     assertRefused(
         wide,
@@ -457,6 +508,7 @@ class PolicyToolTest {
   @Test
   void thePreviousPolicyMustBeOfTheSameRoot() throws Exception {
     Path previous = first(registry, draftJson(1, BASE, "S-H"));
+    forget(TestRoots.TESTNET);
     byte[] tampered = Files.readAllBytes(previous);
     tampered[tampered.length - 1] ^= 1;
     Path broken = directory.resolve("tampered.bin");
@@ -486,7 +538,7 @@ class PolicyToolTest {
     String draft = draftJson(1, with(BASE, "L-H2 EXPERIMENTAL"), "S-H");
 
     first(registry, draft);
-    assertThat(text(err)).isEmpty();
+    assertThat(text(err)).doesNotContain("EXPERIMENTAL");
 
     assertThat(
             run(
@@ -510,10 +562,25 @@ class PolicyToolTest {
     for (String permissions : List.of("rw-r-----", "rw----r--")) {
       Files.setPosixFilePermissions(keys, PosixFilePermissions.fromString(permissions));
 
-      assertThat(run(registry, "show", "--policy", policy, "--keys", keys)).isZero();
+      signNext(keys, policy);
 
       assertThat(text(err)).contains("readable by others");
     }
+  }
+
+  /** A run that signs nothing new, with the key file as it is. */
+  private void signNext(Path keys, Path previous) {
+    run(
+        registry,
+        "sign",
+        "--draft",
+        "baseline",
+        "--keys",
+        keys,
+        "--previous",
+        previous,
+        "--out",
+        directory.resolve("warned-" + System.nanoTime() + ".bin"));
   }
 
   /** Every way to write a part of a key that could show up somewhere. */
@@ -551,8 +618,9 @@ class PolicyToolTest {
   void noOutputCarriesAPartOfAPrivateKey() throws Exception {
     Path policy = first(registry, draftJson(1, BASE, "S-H"));
     assertNoKeyIn(text(out) + text(err));
+    forget(TestRoots.TESTNET);
     List<String> keys = base64Keys(TestRoots.TESTNET);
-    String good = keyJson(TestRoots.TESTNET.profileId(), keys);
+    String good = keyJson(TestRoots.TESTNET, keys);
     String first = keys.get(0);
     List<String> broken =
         List.of(
@@ -565,20 +633,36 @@ class PolicyToolTest {
             good.replace("\"version\":1", "\"version\":\"" + first + "\""),
             good.replace("\"rootProfile\":32769", "\"rootProfile\":\"" + first + "\""),
             good.replace("\"rootProfile\":32769", "\"rootProfile\":7"),
+            good.replace("\"rootProfile\":32769", "\"rootProfile\":32769.9"),
+            good.replace("\"rootProfile\":32769", "\"rootProfile\":18446744073709584385"),
+            good.replace("\"rootProfile\":32769", "\"rootProfile\":4294999297"),
+            good.replace("\"version\":1", "\"version\":1.5"),
             good.replace("\"privateKeys\":[", "\"privateKeys\":[null,"),
             good.replace("\"privateKeys\"", "\"keys\""),
-            keyJson(TestRoots.TESTNET.profileId(), keys.reversed()),
-            keyJson(TestRoots.TESTNET.profileId(), List.of(first)),
-            keyJson(TestRoots.TESTNET.profileId(), List.of(first, first)),
+            good.replace("\"version\":1", "\"version\":1,\"note\":1"),
+            good.replace("\"version\":1", "\"version\":1,\"rootProfile\":32769"),
+            keyJson(TestRoots.TESTNET, keys.reversed()),
+            keyJson(TestRoots.TESTNET, List.of(first)),
+            keyJson(TestRoots.TESTNET, List.of(first, first)),
             first,
             "[\"" + first + "\"]");
     for (int i = 0; i < broken.size(); i++) {
       Path file = file("broken.json", broken.get(i));
 
-      int code = run(registry, "show", "--policy", policy, "--keys", file);
+      int code =
+          run(
+              registry,
+              "sign",
+              "--draft",
+              "baseline",
+              "--keys",
+              file,
+              "--first",
+              "--out",
+              directory.resolve("never.bin"));
 
       assertThat(code).as("case " + i).isEqualTo(1);
-      assertThat(text(err)).as("case " + i).startsWith("error: ");
+      assertThat(text(err)).as("case " + i).contains("error: ");
       assertNoKeyIn(text(out) + text(err));
       // a key file handed in where the draft belongs
       assertThat(
@@ -595,6 +679,7 @@ class PolicyToolTest {
           .isEqualTo(1);
       assertNoKeyIn(text(out) + text(err));
     }
+    assertThat(directory.resolve("never.bin")).doesNotExist();
     // a key where a name belongs
     Path draft = file("key-as-name.json", draftJson(1, BASE, first));
     assertThat(
@@ -623,11 +708,18 @@ class PolicyToolTest {
               () ->
                   PolicySigning.sign(
                       registry,
-                      TestRoots.TESTNET.profileId(),
-                      wrong,
-                      PolicyTool.draft("baseline"),
-                      NOW,
-                      Optional.empty()))
+                      new PolicySigning.RootKeys(
+                          TestRoots.TESTNET.profileId(),
+                          wrong,
+                          TestRoots.TESTNET.encodedPublicKeys()),
+                      new PolicySigning.Request(
+                          PolicyTool.draft("baseline"),
+                          NOW,
+                          Optional.empty(),
+                          Optional.empty(),
+                          true,
+                          PolicyTool.draft("baseline"),
+                          false)))
           .isInstanceOf(IllegalArgumentException.class)
           .satisfies(
               e -> {
@@ -649,9 +741,9 @@ class PolicyToolTest {
             new Object[] {"show"},
             new Object[] {"show", "--policy"},
             new Object[] {"show", key},
-            new Object[] {"show", "--policy", "a", "--root", "b"},
+            new Object[] {"show", "--policy", "a", "--keys", "b"},
             new Object[] {"show", "--policy", "a", "--policy", "a"},
-            new Object[] {"sign", "--draft", "baseline", "--keys", "k", "--out", "o"},
+            new Object[] {"sign", "--draft", "baseline", "--keys", "k", "--first"},
             new Object[] {
               "sign",
               "--draft",
@@ -672,10 +764,456 @@ class PolicyToolTest {
   }
 
   @Test
-  void aMissingFileIsNamed() {
-    File missing = directory.resolve("missing.bin").toFile();
+  void aValueGivenInTheWrongPlaceIsNotRepeated() throws Exception {
+    String key = base64Keys(TestRoots.TESTNET).get(0);
+    Path policy = first(registry, draftJson(1, BASE, "S-H"));
+    Path keys = keys(TestRoots.TESTNET);
+    String target = directory.resolve("never.bin").toString();
+    List<Object[]> calls =
+        List.of(
+            new Object[] {"sign", "--draft", "baseline", "--keys", key, "--out", target},
+            new Object[] {"sign", "--draft", key, "--keys", keys, "--out", target},
+            new Object[] {
+              "sign", "--draft", "baseline", "--keys", keys, "--previous", key, "--out", target
+            },
+            new Object[] {"sign", "--draft", "baseline", "--keys", keys, "--out", "no/" + key},
+            new Object[] {"show", "--policy", key},
+            new Object[] {"show", "--policy", policy, "--root", key},
+            new Object[] {"show", "--policy", "a\0" + key});
+    for (Object[] call : calls) {
+      assertThat(run(registry, call)).isEqualTo(1);
+      assertThat(text(err)).contains("error: ", "--");
+      assertNoKeyIn(text(out) + text(err));
+    }
+    assertThat(run(registry, "show", "--policy", "missing.bin")).isEqualTo(1);
+    assertThat(text(err))
+        .contains("cannot read the file given with --policy", "NoSuchFileException")
+        .doesNotContain("missing.bin");
+  }
 
-    assertThat(run(registry, "show", "--policy", missing)).isEqualTo(1);
-    assertThat(text(err)).contains("missing.bin", "NoSuchFileException");
+  private int signWithRecord(String draft, Path target, String... more) throws IOException {
+    List<Object> args =
+        new ArrayList<>(
+            List.of(
+                "sign",
+                "--draft",
+                file("draft.json", draft),
+                "--keys",
+                keys(TestRoots.TESTNET),
+                "--out",
+                target));
+    args.addAll(List.of(more));
+    return run(registry, args.toArray());
+  }
+
+  @Test
+  void aRepeatedRunHandsOutTheRecordedBytes() throws Exception {
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path two = directory.resolve("two.bin");
+    assertThat(signNext(registry, draftJson(2, BASE, "S-H"), one, two)).as(text(err)).isZero();
+    assertThat(recordOf(TestRoots.TESTNET)).hasSameBinaryContentAs(two);
+    int signed = counting.signed.size();
+    Clock later = Clock.offset(CLOCK, java.time.Duration.ofHours(1));
+
+    int i = 0;
+    for (List<String> before :
+        List.of(List.of("--first"), List.of("--previous", one.toString()), List.<String>of())) {
+      Path again = directory.resolve("again-" + i++ + ".bin");
+      List<String> args =
+          new ArrayList<>(
+              List.of(
+                  "sign",
+                  "--draft",
+                  file("draft.json", draftJson(2, BASE, "S-H")).toString(),
+                  "--keys",
+                  keys(TestRoots.TESTNET).toString(),
+                  "--out",
+                  again.toString()));
+      args.addAll(before);
+      out.reset();
+      assertThat(
+              PolicyTool.run(
+                  args.toArray(String[]::new), registry, stream(out), stream(err), later))
+          .as(text(err))
+          .isZero();
+      assertThat(text(out)).contains("already signed");
+      assertThat(again).hasSameBinaryContentAs(two);
+    }
+    assertThat(counting.signed).hasSize(signed);
+  }
+
+  @Test
+  void theRecordIsThePredecessor() throws Exception {
+    Path one = first(registry, draftJson(5, BASE, "S-H"));
+    Path two = directory.resolve("two.bin");
+    String next = draftJson(6, BASE, "S-H", "S-C");
+    assertThat(signWithRecord(draftJson(6, BASE, "S-H"), two)).as(text(err)).isZero();
+    assertThat(text(err)).doesNotContain("no policy is recorded");
+    Path never = directory.resolve("never.bin");
+
+    assertThat(signWithRecord(draftJson(7, BASE, "S-H"), never, "--first")).isEqualTo(1);
+    assertThat(text(err)).contains("--first is refused", "epoch 6");
+    assertThat(signWithRecord(draftJson(7, BASE, "S-H"), never, "--previous", one.toString()))
+        .isEqualTo(1);
+    assertThat(text(err)).contains("not the one last signed");
+    for (String draft :
+        List.of(
+            draftJson(6, with(BASE, "L-H2 SUNSET"), "S-H"),
+            draftJson(5, BASE, "S-H"),
+            draftJson(4, BASE, "S-H"))) {
+      assertThat(signWithRecord(draft, never)).isEqualTo(1);
+      assertThat(text(err)).contains("epoch must be higher");
+    }
+    assertThat(never).doesNotExist();
+    assertThat(signWithRecord(draftJson(7, BASE, "S-H"), never, "--previous", two.toString()))
+        .as(text(err))
+        .isZero();
+  }
+
+  @Test
+  void aRecordThatCannotBeTrustedStopsTheRun() throws Exception {
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path record = recordOf(TestRoots.TESTNET);
+    byte[] good = Files.readAllBytes(record);
+    byte[] tampered = good.clone();
+    tampered[tampered.length - 1] ^= 1;
+    Path never = directory.resolve("never.bin");
+
+    for (byte[] content : List.of(new byte[0], "junk".getBytes(), tampered)) {
+      Files.write(record, content);
+      assertThat(signWithRecord(draftJson(2, BASE, "S-H"), never, "--previous", one.toString()))
+          .isEqualTo(1);
+      assertThat(text(err)).contains("the policy recorded for these keys");
+    }
+    Files.delete(record);
+    Files.createDirectory(record);
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), never, "--first")).isEqualTo(1);
+    assertThat(text(err)).contains("cannot read the record");
+    Files.delete(record);
+    Files.createSymbolicLink(record, directory.resolve("nowhere"));
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), never, "--first")).isEqualTo(1);
+    Files.delete(record);
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), never)).isEqualTo(1);
+    assertThat(text(err)).contains("--previous or --first is needed");
+    assertThat(never).doesNotExist();
+  }
+
+  @Test
+  void aPolicyIsRecordedBeforeItIsHandedOut() throws Exception {
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path record = recordOf(TestRoots.TESTNET);
+    Path target = directory.resolve("two.bin");
+
+    // the target appears while signing: it is kept, and the record has the new policy
+    counting.duringNextSign = () -> write(target, "keep");
+    assertThat(signNext(registry, draftJson(2, BASE, "S-H"), one, target)).isEqualTo(1);
+    assertThat(text(err)).contains("--out exists and is not overwritten");
+    assertThat(Files.readString(target)).isEqualTo("keep");
+    assertThat(PolicySigning.describe(registry, Files.readAllBytes(record))).contains("epoch: 2");
+    try (var files = Files.list(directory)) {
+      assertThat(files.map(Path::toString)).noneMatch(name -> name.endsWith(".tmp"));
+    }
+
+    // the record cannot be written: nothing is handed out
+    Path three = directory.resolve("three.bin");
+    Files.delete(record);
+    counting.duringNextSign =
+        () -> {
+          write(record.resolve("in-the-way"), "");
+        };
+    assertThat(signWithRecord(draftJson(3, BASE, "S-H"), three, "--first")).isEqualTo(1);
+    assertThat(text(err)).contains("cannot write the record");
+    assertThat(three).doesNotExist();
+  }
+
+  private static void write(Path file, String content) {
+    try {
+      Files.createDirectories(file.getParent());
+      Files.writeString(file, content);
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+  }
+
+  @Test
+  void aSecondRunCannotSignAtTheSameTime() throws Exception {
+    Path keys = keys(TestRoots.TESTNET);
+    Path link = Files.createSymbolicLink(directory.resolve("linked-keys.json"), keys);
+    ByteArrayOutputStream second = new ByteArrayOutputStream();
+    int[] code = new int[1];
+    counting.duringNextSign =
+        () ->
+            code[0] =
+                PolicyTool.run(
+                    new String[] {
+                      "sign",
+                      "--draft",
+                      "baseline",
+                      "--keys",
+                      link.toString(),
+                      "--first",
+                      "--out",
+                      directory.resolve("second.bin").toString()
+                    },
+                    registry,
+                    stream(second),
+                    stream(second),
+                    CLOCK);
+    Path target = directory.resolve("one.bin");
+
+    assertThat(signWithRecord(draftJson(1, BASE, "S-H"), target, "--first")).isZero();
+
+    assertThat(code[0]).isEqualTo(1);
+    assertThat(text(second)).contains("another run is signing");
+    assertThat(directory.resolve("second.bin")).doesNotExist();
+    // released again
+    assertThat(signWithRecord(draftJson(2, BASE, "S-H"), directory.resolve("two.bin")))
+        .as(text(err))
+        .isZero();
+  }
+
+  @Test
+  void aSignatureThatDoesNotVerifyIsNeitherRecordedNorWritten() throws Exception {
+    counting.wrongSignatures = true;
+    Path target = directory.resolve("never.bin");
+
+    assertThat(signWithRecord(draftJson(1, BASE, "S-H"), target, "--first")).isEqualTo(1);
+
+    assertThat(text(err)).contains("do not verify");
+    assertThat(target).doesNotExist();
+    assertThat(recordOf(TestRoots.TESTNET)).doesNotExist();
+  }
+
+  @Test
+  void nothingAnUnexpectedExceptionSaysIsPrinted() throws Exception {
+    String key = base64Keys(TestRoots.TESTNET).get(0);
+    Path target = directory.resolve("never.bin");
+
+    counting.signFailure = new IllegalArgumentException(key);
+    assertThat(signWithRecord(draftJson(1, BASE, "S-H"), target, "--first")).isEqualTo(1);
+    assertThat(text(err)).contains("refused while signing");
+    assertNoKeyIn(text(out) + text(err));
+
+    Clock broken =
+        new Clock() {
+          @Override
+          public java.time.ZoneId getZone() {
+            return ZoneOffset.UTC;
+          }
+
+          @Override
+          public Clock withZone(java.time.ZoneId zone) {
+            return this;
+          }
+
+          @Override
+          public Instant instant() {
+            throw new IllegalStateException(key);
+          }
+        };
+    err.reset();
+    String[] args = {
+      "sign",
+      "--draft",
+      "baseline",
+      "--keys",
+      keys(TestRoots.TESTNET).toString(),
+      "--first",
+      "--out",
+      target.toString()
+    };
+    assertThat(PolicyTool.run(args, registry, stream(out), stream(err), broken)).isEqualTo(1);
+    assertThat(text(err)).contains("error: IllegalStateException");
+    assertNoKeyIn(text(out) + text(err));
+  }
+
+  @Test
+  void theKeyFileMustHoldTheKeysItNames() throws Exception {
+    TestRoots.TestRoot root = TestRoots.TESTNET;
+    List<String> keys = base64Keys(root);
+    byte[] flipped = Base64.getDecoder().decode(keys.get(0));
+    flipped[0] ^= 1;
+    List<String> damaged = List.of(Base64.getEncoder().encodeToString(flipped), keys.get(1));
+    Path target = directory.resolve("never.bin");
+
+    for (String content :
+        List.of(
+            keyJson(root, damaged),
+            keyJson(root.profileId(), keys, base64PublicKeys(TestRoots.PRODUCTION)),
+            keyJson(root.profileId(), keys, base64PublicKeys(root).subList(0, 1)))) {
+      int code =
+          run(
+              registry,
+              "sign",
+              "--draft",
+              "baseline",
+              "--keys",
+              file("damaged.json", content),
+              "--first",
+              "--out",
+              target);
+      assertThat(code).isEqualTo(1);
+      assertThat(text(err)).contains("do not belong to its private keys");
+    }
+    assertThat(counting.signed).isEmpty();
+  }
+
+  @Test
+  void theEpochRisesInSmallSteps() throws Exception {
+    Path never = directory.resolve("never.bin");
+    for (long epoch : new long[] {1_000_001, Long.MAX_VALUE}) {
+      assertThat(signWithRecord(draftJson(epoch, BASE, "S-H"), never, "--first")).isEqualTo(1);
+      assertThat(text(err)).contains("at most 1000000");
+    }
+    Path previous = first(registry, draftJson(1_000_000, BASE, "S-H"));
+    assertRefused(previous, draftJson(1_001_001, BASE, "S-H"), "at most 1000 above");
+    assertRefused(previous, draftJson(Long.MAX_VALUE, BASE, "S-H"), "at most 1000 above");
+    assertThat(
+            signNext(
+                registry,
+                draftJson(1_001_000, BASE, "S-H"),
+                previous,
+                directory.resolve("next.bin")))
+        .as(text(err))
+        .isZero();
+  }
+
+  private void assertBreaks(String[] before, String... after) throws IOException {
+    Path previous = directory.resolve("before.bin");
+    Files.deleteIfExists(previous);
+    forget(TestRoots.TESTNET);
+    assertThat(
+            signWithRecord(
+                draftJson(1, BASE, before), previous, "--first", "--allow-signature-break"))
+        .as(text(err))
+        .isZero();
+
+    assertRefused(previous, draftJson(2, BASE, after), "--allow-signature-break");
+
+    Path forced = directory.resolve("forced.bin");
+    Files.deleteIfExists(forced);
+    assertThat(signWithRecord(draftJson(2, BASE, after), forced, "--allow-signature-break"))
+        .as(text(err))
+        .isZero();
+    assertThat(text(err)).contains("warning: the node signature sets break with");
+  }
+
+  @Test
+  void signatureSetsDoNotBreakWithoutBeingAskedTo() throws Exception {
+    // what nodes run is not accepted any more
+    assertBreaks(new String[] {"S-H"}, "S-C");
+    assertBreaks(new String[] {"S-H", "S-C"}, "S-C");
+    // no new set is part of what nodes run
+    assertBreaks(new String[] {"S-C"}, "S-H");
+    // an entry does without what every entry required
+    assertBreaks(new String[] {"S-H"}, "S-H", "S-C");
+
+    // adding first and removing later is the ordinary way
+    Path previous = first(registry, draftJson(1, BASE, "S-H"));
+    forget(TestRoots.TESTNET);
+    Path never = directory.resolve("never.bin");
+    assertThat(signWithRecord(draftJson(1, BASE, "S-C"), never, "--first")).isEqualTo(1);
+    assertThat(text(err)).contains("of the built-in baseline", "--allow-signature-break");
+    assertThat(
+            signNext(registry, draftJson(2, BASE, "S-H"), previous, directory.resolve("same.bin")))
+        .as(text(err))
+        .isZero();
+  }
+
+  @Test
+  void theFirstSuiteOfALayerWasInUseBefore() throws Exception {
+    List<String> before =
+        List.of(
+            "L-H1 PREFERRED",
+            "L-H2 FORBIDDEN",
+            "O-C1 PREFERRED",
+            "O-C2 FORBIDDEN",
+            "E-C1 PREFERRED");
+    Path previous = first(registry, draftJson(1, before, "S-H"));
+
+    assertRefused(
+        previous,
+        draftJson(2, with(before, "L-H1 FORBIDDEN", "L-H2 ACTIVE"), "S-H"),
+        "L-H2 becomes the first LINK suite");
+    assertRefused(
+        previous,
+        draftJson(2, with(before, "O-C1 SUNSET", "O-C2 ACTIVE"), "S-H"),
+        "O-C2 becomes the first ONION suite");
+    // offered beside the old one is the step before
+    assertThat(
+            signNext(
+                registry,
+                draftJson(2, with(before, "L-H2 ACTIVE"), "S-H"),
+                previous,
+                directory.resolve("added.bin")))
+        .as(text(err))
+        .isZero();
+  }
+
+  @Test
+  void aFirstPolicyIsComparedWithTheBaseline() throws Exception {
+    SuiteRegistry wide = withSuites(counting, 1);
+    Path target = directory.resolve("never.bin");
+
+    int code =
+        run(
+            wide,
+            "sign",
+            "--draft",
+            file("draft.json", draftJson(7, with(BASE, "L-X1 PREFERRED"), "S-H")),
+            "--keys",
+            keys(TestRoots.TESTNET),
+            "--first",
+            "--out",
+            target);
+
+    assertThat(code).isEqualTo(1);
+    assertThat(text(err)).contains("L-X1 becomes PREFERRED", "the built-in baseline");
+    assertThat(counting.signed).isEmpty();
+  }
+
+  @Test
+  void aNameTwiceIsRefused() throws Exception {
+    String good = draftJson(2, BASE, "S-H");
+    Path previous = first(registry, draftJson(1, BASE, "S-H"));
+
+    assertRefused(
+        previous, good.replace("\"epoch\":2", "\"epoch\":2,\"epoch\":77"), "cannot read the draft");
+    assertRefused(
+        previous,
+        good.replace("\"state\":\"ACTIVE\"", "\"state\":\"ACTIVE\",\"state\":\"FORBIDDEN\""),
+        "cannot read the draft");
+    assertRefused(
+        previous,
+        good.replace("\"epoch\":2", "\"epoch\":2,\"epo\\u0063h\":3"),
+        "cannot read the draft");
+  }
+
+  @Test
+  void sunsetHintsAndTheClockAreChecked() throws Exception {
+    Path previous = first(registry, draftJson(1, BASE, "S-H"));
+    String sunset = draftJson(2, with(BASE, "L-H2 SUNSET"), "S-H");
+
+    assertRefused(
+        previous,
+        sunset.replace("\"state\":\"SUNSET\"", "\"state\":\"SUNSET\",\"sunsetHint\":-5"),
+        "negative sunsetHint of suite 'L-H2'");
+
+    String misplaced =
+        draftJson(2, BASE, "S-H")
+            .replace("\"state\":\"ACTIVE\"", "\"state\":\"ACTIVE\",\"sunsetHint\":5");
+    String[] args = {
+      "sign",
+      "--draft",
+      file("draft.json", misplaced).toString(),
+      "--keys",
+      keys(TestRoots.TESTNET).toString(),
+      "--out",
+      directory.resolve("hinted.bin").toString()
+    };
+    err.reset();
+    Clock earlier = Clock.offset(CLOCK, java.time.Duration.ofDays(-1));
+    assertThat(PolicyTool.run(args, registry, stream(out), stream(err), earlier)).isZero();
+    assertThat(text(err)).contains("sunsetHint on a suite that is not SUNSET", "check the clock");
   }
 }

@@ -331,13 +331,17 @@ because of its size), `pow-nonce-short` (7 bytes that meet the proof of work),
 ### `policy.json`
 
 **All keys in this file are test keys.** Their seeds are derived from public text, so anybody has
-the private keys. No build may trust these roots outside tests and the lab.
+the private keys. No build may trust these roots outside tests and the lab. There are two test
+testnet roots, both for tests only: root 0 of this file and the one the Java tests make themselves
+(`TestRoots`).
 
 The messages are `CryptoPolicy` and `SignedPolicy` of `crypto.proto`. AlgIds and suite ids are
 four lower-case hex digits; `epoch` and `floor` are JSON numbers that a reader must take as 64-bit
-integers (some are above 2^53).
+integers (some are above 2^53). The first policy is the baseline a node of this build ships
+(`crypto-policy-baseline.json`), signed by root 0.
 
-Top level: `file`, `derivation`, `warning`, `limits`, `shippedSuites` (per layer the suite ids the
+Top level: `file`, `derivation`, `warning`, `limits` (the limits below and `signatureBytes`, the
+signature length per AlgId of a root), `shippedSuites` (per layer the suite ids the
 receiver of this file ships; `0100` is the LINK row without a KEM), `roots`, `policies`, `cases`.
 
 | `roots[i]` | Meaning |
@@ -379,9 +383,9 @@ whether an identity may sign with exactly these) and `selections` (`layer`, `off
 - A shipped suite without a rule is `FORBIDDEN`.
 - A LINK row without a KEM (`0100`) is `FORBIDDEN` under every policy.
 - A rule for a suite the receiver does not ship is ignored. A missing `suite_id` is the id 0.
-- Within one state the order of the rules decides. The offer order is `PREFERRED`, `ACTIVE`, then
-  (testnet) `EXPERIMENTAL`; the acceptance order is `PREFERRED`, `ACTIVE`, `SUNSET`, then (testnet)
-  `EXPERIMENTAL`.
+- The offer order is `PREFERRED`, `ACTIVE`, then (testnet) `EXPERIMENTAL`; the acceptance order is
+  `PREFERRED`, `ACTIVE`, `SUNSET`, then (testnet) `EXPERIMENTAL`. Within one state, and only there,
+  the order of the rules decides, not the suite id.
 - The accepting side selects the first suite of its acceptance order that the peer offered.
 - A layer is unusable if no shipped suite of it is `PREFERRED` or `ACTIVE`; `EXPERIMENTAL` does
   not count. An unusable layer means "update required".
@@ -412,12 +416,15 @@ unknown fields, groups and nesting apply. In addition:
 Malformed: `root_profile` outside 1 to `0xFFFF`; `epoch` outside 1 to 2^63−1; `issued_at` above
 2^63−1; no `node_sig_sets`; a suite id above `0xFFFF`; two rules for one suite id, shipped or not;
 a signature set that is empty, not strictly ascending or has an id above `0xFFFF`. In the envelope:
-`root_sigs` with an id above `0xFFFF` or not strictly ascending.
+`root_sigs` with an id above `0xFFFF` or not strictly ascending. A receiver reports a
+`root_profile` outside its range as `WRONG_ROOT`: it compares the value with its own root before it
+looks at the content.
 
 | Limit | Value |
 | --- | --- |
 | `SignedPolicy` | at most 40960 bytes |
 | `root_sigs` | at most 8 entries |
+| Signature of a root key | exactly 64 bytes (Ed25519, `0201`), 29792 bytes (SLH-DSA-SHA2-256s, `0210`) |
 | `rules` | at most 64 |
 | `node_sig_sets` | at most 8 |
 | AlgIds of one signature set | at most 8 |
@@ -434,32 +441,64 @@ a signature set that is empty, not strictly ascending or has an id above `0xFFFF
 | `root_profile` is that of the receiver's root | `WRONG_ROOT` |
 | `epoch` is not below the effective one | `LOWER_EPOCH` |
 | Same epoch and the same `policy` bytes: nothing changes, signatures are not looked at | `SAME` |
-| `epoch` is above that of a stored policy the receiver cannot use (no case) | `SUPERSEDED` |
+| `epoch` is above that of a stored policy the receiver cannot use; one older than the effective policy is merely outdated and blocks nothing (no case) | `SUPERSEDED` |
 | Content and limits | `MALFORMED`, `TOO_LARGE` |
 | Exactly one signature of the right length per algorithm of the root profile | `SIGNATURE_SHAPE` |
 | The signatures, ascending by AlgId: Ed25519 first, SLH-DSA only if it verified | `BAD_SIGNATURE` |
 
 #### Two policies of one epoch
 
-The effective policy stays. Another policy of its epoch is first checked with the cheap signature
-alone (Ed25519). If that verifies, a second policy of the epoch is suspected and reported
-(`EQUIVOCATION`); if all signatures verify, it is proven. The full verifications this can cause are
-bounded per epoch, none follows a proof; the node's default is at most 4. Both states are kept for
-the highest such epoch only. The next higher epoch is judged as usual.
+The effective policy stays. Another policy of its epoch, with content and signature shape in
+order, is first checked with the cheap signature alone (Ed25519). If that fails, the answer is
+`BAD_SIGNATURE` and nothing is noted. If it verifies, a second policy of the epoch is suspected and
+noted, and all signatures are verified:
+
+| Full verification | Answer | Noted |
+| --- | --- | --- |
+| all signatures verify | `EQUIVOCATION` | proven |
+| one fails | `BAD_SIGNATURE` | suspected |
+| not made: the epoch is proven already or its budget is spent | `EQUIVOCATION` | as before |
+
+The full verifications this can cause are bounded per epoch, none follows a proof; the node's
+default is at most 4. Both states are kept for the highest such epoch only. Neither the bound nor
+"none follows a proof" has a case, because every case starts fresh. The next higher epoch is judged
+as usual.
+
+#### Judging the sender
+
+A receiver that penalises the sender of a policy, in memory only, goes by the class of the
+outcome. The epoch of the delivered policy is 0 if it could not be read.
+
+| `reason` | Counts against the sender |
+| --- | --- |
+| `MALFORMED`, `SIGNATURE_SHAPE`, `BAD_SIGNATURE` | always |
+| `LOWER_EPOCH`, `BELOW_FLOOR` | only if the sender had announced a higher epoch than the delivered one |
+| `TOO_LARGE`, `WRONG_ROOT`, `SAME`, `EQUIVOCATION`, `SUPERSEDED`, `APPLIED`, `NOT_STORED` | never |
 
 #### Cases
 
 A case describes a receiver and what it is handed: `root` (index into `roots`, the one it trusts),
 `floor` (the lowest epoch it accepts), `effective` (index into `policies` of the policy in effect,
 or `null` if it has none yet), `policy` (index of the base) and `edits` on that policy's
-`signedPolicy` (the edits of `key-bundle.json`). Then `expect`, `reason`, `beforeSignatures` and
-`description`. Every case starts from a receiver that has seen nothing else.
+`signedPolicy` (the edits of `key-bundle.json`). Then `expect`, `reason`, `verified`,
+`countsAgainstSender` and `description`. Every case starts from a receiver that has seen nothing
+else.
+
+No case has an effective policy below the floor: a receiver never puts such a policy into effect.
 
 `expect` is `apply` (the policy takes effect; the receiver then holds `signedPolicy` of the base,
-byte for byte), `same` or `reject` (in both the effective policy is unchanged). `expect` and
-`beforeSignatures` are binding: with `true` no signature is verified, with `false` at least one is.
-The test of a verifier has to count its verifications. `reason` is the name of the Java outcome and
-is not binding.
+byte for byte), `same` or `reject` (in both the effective policy is unchanged).
+
+`verified` lists the AlgIds of the signature verifications the case causes, in the order in which
+they start; `[]` means that no signature is looked at. A verification of the same algorithm over
+the same policy a second time (the cheap check of a second policy of an epoch, then the full one)
+is listed once. The test of a verifier has to record its verifications.
+
+`countsAgainstSender` is the judgement for a sender that had announced a higher epoch than the
+delivered one.
+
+`expect`, `verified` and `countsAgainstSender` are binding. `reason` is the name of the Java
+outcome; binding is only the row of "Judging the sender" it belongs to.
 
 ### `policy-root-testnet.json`
 
