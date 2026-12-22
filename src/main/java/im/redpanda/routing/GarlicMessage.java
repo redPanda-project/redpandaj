@@ -419,6 +419,12 @@ public class GarlicMessage extends Flaschenpost {
     return GMType.GARLIC_MESSAGE;
   }
 
+  /**
+   * Two garlic messages are equal if they are the same layer as addressed on the wire: same
+   * destination, ephemeral public key, nonce and ciphertext. This is the dedup key of the {@link
+   * GMStoreManager}; the destination is part of it so that a copy carrying another destination does
+   * not mark the genuine layer as already seen.
+   */
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -430,6 +436,9 @@ public class GarlicMessage extends Flaschenpost {
 
     GarlicMessage that = (GarlicMessage) o;
 
+    if (!Objects.equals(destination, that.destination)) {
+      return false;
+    }
     if (!Arrays.equals(ephemeralPublicKey, that.ephemeralPublicKey)) {
       return false;
     }
@@ -441,7 +450,8 @@ public class GarlicMessage extends Flaschenpost {
 
   @Override
   public int hashCode() {
-    int result = Arrays.hashCode(ephemeralPublicKey);
+    int result = Objects.hashCode(destination);
+    result = 31 * result + Arrays.hashCode(ephemeralPublicKey);
     result = 31 * result + Arrays.hashCode(nonce);
     result = 31 * result + Arrays.hashCode(encryptedInformation);
     return result;
