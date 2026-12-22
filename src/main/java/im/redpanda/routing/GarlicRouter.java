@@ -34,6 +34,9 @@ import lombok.extern.slf4j.Slf4j;
  *       packet_id, but their length is physically bounded by the layer count: every layer costs 85
  *       bytes of the fixed 2048-byte packet, so a sender cannot construct unbounded relay loops.
  *       The packet intentionally carries no hop counter (it would leak the position in the path).
+ *   <li>Layer dedup (T210): a layer addressed to us is additionally deduplicated on its ephemeral
+ *       public key + nonce, which the AEAD binds. The key is recorded after the layer authenticated
+ *       and before its command runs.
  *   <li>If {@code next_hop} is not us, the packet is routed unchanged toward {@code next_hop}
  *       (Kademlia step between garlic hops).
  *   <li>If it is us, the layer is peeled: {@code CMD_FORWARD} rebuilds a fresh 2048-byte packet
@@ -118,6 +121,10 @@ public final class GarlicRouter {
     } catch (GeneralSecurityException e) {
       // not encrypted to us or tampered with — drop silently, never flood-forward
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
+      return;
+    }
+    if (GMStoreManager.putV2Layer(fp.layerReplayKey())) {
+      log.debug("dropping already processed flaschenpost v2 layer (packet {})", fp.getPacketId());
       return;
     }
 
