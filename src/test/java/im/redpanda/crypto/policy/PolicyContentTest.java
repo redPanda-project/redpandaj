@@ -35,6 +35,13 @@ class PolicyContentTest {
     return PolicyContent.decode(SUITES, message.build().toByteArray());
   }
 
+  private static void assertTooLarge(CryptoPolicy.Builder message) {
+    assertThatThrownBy(() -> decode(message))
+        .isInstanceOfSatisfying(
+            PolicyException.class,
+            e -> assertThat(e.decision()).isEqualTo(PolicyDecision.TOO_LARGE));
+  }
+
   private static void assertMalformed(CryptoPolicy.Builder message) {
     assertThatThrownBy(() -> decode(message))
         .isInstanceOfSatisfying(
@@ -103,9 +110,9 @@ class PolicyContentTest {
     IntStream.range(0, 8).forEach(i -> full.addNodeSigSets(eight));
     assertThat(decode(full).rules()).hasSize(64);
 
-    assertMalformed(full.clone().addRules(SuiteRule.newBuilder().setSuiteId(64)));
-    assertMalformed(full.clone().addNodeSigSets(eight));
-    assertMalformed(valid().addNodeSigSets(eight.clone().addAlgIds(9)));
+    assertTooLarge(full.clone().addRules(SuiteRule.newBuilder().setSuiteId(64)));
+    assertTooLarge(full.clone().addNodeSigSets(eight));
+    assertTooLarge(valid().addNodeSigSets(eight.clone().addAlgIds(9)));
   }
 
   @Test
@@ -125,7 +132,7 @@ class PolicyContentTest {
     assertThat(PolicyEnvelope.decode(SUITES, wire).rootSigs().size()).isEqualTo(8);
 
     byte[] nine = message.addRootSigs(Signature.newBuilder().setAlgId(9)).build().toByteArray();
-    assertThatThrownBy(() -> PolicyEnvelope.decode(SUITES, nine)).hasMessageContaining("MALFORMED");
+    assertThatThrownBy(() -> PolicyEnvelope.decode(SUITES, nine)).hasMessageContaining("TOO_LARGE");
     byte[] large = new byte[SUITES.policyLimits().maxSignedPolicyBytes() + 1];
     assertThatThrownBy(() -> PolicyEnvelope.decode(SUITES, large))
         .hasMessageContaining("TOO_LARGE");

@@ -124,7 +124,11 @@ class PolicyViewTest {
   @Test
   void theAcceptingSideSelectsInItsOwnOrder() {
     AppliedPolicy view =
-        view(testnet, rule(L_H1, SuiteState.SUNSET), rule(L_H2, SuiteState.ACTIVE));
+        view(
+            testnet,
+            rule(L_H1, SuiteState.SUNSET),
+            rule(L_H2, SuiteState.ACTIVE),
+            rule(O_C1, SuiteState.ACTIVE));
     SuiteId unknown = SuiteId.of(0x0199);
 
     assertThat(SuiteSelector.offer(view, Layer.LINK)).containsExactly(L_H2);
@@ -133,7 +137,11 @@ class PolicyViewTest {
     assertThat(SuiteSelector.select(List.of(L_H1), view, Layer.LINK)).contains(L_H1);
     assertThat(SuiteSelector.select(List.of(unknown, L_P23, O_C1), view, Layer.LINK)).isEmpty();
     assertThat(SuiteSelector.select(List.of(), view, Layer.LINK)).isEmpty();
-    assertThat(SuiteSelector.stillAcceptable(L_H1, view)).isTrue();
-    assertThat(SuiteSelector.stillAcceptable(L_P23, view)).isFalse();
+    assertThat(SuiteSelector.stillAcceptable(L_H1, view, Layer.LINK)).isTrue();
+    assertThat(SuiteSelector.stillAcceptable(L_P23, view, Layer.LINK)).isFalse();
+    // usable in its own layer is not usable in another one
+    assertThat(view.accepts(O_C1)).isTrue();
+    assertThat(SuiteSelector.stillAcceptable(O_C1, view, Layer.ONION)).isTrue();
+    assertThat(SuiteSelector.stillAcceptable(O_C1, view, Layer.LINK)).isFalse();
   }
 }

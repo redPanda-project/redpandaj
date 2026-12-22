@@ -104,10 +104,12 @@ public final class PolicyContent {
         || message.getRootProfile() > MAX_ROOT_PROFILE
         || message.getEpoch() <= 0
         || message.getIssuedAt() < 0
-        || message.getRulesCount() > limits.maxRules()
-        || message.getNodeSigSetsCount() == 0
-        || message.getNodeSigSetsCount() > limits.maxSigSets()) {
+        || message.getNodeSigSetsCount() == 0) {
       throw new PolicyException(PolicyDecision.MALFORMED);
+    }
+    if (message.getRulesCount() > limits.maxRules()
+        || message.getNodeSigSetsCount() > limits.maxSigSets()) {
+      throw new PolicyException(PolicyDecision.TOO_LARGE);
     }
     try {
       return new PolicyContent(
@@ -140,8 +142,11 @@ public final class PolicyContent {
       throws PolicyException, MalformedCryptoMessageException {
     List<List<AlgId>> sets = new ArrayList<>();
     for (SigSet entry : entries) {
-      if (entry.getAlgIdsCount() == 0 || entry.getAlgIdsCount() > limits.maxSigSetAlgorithms()) {
+      if (entry.getAlgIdsCount() == 0) {
         throw new PolicyException(PolicyDecision.MALFORMED);
+      }
+      if (entry.getAlgIdsCount() > limits.maxSigSetAlgorithms()) {
+        throw new PolicyException(PolicyDecision.TOO_LARGE);
       }
       List<AlgId> set = new ArrayList<>();
       int previous = -1;
