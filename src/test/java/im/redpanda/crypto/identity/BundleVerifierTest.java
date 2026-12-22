@@ -618,7 +618,7 @@ class BundleVerifierTest {
   }
 
   @Test
-  void aSnapshotRestoresCachedBundlesAndTombstonesWithoutVerifying() throws Exception {
+  void aSnapshotRestoresCachedBundlesAndTombstones() throws Exception {
     limits(1, 8, 8);
     Identity a = new Identity(1);
     Identity b = new Identity(2);
@@ -633,6 +633,9 @@ class BundleVerifierTest {
     restarted.restore(snapshot);
     verifier = restarted;
 
+    // the one cached bundle is verified again, the tombstone has nothing to verify
+    assertThat(counting.verified).containsExactly(ED25519, ML_DSA, SLH_DSA);
+    counting.verified.clear();
     assertThat(verifier.find(a.fingerprint())).isEmpty();
     assertThat(verifier.find(b.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wireB);
     assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
@@ -678,6 +681,78 @@ class BundleVerifierTest {
   }
 
   @Test
+  void aStoredBundleWithABadSignatureLeavesTheTombstoneAndAGoodCopyIsCachedAgain()
+      throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    BundleCacheSnapshot.Entry entry = verifier.snapshot().entries().get(0);
+    BundleCacheSnapshot damaged =
+        new BundleCacheSnapshot(
+            List.of(
+                new BundleCacheSnapshot.Entry(
+                    entry.fingerprint(),
+                    entry.seq(),
+                    entry.bundleHash(),
+                    entry.keepUntil(),
+                    corrupted(entry.signedBundle(), 2))));
+    limits(8, 8, 8);
+    verifier.restore(damaged);
+    counting.verified.clear();
+
+    assertThat(verifier.find(a.fingerprint())).isEmpty();
+    assertThat(verifier.snapshot().entries()).hasSize(1);
+    assertThat(verifier.snapshot().entries().get(0).signedBundle()).isNull();
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(accepted(wire)).isEqualTo(3);
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(wire);
+    assertThat(verifier.snapshot().entries().get(0).signedBundle()).isEqualTo(wire);
+  }
+
+  @Test
+  void bytesThatDoNotMatchTheirEntryAreNotRestored() throws Exception {
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5));
+    BundleCacheSnapshot.Entry good = verifier.snapshot().entries().get(0);
+    byte[] otherFingerprint = good.fingerprint();
+    otherFingerprint[0] ^= 1;
+    byte[] otherHash = good.bundleHash();
+    otherHash[0] ^= 1;
+    byte[] wire = good.signedBundle();
+    List<BundleCacheSnapshot.Entry> mismatches =
+        List.of(
+            new BundleCacheSnapshot.Entry(
+                otherFingerprint, 5, good.bundleHash(), good.keepUntil(), wire),
+            new BundleCacheSnapshot.Entry(
+                good.fingerprint(), 6, good.bundleHash(), good.keepUntil(), wire),
+            new BundleCacheSnapshot.Entry(good.fingerprint(), 5, otherHash, good.keepUntil(), wire),
+            new BundleCacheSnapshot.Entry(
+                good.fingerprint(), 5, good.bundleHash(), NOT_AFTER - 1, wire));
+
+    for (BundleCacheSnapshot.Entry mismatch : mismatches) {
+      limits(8, 8, 8);
+      verifier.restore(new BundleCacheSnapshot(List.of(mismatch)));
+
+      assertThat(verifier.snapshot().entries()).hasSize(1);
+      assertThat(verifier.snapshot().entries().get(0).signedBundle()).isNull();
+    }
+  }
+
+  @Test
+  void restoreLeavesAKnownIdentityAsItIs() throws Exception {
+    Identity a = new Identity(1);
+    verifier.verify(a.bundle(5));
+    BundleCacheSnapshot older = verifier.snapshot();
+    byte[] newer = a.bundle(6);
+    verifier.verify(newer);
+
+    verifier.restore(older);
+
+    assertThat(verifier.find(a.fingerprint()).orElseThrow().signedBundle()).isEqualTo(newer);
+    assertRejected(a.bundle(5), Reason.SEQ_NOT_HIGHER, 0);
+  }
+
+  @Test
   void restoreKeepsToTheLimits() throws Exception {
     Identity a = new Identity(1);
     Identity b = new Identity(2);
@@ -689,6 +764,8 @@ class BundleVerifierTest {
 
     limits(1, 1, 8);
     verifier.restore(snapshot);
+    // no more bundles are verified than the cache can hold
+    assertThat(counting.verified).containsExactly(ED25519, ML_DSA, SLH_DSA);
 
     assertThat(verifier.snapshot().entries())
         .hasSize(2)

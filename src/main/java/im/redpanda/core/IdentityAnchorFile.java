@@ -11,6 +11,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -18,7 +19,8 @@ import java.util.Optional;
 
 /**
  * The node's own identity anchor, keys and bundle as {@code identityAnchor<port>.json}. An
- * unreadable file is reported and left as it is: replacing it would replace the identity.
+ * unreadable file is reported and left as it is: replacing it would replace the identity. A
+ * symbolic link in its place counts as unreadable, whether or not its target exists.
  */
 public final class IdentityAnchorFile implements IdentityStore {
 
@@ -38,8 +40,11 @@ public final class IdentityAnchorFile implements IdentityStore {
   @Override
   public Optional<IdentityState> load() throws StoreException {
     // notExists, not !exists: a file that cannot even be looked at is not an absent one
-    if (Files.notExists(file.toPath())) {
+    if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
       return Optional.empty();
+    }
+    if (Files.isSymbolicLink(file.toPath())) {
+      throw new StoreException(file + " is a symbolic link; it is kept and not followed");
     }
     try {
       JsonObject json = StateFormat.parse(Files.readAllBytes(file.toPath()), FORMAT, VERSION);

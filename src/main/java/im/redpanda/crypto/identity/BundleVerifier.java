@@ -11,6 +11,7 @@ import im.redpanda.crypto.suite.SuiteRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,8 +32,8 @@ import java.util.TreeMap;
  *   <li>the negative cache: hashes of {@code SignedKeyBundle} bytes with a bad anchor signature.
  * </ul>
  *
- * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} blocks for as long
- * as that takes: never call it on the selector thread.
+ * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} and {@link #restore}
+ * block for as long as that takes: never call them on the selector thread.
  *
  * <p>The work is not limited here: threads that deliver the same bytes at once each verify them,
  * and every bundle with a new identity and proof of work is verified in full. The caller must bound
@@ -171,59 +172,80 @@ public final class BundleVerifier {
 
   /**
    * Takes over a stored snapshot, within the limits of this build. An entry whose retention has
-   * passed or that is malformed is dropped. Bytes that no longer match their entry, or have
-   * expired, leave the tombstone. Signatures are not verified again: the store is the node's own.
-   * Identities that are already known are left as they are.
+   * passed or that is malformed is dropped. Bytes that do not match their entry, whose anchor
+   * signatures do not verify or that have expired leave the tombstone, so that a good copy is
+   * accepted and cached again. Identities that are already known are left as they are.
+   *
+   * <p>Verifies the anchor signatures of up to {@code bundleCacheEntries} bundles, about 2 ms each:
+   * never call it on the selector thread.
    */
-  public synchronized void restore(BundleCacheSnapshot snapshot) {
+  public void restore(BundleCacheSnapshot snapshot) {
     long now = clock.unixSeconds();
-    for (BundleCacheSnapshot.Entry stored : snapshot.entries()) {
-      byte[] fingerprintBytes = stored.fingerprint();
-      byte[] bundleHash = stored.bundleHash();
-      if (fingerprintBytes.length != Fingerprint.LENGTH
-          || bundleHash.length != digest.length()
-          || stored.seq() <= 0
-          || stored.keepUntil() <= now) {
-        continue;
+    List<BundleCacheSnapshot.Entry> entries = snapshot.entries();
+    VerifiedBundle[] usable = new VerifiedBundle[entries.size()];
+    int left = limits.bundleCacheEntries();
+    // from the end: the most recently used bundles are last
+    for (int i = entries.size() - 1; i >= 0 && left > 0; i--) {
+      if (entries.get(i).signedBundle() != null) {
+        usable[i] = restored(entries.get(i), now);
+        left--;
       }
-      Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
-      if (known.containsKey(fingerprint)) {
-        continue;
-      }
-      Known entry = new Known(fingerprint);
-      entry.seq = stored.seq();
-      entry.bundleHash = ByteBuffer.wrap(bundleHash);
-      entry.keepUntil = stored.keepUntil();
-      known.put(fingerprint, entry);
-      VerifiedBundle usable = restored(entry, stored.signedBundle(), now);
-      if (usable == null) {
-        bury(entry);
-        continue;
-      }
-      cache.put(fingerprint, usable);
-      if (cache.size() > limits.bundleCacheEntries()) {
-        evict(cache.keySet().iterator().next());
+    }
+    synchronized (this) {
+      for (int i = 0; i < entries.size(); i++) {
+        takeOver(entries.get(i), usable[i], now);
       }
     }
   }
 
-  /** The stored bytes of an entry, or null if they are unusable. */
-  private VerifiedBundle restored(Known entry, byte[] wire, long now) {
-    if (wire == null) {
-      return null;
+  private void takeOver(BundleCacheSnapshot.Entry stored, VerifiedBundle usable, long now) {
+    byte[] fingerprintBytes = stored.fingerprint();
+    byte[] bundleHash = stored.bundleHash();
+    if (fingerprintBytes.length != Fingerprint.LENGTH
+        || bundleHash.length != digest.length()
+        || stored.seq() <= 0
+        || stored.keepUntil() <= now) {
+      return;
     }
+    Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
+    if (known.containsKey(fingerprint)) {
+      return;
+    }
+    Known entry = new Known(fingerprint);
+    entry.seq = stored.seq();
+    entry.bundleHash = ByteBuffer.wrap(bundleHash);
+    entry.keepUntil = stored.keepUntil();
+    known.put(fingerprint, entry);
+    if (usable == null) {
+      bury(entry);
+      return;
+    }
+    cache.put(fingerprint, usable);
+    if (cache.size() > limits.bundleCacheEntries()) {
+      evict(cache.keySet().iterator().next());
+    }
+  }
+
+  /** The stored bytes of an entry, verified, or null if they are unusable. */
+  private VerifiedBundle restored(BundleCacheSnapshot.Entry stored, long now) {
     try {
-      SignedBundle signed = SignedBundle.decode(registry, wire);
+      SignedBundle signed = SignedBundle.decode(registry, stored.signedBundle());
       byte[] bundle = signed.bundle();
       BundleContent content = BundleContent.decode(registry, bundle);
       boolean matches =
-          content.anchor().fingerprint().equals(entry.fingerprint)
-              && content.seq() == entry.seq
-              && content.notAfter() <= entry.keepUntil
+          Arrays.equals(content.anchor().fingerprint().bytes(), stored.fingerprint())
+              && content.seq() == stored.seq()
+              && content.notAfter() <= stored.keepUntil()
               && content.notAfter() > now
-              && hash(bundle).equals(entry.bundleHash)
-              && hasShapeOf(content.anchor().signatureSet(), signed.anchorSigs());
-      return matches ? new VerifiedBundle(content, wire) : null;
+              && hash(bundle).equals(ByteBuffer.wrap(stored.bundleHash()));
+      SignatureSet set = content.anchor().signatureSet();
+      if (!matches
+          || !hasShapeOf(set, signed.anchorSigs())
+          || !anchorSignaturesVerify(content, bundle, signed.anchorSigs())) {
+        return null;
+      }
+      return new VerifiedBundle(
+          content, SignedBundle.encode(registry, bundle, signed.anchorSigs()));
     } catch (BundleException e) {
       return null;
     }
@@ -252,14 +274,19 @@ public final class BundleVerifier {
     if (!hasShapeOf(set, block)) {
       throw new BundleException(Reason.ANCHOR_SIGNATURE_SHAPE);
     }
+    if (!anchorSignaturesVerify(content, bundle, block)) {
+      rememberFailed(wireHash);
+      throw new BundleException(Reason.ANCHOR_SIGNATURE);
+    }
+  }
+
+  private static boolean anchorSignaturesVerify(
+      BundleContent content, byte[] bundle, SignatureBlock block) {
     Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
     content.anchor().keys().forEach(key -> keys.put(key.algId(), key));
     // verifies ascending by AlgId, which is cheapest first for the anchor sets, and stops at the
     // first failure
-    if (!set.verify(keys, SIGNATURE_CONTEXT, bundle, block)) {
-      rememberFailed(wireHash);
-      throw new BundleException(Reason.ANCHOR_SIGNATURE);
-    }
+    return content.anchor().signatureSet().verify(keys, SIGNATURE_CONTEXT, bundle, block);
   }
 
   private static boolean hasShapeOf(SignatureSet set, SignatureBlock block) {

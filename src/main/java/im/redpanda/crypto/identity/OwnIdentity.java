@@ -27,14 +27,14 @@ import java.util.Optional;
  * <p>{@link #refresh()} creates what is missing and renews the bundle when it is due. It stores in
  * an order that survives a crash at any point: new keys before anything is signed with them, a new
  * {@code seq} before it is signed, the signed bundle before {@link #current()} hands it out. So no
- * {@code seq} is ever signed twice and nothing is published that is not stored.
+ * {@code seq} is signed twice and nothing is published that is not stored. The one exception: after
+ * an older copy of the state was restored while the clock is behind the lost {@code seq}, that
+ * number can be assigned again.
  */
 public final class OwnIdentity {
 
   private static final byte[] SIGNATURE_CONTEXT =
       SignedBundle.SIGNATURE_CONTEXT.getBytes(StandardCharsets.US_ASCII);
-
-  private static final byte[] NO_LABEL = new byte[0];
 
   private final SuiteRegistry registry;
   private final SignatureSet anchorSet;
@@ -73,13 +73,23 @@ public final class OwnIdentity {
     this.store = store;
   }
 
-  /** The stored and verified bundle, unless it has expired. Never blocks. */
+  /**
+   * The stored and verified bundle, unless a receiver would reject it for its {@code not_after} at
+   * the present time: expired, or too far ahead because the clock was set back. Never blocks.
+   */
   public Optional<VerifiedBundle> current() {
     VerifiedBundle bundle = current;
-    if (bundle == null || clock.unixSeconds() >= bundle.content().notAfter()) {
+    if (bundle == null || !isAcceptedAt(bundle.content(), clock.unixSeconds())) {
       return Optional.empty();
     }
     return Optional.of(bundle);
+  }
+
+  private boolean isAcceptedAt(BundleContent content, long now) {
+    BundleLimits limits = registry.bundleLimits();
+    long remaining = content.notAfter() - now;
+    return remaining > 0
+        && remaining <= limits.maxLifetimeSeconds() + limits.notAfterToleranceSeconds();
   }
 
   /**
@@ -101,11 +111,12 @@ public final class OwnIdentity {
       state = store.load().orElse(null);
     }
     IdentityState complete = complete(state);
+    // checks everything that is kept, so a damaged state is never written back
+    Keys keys = keys(complete);
     if (complete != state) {
       store.save(complete);
       state = complete;
     }
-    Keys keys = keys(state);
 
     VerifiedBundle stored = current;
     if (stored == null) {
@@ -321,10 +332,8 @@ public final class OwnIdentity {
 
   private boolean isDue(BundleContent content, Keys keys, long now) {
     BundleLimits limits = registry.bundleLimits();
-    long remaining = content.notAfter() - now;
-    // at or below zero it has expired; beyond the upper bound receivers reject it
-    return remaining <= limits.maxLifetimeSeconds() - limits.renewAfterSeconds()
-        || remaining > limits.maxLifetimeSeconds() + limits.notAfterToleranceSeconds()
+    return !isAcceptedAt(content, now)
+        || content.notAfter() - now <= limits.maxLifetimeSeconds() - limits.renewAfterSeconds()
         || !matches(content, keys);
   }
 

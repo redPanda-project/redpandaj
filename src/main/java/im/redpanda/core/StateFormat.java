@@ -215,11 +215,14 @@ public final class StateFormat {
    * + ".tmp"} is readable and writable by its owner only from the moment it exists, one left over
    * from a crash is removed first, and the directory is fsynced after the rename so that the new
    * file is durable when this returns. Where the file system has no POSIX permissions, neither
-   * applies.
+   * applies. A symbolic link at {@code file} is never replaced; that is an {@link IOException}.
    */
   public static void writeOwnerOnly(File file, byte[] bytes) throws IOException {
     Path target = file.toPath().toAbsolutePath();
     Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+    if (Files.isSymbolicLink(target)) {
+      throw new IOException(target + " is a symbolic link and is not replaced");
+    }
     boolean posix = target.getFileSystem().supportedFileAttributeViews().contains("posix");
     FileAttribute<?>[] ownerOnly =
         posix

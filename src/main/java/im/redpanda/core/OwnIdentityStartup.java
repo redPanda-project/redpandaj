@@ -5,6 +5,8 @@ import im.redpanda.crypto.identity.UnixClock;
 import im.redpanda.ops.Job;
 import im.redpanda.ops.Settings;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.security.GeneralSecurityException;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
@@ -40,6 +42,9 @@ public final class OwnIdentityStartup {
     OwnIdentity identity = OwnIdentity.forNode(clock, file);
     serverContext.setOwnIdentity(identity);
     log.info("protocol 24 switch on: maintaining the identity anchor in {}", file.file());
+    if (Files.notExists(file.file().toPath(), LinkOption.NOFOLLOW_LINKS)) {
+      log.warn("no identity anchor at {}: a new identity will be created", file.file());
+    }
     executor.accept(new RefreshJob(serverContext, identity));
   }
 

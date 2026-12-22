@@ -6,15 +6,18 @@ import java.util.List;
  * What a node has to keep about its own identity. Immutable.
  *
  * <p>A key is one opaque byte string, the encoding of its algorithm followed by its seed; only
- * {@link OwnIdentity} reads it. Expanded private keys are never part of it.
+ * {@link OwnIdentity} interprets it. Expanded private keys are never part of it.
  */
 public final class IdentityState {
 
-  private final List<byte[]> anchorKeys;
+  // the three key fields are transient: a reflective serialiser (Gson) must never write key
+  // material
+  // out, whatever object the state hangs on
+  private final transient List<byte[]> anchorKeys;
   private final byte[] powNonce;
   private final long seq;
-  private final List<byte[]> sigKeys;
-  private final List<byte[]> kemKeys;
+  private final transient List<byte[]> sigKeys;
+  private final transient List<byte[]> kemKeys;
   private final byte[] signedBundle;
 
   /**

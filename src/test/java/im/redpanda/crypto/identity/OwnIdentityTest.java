@@ -3,13 +3,18 @@ package im.redpanda.crypto.identity;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
+import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.BundleLimits;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureSet;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -147,9 +152,13 @@ class OwnIdentityTest {
         MemoryStore disk = new MemoryStore();
         disk.failAtNextSave(crash, kept);
         OwnIdentity crashing = identity(disk);
+        int signatures = counting.signedByFake.size();
         assertThatThrownBy(crashing::refresh).isInstanceOf(StoreException.class);
         assertThat(crashing.current()).isEmpty();
+        // the third save is the only one after a signature
+        assertThat(counting.signedByFake).hasSize(signatures + (crash == 3 ? 1 : 0));
 
+        now += 5;
         OwnIdentity restarted = identity(disk);
         restarted.refresh();
 
@@ -171,10 +180,14 @@ class OwnIdentityTest {
         byte[] first = identity.current().orElseThrow().signedBundle();
         now = START + 16 * DAY;
         disk.failAtNextSave(crash, kept);
+        int signatures = counting.signedByFake.size();
 
         assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
         assertThat(identity.current().orElseThrow().signedBundle()).isEqualTo(first);
+        // the first save is the seq: without it nothing is signed
+        assertThat(counting.signedByFake).hasSize(signatures + (crash == 2 ? 1 : 0));
 
+        now += 5;
         OwnIdentity restarted = identity(disk);
         restarted.refresh();
         BundleVerifier receiver = receiver();
@@ -201,6 +214,22 @@ class OwnIdentityTest {
     identity.refresh();
 
     assertThat(content(identity).seq()).isEqualTo(now + 1);
+    assertNoSeqSignedTwice();
+  }
+
+  /** With the stored seq ahead of the clock, only the store tells a later run what was used. */
+  @Test
+  void aSeqIsStoredBeforeItIsSignedAlsoWhileTheClockLags() throws Exception {
+    identity().refresh();
+    now = START - 10 * DAY;
+    store.failAtNextSave(1, false);
+    int signatures = counting.signedByFake.size();
+    assertThatThrownBy(identity()::refresh).isInstanceOf(StoreException.class);
+    assertThat(counting.signedByFake).hasSize(signatures);
+
+    now += 5;
+    identity().refresh();
+
     assertNoSeqSignedTwice();
   }
 
@@ -288,6 +317,122 @@ class OwnIdentityTest {
     OwnIdentity restarted = identity();
     assertThat(restarted.refresh()).isPresent();
     assertThat(restarted.current()).isPresent();
+  }
+
+  @Test
+  void onlyABundleThatAReceiverAcceptsNowIsHandedOut() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    byte[] wire = identity.current().orElseThrow().signedBundle();
+    long notAfter = START + 30 * DAY;
+
+    for (long time : new long[] {notAfter - 31 * DAY, notAfter - 1}) {
+      now = time;
+      assertThat(identity.current()).isPresent();
+      receiver().verify(wire);
+    }
+    for (long time : new long[] {notAfter - 31 * DAY - 1, notAfter, 0}) {
+      now = time;
+      assertThat(identity.current()).isEmpty();
+      assertThatThrownBy(() -> receiver().verify(wire)).isInstanceOf(BundleException.class);
+    }
+  }
+
+  @Test
+  void aDamagedStateIsNotWrittenBack() throws Exception {
+    identity().refresh();
+    IdentityState full = store.state;
+    byte[] wrongNonce = full.powNonce();
+    wrongNonce[7]--;
+    byte[] shortKey = Arrays.copyOf(full.sigKeys().get(0), 20);
+    int saves = store.saved.size();
+    // each lacks an operational key, which would be created and stored
+    List<IdentityState> damaged =
+        List.of(
+            state(full, wrongNonce, full.seq(), full.sigKeys().subList(0, 1)),
+            state(full, full.powNonce(), -1, full.sigKeys().subList(0, 1)),
+            state(full, full.powNonce(), full.seq(), List.of(shortKey)));
+
+    for (IdentityState broken : damaged) {
+      store.state = broken;
+
+      assertThatThrownBy(identity()::refresh).isInstanceOf(StoreException.class);
+
+      assertThat(store.saved).hasSize(saves);
+      assertThat(store.state).isSameAs(broken);
+    }
+  }
+
+  private static IdentityState state(
+      IdentityState from, byte[] powNonce, long seq, List<byte[]> sigKeys) {
+    return new IdentityState(
+        from.anchorKeys(), powNonce, seq, sigKeys, from.kemKeys(), from.signedBundle());
+  }
+
+  /** A stored bundle that says something else than this build would sign is replaced. */
+  @Test
+  void aStoredBundleWithOtherKeysOrSuitesIsSignedAnew() throws Exception {
+    identity().refresh();
+    BundleContent own = BundleContent.decode(counting.registry, storedBundle().bundle());
+    List<BundleContent> others =
+        List.of(
+            other(own, own.sigKeys().subList(0, 1), own.kemKeys(), own.suites()),
+            other(own, own.sigKeys(), List.of(), own.suites()),
+            other(own, own.sigKeys(), own.kemKeys(), List.of()));
+    Map<AlgId, PrivateKey> anchorKeys = new HashMap<>();
+    for (byte[] key : store.state.anchorKeys()) {
+      ByteBuffer buffer = ByteBuffer.wrap(key);
+      AlgId algId = AlgId.readFrom(buffer);
+      byte[] seed = new byte[buffer.remaining()];
+      buffer.get(seed);
+      anchorKeys.put(algId, new PrivateKey(algId, seed));
+    }
+
+    for (BundleContent other : others) {
+      store.state =
+          store.state.withSignedBundle(
+              SignedBundle.encode(
+                  counting.registry,
+                  other.bytes(),
+                  own.anchor()
+                      .signatureSet()
+                      .sign(
+                          anchorKeys,
+                          SignedBundle.SIGNATURE_CONTEXT.getBytes(StandardCharsets.US_ASCII),
+                          other.bytes())));
+
+      OwnIdentity restarted = identity();
+      assertThat(restarted.refresh()).isPresent();
+
+      assertThat(content(restarted).sigKeys()).isEqualTo(own.sigKeys());
+      assertThat(content(restarted).kemKeys()).isEqualTo(own.kemKeys());
+      assertThat(content(restarted).suites()).isEqualTo(own.suites());
+    }
+  }
+
+  private SignedBundle storedBundle() throws BundleException {
+    return SignedBundle.decode(counting.registry, store.state.signedBundle());
+  }
+
+  private BundleContent other(
+      BundleContent own, List<PublicKey> sigKeys, List<PublicKey> kemKeys, List<SuiteId> suites) {
+    return BundleContent.encode(
+        counting.registry,
+        own.anchor(),
+        own.powNonce(),
+        own.seq(),
+        own.notAfter(),
+        sigKeys,
+        kemKeys,
+        suites);
+  }
+
+  @Test
+  void aReflectiveSerialiserWritesNoKeys() throws Exception {
+    identity().refresh();
+
+    assertThat(JsonParser.parseString(new Gson().toJson(store.state)).getAsJsonObject().keySet())
+        .containsExactlyInAnyOrder("powNonce", "seq", "signedBundle");
   }
 
   @Test

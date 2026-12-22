@@ -2,6 +2,7 @@ package im.redpanda.core;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import im.redpanda.App;
@@ -13,9 +14,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -77,6 +81,73 @@ class OwnIdentityStartupTest {
     assertThat(context.getOwnIdentity().current()).isEmpty();
     assertThat(Files.readAllBytes(file.toPath())).isEqualTo(garbage);
     assertThat(directory.list()).containsExactly(file.getName());
+  }
+
+  /** The real algorithms: the job has to stay scheduled and renew on a later run. */
+  @Test
+  void theJobRunsHourlyAndRenewsOnALaterRun() {
+    ServerContext context = context(true);
+    AtomicLong clock = new AtomicLong(NOW);
+    List<Job> jobs = new ArrayList<>();
+    OwnIdentityStartup.start(context, directory, clock::get, jobs::add);
+    Job job = jobs.get(0);
+    assertThat(job.getReRunDelay()).isEqualTo(Duration.ofHours(1).toMillis());
+
+    job.run();
+    long first = context.getOwnIdentity().current().orElseThrow().content().seq();
+    clock.addAndGet(Duration.ofDays(16).toSeconds());
+    job.run();
+
+    assertThat(context.getOwnIdentity().current().orElseThrow().content().seq())
+        .isGreaterThan(first);
+  }
+
+  @Test
+  void aLinkInPlaceOfTheIdentityFileIsNeitherReadAsAbsentNorReplaced() throws Exception {
+    IdentityAnchorFile file = new IdentityAnchorFile(directory, PORT);
+    Path link = file.file().toPath();
+    Path target = directory.toPath().resolve("elsewhere");
+    for (boolean targetExists : new boolean[] {false, true}) {
+      Files.deleteIfExists(link);
+      if (targetExists) {
+        new IdentityAnchorFile(directory, PORT + 1).save(state());
+        Files.move(new IdentityAnchorFile(directory, PORT + 1).file().toPath(), target);
+      }
+      Files.createSymbolicLink(link, target);
+
+      assertThatThrownBy(file::load).isInstanceOf(StoreException.class);
+      assertThatThrownBy(() -> file.save(state())).isInstanceOf(StoreException.class);
+
+      assertThat(Files.isSymbolicLink(link)).isTrue();
+      assertThat(Files.exists(target)).isEqualTo(targetExists);
+    }
+  }
+
+  @Test
+  void aLinkInPlaceOfTheCacheFileIsNotReplaced() throws Exception {
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    Path link = file.file().toPath();
+    Files.createSymbolicLink(link, directory.toPath().resolve("elsewhere"));
+
+    assertThatThrownBy(() -> file.save(new BundleCacheSnapshot(List.of())))
+        .isInstanceOf(StoreException.class);
+
+    assertThat(Files.isSymbolicLink(link)).isTrue();
+  }
+
+  @Test
+  void aFileThatCannotBeLookedAtIsNotAnAbsentOne() throws Exception {
+    Path closed = Files.createDirectory(directory.toPath().resolve("closed"));
+    IdentityAnchorFile file = new IdentityAnchorFile(closed.toFile(), PORT);
+    Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("---------"));
+    try {
+      // not so for a superuser
+      assumeThat(Files.isExecutable(closed)).isFalse();
+
+      assertThatThrownBy(file::load).isInstanceOf(StoreException.class);
+    } finally {
+      Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("rwx------"));
+    }
   }
 
   @Test

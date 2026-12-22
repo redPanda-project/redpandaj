@@ -113,6 +113,7 @@ import im.redpanda.identity.crypt.Utils;
 import im.redpanda.identity.crypt.Utils$DollarFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.OwnIdentityAccessFixture;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.routing.RoutingWeakNonceFixture;
 import im.redpanda.transport.EntryPointSuiteFixture;
@@ -1942,6 +1943,72 @@ class BoundedContextArchitectureTest {
         .because(
             "an AlgId or SuiteId as a number is for wire formats only (MS-CA §8.2); add a codec"
                 + " to ID_CODECS on purpose");
+  }
+
+  /**
+   * The state of the node's own identity holds the private seeds of its anchor: outside the two
+   * classes that keep it, only the state file in core touches it.
+   */
+  static ArchRule identityStateIsTouchedByItsStoreOnly() {
+    return noClasses()
+        .that(
+            areNoneOf(
+                IdentityState.class.getName(),
+                OwnIdentity.class.getName(),
+                "im.redpanda.core.IdentityAnchorFile"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of IdentityState",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().isEquivalentTo(IdentityState.class)))
+        .because("its keys are the node's identity; only its store needs them");
+  }
+
+  /**
+   * Choosing the node's algorithms and signing belong to the start of the node, off the selector.
+   */
+  static ArchRule ownIdentityIsRunByItsStartupOnly() {
+    return noClasses()
+        .that(areNoneOf(OwnIdentity.class.getName(), "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(member(OwnIdentity.class, "forNode", "refresh"))
+        .because("refresh() signs for over a second and must not run on a network thread");
+  }
+
+  private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
+    List<String> allowed = List.of(topLevelClasses);
+    return DescribedPredicate.describe(
+        "are none of " + allowed,
+        (JavaClass javaClass) -> {
+          JavaClass topLevel = javaClass;
+          while (topLevel.getEnclosingClass().isPresent()) {
+            topLevel = topLevel.getEnclosingClass().get();
+          }
+          return !allowed.contains(topLevel.getName());
+        });
+  }
+
+  @Test
+  void theOwnIdentityStaysWithItsAdaptersInCore() {
+    identityStateIsTouchedByItsStoreOnly().check(productionClasses());
+    ownIdentityIsRunByItsStartupOnly().check(productionClasses());
+  }
+
+  @Test
+  void theOwnIdentityRulesDetectAnotherClass() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(OwnIdentityAccessFixture.class, OwnIdentity.class, IdentityState.class);
+
+    assertThatThrownBy(() -> identityStateIsTouchedByItsStoreOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.anchorKeys")
+        .hasMessageContaining("OwnIdentityAccessFixture.sigKeys");
+    assertThatThrownBy(() -> ownIdentityIsRunByItsStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.create")
+        .hasMessageContaining("OwnIdentityAccessFixture.sign");
   }
 
   /** Codecs that take their suite as a parameter (PLAN §2.9) and so must never be entry points. */
