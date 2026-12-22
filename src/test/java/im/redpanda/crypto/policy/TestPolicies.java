@@ -16,6 +16,8 @@ import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Policies signed by a test root ({@link TestRoots}, no secrets). SLH-DSA is faked and every
@@ -130,6 +132,14 @@ public final class TestPolicies {
         .addAllRootSigs(CryptoProtoCodec.signatures(sign(bytes)))
         .build()
         .toByteArray();
+  }
+
+  /** The root choice of a build with the switch in the given position. */
+  public static Optional<TrustedRoot> chooseRoot(
+      boolean active,
+      Supplier<Optional<TrustedRoot>> embedded,
+      Supplier<Optional<TrustedRoot>> injected) {
+    return EmbeddedRoot.choose(active, embedded, injected);
   }
 
   public TrustedRoot trusted(long minPolicyEpoch, byte[] signedBaseline) {

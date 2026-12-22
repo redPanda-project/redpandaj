@@ -5,6 +5,7 @@ import static im.redpanda.crypto.policy.TestPolicies.SLH_DSA;
 import static im.redpanda.crypto.policy.TestPolicies.SUITES;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.proto.CryptoPolicy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -26,6 +27,9 @@ class PolicyServiceModelTest {
   private final List<byte[]> genuine = new ArrayList<>();
   private final List<Long> epochs = new ArrayList<>();
   private final List<byte[]> inputs = new ArrayList<>();
+  // signed by the root, in a form this build cannot use
+  private final List<byte[]> unsupported = new ArrayList<>();
+  private final List<Long> unsupportedEpochs = new ArrayList<>();
   private final TrustedRoot trusted;
   private final byte[] highest;
 
@@ -42,6 +46,17 @@ class PolicyServiceModelTest {
       inputs.add(policies.withBadSignature(bytes, ED25519));
       inputs.add(policies.withBadSignature(bytes, SLH_DSA));
     }
+    for (long epoch : new long[] {4, HIGHEST - 1}) {
+      unsupported.add(
+          policies.signed(
+              CryptoPolicy.newBuilder()
+                  .setRootProfile(policies.root.profileId())
+                  .setEpoch(epoch)
+                  .build()
+                  .toByteArray()));
+      unsupportedEpochs.add(epoch);
+    }
+    inputs.addAll(unsupported);
     inputs.add(new byte[0]);
     inputs.add(new byte[] {-1, -1});
     trusted = policies.trusted(1, genuine.get(2 * (BASELINE - 1)));
@@ -56,6 +71,16 @@ class PolicyServiceModelTest {
       }
     }
     return 0;
+  }
+
+  /** The epoch of what the root signed, usable by this build or not. */
+  private long storedEpochOf(byte[] wire) {
+    for (int i = 0; i < unsupported.size(); i++) {
+      if (Arrays.equals(wire, unsupported.get(i))) {
+        return unsupportedEpochs.get(i);
+      }
+    }
+    return epochOf(wire);
   }
 
   @Test
@@ -73,13 +98,21 @@ class PolicyServiceModelTest {
     }
     PolicyService service = new PolicyService(SUITES, trusted, store);
     long effective = service.epoch();
-    long stored = epochOf(store.content);
+    long stored = storedEpochOf(store.content);
     for (int step = 0; step < STEPS; step++) {
       String at = "seed " + seed + " step " + step;
       store.failLoad = random.nextInt(4) == 0;
       store.failSave = random.nextInt(4) == 0;
       store.writeBeforeFailing = random.nextBoolean();
-      if (random.nextInt(10) == 0) {
+      byte[] before = service.signedPolicy();
+      boolean restart = random.nextInt(10) == 0;
+      if (restart) {
+        // another build may have left a newer policy behind that this one cannot use
+        int other = random.nextInt(unsupported.size());
+        if (random.nextBoolean() && unsupportedEpochs.get(other) >= stored) {
+          store.content = unsupported.get(other).clone();
+          stored = unsupportedEpochs.get(other);
+        }
         service = new PolicyService(SUITES, trusted, store);
         effective = service.epoch();
       } else {
@@ -99,8 +132,16 @@ class PolicyServiceModelTest {
       assertThat(service.epoch()).as(at).isGreaterThanOrEqualTo(effective);
       effective = service.epoch();
       assertThat(epochOf(service.signedPolicy())).as(at).isEqualTo(effective);
-      assertThat(epochOf(store.content)).as(at).isGreaterThanOrEqualTo(stored);
-      stored = epochOf(store.content);
+      assertThat(storedEpochOf(store.content)).as(at).isGreaterThanOrEqualTo(stored);
+      stored = storedEpochOf(store.content);
+      byte[] after = service.signedPolicy();
+      if (!restart && !Arrays.equals(before, after)) {
+        // a newer policy takes effect only once a save of it has succeeded; of the same epoch the
+        // stored one is taken as it is found
+        assertThat(after)
+            .as(at)
+            .isEqualTo(epochOf(after) > epochOf(before) ? store.confirmed : store.content);
+      }
     }
     store.failLoad = false;
     store.failSave = false;

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 import im.redpanda.core.PolicyTestSupport.LogCapture;
+import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.PolicyEnvelope;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
@@ -41,6 +42,8 @@ class PolicyStartupWiringTest {
   @Test
   void theTestRootOfThePropertyIsUsedWithThePolicyFileInTheSaveDirectory() throws Throwable {
     assumeThat(Settings.TEST_ROOT).isNull();
+    // a build with a root of its own takes no test root
+    assumeThat(EmbeddedRoot.ACTIVE).isFalse();
     TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
     byte[] content = policies.bytes(1, 0, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
     byte[] baseline =

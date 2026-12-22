@@ -16,8 +16,12 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * The newest applied crypto policy as {@code cryptoPolicy<port>.json}. The member {@code
  * signedPolicy} is read whatever {@code version} the file states, so every later version has to
- * keep it with this meaning: going back to an older build must not forget what a newer one stored,
- * and the signatures of the root decide, not the header.
+ * keep it with this meaning, as a Base64 string at the top level of a file no larger than twice
+ * {@link PolicyStore#MAX_STORED_BYTES}: going back to an older build must not forget what a newer
+ * one stored, and the signatures of the root decide, not the header.
+ *
+ * <p>The file belongs to the port, not to the root: a build with another root that saves a policy
+ * of its own replaces what the former root had signed, and that epoch is then forgotten.
  *
  * <p>A file that holds no readable policy is handed over as no bytes and left as it is until a
  * newer policy is saved. A file that cannot be read at all, or anything but a regular file in its
