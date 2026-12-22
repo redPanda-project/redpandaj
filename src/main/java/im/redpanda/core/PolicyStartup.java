@@ -90,12 +90,10 @@ public final class PolicyStartup {
     serverContext.setNodePolicy(new NodePolicy(service));
   }
 
-  /** The one place that looks at {@link EmbeddedRoot#ACTIVE}: the other root is not even read. */
+  /** As the build switch decides, see {@link EmbeddedRoot#choose}. */
   static Optional<TrustedRoot> chooseByTheSwitch(
       Supplier<Optional<TrustedRoot>> embedded, Supplier<Optional<TrustedRoot>> injected) {
-    return EmbeddedRoot.choose(
-        EmbeddedRoot.ACTIVE ? embedded.get() : Optional.empty(),
-        EmbeddedRoot.ACTIVE ? Optional.empty() : injected.get());
+    return EmbeddedRoot.choose(embedded, injected);
   }
 
   private static TrustedRoot testRoot(SuiteRegistry registry, String path) {

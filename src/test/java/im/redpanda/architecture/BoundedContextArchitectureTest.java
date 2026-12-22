@@ -781,6 +781,7 @@ class BoundedContextArchitectureTest {
           "java.util.StringJoiner",
           "java.util.TreeMap",
           "java.util.function.Function",
+          "java.util.function.Supplier", // T219: the root choice reads only the root it takes
           "java.util.stream.IntStream",
           "java.util.stream.Stream");
 
@@ -2154,6 +2155,33 @@ class BoundedContextArchitectureTest {
                         .contains(javaClass.getName())));
   }
 
+  /**
+   * A policy built beside the startup would trust a root of its own: the service and the node
+   * policy are built by the startup only, the root and its profile by the root file only.
+   */
+  static ArchRule thePolicyAndItsRootAreBuiltInOnePlaceEach() {
+    return noClasses()
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "builds a policy or a root outside its place",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String origin = access.getOriginOwner().getName();
+                  boolean constructor = access.getName().equals("<init>");
+                  if (constructor
+                      && (owner.equals("im.redpanda.core.NodePolicy")
+                          || owner.equals(PolicyService.class.getName()))) {
+                    return !origin.equals("im.redpanda.core.PolicyStartup");
+                  }
+                  return (constructor && owner.equals(TrustedRoot.class.getName())
+                          || owner.equals(RootProfile.class.getName())
+                              && access.getName().equals("of"))
+                      && !origin.equals("im.redpanda.core.PolicyRootFile");
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
   /** The test root setting and the wiring of the policy stay with the start of the node. */
   static ArchRule thePolicyIsWiredByTheStartupOnly() {
     String startup = "im.redpanda.core.PolicyStartup";
@@ -2191,11 +2219,22 @@ class BoundedContextArchitectureTest {
         .toList();
   }
 
+  private static int lineOfTheCall(Class<?> origin, String target) {
+    return productionClasses().get(origin.getName()).getAccessesFromSelf().stream()
+        .filter(a -> (a.getTargetOwner().getSimpleName() + "." + a.getName()).equals(target))
+        .mapToInt(JavaAccess::getLineNumber)
+        .findFirst()
+        .orElseThrow();
+  }
+
   @Test
   void theStartOfTheNodeWiresThePolicy() {
     // no test sees these calls: the switch is off on main and the other tests pass their own
     assertThat(targetsOf(App.class))
         .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+    // the start of the policy looks at the switch of the context, so it has to be set before
+    assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
+        .isLessThan(lineOfTheCall(App.class, "PolicyStartup.start"));
     assertThat(targetsOf(PolicyStartup.class))
         .contains(
             "PolicyStartup.chooseByTheSwitch",
@@ -2210,6 +2249,7 @@ class BoundedContextArchitectureTest {
     policiesAreAcceptedThroughNodePolicyOnly().check(productionClasses());
     theUpdaterDoesNotKnowThePolicyRoot().check(productionClasses());
     thePolicyIsWiredByTheStartupOnly().check(productionClasses());
+    thePolicyAndItsRootAreBuiltInOnePlaceEach().check(productionClasses());
   }
 
   @Test
@@ -2240,6 +2280,12 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("PolicyAccessFixture.replace")
         .hasMessageContaining("PolicyAccessFixture.startAgain")
         .hasMessageContaining("PolicyAccessFixture.startWithAChoiceOfItsOwn");
+    assertThatThrownBy(() -> thePolicyAndItsRootAreBuiltInOnePlaceEach().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.wrap")
+        .hasMessageContaining("PolicyAccessFixture.serve")
+        .hasMessageContaining("PolicyAccessFixture.trust")
+        .hasMessageContaining("PolicyAccessFixture.profile");
   }
 
   private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
@@ -4218,7 +4264,7 @@ class BoundedContextArchitectureTest {
               // T219: the start of the node chooses the root, NodePolicy runs the policy service
               // and logs epochs and layers; the two file adapters map opaque bytes
               members(Protocol24Suites.class, "registry()"),
-              members(EmbeddedRoot.class, "choose(Optional, Optional)"),
+              members(EmbeddedRoot.class, "choose(Supplier, Supplier)"),
               members(
                   PolicyService.class,
                   "<init>(SuiteRegistry, TrustedRoot, PolicyStore)",
