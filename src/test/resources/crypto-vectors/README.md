@@ -3,20 +3,49 @@
 Known-answer files of SPEC-crypto-agility §8.4 (T216). Java generates them through the production
 BouncyCastle adapters; the Dart light client verifies the same files byte for byte. The path
 `src/test/resources/crypto-vectors/` and the file names are fixed: the Dart side reads them from
-here.
+here. The exception is `ed25519-verify-bc.json`, which comes from the app's repository (see
+[below](#ed25519-verify-bcjson)).
 
 | File | Content |
 | --- | --- |
 | `kem-0x0120.json` | Hybrid KEM `RP-MLKEM1024-X25519` (AlgId `0x0120`, §2.4): the five S1 vectors plus three generated ones, with intermediates, and 17 must-fail cases |
 | `signature-block-S-H.json` | Composite signatures (`rp-sig-v1`) of set S-H: Ed25519 `0x0201` + ML-DSA-87 `0x0203` |
 | `signature-block-S-C.json` | Composite signatures (`rp-sig-v1`) of set S-C: Ed25519 `0x0201` |
+| `ed25519-verify-bc.json` | Reference verdicts of Ed25519 signature verification, shared with the app; not generated here |
 
 No SLH-DSA (anchor set) vectors: a signature is about 30 KB; the anchor set is not needed by the
 light client today.
 
 Test data only, not shipped in the node's jar.
 
+## `ed25519-verify-bc.json`
+
+Reference verdicts of Ed25519 (`0x0201`) signature verification, shared with the app (T237). The
+file is a byte-identical copy from the repository `redpanda-mobile`, directory
+`packages/redpanda_light_client/test/crypto_core/vectors/bc/`; the scripts that write it
+(`gen_ed25519_verify_cases.py` for the cases, `Ed25519Verdicts.java` for the verdicts) and how to
+run them are there. It was made with BouncyCastle 1.85 (`producer`: `java-bc-1.85`). The node's
+BouncyCastle version may move on; the verdicts must stay.
+
+SHA-256: `c0feb57aadc783e96af54087c6a811d77b93b524d8276c6a6fbb4088a6f17f7a`
+
+JSON, UTF-8, one case per line: `{"producer": …, "cases": [ … ]}`. 4085 cases, 1330 accepted and
+2755 rejected. It has no `formatVersion` and the format rules below do not apply to it.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | What the case is about |
+| `pk` | Public key, hex (32 bytes) |
+| `msg` | Message, hex |
+| `sig` | Signature, hex (64 bytes) |
+| `valid` | Verdict. `false` also where the key is not taken as a key at all; the file does not distinguish the two |
+
+`Ed25519VerifyVectorsTest` runs every case through `publicKey` and `verify` of the production
+adapter and checks the SHA-256.
+
 ## Format
+
+The generated files (all but `ed25519-verify-bc.json`):
 
 JSON, UTF-8, two-space indentation, `\n` line ends, final newline. Every byte string is lower-case
 hex without prefix; an empty byte string is `""`. AlgIds are four lower-case hex digits (`"0201"`).
@@ -180,7 +209,7 @@ for every `invalid` case.)
 
 ## Regenerating
 
-The files are written by `CrossLanguageVectorsTest`
+The generated files are written by `CrossLanguageVectorsTest`
 (`src/test/java/im/redpanda/crypto/provider/bc/`). Normally it regenerates every file in memory and
 fails if a committed file differs (drift check), and verifies every case through the production
 adapters and `SignatureSet` (positive cases verify, negative cases are rejected). To rewrite the
