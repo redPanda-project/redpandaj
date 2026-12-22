@@ -26,8 +26,9 @@ import java.util.Optional;
  * transition rules compare it with the previous policy the operator names, which may be older than
  * the recorded one, else with the recorded one, else with the built-in baseline; a previous policy
  * of the recorded epoch that differs from the recorded one adds to it instead of replacing it. A
- * repeated run checks the recorded policy against a named previous one too. While nothing is
- * recorded, the previous policy may be of another root.
+ * repeated run checks the recorded policy against a named previous one too, and is refused if that
+ * is another one of the recorded epoch. While nothing is recorded, the previous policy may be of
+ * another root.
  */
 public final class PolicySigning {
 
@@ -158,6 +159,10 @@ public final class PolicySigning {
     if (last.isPresent()) {
       byte[] again = request.draft().toContent(registry, profile, last.get().issuedAt()).bytes();
       if (Arrays.equals(again, last.get().bytes())) {
+        // handing it out beside the other one would split the network
+        if (previous.filter(given -> twins(given, last.get())).isPresent()) {
+          throw new IllegalArgumentException(twoOfAnEpoch(last.get().epoch()));
+        }
         List<String> warnings = new ArrayList<>();
         // what the operator says nodes have binds a repeated run as well; the epoch rule does not
         if (previous.filter(given -> !Arrays.equals(given.bytes(), again)).isPresent()) {
@@ -387,16 +392,19 @@ public final class PolicySigning {
               + last.epoch()
               + ", must never be distributed");
     } else if (twins(given.get(), last)) {
-      warnings.add(
-          "these keys have signed two different policies of epoch "
-              + epoch
-              + "; a higher epoch has to be distributed");
+      warnings.add(twoOfAnEpoch(epoch));
     }
     return given.get();
   }
 
   private static boolean twins(PolicyContent one, PolicyContent other) {
     return one.epoch() == other.epoch() && !Arrays.equals(one.bytes(), other.bytes());
+  }
+
+  private static String twoOfAnEpoch(long epoch) {
+    return "these keys have signed two different policies of epoch "
+        + epoch
+        + "; a higher epoch has to be distributed";
   }
 
   /** The predecessor while nothing is recorded, empty for a first policy. */
