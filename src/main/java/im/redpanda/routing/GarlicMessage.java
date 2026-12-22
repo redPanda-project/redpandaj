@@ -53,6 +53,16 @@ public class GarlicMessage extends Flaschenpost {
   public static final byte VERSION = 0x02;
   public static final byte[] HKDF_INFO = "garlic-v2".getBytes();
 
+  /**
+   * Deepest garlic layer of a received packet that is still handled: the outermost layer has depth
+   * 1, a layer nested in it depth 2, and so on; {@link GMParser} drops a deeper garlic layer before
+   * storing, decrypting or forwarding it. The deepest legitimate nesting on one node today is 2: a
+   * hop of PeerPerformanceTestGarlicMessageJob decrypts its layer at depth 1 and forwards the next
+   * hop's layer found in it at depth 2. 4 leaves headroom while limiting how many decrypted layers
+   * one packet can make this node keep (each is held in the {@link GMStoreManager} dedup store).
+   */
+  static final int MAX_NESTING_DEPTH = 4;
+
   /** The onion suite this message is encrypted with; all crypto lengths are read from it. */
   private final OnionSuite suite;
 
@@ -80,6 +90,9 @@ public class GarlicMessage extends Flaschenpost {
 
   /** ciphertext including the AEAD tag (16 bytes in protocol 23) */
   private byte[] encryptedInformation;
+
+  /** Nesting depth of this layer in the received packet, see {@link #MAX_NESTING_DEPTH}. */
+  private int nestingDepth = 1;
 
   /** A new message for the given node, encrypted with the onion suite of protocol 23. */
   public GarlicMessage(ServerContext serverContext, NodeId targetsNodeId) {
@@ -297,6 +310,10 @@ public class GarlicMessage extends Flaschenpost {
         kdf.extract(ephemeralPublicKey, sharedSecret), HKDF_INFO, suite.aead().keyLength());
   }
 
+  void setNestingDepth(int nestingDepth) {
+    this.nestingDepth = nestingDepth;
+  }
+
   protected void tryParseContent() {
     if (isTargetedToUs()) {
       parseContent();
@@ -311,27 +328,23 @@ public class GarlicMessage extends Flaschenpost {
     }
 
     try {
-      byte[] decryptedBytes = decryptPayload();
+      byte[] plaintext = decryptPayload();
+      if (!isWellFormedNestedContent(plaintext)) {
+        Log.put("garlic message with malformed nested content, dropping packet...", 50);
+        return;
+      }
 
-      ByteBuffer decryptedBuffer = ByteBuffer.wrap(decryptedBytes);
-      int numberOfNeastedMessages = decryptedBuffer.getInt();
-
-      for (int i = 0; i < numberOfNeastedMessages; i++) {
-
-        int toParseBytes = decryptedBuffer.getInt();
-        int startingPosition = decryptedBuffer.position();
-
-        byte[] bytesForSingleGM = new byte[toParseBytes];
-
-        decryptedBuffer.get(bytesForSingleGM);
-
-        GMContent parsed = GMParser.parse(serverContext, bytesForSingleGM);
+      // only a completely well-formed plaintext gets here, so no entry is processed for a
+      // packet that is dropped; entries are copied one at a time, so at most one copy is alive
+      ByteBuffer buffer = ByteBuffer.wrap(plaintext);
+      int count = buffer.getInt();
+      for (int i = 0; i < count; i++) {
+        int length = buffer.getInt();
+        int start = buffer.position();
+        byte[] entry = Arrays.copyOfRange(plaintext, start, start + length);
+        buffer.position(start + length);
+        GMContent parsed = GMParser.parse(serverContext, entry, nestingDepth + 1);
         addGMContent(parsed);
-
-        if (decryptedBuffer.position() != startingPosition + toParseBytes) {
-          throw new RuntimeException(
-              "nested messages of garlic message could not be parsed correctly...");
-        }
       }
 
     } catch (InvalidKeyException e) {
@@ -348,6 +361,36 @@ public class GarlicMessage extends Flaschenpost {
       // stdout, outside log4j's file appender.
       Log.sentry(e);
     }
+  }
+
+  /**
+   * Checks that a decrypted plaintext {@code [4 count]([4 len][len bytes])*} is well-formed,
+   * without allocating or parsing any entry.
+   *
+   * @return {@code false} if the plaintext is shorter than the count, a count or length is negative
+   *     or exceeds the remaining bytes, or bytes are left over after the last entry
+   */
+  static boolean isWellFormedNestedContent(byte[] plaintext) {
+    ByteBuffer buffer = ByteBuffer.wrap(plaintext);
+    if (buffer.remaining() < 4) {
+      return false;
+    }
+    int count = buffer.getInt();
+    // every entry needs at least its 4-byte length
+    if (count < 0 || count > buffer.remaining() / 4) {
+      return false;
+    }
+    for (int i = 0; i < count; i++) {
+      if (buffer.remaining() < 4) {
+        return false;
+      }
+      int length = buffer.getInt();
+      if (length < 0 || length > buffer.remaining()) {
+        return false;
+      }
+      buffer.position(buffer.position() + length);
+    }
+    return !buffer.hasRemaining();
   }
 
   /**
