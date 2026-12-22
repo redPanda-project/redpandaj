@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -187,7 +188,7 @@ final class PolicyToolFiles {
       }
       if (target.getFileSystem().supportedFileAttributeViews().contains("posix")) {
         try (FileChannel directory =
-            FileChannel.open(target.getParent(), StandardOpenOption.READ)) {
+            FileChannel.open(Objects.requireNonNull(target.getParent()), StandardOpenOption.READ)) {
           directory.force(true);
         }
       }

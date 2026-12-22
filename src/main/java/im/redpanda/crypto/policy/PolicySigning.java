@@ -43,6 +43,12 @@ public final class PolicySigning {
    * @param publicKeys those the private keys are expected to have
    */
   public record RootKeys(int rootProfile, List<byte[]> privateKeys, List<byte[]> publicKeys) {
+
+    public RootKeys {
+      privateKeys = List.copyOf(privateKeys);
+      publicKeys = List.copyOf(publicKeys);
+    }
+
     @Override
     public String toString() {
       return "RootKeys[" + rootProfile + "]";
