@@ -13,7 +13,6 @@ import java.io.PrintStream;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,8 +49,6 @@ public final class PolicyTool {
   static final String BASELINE_RESOURCE = "/crypto-policy-baseline.json";
 
   private static final String DRAFT_FORMAT = "redpanda-policy-draft";
-  private static final String KEYS_FORMAT = "redpanda-root-keys";
-  private static final String ROOT_FORMAT = "redpanda-policy-root";
   private static final int VERSION = 1;
 
   private static final int DONE = 0;
@@ -84,8 +81,6 @@ public final class PolicyTool {
                                  its place
       No private key is ever printed.""";
 
-  private record RootFile(PolicySigning.PublicRoot keys, long minPolicyEpoch) {}
-
   private final SuiteRegistry registry;
   private final PrintStream out;
   private final PrintStream err;
@@ -106,7 +101,7 @@ public final class PolicyTool {
       String[] args, SuiteRegistry registry, PrintStream out, PrintStream err, Clock clock) {
     PolicyTool tool = new PolicyTool(registry, out, err, clock);
     String command = args.length == 0 ? "" : args[0];
-    Optional<Map<String, String>> options = options(args);
+    Optional<Map<String, String>> options = OperatorInput.options(args, FLAGS);
     try {
       if (options.isPresent() && command.equals("sign") && isSign(options.get())) {
         return tool.sign(options.get());
@@ -123,25 +118,6 @@ public final class PolicyTool {
       err.println("error: " + e.getClass().getSimpleName());
     }
     return FAILED;
-  }
-
-  /** The options after the command; empty if one is repeated, unknown in form or lacks a value. */
-  private static Optional<Map<String, String>> options(String[] args) {
-    Map<String, String> options = new LinkedHashMap<>();
-    for (int i = 1; i < args.length; i++) {
-      String name = args[i];
-      String value = "";
-      if (!FLAGS.contains(name)) {
-        if (!name.startsWith("--") || i + 1 == args.length || args[i + 1].startsWith("--")) {
-          return Optional.empty();
-        }
-        value = args[++i];
-      }
-      if (options.put(name, value) != null) {
-        return Optional.empty();
-      }
-    }
-    return Optional.of(options);
   }
 
   private static boolean isSign(Map<String, String> options) {
@@ -173,20 +149,19 @@ public final class PolicyTool {
     PolicyToolFiles.requireNewTarget("--out", target);
     PolicyDraft draft = draft(options.get("--draft"));
     String keyFile = options.get("--keys");
-    PolicySigning.RootKeys keys = keys(keyFile);
+    PolicySigning.RootKeys keys = OperatorInput.keys(keyFile, err);
     long minEpoch = 0;
     if (options.containsKey("--root")) {
-      RootFile root = root("--root", options.get("--root"));
-      if (!sameKeys(keys, root.keys())) {
-        throw new Failure("the keys are not those of the root file given with --root");
-      }
+      OperatorInput.RootFile root = OperatorInput.root("--root", options.get("--root"));
+      OperatorInput.requireKeysOfRoot(keys, root.keys());
       minEpoch = root.minPolicyEpoch();
     }
     // the log and its lock are named after the public keys: not before they belong to the file
     PolicySigning.requireKeys(registry, keys);
     Optional<PolicySigning.PublicRoot> previousRoot = Optional.empty();
     if (options.containsKey("--previous-root")) {
-      previousRoot = Optional.of(root("--previous-root", options.get("--previous-root")).keys());
+      previousRoot =
+          Optional.of(OperatorInput.root("--previous-root", options.get("--previous-root")).keys());
     }
     Optional<byte[]> previous = Optional.empty();
     if (options.containsKey("--previous")) {
@@ -286,16 +261,6 @@ public final class PolicyTool {
     return new PolicySigning.PublicRoot(keys.rootProfile(), keys.publicKeys());
   }
 
-  private static boolean sameKeys(PolicySigning.RootKeys keys, PolicySigning.PublicRoot root) {
-    boolean same =
-        keys.rootProfile() == root.rootProfile()
-            && keys.publicKeys().size() == root.publicKeys().size();
-    for (int i = 0; same && i < root.publicKeys().size(); i++) {
-      same = Arrays.equals(keys.publicKeys().get(i), root.publicKeys().get(i));
-    }
-    return same;
-  }
-
   private int show(Map<String, String> options) throws Failure {
     byte[] policy = PolicyToolFiles.read("--policy", options.get("--policy"));
     PolicySigning.describe(registry, policy).forEach(out::println);
@@ -304,7 +269,7 @@ public final class PolicyTool {
       out.println("root signatures: not checked");
       return DONE;
     }
-    RootFile root = root("--root", rootFile);
+    OperatorInput.RootFile root = OperatorInput.root("--root", rootFile);
     boolean valid =
         PolicySigning.verify(registry, root.keys().rootProfile(), root.keys().publicKeys(), policy);
     out.println("root signatures: " + (valid ? "valid" : "INVALID"));
@@ -319,49 +284,6 @@ public final class PolicyTool {
       return FAILED;
     }
     return DONE;
-  }
-
-  private PolicySigning.RootKeys keys(String file) throws Failure {
-    byte[] content = PolicyToolFiles.read("--keys", file);
-    PolicyToolFiles.keyFileWarning("--keys", file)
-        .ifPresent(warning -> err.println("warning: " + warning));
-    // the cause is dropped: a parser message may quote the content
-    try {
-      JsonObject json = PolicyToolFiles.document(content, KEYS_FORMAT, VERSION);
-      PolicyToolFiles.onlyMembers(
-          json, "format", "version", "rootProfile", "privateKeys", "publicKeys");
-      return new PolicySigning.RootKeys(
-          profile(json),
-          PolicyToolFiles.base64List(json, "privateKeys"),
-          PolicyToolFiles.base64List(json, "publicKeys"));
-    } catch (IOException | RuntimeException e) {
-      throw new Failure(
-          "cannot read the key file: not a " + KEYS_FORMAT + " file of version " + VERSION);
-    }
-  }
-
-  /** Of a root file only what this tool needs; the node reads and checks the rest. */
-  private static RootFile root(String option, String file) throws Failure {
-    byte[] content = PolicyToolFiles.read(option, file);
-    try {
-      JsonObject json = PolicyToolFiles.document(content, ROOT_FORMAT, VERSION);
-      return new RootFile(
-          new PolicySigning.PublicRoot(
-              profile(json), PolicyToolFiles.base64List(json, "publicKeys")),
-          PolicyToolFiles.number(json.get("minPolicyEpoch")));
-    } catch (IOException | RuntimeException e) {
-      throw new Failure(
-          "cannot read the file given with "
-              + option
-              + ": not a "
-              + ROOT_FORMAT
-              + " file of version "
-              + VERSION);
-    }
-  }
-
-  private static int profile(JsonObject json) throws IOException {
-    return Math.toIntExact(PolicyToolFiles.number(json.get("rootProfile")));
   }
 
   /** The draft of this name: the built-in baseline or a file. */

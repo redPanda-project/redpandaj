@@ -244,6 +244,33 @@ public class LocalSettings {
     return localSettings;
   }
 
+  /**
+   * The settings of {@code port} as they are on disk. Unlike {@link #load} this never generates or
+   * writes anything.
+   *
+   * @throws IOException if there is no settings file or it cannot be read
+   */
+  public static LocalSettings read(int port) throws IOException {
+    NodeId.requireCryptoAvailable();
+    return fromJson(
+        StateFormat.parse(Files.readAllBytes(settingsFile(port).toPath()), FORMAT, VERSION));
+  }
+
+  /**
+   * Sets the v2 signature of one artifact in the settings file of a node that is not running. Every
+   * other member of the file stays as it is.
+   *
+   * @throws IOException if the file cannot be read or written
+   */
+  public static void writeUpdateRecord(int port, boolean android, UpdateRecord record)
+      throws IOException {
+    File file = settingsFile(port);
+    JsonObject json = StateFormat.parse(Files.readAllBytes(file.toPath()), FORMAT, VERSION);
+    json.addProperty(android ? "updateAndroidV2" : "updateV2", StateFormat.base64(record.encode()));
+    StateFormat.writeAtomically(
+        file, tmpSettingsFile(port), new Gson().toJson(json).getBytes(StandardCharsets.UTF_8));
+  }
+
   private static LocalSettings fromJson(JsonObject json) throws IOException {
     LocalSettings settings = new LocalSettings();
     settings.myIdentity = NodeIdCodec.nodeIdFromJson(StateFormat.requireObject(json, "identity"));

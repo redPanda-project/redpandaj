@@ -93,6 +93,7 @@ import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.policy.UpdateSigning;
 import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.proto.ClientHello;
@@ -2041,7 +2042,8 @@ class BoundedContextArchitectureTest {
           "im.redpanda.core.UpdateStartup", // chooses the registry of the update verifier
           // forNode: chooses the registry and sets of the node's own identity and passes them down
           "im.redpanda.crypto.identity.OwnIdentity",
-          "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
+          "im.redpanda.updater.PolicyTool", // chooses the registry the operator signs over
+          "im.redpanda.updater.UpdateTool"); // the same for an update
 
   /**
    * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
@@ -4498,7 +4500,14 @@ class BoundedContextArchitectureTest {
                   "rootProfile()",
                   "digest(byte[])",
                   "verify(UpdateStatement, byte[])"),
-              members(UpdateStatement.class, "<init>(Artifact, int, long, byte[])"),
+              members(
+                  UpdateStatement.class,
+                  "<init>(Artifact, int, long, byte[])",
+                  "checkFileLength(long)",
+                  "digest()"),
+              // the operator's tool signs an update file with the keys it reads
+              members(UpdateSigning.class, "sign(SuiteRegistry, Artifact, long, byte[], RootKeys)"),
+              members(UpdateSigning.Signed.class, "statement()", "signatureBlock()"),
               members(
                   UpdateStatement.Artifact.class,
                   "NODE_JAR",
