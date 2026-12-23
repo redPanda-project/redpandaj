@@ -2022,6 +2022,7 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.crypto.identity.BundleContent",
           "im.redpanda.crypto.identity.IdentityAnchor",
+          "im.redpanda.crypto.policy.PolicyContent",
           "im.redpanda.crypto.proto.CryptoProtoCodec");
 
   static ArchRule idsBecomeNumbersInTheIdCodecsOnly() {
