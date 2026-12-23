@@ -4966,6 +4966,22 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void theListOfSuiteTagReadersIsExact() {
+    SortedSet<String> readers = new TreeSet<>();
+    for (JavaClass javaClass : productionClasses()) {
+      javaClass.getAccessesFromSelf().stream()
+          .filter(
+              access ->
+                  access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget
+                      && access.getTargetOwner().isEquivalentTo(NegotiatedSuite.class)
+                      && access.getName().equals("tag"))
+          .forEach(access -> readers.add(javaClass.getName()));
+    }
+
+    assertThat(readers).containsExactlyInAnyOrderElementsOf(SUITE_TAG_READERS);
+  }
+
+  @Test
   void suiteTagRule_rejectsAnyOtherClass() {
     JavaClasses offender = new ClassFileImporter().importClasses(SuiteTagFixture.class);
 
