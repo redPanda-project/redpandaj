@@ -405,7 +405,7 @@ class PolicyVectorsTest {
     return derive(POLICY_FILE, seedField(algId), root, algId == ED25519 ? 32 : 96);
   }
 
-  private static Map<AlgId, KeyPair> rootKeys(int root) {
+  static Map<AlgId, KeyPair> rootKeys(int root) {
     Map<AlgId, KeyPair> keys = new LinkedHashMap<>();
     keys.put(AlgId.of(ED25519), new BcEd25519().deriveKeyPair(rootSeed(root, ED25519), NO_LABEL));
     keys.put(

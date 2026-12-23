@@ -27,6 +27,7 @@ class MainBuildBehavesAsBeforeTest {
       List.of(
           "im.redpanda.updater.PolicyTool",
           "im.redpanda.crypto.policy.PolicySigning",
+          "im.redpanda.crypto.policy.UpdateSigning",
           "im.redpanda.crypto.policy.PolicyDraft");
 
   @TempDir File directory;

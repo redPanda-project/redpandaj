@@ -47,9 +47,9 @@ public final class RootProfile {
   }
 
   /**
-   * See {@link RootSignatureSet#verify}. The profile id is not compared: for a {@link
-   * RootPurpose#POLICY} message the caller must require that its {@code root_profile} equals {@link
-   * #id()}.
+   * See {@link RootSignatureSet#verify}. The profile id is not compared: every signed message names
+   * a root profile ({@code root_profile} of a policy, the profile of an update statement), and the
+   * caller must require that it equals {@link #id()}.
    */
   public boolean verify(RootPurpose purpose, byte[] message, SignatureBlock block) {
     return algorithms.verify(keys, purpose, message, block);

@@ -111,8 +111,8 @@ public final class PolicySigning {
     }
   }
 
-  private record Loaded(
-      RootSignatureSet algorithms, Map<AlgId, PrivateKey> secret, RootProfile root) {
+  /** The keys of a key file, checked against each other. */
+  record Loaded(RootSignatureSet algorithms, Map<AlgId, PrivateKey> secret, RootProfile root) {
     @Override
     public String toString() {
       return "Loaded[" + root + "]";
@@ -281,7 +281,7 @@ public final class PolicySigning {
     return names;
   }
 
-  private static Loaded load(SuiteRegistry registry, RootKeys rootKeys) {
+  static Loaded load(SuiteRegistry registry, RootKeys rootKeys) {
     int rootProfile = rootKeys.rootProfile();
     RootSignatureSet algorithms =
         registry

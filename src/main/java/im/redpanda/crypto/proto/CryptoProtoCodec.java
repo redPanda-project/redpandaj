@@ -59,6 +59,16 @@ public final class CryptoProtoCodec {
     }
   }
 
+  /** The block of an encoded {@code SignatureBlock} message; unknown fields are skipped. */
+  public static im.redpanda.crypto.SignatureBlock parseSignatureBlock(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    try {
+      return fromProto(SignatureBlock.parseFrom(bytes));
+    } catch (InvalidProtocolBufferException e) {
+      throw new MalformedCryptoMessageException("not a SignatureBlock", e);
+    }
+  }
+
   /** The id of a {@code uint32} field (negative as a Java {@code int} means above 2^31). */
   public static AlgId algId(int wire) throws MalformedCryptoMessageException {
     return AlgId.readFrom(idBytes(wire));

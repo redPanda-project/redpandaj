@@ -6,7 +6,10 @@ import java.nio.charset.StandardCharsets;
 /** What a root signature is for: the fixed prefix of the signed bytes. */
 public enum RootPurpose {
   /** A crypto policy (spec section 6.1). */
-  POLICY("rp-policy-v1");
+  POLICY("rp-policy-v1"),
+
+  /** A software update (spec section 7). */
+  UPDATE("rp-update-v2");
 
   private final String prefix;
 

@@ -17,9 +17,9 @@ import java.util.Objects;
  * verify.
  *
  * <p><b>Signed bytes</b>: the ASCII prefix of the {@link RootPurpose} followed by the message, with
- * no algorithm id list and no context. For {@link RootPurpose#POLICY} that is enough because the
- * profile id is part of the signed message. The bytes differ from those of a {@link SignatureSet},
- * and no signer or verifier of a member is handed out.
+ * no algorithm id list and no context. That is enough because the profile id is part of the signed
+ * message, for {@link RootPurpose#POLICY} as for {@link RootPurpose#UPDATE}. The bytes differ from
+ * those of a {@link SignatureSet}, and no signer or verifier of a member is handed out.
  *
  * <p>Members are verified in ascending {@code AlgId} order, Ed25519 before SLH-DSA, stopping at the
  * first failure. Immutable and safe for concurrent use.

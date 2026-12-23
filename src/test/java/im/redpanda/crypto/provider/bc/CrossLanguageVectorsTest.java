@@ -519,6 +519,7 @@ class CrossLanguageVectorsTest {
     files.put(SIG_S_C_FILE, render(signatureFile("S-C", SIG_S_C_FILE)));
     files.putAll(IdentityVectorsTest.generate());
     files.putAll(PolicyVectorsTest.generate());
+    files.putAll(UpdateVectorsTest.generate());
     return files;
   }
 
