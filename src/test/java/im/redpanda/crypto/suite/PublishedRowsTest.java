@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,6 +30,10 @@ import org.junit.jupiter.api.Test;
  * protocol-24 signature set S-C ({@code rp-sig-v1}) each have their line. Ledger lines without a
  * row are fine — rows leave the registry (L-P23 at the flag day), their lines stay. Whether a line
  * was edited or deleted since an earlier release is not checked here.
+ *
+ * <p>A root profile has one line per id, like a suite, and one per name: the generated files map
+ * the name to the id, so a published name never gets another id. A policy limit has one line per
+ * published value: the current value needs its line, and no line of that name may be above it.
  */
 class PublishedRowsTest {
 
@@ -42,6 +47,14 @@ class PublishedRowsTest {
    */
   private static final Pattern NAMED_LINE =
       Pattern.compile("(scheme|sigset|anchorset) ([^ |]+) \\| ([^|]+)");
+
+  /** {@code rootprofile 0xNNNN <name> | algorithms=...}. */
+  private static final Pattern PROFILE_LINE =
+      Pattern.compile("(rootprofile) (0x[0-9A-F]{4}) ([^ |]+) \\| ([^|]+)");
+
+  /** {@code limit <name> | max=<value>}. */
+  private static final Pattern LIMIT_LINE =
+      Pattern.compile("limit ([^ |]+) \\| max=([1-9][0-9]{0,8})");
 
   private final SuiteRegistry standard = TestSuites.standardRegistry();
 
@@ -82,12 +95,20 @@ class PublishedRowsTest {
                 + " maxExpand=16320",
             "suite LINK 0x0111 L-H1 | ka=KEM:0x0120 aead=0x0301 kdf=0x0402",
             "suite LINK 0x0112 L-H2 | ka=KEM:0x0120 aead=0x0302 kdf=0x0402",
-            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048");
+            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048",
+            "rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210",
+            "rootprofile 0x8001 root-testnet | algorithms=0x0201,0x0210",
+            "limit signedPolicyMaxBytes | max=40960",
+            "limit policyMaxRules | max=64",
+            "limit policyMaxSigSets | max=8",
+            "limit policyMaxSigSetAlgorithms | max=8");
   }
 
   @Test
   void theExpectedLinesAreDerivedFromTheRegistry() {
-    assertThat(rows(standard))
+    List<String> expected = new ArrayList<>(rows(standard));
+    limits(standard).forEach((name, value) -> expected.add("limit " + name + " | max=" + value));
+    assertThat(expected)
         .contains(
             "suite ONION 0x0201 O-C1 | ka=DH:0x0181 aead=0x0301 kdf=0x0401 cellSize=2048",
             "alg AEAD 0x0301 AES-256-GCM | key=32 nonce=12 tag=16",
@@ -101,7 +122,146 @@ class PublishedRowsTest {
             "anchorset anchor-node-v1 | algorithms=0x0201,0x0203,0x0210 encoding=rp-sig-v1",
             "suite LINK 0x0111 L-H1 | ka=KEM:0x0120 aead=0x0301 kdf=0x0402",
             "suite LINK 0x0112 L-H2 | ka=KEM:0x0120 aead=0x0302 kdf=0x0402",
-            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048");
+            "suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048",
+            "rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210",
+            "rootprofile 0x8001 root-testnet | algorithms=0x0201,0x0210",
+            "limit signedPolicyMaxBytes | max=40960",
+            "limit policyMaxRules | max=64",
+            "limit policyMaxSigSets | max=8",
+            "limit policyMaxSigSetAlgorithms | max=8");
+  }
+
+  /** A published root profile id keeps its name and algorithms. */
+  @Test
+  void aRedefinedRootProfileIsCaught() throws IOException {
+    List<String> otherAlgorithms = new ArrayList<>();
+    List<String> otherName = new ArrayList<>();
+    for (String line : ledger()) {
+      otherAlgorithms.add(
+          line.replace("root-v1 | algorithms=0x0201,0x0210", "root-v1 | algorithms=0x0201,0x0203"));
+      otherName.add(line.replace("0x8001 root-testnet |", "0x8001 root-lab |"));
+    }
+
+    assertThat(problems(standard, otherAlgorithms))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'rootprofile 0x0001 root-v1 |"
+                + " algorithms=0x0201,0x0210', ledger 'rootprofile 0x0001 root-v1 |"
+                + " algorithms=0x0201,0x0203'");
+    assertThat(problems(standard, otherName))
+        .containsExactly(
+            "registry row differs from its ledger line: registry 'rootprofile 0x8001"
+                + " root-testnet | algorithms=0x0201,0x0210', ledger 'rootprofile 0x8001 root-lab |"
+                + " algorithms=0x0201,0x0210'");
+
+    List<String> twice = new ArrayList<>(ledger());
+    twice.add("rootprofile 0x0001 root-v2 | algorithms=0x0201,0x0210");
+    assertThat(problems(standard, twice))
+        .containsExactly(
+            "ledger redefines rootprofile 0x0001: 'rootprofile 0x0001 root-v1 |"
+                + " algorithms=0x0201,0x0210' and 'rootprofile 0x0001 root-v2 |"
+                + " algorithms=0x0201,0x0210'");
+
+    List<String> missing = new ArrayList<>(ledger());
+    missing.remove("rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210");
+    assertThat(problems(standard, missing))
+        .containsExactly(
+            "registry row not in the ledger: rootprofile 0x0001 root-v1 |"
+                + " algorithms=0x0201,0x0210");
+  }
+
+  /** A published root profile name keeps its id, also once its row has left the registry. */
+  @Test
+  void aRootProfileNameUnderAnotherIdIsCaught() throws IOException {
+    String current = "rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210";
+    String moved = "rootprofile 0x0002 root-v1 | algorithms=0x0201,0x0210";
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add(moved);
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines rootprofile root-v1: '" + current + "' and '" + moved + "'");
+
+    String retired = "rootprofile 0x0002 root-old | algorithms=0x0201,0x0210";
+    String reused = "rootprofile 0x0003 root-old | algorithms=0x0201,0x0210";
+    lines = new ArrayList<>(ledger());
+    lines.add(retired);
+    assertThat(problems(standard, lines)).isEmpty();
+    lines.add(reused);
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger redefines rootprofile root-old: '" + retired + "' and '" + reused + "'");
+  }
+
+  /** Each policy limit is checked on its own: no published value may exceed the current one. */
+  @Test
+  void aLimitNarrowerThanAPublishedOneIsCaught() throws IOException {
+    PolicyLimits now = standard.policyLimits();
+    List<PolicyLimits> narrowed =
+        List.of(
+            new PolicyLimits(40959, 64, 8, 8),
+            new PolicyLimits(40960, 63, 8, 8),
+            new PolicyLimits(40960, 64, 7, 8),
+            new PolicyLimits(40960, 64, 8, 7));
+    List<String> names =
+        List.of(
+            "signedPolicyMaxBytes",
+            "policyMaxRules",
+            "policyMaxSigSets",
+            "policyMaxSigSetAlgorithms");
+    List<Integer> published =
+        List.of(
+            now.maxSignedPolicyBytes(),
+            now.maxRules(),
+            now.maxSigSets(),
+            now.maxSigSetAlgorithms());
+    for (int i = 0; i < narrowed.size(); i++) {
+      String lower = "limit " + names.get(i) + " | max=" + (published.get(i) - 1);
+      // Even with its own line, the lower value stays below the published one.
+      List<String> lines = new ArrayList<>(ledger());
+      lines.add(lower);
+
+      assertThat(problems(withPolicyLimits(narrowed.get(i)), lines))
+          .containsExactly(
+              "limit narrower than published: registry '"
+                  + lower
+                  + "', ledger 'limit "
+                  + names.get(i)
+                  + " | max="
+                  + published.get(i)
+                  + "'");
+    }
+  }
+
+  /** A raised limit needs its line; with it, the older lines stay valid. */
+  @Test
+  void aRaisedLimitNeedsItsLine() throws IOException {
+    SuiteRegistry raised = withPolicyLimits(new PolicyLimits(40960, 65, 8, 8));
+
+    assertThat(problems(raised, ledger()))
+        .containsExactly("registry row not in the ledger: limit policyMaxRules | max=65");
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("limit policyMaxRules | max=65");
+    assertThat(problems(raised, lines)).isEmpty();
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "limit narrower than published: registry 'limit policyMaxRules | max=64', ledger"
+                + " 'limit policyMaxRules | max=65'");
+  }
+
+  /** A limit cannot be renamed away, a line cannot repeat, and a limit line needs a number. */
+  @Test
+  void aBrokenLimitLineIsCaught() throws IOException {
+    List<String> lines = new ArrayList<>(ledger());
+    lines.add("limit policyMaxEntries | max=3");
+    lines.add("limit policyMaxRules | max=64");
+    lines.add("limit policyMaxRules | max=0");
+
+    assertThat(problems(standard, lines))
+        .containsExactly(
+            "ledger repeats a line: 'limit policyMaxRules | max=64'",
+            "malformed ledger line: 'limit policyMaxRules | max=0'",
+            "published limit not in the registry: limit policyMaxEntries | max=3");
   }
 
   /**
@@ -341,7 +501,13 @@ class PublishedRowsTest {
     standard.suites().stream()
         .filter(suite -> suite instanceof E2eSuite)
         .forEach(suite -> builder.e2e((E2eSuite) suite));
+    standard.rootProfiles().values().forEach(builder::rootProfile);
+    builder.policyLimits(standard.policyLimits());
     return builder.onion(onion).signature(standard.signature()).build();
+  }
+
+  private SuiteRegistry withPolicyLimits(PolicyLimits limits) {
+    return SuiteRegistry.builder().from(standard).policyLimits(limits).build();
   }
 
   /** The standard registry with the signature or anchor set of the replacement's name replaced. */
@@ -373,6 +539,8 @@ class PublishedRowsTest {
         .anchorSets()
         .forEach(
             (name, set) -> builder.anchorSet(name.equals(replacement.name()) ? replacement : set));
+    standard.rootProfiles().values().forEach(builder::rootProfile);
+    builder.policyLimits(standard.policyLimits());
     return builder.signature(standard.signature()).build();
   }
 
@@ -380,13 +548,24 @@ class PublishedRowsTest {
    * What is wrong with a ledger for a registry, empty if nothing: malformed lines, repeated lines,
    * two lines for one key, and registry rows whose key has no line or whose line differs from the
    * row. The key of an algorithm is its id (whatever the role), of a suite its id, of a signature
-   * scheme, signature set or anchor set its keyword and name.
+   * scheme, signature set or anchor set its keyword and name, of a root profile its id. Limit lines
+   * are checked by {@link #limitProblems}.
    */
   private static List<String> problems(SuiteRegistry registry, List<String> ledger) {
     List<String> problems = new ArrayList<>();
     Map<String, String> byKey = new HashMap<>();
     Set<String> seenLines = new HashSet<>();
+    Map<String, String> byProfileName = new HashMap<>();
+    List<String> limits = new ArrayList<>();
     for (String line : ledger) {
+      if (LIMIT_LINE.matcher(line).matches()) {
+        if (!seenLines.add(line)) {
+          problems.add("ledger repeats a line: '" + line + "'");
+        } else {
+          limits.add(line);
+        }
+        continue;
+      }
       String key = key(line);
       if (key == null) {
         problems.add("malformed ledger line: '" + line + "'");
@@ -399,6 +578,21 @@ class PublishedRowsTest {
       String previous = byKey.putIfAbsent(key, line);
       if (previous != null) {
         problems.add("ledger redefines " + key + ": '" + previous + "' and '" + line + "'");
+      }
+      Matcher profile = PROFILE_LINE.matcher(line);
+      if (profile.matches()) {
+        String named = byProfileName.putIfAbsent(profile.group(3), line);
+        // a second line of one id is reported above already
+        if (named != null && previous == null) {
+          problems.add(
+              "ledger redefines rootprofile "
+                  + profile.group(3)
+                  + ": '"
+                  + named
+                  + "' and '"
+                  + line
+                  + "'");
+        }
       }
     }
     for (String row : rows(registry)) {
@@ -418,7 +612,55 @@ class PublishedRowsTest {
                 + "'");
       }
     }
+    problems.addAll(limitProblems(registry, limits));
     return problems;
+  }
+
+  /**
+   * What is wrong with the limit lines: a current value without its line or below a published one,
+   * and a published name the registry no longer has.
+   */
+  private static List<String> limitProblems(SuiteRegistry registry, List<String> published) {
+    List<String> problems = new ArrayList<>();
+    Map<String, Integer> current = limits(registry);
+    current.forEach(
+        (name, value) -> {
+          String row = "limit " + name + " | max=" + value;
+          if (!published.contains(row)) {
+            problems.add("registry row not in the ledger: " + row);
+          }
+        });
+    for (String line : published) {
+      Matcher matcher = LIMIT_LINE.matcher(line);
+      if (!matcher.matches()) {
+        throw new IllegalStateException("not a limit line: " + line);
+      }
+      Integer value = current.get(matcher.group(1));
+      if (value == null) {
+        problems.add("published limit not in the registry: " + line);
+      } else if (value < Integer.parseInt(matcher.group(2))) {
+        problems.add(
+            "limit narrower than published: registry 'limit "
+                + matcher.group(1)
+                + " | max="
+                + value
+                + "', ledger '"
+                + line
+                + "'");
+      }
+    }
+    return problems;
+  }
+
+  /** The policy limits under their registry names. */
+  private static Map<String, Integer> limits(SuiteRegistry registry) {
+    PolicyLimits limits = registry.policyLimits();
+    Map<String, Integer> values = new LinkedHashMap<>();
+    values.put("signedPolicyMaxBytes", limits.maxSignedPolicyBytes());
+    values.put("policyMaxRules", limits.maxRules());
+    values.put("policyMaxSigSets", limits.maxSigSets());
+    values.put("policyMaxSigSetAlgorithms", limits.maxSigSetAlgorithms());
+    return values;
   }
 
   /**
@@ -430,6 +672,10 @@ class PublishedRowsTest {
     Matcher matcher = LINE.matcher(line);
     if (matcher.matches()) {
       return matcher.group(1) + " " + matcher.group(3);
+    }
+    Matcher profile = PROFILE_LINE.matcher(line);
+    if (profile.matches()) {
+      return profile.group(1) + " " + profile.group(2);
     }
     Matcher named = NAMED_LINE.matcher(line);
     return named.matches() ? named.group(1) + " " + named.group(2) : null;
@@ -482,6 +728,17 @@ class PublishedRowsTest {
             + CryptoRegistry.SIGNATURE_ENCODING_RAW);
     registry.signatureSets().values().forEach(set -> rows.add(setRow("sigset", set)));
     registry.anchorSets().values().forEach(set -> rows.add(setRow("anchorset", set)));
+    for (RootSignatureSet profile : registry.rootProfiles().values()) {
+      StringJoiner algorithms = new StringJoiner(",");
+      profile.algIds().forEach(algId -> algorithms.add(hex(algId)));
+      rows.add(
+          "rootprofile "
+              + String.format("0x%04X", profile.profileId())
+              + " "
+              + profile.name()
+              + " | algorithms="
+              + algorithms);
+    }
     return rows;
   }
 

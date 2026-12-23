@@ -60,7 +60,7 @@ import java.util.function.Function;
  *
  * <p><b>Root profiles</b> (spec section 7, MS-CA phase 2): {@code 1} root-v1 and {@code 0x8001}
  * root-testnet, both Ed25519 + SLH-DSA-SHA2-256s ({@link RootSignatureSet}), and the {@link
- * PolicyLimits}. Not yet part of the generated registry files.
+ * PolicyLimits}; both are in the {@code values} of the generated registry files.
  *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
  * shared with the light client. The further post-quantum and drill rows arrive with their phases.

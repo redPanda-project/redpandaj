@@ -11,17 +11,25 @@
 #   scheme <name> | algorithms=0xNNNN[,0xNNNN ...] encoding=<encoding>   (signature scheme)
 #   sigset <name> | algorithms=0xNNNN[,0xNNNN ...] encoding=<encoding>   (values.signatureSets)
 #   anchorset <name> | algorithms=0xNNNN[,0xNNNN ...] encoding=<encoding>   (values.anchorSets)
-# (scheme, sigset and anchorset names have no space; the algorithm ids of a set are ascending.)
+#   rootprofile 0xNNNN <name> | algorithms=0xNNNN[,0xNNNN ...]          (values.rootProfiles)
+#   limit <name> | max=<value>                              (policy limits in values.limits)
+# (scheme, sigset, anchorset, rootprofile and limit names have no space; the algorithm ids of a
+# set are ascending.)
 # An algorithm id names one algorithm in one role, for good (SPEC 2.2 has one AlgId table): an
 # id never comes back under another role. A suite is keyed by its id; a scheme, a signature set
 # and an anchor set by keyword and name. These are three namespaces: the protocol-23 scheme S-C
 # (raw) and the protocol-24 signature set S-C (rp-sig-v1) are different rows with their own lines.
 # A set's composition is fixed for good under its name; another composition needs a new name.
+# A root profile is keyed by its id and by its name: a published id keeps its name and algorithms,
+# and a published name never gets another id.
+# A policy limit may only grow: the current value has its own line and is never below any line of
+# that name. To raise a limit, APPEND a line with the new value.
 #
 # Verified by im.redpanda.crypto.suite.PublishedRowsTest: every row of today's registry has a
-# line for its algorithm id, suite id, scheme name, signature set name or anchor set name that
-# matches it exactly (name and composition); no line appears twice; no algorithm id (in any
-# role), suite id, scheme name, signature set name or anchor set name has two different lines.
+# line for its algorithm id, suite id, scheme name, signature set name, anchor set name or root
+# profile id that matches it exactly (name and composition); no line appears twice; no algorithm
+# id (in any role), suite id, scheme name, signature set name, anchor set name or root profile id
+# has two different lines, nor does a root profile name; every policy limit is as described above.
 # Not checked: that no line was edited or deleted since an earlier release (needs that release).
 alg DH 0x0181 X25519 Diffie-Hellman (raw, RFC 7748) | publicKey=32 privateKey=32 seed=32 sharedSecret=32
 alg SIG 0x0201 Ed25519 (RFC 8032) | publicKey=32 privateKey=32 seed=32 signature=64
@@ -44,3 +52,9 @@ alg KDF 0x0402 HKDF-SHA-512 (RFC 5869; SHA-512 is the suite's hash) | hash=64 ma
 suite LINK 0x0111 L-H1 | ka=KEM:0x0120 aead=0x0301 kdf=0x0402
 suite LINK 0x0112 L-H2 | ka=KEM:0x0120 aead=0x0302 kdf=0x0402
 suite ONION 0x0202 O-C2 | ka=DH:0x0181 aead=0x0302 kdf=0x0402 cellSize=2048
+rootprofile 0x0001 root-v1 | algorithms=0x0201,0x0210
+rootprofile 0x8001 root-testnet | algorithms=0x0201,0x0210
+limit signedPolicyMaxBytes | max=40960
+limit policyMaxRules | max=64
+limit policyMaxSigSets | max=8
+limit policyMaxSigSetAlgorithms | max=8

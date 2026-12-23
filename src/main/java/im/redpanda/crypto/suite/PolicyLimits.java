@@ -4,7 +4,8 @@ package im.redpanda.crypto.suite;
  * The registry limits of signed crypto policies (spec section 6); all of them positive.
  *
  * <p>A limit is never narrower than in an earlier release: a node keeps the policy it stored when
- * an older policy would otherwise replace it, but cannot use one that exceeds its limits.
+ * an older policy would otherwise replace it, but cannot use one that exceeds its limits. {@code
+ * crypto-registry-published.txt} records every published value.
  *
  * @param maxSignedPolicyBytes largest {@code SignedPolicy}
  * @param maxRules most suite rules of a policy
