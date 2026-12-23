@@ -39,7 +39,9 @@ import java.util.zip.ZipFile;
  * data/localSettings<port>.json} below the working directory; only the v2 member of the artifact
  * changes. The file has to be an intact jar or apk with the bytes the node hands out. The port of
  * the node has to be free, and the tool holds it until the record is read back, as the node must
- * not run meanwhile. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
+ * not run meanwhile; one that is started all the same may take another port, and with it other
+ * settings and another identity, until it is started again. Exit codes: 0 done, 1 refused or
+ * failed, 2 wrong call.
  */
 public final class UpdateTool {
 
@@ -172,6 +174,8 @@ public final class UpdateTool {
     try (ServerSocketChannel held = ServerSocketChannel.open()) {
       bind(held, call.port());
       out.println("Keep the node stopped until this run has ended.");
+      out.println(
+          "A node started meanwhile may run on another port with another identity: restart it.");
       signAndRecord(call, file, before, keys);
     } catch (IOException e) {
       throw new Failure("cannot use port " + call.port());
@@ -209,7 +213,7 @@ public final class UpdateTool {
     UpdateSigning.Signed signed =
         UpdateSigning.sign(registry, call.artifact(), timestamp, data, keys);
     byte[] digest = signed.statement().digest();
-    UpdateRecord recorded = jar ? settings.getUpdateV2() : settings.getUpdateAndroidV2();
+    UpdateRecord recorded = credible(jar ? settings.getUpdateV2() : settings.getUpdateAndroidV2());
     boolean sameAsRecorded = recorded != null && Arrays.equals(digest, recorded.getDigest());
     long ofThisFile =
         Math.max(oldBelongs ? oldTimestamp : 0, sameAsRecorded ? recorded.getTimestamp() : 0);
@@ -250,6 +254,17 @@ public final class UpdateTool {
           "warning: the signature of commands 9-16 "
               + (oldBelongs ? "has another timestamp, " + oldTimestamp : "is not of this file"));
     }
+  }
+
+  /**
+   * The record, or null if its timestamp is more than a day ahead: the node does not count such a
+   * record either, and no timestamp the tool accepts would be above it.
+   */
+  private UpdateRecord credible(UpdateRecord record) {
+    return record != null
+            && record.getTimestamp() > clock.millis() + UpdateTransfer.MAX_FUTURE_SKEW_MS
+        ? null
+        : record;
   }
 
   /** Size and modification time: what tells that a file was written to. */

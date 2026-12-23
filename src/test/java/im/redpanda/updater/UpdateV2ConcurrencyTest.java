@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -422,6 +423,34 @@ class UpdateV2ConcurrencyTest {
         }
 
         assertThat(usedHeap() - before).isLessThan(size / 2);
+      } finally {
+        peer.disconnect("done");
+        finish(threads);
+      }
+    }
+  }
+
+  /** Its turn is over, but its frame has not left: another one would add to the write buffer. */
+  @Test
+  void aSlowPeerGetsNoSecondUploadWhileTheFirstIsQueued() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = rig.publisher("a");
+      StuckPeer peer = new StuckPeer();
+      node.reconnect(peer);
+      List<Thread> threads = new ArrayList<>();
+      realThreads(threads);
+      UpdateTransfer.uploadHoldMillis = 0;
+
+      try {
+        node.receive(peer, UpdateV2Codec.request(1, PROFILE, TS));
+        assertThat(peer.waiting.await(10, TimeUnit.SECONDS)).isTrue();
+        await(() -> UpdateTransfer.updateUploadLock.availablePermits() == 1);
+        // time for an upload that does not wait to end
+        assertThat(threads.get(0).join(Duration.ofMillis(300))).isFalse();
+
+        node.receive(peer, UpdateV2Codec.request(1, PROFILE, TS));
+
+        assertThat(threads).hasSize(1);
       } finally {
         peer.disconnect("done");
         finish(threads);

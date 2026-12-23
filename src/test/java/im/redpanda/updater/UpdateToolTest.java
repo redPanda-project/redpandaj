@@ -310,6 +310,23 @@ class UpdateToolTest {
     assertThat(saved().getUpdateV2().getTimestamp()).isEqualTo(MTIME + 1);
   }
 
+  /** Signed while the clock was wrong: the node does not count such a record either. */
+  @Test
+  void aRecordMoreThanADayAheadDoesNotBlockTheNextSignature() throws Exception {
+    settings();
+    long limit = NOW + UpdateTransfer.MAX_FUTURE_SKEW_MS;
+    Clock wrong = Clock.fixed(Instant.ofEpochMilli(limit), ZoneOffset.UTC);
+    Clock right = Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC);
+
+    assertThat(run(wrong, call("jar", jar, "--timestamp", Long.toString(limit)))).isZero();
+    assertThat(run(right, call("jar", jar))).as("exactly a day ahead counts").isEqualTo(1);
+    assertThat(errors()).contains("already signed with the later timestamp " + limit);
+
+    assertThat(run(wrong, call("jar", jar, "--timestamp", Long.toString(limit + 1)))).isZero();
+    assertThat(run(right, call("jar", jar))).isZero();
+    assertThat(saved().getUpdateV2().getTimestamp()).isEqualTo(MTIME);
+  }
+
   @Test
   void anotherFileNeedsANewerTimestampThanTheOldSignature() throws Exception {
     for (Artifact artifact : Artifact.values()) {
@@ -477,7 +494,10 @@ class UpdateToolTest {
     assertThat(exit).isZero();
     assertThat(seen)
         .containsExactly(
-            "signing: held Keep the node stopped until this run has ended.", "writing: held");
+            "signing: held Keep the node stopped until this run has ended.\n"
+                + "A node started meanwhile may run on another port with another identity:"
+                + " restart it.",
+            "writing: held");
     assertThat(portState()).isEqualTo("free");
   }
 
