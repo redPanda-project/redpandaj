@@ -448,7 +448,7 @@ class ConnectionHandlerHalfOpenCapTest {
       assertThat(newcomer.getKey().attachment()).isSameAs(newcomer);
       assertThat(second.getSocketChannel().isOpen()).isTrue();
       assertThat(third.getSocketChannel().isOpen()).isTrue();
-      SourceConcurrencyCap<PeerInHandshake> cap = handler.getHalfOpenHandshakeCap();
+      SourceConcurrencyCap<HalfOpenConnection> cap = handler.getHalfOpenHandshakeCap();
       assertThat(cap.openHandles()).isEqualTo(3);
       assertThat(cap.evictedTotal()).isEqualTo(1);
       assertThat(cap.evictedOldestOverallTotal()).isEqualTo(1);

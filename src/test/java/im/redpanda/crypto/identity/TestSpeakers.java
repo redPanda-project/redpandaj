@@ -2,8 +2,11 @@ package im.redpanda.crypto.identity;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureSet;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.List;
@@ -46,6 +49,10 @@ public final class TestSpeakers {
       }
     }
 
+    public OwnIdentity identity() {
+      return identity;
+    }
+
     public IdentitySpeaker speaker() {
       return identity.speaker().orElseThrow();
     }
@@ -75,6 +82,26 @@ public final class TestSpeakers {
     return verifier(algIds -> true);
   }
 
+  /**
+   * The registry of these identities with the link suites of the build added, for a node that is
+   * one of them.
+   */
+  public SuiteRegistry linkRegistry() {
+    SuiteRegistry build = Protocol24Suites.registry();
+    SuiteRegistry.Builder registry = SuiteRegistry.builder().from(counting.registry);
+    for (int id : new int[] {0x0111, 0x0112}) {
+      LinkSuite suite = build.link(SuiteId.of(id)).orElseThrow();
+      for (AlgId algId :
+          new AlgId[] {
+            suite.kem().algId(), suite.aead().algId(), suite.kdf().algId(),
+          }) {
+        registry.algorithm(algId, build.algorithmName(algId).orElseThrow());
+      }
+      registry.link(suite);
+    }
+    return registry.build();
+  }
+
   private static String operationalSetName() {
     return Protocol24Suites.nodeOperationalSet().name();
   }
@@ -96,6 +123,28 @@ public final class TestSpeakers {
   public IdentitySpeaker withForeignKeys(IdentitySpeaker speaker, Node other) {
     Map<AlgId, PrivateKey> keys = keysOf(other.speaker());
     return new IdentitySpeaker(speaker.bundle(), operationalSet(), keys);
+  }
+
+  /** The speaker of {@code node}, calling {@code onSign} on the thread of every signature. */
+  public IdentitySpeaker observed(Node node, Runnable onSign) {
+    IdentitySpeaker speaker = node.speaker();
+    List<SignatureSet.Member> members =
+        operationalSet().members().stream()
+            .map(member -> new SignatureSet.Member(observing(member, onSign), member.verifier()))
+            .toList();
+    return new IdentitySpeaker(
+        speaker.bundle(), new SignatureSet("observed", members), keysOf(speaker));
+  }
+
+  private static im.redpanda.crypto.Signer observing(SignatureSet.Member member, Runnable onSign) {
+    im.redpanda.crypto.Signer real = member.signer();
+    return new ForwardingSigner(real) {
+      @Override
+      public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
+        onSign.run();
+        return real.sign(privateKey, message);
+      }
+    };
   }
 
   /** Signs something else than it is asked to: the message with one bit flipped. */

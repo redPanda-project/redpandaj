@@ -92,6 +92,11 @@ public class PeerJobs extends Thread {
 
     for (Peer peer : peers) {
 
+      // a protocol-24 link, dialing or established, has its deadline and liveness in LinksV24
+      if (peer.linkV24 != null) {
+        continue;
+      }
+
       try {
         Thread.sleep(20);
       } catch (InterruptedException e) {
@@ -172,7 +177,10 @@ public class PeerJobs extends Thread {
    */
   private void evictUndialableDisconnectedPeers(List<Peer> peers) {
     for (Peer peer : peers) {
-      if (peer.isDialable() || peer.isConnected() || peer.isConnecting) {
+      if (peer.isDialable()
+          || peer.isConnected()
+          || peer.isConnecting
+          || peer.hasEstablishedLinkV24()) {
         continue;
       }
       if (peerList.remove(peer)) {
@@ -208,6 +216,12 @@ public class PeerJobs extends Thread {
       }
     } finally {
       connectionHandler.getPeerInHandshakesLock().unlock();
+    }
+
+    // protocol-24 links compete with their worker on one value, so no list lock is held for them
+    LinksV24 links = connectionHandler.startedLinksV24();
+    if (links != null) {
+      links.expireStale(HANDSHAKE_TIMEOUT_MS);
     }
   }
 }
