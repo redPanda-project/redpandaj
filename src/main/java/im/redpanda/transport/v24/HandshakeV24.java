@@ -303,11 +303,6 @@ public final class HandshakeV24 {
     }
   }
 
-  /** {@code T} so far, for the vectors. */
-  byte[] transcript() {
-    return transcript.bytes();
-  }
-
   private void process(FrameReaderV24.Frame frame, List<byte[]> send) throws HandshakeRejectedV24 {
     if (state == State.WAIT_CLIENT_HELLO) {
       clientHello(frame.body(), send);
