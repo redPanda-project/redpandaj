@@ -16,7 +16,18 @@ public final class UpdateSigning {
   private UpdateSigning() {}
 
   /** A statement and the encoded {@code SignatureBlock} over it. */
-  public record Signed(UpdateStatement statement, byte[] signatureBlock) {}
+  public record Signed(UpdateStatement statement, byte[] signatureBlock) {
+
+    public Signed {
+      signatureBlock = signatureBlock.clone();
+    }
+
+    /** A copy. */
+    @Override
+    public byte[] signatureBlock() {
+      return signatureBlock.clone();
+    }
+  }
 
   /**
    * Signs an update file for the root profile of the keys.
