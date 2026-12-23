@@ -1024,17 +1024,20 @@ class BoundedContextArchitectureTest {
           "the adapters' library classes (ADAPTER_LIBRARY_CLASSES)", ADAPTER_LIBRARY_CLASSES);
 
   /**
-   * What protoc's output in {@code crypto.proto} is: the outer class of {@code crypto.proto} and
-   * per message its class and {@code OrBuilder} interface, with nested classes, read off the
-   * descriptor. Every other class of the package is hand-written.
+   * What protoc's output in {@code crypto.proto} is: the outer class of {@code crypto.proto}, per
+   * message its class and {@code OrBuilder} interface and per enum its class, with nested classes,
+   * read off the descriptor. Every other class of the package is hand-written.
    */
   private static final DescribedPredicate<JavaClass> GENERATED_PROTO =
       classOrNestedIn(
-          Stream.concat(
+          Stream.of(
                   Stream.of(CryptoProto.class.getName()),
                   CryptoProto.getDescriptor().getMessageTypes().stream()
                       .map(message -> CryptoProto.class.getPackageName() + "." + message.getName())
-                      .flatMap(name -> Stream.of(name, name + "OrBuilder")))
+                      .flatMap(name -> Stream.of(name, name + "OrBuilder")),
+                  CryptoProto.getDescriptor().getEnumTypes().stream()
+                      .map(type -> CryptoProto.class.getPackageName() + "." + type.getName()))
+              .flatMap(names -> names)
               .toArray(String[]::new));
 
   /**
@@ -1045,6 +1048,7 @@ class BoundedContextArchitectureTest {
       Set.of(
           "java.io.IOException", // parseFrom, writeTo
           "java.io.InputStream", // parseFrom(InputStream)
+          "java.lang.Deprecated", // valueOf(int) of a generated enum
           "java.lang.Iterable", // Builder.addAll*
           "java.lang.NullPointerException"); // Builder setters
 
