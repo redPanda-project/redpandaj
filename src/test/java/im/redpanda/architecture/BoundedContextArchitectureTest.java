@@ -1209,6 +1209,10 @@ class BoundedContextArchitectureTest {
                         "im.redpanda.crypto.proto",
                         "im.redpanda.crypto.suite")
                     .or(PURE_JDK)
+                    // T221: the policy is what answers rule (c) of the bundle verification
+                    .or(
+                        classesNamed(
+                            "SigSetPolicy", Set.of("im.redpanda.crypto.identity.SigSetPolicy")))
                     .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
             .because(
                 "the policy is a format and rules over the ports and the registry (MS-CA §8.1):"
@@ -4486,6 +4490,12 @@ class BoundedContextArchitectureTest {
                   "names(NegotiatedSuite, int)",
                   "stillAcceptable(NegotiatedSuite, PolicyView)"),
               members(PolicyView.class, "epoch()"),
+              // T221: the links of a node build its one bundle verifier from the policy in
+              // effect, speak with its own identity and recognise a connection to themselves
+              members(BundleVerifier.class, "<init>(SuiteRegistry, UnixClock, SigSetPolicy)"),
+              members(PolicyService.class, "current()"),
+              members(OwnIdentity.class, "speaker()"),
+              members(Fingerprint.class, "equals(Object)"),
               members(
                   Kem.class,
                   "generateKeyPair()",

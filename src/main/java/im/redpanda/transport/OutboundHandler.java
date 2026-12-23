@@ -55,7 +55,7 @@ public class OutboundHandler extends Thread {
   static boolean claimForDial(final Peer peer) {
     peer.getWriteBufferLock().lock();
     try {
-      if (peer.isConnected() || peer.isConnecting) {
+      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null) {
         return false;
       }
       peer.retries++;
@@ -68,7 +68,15 @@ public class OutboundHandler extends Thread {
     }
   }
 
-  private static boolean connectTo(ServerContext serverContext, final Peer peer) {
+  static boolean connectTo(ServerContext serverContext, final Peer peer) {
+
+    // null with the protocol 24 switch off
+    LinksV24 links =
+        serverContext.isProtocol24() ? serverContext.getConnectionHandler().linksV24() : null;
+    // without policy or key bundle the node does not dial, and the attempt is not counted
+    if (links != null && !links.ready()) {
+      return false;
+    }
 
     if (!claimForDial(peer)) {
       // Lost the race against a connection that was being established for this peer anyway.
@@ -84,6 +92,10 @@ public class OutboundHandler extends Thread {
       retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
       peer.retries = retries;
       // todo if retries to high disconnect?
+    }
+
+    if (links != null) {
+      return links.dial(peer);
     }
 
     // The channel is owned by this method until the PeerInHandshake has taken it over; anything
@@ -153,7 +165,8 @@ public class OutboundHandler extends Thread {
    */
   static boolean isAddressAlreadyInUse(List<Peer> peers, Peer candidate) {
     for (Peer other : peers) {
-      if (candidate.equalsIpAndPort(other) && (other.isConnected() || other.isConnecting)) {
+      if (candidate.equalsIpAndPort(other)
+          && (other.isConnected() || other.isConnecting || other.linkV24 != null)) {
         return true;
       }
     }
@@ -286,8 +299,6 @@ public class OutboundHandler extends Thread {
     final String orgName = getName();
     setName(orgName + " - OutboundThread");
 
-    ArrayList<Peer> peersToRemove = new ArrayList<>();
-
     while (!Server.isShuttingDown()) {
 
       // System.out.println("Peers: " + PeerList.size());
@@ -296,221 +307,9 @@ public class OutboundHandler extends Thread {
         reseed();
       }
 
-      try {
-        peerList.sortByPriority();
-      } catch (IllegalArgumentException e) {
-        // "Comparison method violates its general contract": a peer's priority depends on mutable
-        // state, so a concurrent change can make TimSort bail out. Skip this round.
-        try {
-          sleep(200);
-        } catch (InterruptedException ex) {
-          Log.putCritical(ex);
-        }
+      if (!runOnce()) {
         continue;
       }
-
-      // T87: snapshot under the read lock, then iterate WITHOUT holding it. The loop below calls
-      // connectTo() (socket open + connect, and peer.disconnect() when the selector registration
-      // fails) and peer.disconnect("max cons") — both take a peer's writeBufferLock. Holding the
-      // peer list read lock across that inverts the documented lock order (see PeerList): the
-      // selector thread holds a peer's writeBufferLock in ConnectionHandler.setupConnection() and
-      // then takes the peer list WRITE lock, so the two could deadlock — and a wedged selector
-      // takes the whole node down. Independently of that, this loop did network I/O under the read
-      // lock, which starves the selector's writer for as long as a connect attempt takes.
-      //
-      // Same reasoning and same shape as TD026 in PeerJobs.runOnce(): the copy keeps the iteration
-      // CME-safe exactly as the held lock did, and nothing in the loop touches the peer list
-      // itself, only the Peer objects, which this lock never guarded.
-      List<Peer> peers = peerList.snapshot();
-
-      int actCons = 0;
-      int connectingCons = 0;
-      int newConnections = 0;
-      // TD144: the same two counts restricted to peers we could dial at all. They feed the
-      // dialable-peer cap in hasEnoughConnections(), not the MIN_CONNECTIONS comparison, which
-      // keeps working on actCons as before. Inbound-only peers — above all light clients, which
-      // announce port 0 — can never be the result of a dial, so neither side of that cap may
-      // count them: they would otherwise make "we know 3 dialable peers and have 3 connections"
-      // true without a single one of those three being connected.
-      int dialableKnown = 0;
-      int dialableCons = 0;
-      for (Peer peer : peers) {
-        boolean dialable = peer.isDialable();
-        if (dialable) {
-          dialableKnown++;
-        }
-        if (peer.isConnected()) {
-          actCons++;
-          if (dialable) {
-            dialableCons++;
-          }
-        } else if (peer.isConnecting) {
-          connectingCons++;
-          if (dialable) {
-            dialableCons++;
-          }
-        }
-
-        // if ((peer.isConnecting || peer.isConnected()) && (System.currentTimeMillis()
-        // - peer.lastActionOnConnection > 30000)) {
-        // peer.disconnect("timeout ...");
-        // }
-
-      }
-
-      actCons += connectingCons;
-      int cnt = 0;
-      for (Peer peer : peers) {
-
-        cnt++;
-
-        if (newConnections >= 10) {
-          break;
-        }
-
-        if (hasEnoughConnections(actCons, dialableCons, dialableKnown)) {
-
-          Log.put("peers " + actCons + " are enough...", 300);
-
-          if (cnt == 1 && actCons >= Settings.MAX_CONNECTIONS) {
-            for (Peer p1 : peers) {
-              if (p1.isConnected()) {
-                p1.disconnect("max cons");
-
-                System.out.println("closed one connection...");
-
-                break;
-              }
-            }
-          }
-          break;
-        }
-
-        if (!peer.isDialable()) {
-          // Nothing to connect to. Note this skip happens before the retry-based removal below,
-          // so such a peer could never be evicted here - PeerJobs does it instead (T86).
-          continue;
-        }
-
-        if (peerList.isBlacklisted(peer.getIp())) {
-          continue;
-        }
-
-        if (peer.isConnected()) {
-          continue;
-        }
-
-        if (isAddressAlreadyInUse(peers, peer)) {
-          continue;
-        }
-
-        if (Settings.IPV6_ONLY && peer.ip.length() <= 15) {
-          peersToRemove.add(peer);
-          Log.put("removed peer from peerList, no ipv6 address: " + peer.ip + ":" + peer.port, 200);
-          continue;
-        }
-
-        if (Settings.IPV4_ONLY && peer.ip.length() > 15) {
-          peersToRemove.add(peer);
-          Log.put("removed peer from peerList, no ipv4 address: " + peer.ip + ":" + peer.port, 200);
-          continue;
-        }
-
-        boolean alreadyConnectedToSameNodeId = false;
-        // The id check is only an optimisation: equalsNodeId() is false whenever either side has
-        // no KademliaId, so a candidate without one can never match here anyway. Such a candidate
-        // is covered by isAddressAlreadyInUse() above, and everything this loop can miss because
-        // it reads an unsynchronised snapshot is caught by claimForDial() (TD143).
-        if (peer.getKademliaId() != null) {
-          // already connected to same trusted node?
-          for (Peer p2 : peers) {
-
-            if (alreadyConnectedToSameNodeId) {
-              break;
-            }
-
-            if (!p2.isConnected() && !p2.isConnecting) {
-              continue;
-            }
-
-            if (peer.equalsNodeId(p2)) {
-              alreadyConnectedToSameNodeId = true;
-              break;
-            }
-          }
-        }
-
-        if (alreadyConnectedToSameNodeId) {
-          Log.put("Do not connect to this peer, already connected to same KadId...", 70);
-          continue;
-        }
-
-        if (peer.isConnected() || peer.isConnecting) {
-          continue;
-          // peer.disconnect();
-          // if (DEBUG) {
-          // System.out.println("closing con, cuz i wanna connect...");
-          // }
-        }
-
-        // if (peerList.size() > 20) {
-        // (System.currentTimeMillis() - peer.lastActionOnConnection > 1000 * 60 * 60 *
-        // 4)
-        if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
-            && peer.ping != -1) {
-          // peerList.remove(peer);
-          peersToRemove.add(peer);
-
-          if (peer.retries < 200) {
-
-            // Test.messageStore.insertPeerConnectionInformation(peer.ip, peer.port, 0, 0);
-            // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
-            // peer.retries, System.currentTimeMillis() + 1000L * 60L * peer.retries);
-            // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
-            // peer.retries, System.currentTimeMillis() + 1000L * 60L * 5L);
-
-            Log.put(
-                "removed peer from peerList, too many retries: " + peer.ip + ":" + peer.port, 20);
-
-          } else {
-            // we do not have to remove peers here because every peer in peerlist should not
-            // be in the db!
-
-            Log.put("removed peer permanently, too many retries: " + peer.ip + ":" + peer.port, 20);
-          }
-
-          continue;
-        }
-        peer.ping = 0;
-
-        if (peer.connectAble != -1) {
-
-          Log.put("try to connect to new node: " + peer.ip + ":" + peer.port, 150);
-
-          boolean success = connectTo(serverContext, peer);
-          actCons++;
-          newConnections++;
-          if (!success) {
-            // if the connect method was not successful we had to wait longer than normally,
-            // thus we should release the peerlist lock sooner...
-            newConnections += 5;
-          }
-          // try {
-          // sleep(200);
-          // } catch (InterruptedException ex) {
-          // }
-
-        } else {
-          System.out.println(
-              "connect state: " + peer.connectAble + " -- " + peer.ip + ":" + peer.port);
-        }
-      }
-
-      for (Peer toRemove : peersToRemove) {
-        // System.out.println("removing peer from OH: " + toRemove.getKademliaId());
-        peerList.remove(toRemove);
-      }
-      peersToRemove.clear();
 
       try {
         allowInterrupt = true;
@@ -523,5 +322,232 @@ public class OutboundHandler extends Thread {
         allowInterrupt = false;
       }
     }
+  }
+
+  /**
+   * One pass over the peer list: dials what is missing and drops what failed too often.
+   * Package-private for tests.
+   *
+   * @return false if the list could not be sorted and the pass was skipped
+   */
+  boolean runOnce() {
+
+    ArrayList<Peer> peersToRemove = new ArrayList<>();
+
+    try {
+      peerList.sortByPriority();
+    } catch (IllegalArgumentException e) {
+      // "Comparison method violates its general contract": a peer's priority depends on mutable
+      // state, so a concurrent change can make TimSort bail out. Skip this round.
+      try {
+        sleep(200);
+      } catch (InterruptedException ex) {
+        Log.putCritical(ex);
+      }
+      return false;
+    }
+
+    // T87: snapshot under the read lock, then iterate WITHOUT holding it. The loop below calls
+    // connectTo() (socket open + connect, and peer.disconnect() when the selector registration
+    // fails) and peer.disconnect("max cons") — both take a peer's writeBufferLock. Holding the
+    // peer list read lock across that inverts the documented lock order (see PeerList): the
+    // selector thread holds a peer's writeBufferLock in ConnectionHandler.setupConnection() and
+    // then takes the peer list WRITE lock, so the two could deadlock — and a wedged selector
+    // takes the whole node down. Independently of that, this loop did network I/O under the read
+    // lock, which starves the selector's writer for as long as a connect attempt takes.
+    //
+    // Same reasoning and same shape as TD026 in PeerJobs.runOnce(): the copy keeps the iteration
+    // CME-safe exactly as the held lock did, and nothing in the loop touches the peer list
+    // itself, only the Peer objects, which this lock never guarded.
+    List<Peer> peers = peerList.snapshot();
+
+    int actCons = 0;
+    int connectingCons = 0;
+    int newConnections = 0;
+    // TD144: the same two counts restricted to peers we could dial at all. They feed the
+    // dialable-peer cap in hasEnoughConnections(), not the MIN_CONNECTIONS comparison, which
+    // keeps working on actCons as before. Inbound-only peers — above all light clients, which
+    // announce port 0 — can never be the result of a dial, so neither side of that cap may
+    // count them: they would otherwise make "we know 3 dialable peers and have 3 connections"
+    // true without a single one of those three being connected.
+    int dialableKnown = 0;
+    int dialableCons = 0;
+    for (Peer peer : peers) {
+      boolean dialable = peer.isDialable();
+      if (dialable) {
+        dialableKnown++;
+      }
+      if (peer.isConnected() || peer.hasEstablishedLinkV24()) {
+        actCons++;
+        if (dialable) {
+          dialableCons++;
+        }
+      } else if (peer.isConnecting) {
+        connectingCons++;
+        if (dialable) {
+          dialableCons++;
+        }
+      }
+
+      // if ((peer.isConnecting || peer.isConnected()) && (System.currentTimeMillis()
+      // - peer.lastActionOnConnection > 30000)) {
+      // peer.disconnect("timeout ...");
+      // }
+
+    }
+
+    actCons += connectingCons;
+    int cnt = 0;
+    for (Peer peer : peers) {
+
+      cnt++;
+
+      if (newConnections >= 10) {
+        break;
+      }
+
+      if (hasEnoughConnections(actCons, dialableCons, dialableKnown)) {
+
+        Log.put("peers " + actCons + " are enough...", 300);
+
+        if (cnt == 1 && actCons >= Settings.MAX_CONNECTIONS) {
+          for (Peer p1 : peers) {
+            if (p1.isConnected() || p1.hasEstablishedLinkV24()) {
+              p1.disconnect("max cons");
+
+              System.out.println("closed one connection...");
+
+              break;
+            }
+          }
+        }
+        break;
+      }
+
+      if (!peer.isDialable()) {
+        // Nothing to connect to. Note this skip happens before the retry-based removal below,
+        // so such a peer could never be evicted here - PeerJobs does it instead (T86).
+        continue;
+      }
+
+      if (peerList.isBlacklisted(peer.getIp())) {
+        continue;
+      }
+
+      if (peer.isConnected()) {
+        continue;
+      }
+
+      if (isAddressAlreadyInUse(peers, peer)) {
+        continue;
+      }
+
+      if (Settings.IPV6_ONLY && peer.ip.length() <= 15) {
+        peersToRemove.add(peer);
+        Log.put("removed peer from peerList, no ipv6 address: " + peer.ip + ":" + peer.port, 200);
+        continue;
+      }
+
+      if (Settings.IPV4_ONLY && peer.ip.length() > 15) {
+        peersToRemove.add(peer);
+        Log.put("removed peer from peerList, no ipv4 address: " + peer.ip + ":" + peer.port, 200);
+        continue;
+      }
+
+      boolean alreadyConnectedToSameNodeId = false;
+      // The id check is only an optimisation: equalsNodeId() is false whenever either side has
+      // no KademliaId, so a candidate without one can never match here anyway. Such a candidate
+      // is covered by isAddressAlreadyInUse() above, and everything this loop can miss because
+      // it reads an unsynchronised snapshot is caught by claimForDial() (TD143).
+      if (peer.getKademliaId() != null) {
+        // already connected to same trusted node?
+        for (Peer p2 : peers) {
+
+          if (alreadyConnectedToSameNodeId) {
+            break;
+          }
+
+          if (!p2.isConnected() && !p2.isConnecting) {
+            continue;
+          }
+
+          if (peer.equalsNodeId(p2)) {
+            alreadyConnectedToSameNodeId = true;
+            break;
+          }
+        }
+      }
+
+      if (alreadyConnectedToSameNodeId) {
+        Log.put("Do not connect to this peer, already connected to same KadId...", 70);
+        continue;
+      }
+
+      if (peer.isConnected() || peer.isConnecting) {
+        continue;
+        // peer.disconnect();
+        // if (DEBUG) {
+        // System.out.println("closing con, cuz i wanna connect...");
+        // }
+      }
+
+      // if (peerList.size() > 20) {
+      // (System.currentTimeMillis() - peer.lastActionOnConnection > 1000 * 60 * 60 *
+      // 4)
+      if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
+          && peer.ping != -1) {
+        // peerList.remove(peer);
+        peersToRemove.add(peer);
+
+        if (peer.retries < 200) {
+
+          // Test.messageStore.insertPeerConnectionInformation(peer.ip, peer.port, 0, 0);
+          // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
+          // peer.retries, System.currentTimeMillis() + 1000L * 60L * peer.retries);
+          // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
+          // peer.retries, System.currentTimeMillis() + 1000L * 60L * 5L);
+
+          Log.put("removed peer from peerList, too many retries: " + peer.ip + ":" + peer.port, 20);
+
+        } else {
+          // we do not have to remove peers here because every peer in peerlist should not
+          // be in the db!
+
+          Log.put("removed peer permanently, too many retries: " + peer.ip + ":" + peer.port, 20);
+        }
+
+        continue;
+      }
+      peer.ping = 0;
+
+      if (peer.connectAble != -1) {
+
+        Log.put("try to connect to new node: " + peer.ip + ":" + peer.port, 150);
+
+        boolean success = connectTo(serverContext, peer);
+        actCons++;
+        newConnections++;
+        if (!success) {
+          // if the connect method was not successful we had to wait longer than normally,
+          // thus we should release the peerlist lock sooner...
+          newConnections += 5;
+        }
+        // try {
+        // sleep(200);
+        // } catch (InterruptedException ex) {
+        // }
+
+      } else {
+        System.out.println(
+            "connect state: " + peer.connectAble + " -- " + peer.ip + ":" + peer.port);
+      }
+    }
+
+    for (Peer toRemove : peersToRemove) {
+      // System.out.println("removing peer from OH: " + toRemove.getKademliaId());
+      peerList.remove(toRemove);
+    }
+    peersToRemove.clear();
+    return true;
   }
 }
