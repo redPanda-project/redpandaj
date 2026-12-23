@@ -62,6 +62,17 @@ public final class TestSpeakers {
     return new Node();
   }
 
+  /** Drops the cached bytes of an identity, as a full cache does. */
+  public static void evict(BundleVerifier verifier, Fingerprint fingerprint) {
+    try {
+      var evict = BundleVerifier.class.getDeclaredMethod("evict", Fingerprint.class);
+      evict.setAccessible(true);
+      evict.invoke(verifier, fingerprint);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   /** A verifier of its own, which knows nothing yet. */
   public BundleVerifier verifier(SigSetPolicy policy) {
     return new BundleVerifier(counting.registry, () -> now, policy);
