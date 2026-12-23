@@ -337,10 +337,6 @@ class HandshakeCodecV24Test {
 
     decodeServerHello(with(hello, "3000"));
     rejects(() -> decodeServerHello(with(hello, "3001")), HandshakeFailureV24.RETRY_NEEDED);
-    // 2^32: not defined between implementations; this one reads all 64 bits
-    rejects(
-        () -> decodeServerHello(with(hello, "30" + "8080808010")),
-        HandshakeFailureV24.RETRY_NEEDED);
   }
 
   @Test
@@ -354,11 +350,23 @@ class HandshakeCodecV24Test {
   }
 
   @Test
-  void aKnownFieldNumberWithAnotherWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
+  void aBytesFieldWithAnotherWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
     // signed_key_bundle (1) as a varint
     byte[] body = with(ref(32, 1), "0801");
 
     assertThat(HandshakeCodecV24.decodeBundleRef(body).seq()).isEqualTo(1);
+  }
+
+  @Test
+  void aNumberWithAFixedWidthWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
+    // policy_epoch (3) as fixed64 9, listen_port (7) as fixed32 80
+    byte[] body =
+        with(client().build().toByteArray(), "19" + "0900000000000000" + "3d" + "50000000");
+
+    HandshakeCodecV24.Offer offer = HandshakeCodecV24.decodeClientHello(body);
+
+    assertThat(offer.policyEpoch()).isEqualTo(1);
+    assertThat(offer.listenPort()).isZero();
   }
 
   @Test
