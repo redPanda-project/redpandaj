@@ -42,10 +42,18 @@ class HandshakeVectorsTest {
   @Test
   void eachSideTakesTheStoredFramesAndSendsItsOwn() {
     JsonArray cases = file().getAsJsonArray("cases");
-    assertThat(cases).hasSize(4);
+    assertThat(cases).hasSize(6);
     for (var element : cases) {
       JsonObject vector = element.getAsJsonObject();
       for (boolean dialer : new boolean[] {true, false}) {
+        // a side cannot replay a case in which its own messages carry a field it does not know
+        if (vector.has("unknownFieldsFrom")
+            && vector
+                .get("unknownFieldsFrom")
+                .getAsString()
+                .equals(dialer ? "dialer" : "acceptor")) {
+          continue;
+        }
         Handshakes.End end = started(vector, dialer);
         List<String> received = new ArrayList<>();
         for (var frameElement : vector.getAsJsonArray("frames")) {
@@ -98,23 +106,37 @@ class HandshakeVectorsTest {
       assertThat(end.failure).as(name).isNull();
 
       JsonArray replacements = failing.getAsJsonArray("frames");
-      for (int i = 0; i < replacements.size(); i++) {
-        if (i == replacements.size() - 1) {
-          assertState(name, end, failing.get("state").getAsString());
-        }
+      boolean needBundleTaken = false;
+      for (int i = 0; i < replacements.size() - 1; i++) {
+        byte[] wire = HandshakeVectors.replacement(vector, replacements.get(i).getAsJsonObject());
+        needBundleTaken |= wire[0] == FrameTypeV24.NEED_BUNDLE;
+        end.feed(wire);
         assertThat(end.failure).as(name).isNull();
-        end.feed(HandshakeVectors.replacement(vector, replacements.get(i).getAsJsonObject()));
       }
+      assertState(name, end, failing.get("state").getAsString(), needBundleTaken);
+      byte[] last =
+          HandshakeVectors.replacement(
+              vector, replacements.get(replacements.size() - 1).getAsJsonObject());
+      assertThat(HandshakeVectors.typeName(last[0]))
+          .as(name)
+          .isEqualTo(failing.get("message").getAsString());
+      List<byte[]> before = List.copyOf(end.outbox);
+      end.feed(last);
 
       assertThat(end.failure)
           .as(name)
           .isEqualTo(HandshakeFailureV24.valueOf(failing.get("expect").getAsString()));
+      // nothing more is sent: the failing frame added nothing to what was waiting
+      assertThat(end.unsent).as(name).containsExactlyElementsOf(before);
     }
   }
 
-  private static void assertState(String name, Handshakes.End end, String state) {
+  private static void assertState(
+      String name, Handshakes.End end, String state, boolean needBundleTaken) {
     if (state.equals("DONE")) {
       assertThat(end.link).as(name).isNotNull();
+      assertThat(end.link.accepts(FrameTypeV24.PING)).as(name).isTrue();
+      assertThat(end.link.accepts(FrameTypeV24.CLIENT_HELLO)).as(name).isFalse();
       return;
     }
     assertThat(end.link).as(name).isNull();
@@ -130,7 +152,9 @@ class HandshakeVectorsTest {
         };
     if (types == null) {
       // NeedBundle, and the Identity of a node or the Finished of a light client
-      assertThat(end.handshake.accepts(FrameTypeV24.NEED_BUNDLE)).as(name).isTrue();
+      assertThat(end.handshake.accepts(FrameTypeV24.NEED_BUNDLE))
+          .as(name)
+          .isEqualTo(!needBundleTaken);
       assertThat(
               end.handshake.accepts(FrameTypeV24.IDENTITY)
                   ^ end.handshake.accepts(FrameTypeV24.FINISHED))

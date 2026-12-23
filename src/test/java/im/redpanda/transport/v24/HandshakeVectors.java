@@ -1,5 +1,6 @@
 package im.redpanda.transport.v24;
 
+import static im.redpanda.transport.v24.FrameTypeV24.ALERT;
 import static im.redpanda.transport.v24.FrameTypeV24.CLIENT_HELLO;
 import static im.redpanda.transport.v24.FrameTypeV24.FINISHED;
 import static im.redpanda.transport.v24.FrameTypeV24.IDENTITY;
@@ -73,6 +74,12 @@ final class HandshakeVectors {
 
   private static final int LISTEN_PORT = 59558;
   private static final byte UNKNOWN_TYPE = (byte) 0x99;
+
+  /** A protobuf field no message has: number 100, one byte. */
+  private static final byte[] UNKNOWN_FIELD = HexFormat.of().parseHex("a20601aa");
+
+  private static final String DIALER = "dialer";
+  private static final String ACCEPTOR = "acceptor";
 
   private static final SuiteRegistry REGISTRY = Protocol24Suites.registry();
   private static final HexFormat HEX = HexFormat.of();
@@ -164,15 +171,25 @@ final class HandshakeVectors {
 
   // ================================================================ the file
 
-  /** Name, suites in the order of both policies, the bundle of each side; -1 is a light client. */
-  private record Spec(String name, List<Integer> suites, int dialerBundle, int acceptorBundle) {}
+  /**
+   * Name, suites in the order of both policies, the bundle of each side (-1 is a light client) and
+   * the side whose messages carry {@link #UNKNOWN_FIELD}, if one does.
+   */
+  private record Spec(
+      String name,
+      List<Integer> suites,
+      int dialerBundle,
+      int acceptorBundle,
+      String unknownFieldsFrom) {}
 
   private static final List<Spec> SPECS =
       List.of(
-          new Spec("l-h1-node-node", List.of(0x0111, 0x0112), 1, 0),
-          new Spec("l-h2-node-node", List.of(0x0112, 0x0111), 0, 1),
-          new Spec("l-h1-light-client", List.of(0x0111, 0x0112), -1, 0),
-          new Spec("l-h2-light-client", List.of(0x0112, 0x0111), -1, 1));
+          new Spec("l-h1-node-node", List.of(0x0111, 0x0112), 1, 0, null),
+          new Spec("l-h2-node-node", List.of(0x0112, 0x0111), 0, 1, null),
+          new Spec("l-h1-light-client", List.of(0x0111, 0x0112), -1, 0, null),
+          new Spec("l-h2-light-client", List.of(0x0112, 0x0111), -1, 1, null),
+          new Spec("l-h1-light-client-unknown-fields", List.of(0x0111, 0x0112), -1, 0, ACCEPTOR),
+          new Spec("l-h2-node-node-unknown-fields", List.of(0x0112, 0x0111), 0, 1, DIALER));
 
   static String generate() throws GeneralSecurityException {
     JsonObject root = new JsonObject();
@@ -180,6 +197,10 @@ final class HandshakeVectors {
     root.addProperty("file", FILE);
     root.addProperty(
         "derivation", "SHAKE256(ASCII(\"rp-crypto-vectors-v1/<file>/<field>/<index>\"), <length>)");
+    root.addProperty(
+        "warning",
+        "TEST KEYS ONLY: the private keys and draws are derived from public text; never use them"
+            + " outside tests and the lab");
     root.addProperty(
         "signing",
         "Ed25519 RFC 8032; ML-DSA-87 FIPS 204 pure ML-DSA.Sign, empty ctx, with rnd = 0^32 so that"
@@ -265,10 +286,48 @@ final class HandshakeVectors {
     built.json = json;
     json.addProperty("name", spec.name);
     json.addProperty("suite", String.format("%04x", spec.suites.get(0)));
+    if (spec.unknownFieldsFrom != null) {
+      json.addProperty("unknownFieldsFrom", spec.unknownFieldsFrom);
+      json.addProperty("unknownField", HEX.formatHex(UNKNOWN_FIELD));
+    }
     json.add("inputs", inputs(spec, index));
 
-    HandshakeV24 dialer = side(json, true);
-    HandshakeV24 acceptor = side(json, false);
+    Run run = spec.unknownFieldsFrom == null ? run(built, index) : byHand(built, spec, index);
+
+    schedule(built, spec);
+    frames(built, run.directions, run.kinds);
+
+    JsonObject peers = new JsonObject();
+    peers.addProperty(DIALER, run.atDialer);
+    peers.addProperty(ACCEPTOR, run.atAcceptor);
+    json.add("authenticatedPeer", peers);
+    return built;
+  }
+
+  /** What the frames of a case do not say by themselves; the peers as fingerprints in hex. */
+  private record Run(
+      List<String> directions, Map<Integer, String> kinds, String atDialer, String atAcceptor) {}
+
+  /** The frames after the handshake, the same in every case. */
+  private static List<Traffic> script(int index) {
+    byte[] acceptorUnknown = derive("unknown-body-acceptor", index, 16);
+    byte[] dialerUnknown = derive("unknown-body-dialer", index, 16);
+    byte[] empty = new byte[0];
+    return List.of(
+        new Traffic(false, PING, empty),
+        new Traffic(true, PONG, empty),
+        new Traffic(true, PING, empty),
+        new Traffic(false, PONG, empty),
+        new Traffic(false, UNKNOWN_TYPE, acceptorUnknown),
+        new Traffic(true, UNKNOWN_TYPE, dialerUnknown),
+        new Traffic(false, PING, empty),
+        new Traffic(true, PONG, empty));
+  }
+
+  /** Two handshakes of production talking to each other. */
+  private static Run run(Built built, int index) throws GeneralSecurityException {
+    HandshakeV24 dialer = side(built.json, true);
+    HandshakeV24 acceptor = side(built.json, false);
     List<byte[]> toAcceptor = new ArrayList<>(dialer.start());
     List<String> directions = new ArrayList<>();
     while (!toAcceptor.isEmpty()) {
@@ -290,20 +349,7 @@ final class HandshakeVectors {
     EstablishedV24 atDialer = dialer.established().orElseThrow();
     EstablishedV24 atAcceptor = acceptor.established().orElseThrow();
     Map<Integer, String> kinds = new LinkedHashMap<>();
-    byte[] serverUnknown = derive("unknown-body-acceptor", index, 16);
-    byte[] clientUnknown = derive("unknown-body-dialer", index, 16);
-    byte[] empty = new byte[0];
-    List<Traffic> script =
-        List.of(
-            new Traffic(false, PING, empty),
-            new Traffic(true, PONG, empty),
-            new Traffic(true, PING, empty),
-            new Traffic(false, PONG, empty),
-            new Traffic(false, UNKNOWN_TYPE, serverUnknown),
-            new Traffic(true, UNKNOWN_TYPE, clientUnknown),
-            new Traffic(false, PING, empty),
-            new Traffic(true, PONG, empty));
-    for (Traffic traffic : script) {
+    for (Traffic traffic : script(index)) {
       byte[] frame = (traffic.fromDialer ? atDialer : atAcceptor).seal(traffic.type, traffic.body);
       EstablishedV24.Received received =
           (traffic.fromDialer ? atAcceptor : atDialer).receive(parsed(frame));
@@ -311,15 +357,155 @@ final class HandshakeVectors {
       built.wire.add(frame);
       directions.add(traffic.fromDialer ? DIALER_TO_ACCEPTOR : ACCEPTOR_TO_DIALER);
     }
+    return new Run(directions, kinds, fingerprint(atDialer), fingerprint(atAcceptor));
+  }
 
-    schedule(built, spec);
-    frames(built, directions, kinds);
+  /**
+   * The frames of a case in which one side sends messages that production does not build: each of
+   * them starts with {@link #UNKNOWN_FIELD}, so that serializing it anew would not give the same
+   * bytes. The handshake of production takes these frames in {@code HandshakeVectorsTest}.
+   */
+  private static Run byHand(Built built, Spec spec, int index) throws GeneralSecurityException {
+    JsonObject inputs = built.json.getAsJsonObject("inputs");
+    NegotiatedSuite suite = Negotiated.of(REGISTRY, SuiteId.of(spec.suites.get(0)));
+    Kem kem = suite.suite().kem();
+    Kdf kdf = suite.suite().kdf();
+    boolean unknownFromDialer = spec.unknownFieldsFrom.equals(DIALER);
+    long epoch = Handshakes.view(List.of()).epoch();
+    KeyPair pair = kem.deriveKeyPair(hex(inputs, "kemSeed"), new byte[0]);
+    Encapsulation encapsulation =
+        DeterministicCrypto.encapsulatingKem(hex(inputs, "encapsM"), hex(inputs, "encapsSkE"))
+            .encapsulate(pair.publicKey());
+    Hand hand = new Hand(built, kdf);
 
-    JsonObject peers = new JsonObject();
-    peers.addProperty("dialer", fingerprint(atDialer));
-    peers.addProperty("acceptor", fingerprint(atAcceptor));
-    json.add("authenticatedPeer", peers);
-    return built;
+    hand.plaintext(
+        true,
+        CLIENT_HELLO,
+        withUnknownField(
+            unknownFromDialer,
+            HandshakeCodecV24.encodeClientHello(
+                new HandshakeCodecV24.Offer(
+                    spec.dialerBundle < 0,
+                    spec.suites,
+                    epoch,
+                    hex(inputs.getAsJsonObject(DIALER), "nonce"),
+                    pair.publicKey().bytes(),
+                    spec.dialerBundle < 0 ? 0 : LISTEN_PORT))));
+    hand.plaintext(
+        false,
+        SERVER_HELLO,
+        withUnknownField(
+            !unknownFromDialer,
+            HandshakeCodecV24.encodeServerHello(
+                new HandshakeCodecV24.Answer(
+                    spec.suites.get(0),
+                    spec.suites,
+                    epoch,
+                    hex(inputs.getAsJsonObject(ACCEPTOR), "nonce"),
+                    encapsulation.ciphertext()))));
+    KeyScheduleV24 schedule =
+        new KeyScheduleV24(suite, encapsulation.sharedSecret().clone(), hand.hash());
+
+    RecordKeyV24 acceptorKey = schedule.serverHandshake();
+    IdentitySpeaker acceptor = speaker(spec.acceptorBundle);
+    hand.identity(false, acceptorKey, acceptor, "rp24 server", !unknownFromDialer);
+    hand.sealed(
+        false,
+        acceptorKey,
+        FINISHED,
+        HandshakeCodecV24.encodeFinished(schedule.serverFinished(hand.hash())));
+
+    RecordKeyV24 dialerKey = schedule.clientHandshake();
+    IdentitySpeaker dialer = spec.dialerBundle < 0 ? null : speaker(spec.dialerBundle);
+    if (dialer != null) {
+      hand.identity(true, dialerKey, dialer, "rp24 client", unknownFromDialer);
+    }
+    hand.sealed(
+        true,
+        dialerKey,
+        FINISHED,
+        HandshakeCodecV24.encodeFinished(schedule.clientFinished(hand.hash())));
+    built.handshakeFrames = built.wire.size();
+
+    KeyScheduleV24.Traffic keys = schedule.traffic(hand.hash());
+    Map<Integer, String> kinds = new LinkedHashMap<>();
+    for (Traffic traffic : script(index)) {
+      kinds.put(
+          built.wire.size(),
+          switch (traffic.type) {
+            case PING -> "PING";
+            case PONG -> "PONG";
+            default -> "SKIPPED";
+          });
+      RecordKeyV24 key = traffic.fromDialer ? keys.client() : keys.server();
+      hand.add(traffic.fromDialer, key.seal(traffic.type, traffic.body.clone()));
+    }
+    return new Run(
+        hand.directions,
+        kinds,
+        HEX.formatHex(acceptor.fingerprint().bytes()),
+        dialer == null ? null : HEX.formatHex(dialer.fingerprint().bytes()));
+  }
+
+  private static byte[] withUnknownField(boolean add, byte[] message) {
+    if (!add) {
+      return message;
+    }
+    return ByteBuffer.allocate(UNKNOWN_FIELD.length + message.length)
+        .put(UNKNOWN_FIELD)
+        .put(message)
+        .array();
+  }
+
+  /** The frames and the transcript of a case made by hand. */
+  private static final class Hand {
+    private final Built built;
+    private final Kdf kdf;
+    private final TranscriptV24 transcript = new TranscriptV24();
+    final List<String> directions = new ArrayList<>();
+
+    private Hand(Built built, Kdf kdf) {
+      this.built = built;
+      this.kdf = kdf;
+    }
+
+    byte[] hash() {
+      return transcript.hash(kdf);
+    }
+
+    void add(boolean fromDialer, byte[] wire) {
+      built.wire.add(wire);
+      directions.add(fromDialer ? DIALER_TO_ACCEPTOR : ACCEPTOR_TO_DIALER);
+    }
+
+    void plaintext(boolean fromDialer, byte type, byte[] body) {
+      transcript.append(type, body);
+      add(fromDialer, HandshakeCodecV24.frame(type, body));
+    }
+
+    void sealed(boolean fromDialer, RecordKeyV24 key, byte type, byte[] body)
+        throws GeneralSecurityException {
+      transcript.append(type, body);
+      add(fromDialer, key.seal(type, body.clone()));
+    }
+
+    /** {@code Identity} with the ref of the speaker, then {@code Verify}. */
+    void identity(
+        boolean fromDialer,
+        RecordKeyV24 key,
+        IdentitySpeaker speaker,
+        String context,
+        boolean unknown)
+        throws GeneralSecurityException {
+      byte[] ref =
+          HandshakeCodecV24.encodeBundleRef(
+              new HandshakeCodecV24.BundleRef(speaker.fingerprint(), speaker.seq()));
+      sealed(fromDialer, key, IDENTITY, withUnknownField(unknown, ref));
+      byte[] verify =
+          HandshakeCodecV24.encodeVerify(
+              speaker.sign(context.getBytes(StandardCharsets.US_ASCII), hash()));
+      sealed(fromDialer, key, VERIFY, withUnknownField(unknown, verify));
+    }
   }
 
   private static String fingerprint(EstablishedV24 side) {
@@ -570,26 +756,30 @@ final class HandshakeVectors {
 
   private static JsonArray mustFail(Built node, Built light) throws GeneralSecurityException {
     MustFail cases = new MustFail();
+    // What a dialer receives is built on the light-client case, so that a light client runs it as
+    // itself; only the NeedBundle that a dialing node accepts needs the node-node case.
     for (int finishedAt : new int[] {4, 7}) {
       boolean atDialer = finishedAt == 4;
+      Built base = atDialer ? light : node;
+      int index = atDialer ? 2 : 0;
       int verifyAt = finishedAt - 1;
       String receiver = atDialer ? "dialer" : "acceptor";
       String key = atDialer ? "serverHandshake" : "clientHandshake";
 
-      byte[] mac = node.bodies.get(finishedAt).clone();
+      byte[] mac = base.bodies.get(finishedAt).clone();
       mac[mac.length - 1] ^= 1;
       cases.add(
           "wrong-mac-at-" + receiver,
           "the last byte of the MAC XOR 01; sealed correctly",
-          0,
+          index,
           receiver,
           finishedAt,
           "WAIT_FINISHED",
           "MAC_MISMATCH",
-          sealed(node, key, 2, FINISHED, mac));
+          sealed(base, key, 2, FINISHED, mac));
 
-      Signature ed25519 = verify(node.bodies.get(verifyAt)).getTranscriptSig().getSigs(0);
-      Signature mlDsa = verify(node.bodies.get(verifyAt)).getTranscriptSig().getSigs(1);
+      Signature ed25519 = verify(base.bodies.get(verifyAt)).getTranscriptSig().getSigs(0);
+      Signature mlDsa = verify(base.bodies.get(verifyAt)).getTranscriptSig().getSigs(1);
       for (Signature wrong : List.of(ed25519, mlDsa)) {
         byte[] damaged = wrong.getSig().toByteArray();
         damaged[0] ^= 1;
@@ -603,50 +793,50 @@ final class HandshakeVectors {
                 + algId
                 + " signature XOR 01; Verify sealed correctly and Finished made over the changed"
                 + " transcript, so only the signature is wrong",
-            0,
+            index,
             receiver,
             verifyAt,
             "WAIT_FINISHED",
             "SIGNATURE_INVALID",
-            edited(node, verifyAt, node.key(key, 1).seal(VERIFY, body)),
-            finishedOver(node, finishedAt, Map.of(verifyAt, body)));
+            edited(base, verifyAt, base.key(key, 1).seal(VERIFY, body)),
+            finishedOver(base, finishedAt, Map.of(verifyAt, body)));
       }
       byte[] single = verifyBody(ed25519);
       cases.add(
           "one-signature-missing-at-" + receiver,
           "Verify holds the valid 0201 entry only; Finished made over the changed transcript",
-          0,
+          index,
           receiver,
           verifyAt,
           "WAIT_FINISHED",
           "SIGNATURE_INVALID",
-          sealed(node, key, 1, VERIFY, single),
-          finishedOver(node, finishedAt, Map.of(verifyAt, single)));
+          sealed(base, key, 1, VERIFY, single),
+          finishedOver(base, finishedAt, Map.of(verifyAt, single)));
 
-      byte[] tag = node.wire.get(finishedAt).clone();
+      byte[] tag = base.wire.get(finishedAt).clone();
       tag[tag.length - 1] ^= 1;
       cases.add(
           "bad-tag-finished-at-" + receiver,
           "the last byte of the tag XOR 01",
-          0,
+          index,
           receiver,
           finishedAt,
           "WAIT_FINISHED",
           "RECORD_FAILED",
-          edited(node, finishedAt, tag));
+          edited(base, finishedAt, tag));
     }
 
     cases.add(
         "server-suites-list-changed",
         "ServerHello.suites shortened on the way; the dialer derives other keys, so the Identity of"
             + " the acceptor does not open",
-        0,
+        2,
         "dialer",
         1,
         "WAIT_IDENTITY",
         "RECORD_FAILED",
-        edited(node, 1, serverHello(node, b -> b.clearSuites().addSuites(0x0111))),
-        whole(node.wire.get(2)));
+        edited(light, 1, serverHello(light, b -> b.clearSuites().addSuites(0x0111))),
+        whole(light.wire.get(2)));
     cases.add(
         "client-suites-list-changed",
         "ClientHello.suites shortened on the way; the acceptor derives other keys, so the Identity"
@@ -661,12 +851,12 @@ final class HandshakeVectors {
     cases.add(
         "selected-suite-not-offered",
         "ServerHello.selected_suite = 0113, which was not offered",
-        0,
+        2,
         "dialer",
         1,
         "WAIT_SERVER_HELLO",
         "BAD_SELECTED_SUITE",
-        edited(node, 1, serverHello(node, b -> b.setSelectedSuite(0x0113))));
+        edited(light, 1, serverHello(light, b -> b.setSelectedSuite(0x0113))));
     cases.add(
         "share-suite-not-first",
         "ClientHello.share_suite = 0112, the second offered suite",
@@ -688,12 +878,12 @@ final class HandshakeVectors {
     cases.add(
         "duplicate-suite-in-server-hello",
         "ServerHello.suites = 0111 0112 0111",
-        0,
+        2,
         "dialer",
         1,
         "WAIT_SERVER_HELLO",
         "DUPLICATE_SUITE",
-        edited(node, 1, serverHello(node, b -> b.addSuites(0x0111))));
+        edited(light, 1, serverHello(light, b -> b.addSuites(0x0111))));
     for (int change : new int[] {-1, 1}) {
       String suffix = change < 0 ? "short" : "long";
       cases.add(
@@ -709,15 +899,15 @@ final class HandshakeVectors {
       cases.add(
           "kem-ciphertext-too-" + suffix,
           "ServerHello.kem_ciphertext of " + (1600 + change) + " bytes",
-          0,
+          2,
           "dialer",
           1,
           "WAIT_SERVER_HELLO",
           "KEM_WRONG_LENGTH",
           edited(
-              node,
+              light,
               1,
-              serverHello(node, b -> b.setKemCiphertext(resized(b.getKemCiphertext(), change)))));
+              serverHello(light, b -> b.setKemCiphertext(resized(b.getKemCiphertext(), change)))));
     }
 
     cases.add(
@@ -751,12 +941,12 @@ final class HandshakeVectors {
     cases.add(
         "body-in-ping",
         "PING with the plaintext body 00",
-        0,
+        2,
         "dialer",
-        8,
+        6,
         "DONE",
         "BODY_NOT_EMPTY",
-        sealed(node, "serverTraffic", 0, PING, new byte[1]));
+        sealed(light, "serverTraffic", 0, PING, new byte[1]));
     cases.add(
         "body-in-pong",
         "PONG with the plaintext body 00",
@@ -766,17 +956,17 @@ final class HandshakeVectors {
         "DONE",
         "BODY_NOT_EMPTY",
         sealed(node, "clientTraffic", 0, PONG, new byte[1]));
-    byte[] ping = node.wire.get(8).clone();
+    byte[] ping = light.wire.get(6).clone();
     ping[ping.length - 1] ^= 1;
     cases.add(
         "bad-tag-ping",
         "the last byte of the tag XOR 01",
-        0,
+        2,
         "dialer",
-        8,
+        6,
         "DONE",
         "RECORD_FAILED",
-        edited(node, 8, ping));
+        edited(light, 6, ping));
 
     cases.oversize(CLIENT_HELLO, "acceptor", 0, "WAIT_CLIENT_HELLO");
     cases.oversize(SERVER_HELLO, "dialer", 1, "WAIT_SERVER_HELLO");
@@ -784,14 +974,14 @@ final class HandshakeVectors {
     cases.oversize(VERIFY, "dialer", 3, "WAIT_VERIFY");
     cases.oversize(FINISHED, "dialer", 4, "WAIT_FINISHED");
     cases.oversize(NEED_BUNDLE, "acceptor", 5, "WAIT_CLIENT");
-    cases.oversize(PING, "dialer", 8, "DONE");
+    cases.oversize(PING, "dialer", 6, "DONE");
     cases.oversize(PONG, "acceptor", 9, "DONE");
-    cases.oversize(UNKNOWN_TYPE, "dialer", 8, "DONE");
+    cases.oversize(UNKNOWN_TYPE, "dialer", 6, "DONE");
 
     cases.add(
         "identity-shorter-than-tag",
         "header of an encrypted frame with length 15, one less than the tag",
-        0,
+        2,
         "dialer",
         2,
         "WAIT_IDENTITY",
@@ -800,14 +990,14 @@ final class HandshakeVectors {
     cases.add(
         "ping-shorter-than-tag",
         "header of an encrypted frame with length 0",
-        0,
+        2,
         "dialer",
-        8,
+        6,
         "DONE",
         "FRAME_TOO_SHORT",
         whole(header(PING, 0)));
 
-    byte[] ref = node.bodies.get(2);
+    byte[] ref = light.bodies.get(2);
     byte[] both =
         Identity.newBuilder()
             .setSignedKeyBundle(ByteString.copyFrom(new byte[1]))
@@ -817,21 +1007,119 @@ final class HandshakeVectors {
     cases.add(
         "identity-both-fields",
         "Identity with signed_key_bundle = 00 and the valid ref; sealed correctly",
-        0,
+        2,
         "dialer",
         2,
         "WAIT_IDENTITY",
         "BAD_IDENTITY",
-        sealed(node, "serverHandshake", 0, IDENTITY, both));
+        sealed(light, "serverHandshake", 0, IDENTITY, both));
     cases.add(
         "identity-no-field",
         "Identity with an empty body; sealed correctly",
-        0,
+        2,
         "dialer",
         2,
         "WAIT_IDENTITY",
         "BAD_IDENTITY",
-        sealed(node, "serverHandshake", 0, IDENTITY, new byte[0]));
+        sealed(light, "serverHandshake", 0, IDENTITY, new byte[0]));
+
+    cases.add(
+        "need-bundle-at-light-client",
+        "NeedBundle under the acceptor's handshake key after a light client has finished; it has no"
+            + " bundle to give",
+        2,
+        "dialer",
+        6,
+        "DONE",
+        "UNEXPECTED_TYPE",
+        sealed(light, "serverHandshake", 3, NEED_BUNDLE, new byte[0]));
+    cases.add(
+        "second-need-bundle-at-acceptor",
+        "two NeedBundle of the dialer; the first is answered with the bundle, the second refused",
+        0,
+        "acceptor",
+        5,
+        "WAIT_CLIENT",
+        "UNEXPECTED_TYPE",
+        sealed(node, "clientHandshake", 0, NEED_BUNDLE, new byte[0]),
+        sealed(node, "clientHandshake", 1, NEED_BUNDLE, new byte[0]));
+    cases.add(
+        "selected-suite-not-share-suite",
+        "ServerHello.selected_suite = 0112, offered and listed but without a key share",
+        2,
+        "dialer",
+        1,
+        "WAIT_SERVER_HELLO",
+        "BAD_SELECTED_SUITE",
+        edited(light, 1, serverHello(light, b -> b.setSelectedSuite(0x0112))));
+    cases.add(
+        "server-nonce-too-short",
+        "ServerHello.nonce of 31 bytes",
+        2,
+        "dialer",
+        1,
+        "WAIT_SERVER_HELLO",
+        "BAD_NONCE",
+        edited(light, 1, serverHello(light, b -> b.setNonce(resized(b.getNonce(), -1)))));
+    cases.add(
+        "unknown-type-before-finished",
+        "a frame of the unknown type 99, sealed correctly, in place of the Finished; unknown types"
+            + " are skipped only after the handshake",
+        2,
+        "dialer",
+        4,
+        "WAIT_FINISHED",
+        "UNEXPECTED_TYPE",
+        sealed(light, "serverHandshake", 2, UNKNOWN_TYPE, new byte[16]));
+    cases.add(
+        "client-hello-after-done",
+        "the ClientHello again after the acceptor has finished",
+        0,
+        "acceptor",
+        8,
+        "DONE",
+        "UNEXPECTED_TYPE",
+        whole(node.wire.get(0)));
+    cases.add(
+        "alert-after-done",
+        "ALERT under the traffic key: a handshake type, so it is not skipped",
+        2,
+        "dialer",
+        6,
+        "DONE",
+        "UNEXPECTED_TYPE",
+        sealed(light, "serverTraffic", 0, ALERT, new byte[0]));
+
+    Signature first = verify(light.bodies.get(3)).getTranscriptSig().getSigs(0);
+    Signature second = verify(light.bodies.get(3)).getTranscriptSig().getSigs(1);
+    cases.add(
+        "signature-entry-twice",
+        "Verify holds the 0201 entry twice; refused on arrival",
+        2,
+        "dialer",
+        3,
+        "WAIT_VERIFY",
+        "BAD_SIGNATURE_BLOCK",
+        sealed(light, "serverHandshake", 1, VERIFY, verifyBody(first, first)));
+    byte[] damaged = first.getSig().toByteArray();
+    damaged[0] ^= 1;
+    byte[] wrongSignature =
+        verifyBody(first.toBuilder().setSig(ByteString.copyFrom(damaged)).build(), second);
+    byte[] wrongMac =
+        HandshakeCodecV24.encodeFinished(
+            light.schedule.serverFinished(light.hash(3, Map.of(3, wrongSignature))));
+    wrongMac[wrongMac.length - 1] ^= 1;
+    cases.add(
+        "wrong-mac-and-signature-at-dialer",
+        "byte 0 of the 0201 signature and the last byte of the MAC over the changed transcript XOR"
+            + " 01; the MAC is judged first",
+        2,
+        "dialer",
+        3,
+        "WAIT_FINISHED",
+        "MAC_MISMATCH",
+        sealed(light, "serverHandshake", 1, VERIFY, wrongSignature),
+        sealed(light, "serverHandshake", 2, FINISHED, wrongMac));
     return cases.json;
   }
 
@@ -872,7 +1160,7 @@ final class HandshakeVectors {
       add(
           "oversize-" + kind.replace('_', '-'),
           "header with length " + length + ", one above the limit of the type; no body is needed",
-          0,
+          receiver.equals(DIALER) ? 2 : 0,
           receiver,
           at,
           state,
@@ -1052,7 +1340,7 @@ final class HandshakeVectors {
     return new FrameReaderV24.Frame(wire[0], body(wire));
   }
 
-  private static String typeName(byte type) {
+  static String typeName(byte type) {
     return switch (type) {
       case CLIENT_HELLO -> "CLIENT_HELLO";
       case SERVER_HELLO -> "SERVER_HELLO";
@@ -1062,6 +1350,7 @@ final class HandshakeVectors {
       case FINISHED -> "FINISHED";
       case PING -> "PING";
       case PONG -> "PONG";
+      case ALERT -> "ALERT";
       default -> "UNKNOWN";
     };
   }
