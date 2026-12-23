@@ -12,9 +12,12 @@ import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
 import im.redpanda.updater.HTTPServer;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,19 +33,48 @@ public class Server {
   public static final String MAGIC = "k3gV";
   private static volatile boolean shuttingDown = false;
 
+  /** The time all shutdown calls of one lifecycle share, from the first call on. */
+  private static final long SHUTDOWN_BUDGET_MILLIS = 8_000;
+
+  private static final long SHUTDOWN_GRACE_MILLIS = 500;
+
+  /** Tests shorten this; it is read when a shutdown begins. */
+  static volatile long shutdownBudgetMillis = SHUTDOWN_BUDGET_MILLIS;
+
   /**
-   * Serializes {@link #shutdown(ServerContext)} and carries the "already done" state.
+   * Guards {@link #shutdownState} and the fields of it. Never held while waiting.
    *
-   * <p>Separate from {@link #shuttingDown}, which is the "stop doing work" signal every other
-   * thread polls and which callers may set themselves <i>before</i> calling shutdown ({@code
-   * TestNodeLauncher}) — folding the two together would turn such a shutdown into a no-op.
+   * <p>The state is separate from {@link #shuttingDown}, which is the "stop doing work" signal
+   * every other thread polls and which callers may set themselves <i>before</i> calling shutdown.
    */
   private static final Object SHUTDOWN_LOCK = new Object();
 
-  /**
-   * Guarded by {@link #SHUTDOWN_LOCK}. Set only after the shutdown work completed without error.
-   */
-  private static boolean shutdownCompleted = false;
+  /** {@code null} until a shutdown begins. */
+  private static ShutdownState shutdownState;
+
+  private static volatile Runnable onShutdownBegin;
+
+  /** Tests replace this to have the start of the persisting thread fail. */
+  static volatile Consumer<Thread> persistThreadStarter = Thread::start;
+
+  private static final class ShutdownState {
+    final long budgetMillis = shutdownBudgetMillis;
+    final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+    Attempt attempt;
+    boolean expiryReported;
+
+    long nanosLeft() {
+      return deadlineNanos - System.nanoTime();
+    }
+  }
+
+  /** One run over the persisting steps. */
+  private static final class Attempt {
+    final CountDownLatch done = new CountDownLatch(1);
+    volatile String step = "starting";
+    volatile boolean succeeded;
+    volatile Throwable failure;
+  }
 
   private static final AtomicInteger outBytes = new AtomicInteger(0);
   private static final AtomicInteger inBytes = new AtomicInteger(0);
@@ -74,6 +106,7 @@ public class Server {
     for (Peer p : peers.values()) {
       serverContext.getPeerList().add(p);
     }
+    serverContext.getPeerList().setRestorePending(false);
     log.info("Restored {} peers from disk", peers.size());
 
     new PeerPerformanceTestSchedulerJob(serverContext).start();
@@ -82,80 +115,210 @@ public class Server {
   }
 
   /**
-   * Persists the node's state and closes the {@code NodeStore}. Idempotent (TD223): the work runs
-   * once, a call arriving after it completed returns immediately, and a call arriving while it is
-   * in flight waits for it.
-   *
-   * <p>A job-triggered restart calls this twice: {@code ServerRestartJob.work()} calls it and its
-   * following {@code System.exit(0)} runs the JVM shutdown hook of {@code App}, which calls it
-   * again — a second {@code savePeers} plus {@code localSettings.save} against an already closed
-   * store, on a node that is on its way out. {@code ListenConsole}'s {@code e} command does the
-   * same. The guard sits here rather than in the callers because every call site pairs up with a
-   * hook that always runs on {@code System.exit}, and none of them may simply drop its call: the
-   * E2E harness {@code TestNodeLauncher} goes through a wrapper of its own that both its JVM hook
-   * and its {@code startNode} path invoke (guarded there by a separate {@code AtomicBoolean}), so
-   * removing the direct call from a caller here would only move the same problem one level up.
-   *
-   * <p>Two details the guard has to get right (both from the adversarial review of this PR):
+   * Persists the node's state (settings, peers, node graph, node cache) and closes the {@code
+   * NodeStore}. Every production path calls it twice: {@code ServerRestartJob} and the console call
+   * it and then {@code System.exit(0)}, which runs the JVM hook of {@code App}.
    *
    * <ul>
-   *   <li>A shutdown that <b>threw</b> does not count as done — {@code shutdownCompleted} is set
-   *       after the last step, so a caller arriving later still attempts the save and the close. A
-   *       plain "claimed" flag would have turned e.g. a failing {@code savePeers} (full disk) into
-   *       a node that never closes MapDB and never saves its settings.
-   *   <li>A caller arriving <b>while</b> a shutdown is in flight waits for it instead of returning
-   *       at once — that is what the monitor is for. Otherwise a SIGTERM during {@code
-   *       ServerRestartJob}'s shutdown would let the JVM halt as soon as the hook returns, killing
-   *       the job thread in the middle of {@code savePeers} or {@code NodeStore.close()}.
+   *   <li>The work runs once; a call after it completed returns at once.
+   *   <li>A call while it is in flight waits for it, or the JVM would halt under the writing
+   *       thread.
+   *   <li>A run in which a step threw does not count: the other steps still run, the caller which
+   *       started it gets the exception, and a waiting or later caller tries again.
+   *   <li>All calls share one budget of 8 s from the first one. When it is used up, a warning names
+   *       the unfinished step and the call returns.
+   *   <li>Interrupting the caller does not cut the work short; the flag stays set.
    * </ul>
    *
-   * <p>The 500 ms grace period runs before the monitor is taken, so it is not held across a sleep;
-   * a caller arriving after a completed shutdown skips it entirely and returns at once.
-   *
-   * <p>{@link #setShuttingDown(boolean)} resets the guard, so a test harness that starts and stops
-   * several nodes in one JVM keeps working ({@code TestNodeLauncher.configureSettings()}).
+   * <p>{@link #setShuttingDown(boolean)} with {@code false} resets all of this.
    */
   public static void shutdown(ServerContext serverContext) {
-    if (hasShutdownCompleted()) {
+    ShutdownState state = beginShutdown();
+    boolean completed;
+    synchronized (SHUTDOWN_LOCK) {
+      completed = state.attempt != null && state.attempt.succeeded;
+    }
+    if (completed) {
       log.info("shutdown already completed, skipping this call");
       return;
     }
 
-    // Signal, then let the other threads notice it -- both OUTSIDE the monitor. A Thread.sleep()
-    // inside a synchronized block holds the monitor for the whole grace period (java:S2276), and
-    // the grace period is about the shuttingDown signal, not about the persisting below.
     Server.shuttingDown = true;
 
+    // let the other threads notice the signal
+    boolean interrupted = false;
     try {
-      Thread.sleep(500);
+      TimeUnit.NANOSECONDS.sleep(
+          Math.min(TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_GRACE_MILLIS), state.nanosLeft()));
     } catch (InterruptedException e) {
-      log.warn("Interrupted during shutdown", e);
-      Thread.currentThread().interrupt();
+      interrupted = true;
     }
 
-    synchronized (SHUTDOWN_LOCK) {
-      // re-checked under the monitor: a shutdown may have completed while this caller was in the
-      // grace period above, or while it was waiting here for one in flight
-      if (shutdownCompleted) {
-        log.info("shutdown already completed, skipping this call");
-        return;
+    try {
+      while (true) {
+        Attempt attempt;
+        boolean mine = false;
+        synchronized (SHUTDOWN_LOCK) {
+          attempt = state.attempt;
+          boolean failed = attempt != null && attempt.done.getCount() == 0 && !attempt.succeeded;
+          if (attempt == null || (failed && state.nanosLeft() > 0)) {
+            attempt = new Attempt();
+            state.attempt = attempt;
+            mine = true;
+          }
+        }
+        if (mine) {
+          run(serverContext, state, attempt);
+        }
+
+        interrupted |= awaitInFlight(attempt.done, state);
+
+        if (attempt.succeeded) {
+          return;
+        }
+        if (attempt.done.getCount() > 0 || state.nanosLeft() <= 0) {
+          reportExpiry(state);
+          return;
+        }
+        if (mine) {
+          rethrow(attempt.failure);
+        }
+        // the attempt this caller waited for failed: try again
       }
-
-      Saver.savePeers(serverContext.getPeerList());
-      serverContext.getNodeStore().close();
-      serverContext.getNodeStore().saveGraph();
-      serverContext.getLocalSettings().save(serverContext.getPort());
-
-      // Last statement on purpose: a shutdown that threw did NOT persist everything, and the
-      // caller that follows (the JVM hook after ServerRestartJob's System.exit) is the retry.
-      shutdownCompleted = true;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 
-  private static boolean hasShutdownCompleted() {
+  /**
+   * Starts the clock of the shutdown budget, if it is not running yet. {@link
+   * #shutdown(ServerContext)} does this itself; the JVM hook calls it before anything else.
+   */
+  public static void beginShutdownClock() {
+    beginShutdown();
+  }
+
+  /** {@code listener} runs once per lifecycle, when the clock of the shutdown budget starts. */
+  public static void setOnShutdownBegin(Runnable listener) {
+    onShutdownBegin = listener;
+  }
+
+  private static ShutdownState beginShutdown() {
+    ShutdownState state;
     synchronized (SHUTDOWN_LOCK) {
-      return shutdownCompleted;
+      if (shutdownState != null) {
+        return shutdownState;
+      }
+      state = new ShutdownState();
+      shutdownState = state;
     }
+    Runnable listener = onShutdownBegin;
+    if (listener != null) {
+      try {
+        listener.run();
+      } catch (RuntimeException | Error e) {
+        // the shutdown itself must go on
+        log.warn("shutdown listener failed", e);
+      }
+    }
+    return state;
+  }
+
+  /**
+   * Runs the persisting steps on a thread of their own, so that the caller can stop waiting. If
+   * that cannot be started, they run on the caller's thread.
+   */
+  private static void run(ServerContext serverContext, ShutdownState state, Attempt attempt) {
+    Runnable work = () -> persist(serverContext, state, attempt);
+    try {
+      persistThreadStarter.accept(
+          Thread.ofPlatform().name("shutdown-persist").daemon().unstarted(work));
+    } catch (RuntimeException | Error e) {
+      log.warn("could not start the shutdown thread, saving on the calling thread", e);
+      work.run();
+    }
+  }
+
+  /** The small state files go first, the node cache, which takes the longest, last. */
+  private static void persist(ServerContext serverContext, ShutdownState state, Attempt attempt) {
+    try {
+      runSteps(serverContext, state, attempt);
+      attempt.succeeded = attempt.failure == null;
+    } finally {
+      attempt.done.countDown();
+    }
+  }
+
+  private static void runSteps(ServerContext serverContext, ShutdownState state, Attempt attempt) {
+    runStep(
+        attempt,
+        "local settings",
+        () -> serverContext.getLocalSettings().save(serverContext.getPort()));
+    runStep(attempt, "peers", () -> Saver.savePeers(serverContext.getPeerList()));
+    runStep(attempt, "node graph", () -> serverContext.getNodeStore().saveGraph());
+    runStep(
+        attempt,
+        "node cache",
+        () -> serverContext.getNodeStore().saveAndClose(state.deadlineNanos));
+  }
+
+  private static void runStep(Attempt attempt, String name, Runnable step) {
+    attempt.step = name;
+    try {
+      step.run();
+    } catch (Throwable e) {
+      if (attempt.failure == null) {
+        attempt.failure = e;
+      } else {
+        attempt.failure.addSuppressed(e);
+      }
+      log.warn("shutdown step '{}' failed", name, e);
+    }
+  }
+
+  /**
+   * Waits for {@code done}, at most until the deadline and through interrupts.
+   *
+   * @return whether the calling thread was interrupted while waiting
+   */
+  private static boolean awaitInFlight(CountDownLatch done, ShutdownState state) {
+    boolean interrupted = false;
+    long left = state.nanosLeft();
+    while (done.getCount() > 0 && left > 0) {
+      try {
+        done.await(left, TimeUnit.NANOSECONDS);
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+      left = state.nanosLeft();
+    }
+    return interrupted;
+  }
+
+  /** One line per lifecycle. */
+  private static void reportExpiry(ShutdownState state) {
+    String step;
+    synchronized (SHUTDOWN_LOCK) {
+      if (state.expiryReported) {
+        return;
+      }
+      state.expiryReported = true;
+      step = state.attempt == null ? "not started" : state.attempt.step;
+    }
+    log.warn(
+        "shutdown not finished within {} ms, giving up on step '{}'", state.budgetMillis, step);
+  }
+
+  private static void rethrow(Throwable failure) {
+    if (failure instanceof RuntimeException e) {
+      throw e;
+    }
+    if (failure instanceof Error e) {
+      throw e;
+    }
+    throw new IllegalStateException("shutdown failed", failure);
   }
 
   public void start() {
@@ -174,7 +337,7 @@ public class Server {
     Server.shuttingDown = shuttingDown;
     if (!shuttingDown) {
       synchronized (SHUTDOWN_LOCK) {
-        shutdownCompleted = false;
+        shutdownState = null;
       }
     }
   }

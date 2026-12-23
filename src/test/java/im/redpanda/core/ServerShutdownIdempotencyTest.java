@@ -7,6 +7,7 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.Saver;
 import java.nio.file.Path;
 import java.security.Security;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -107,6 +108,11 @@ class ServerShutdownIdempotencyTest {
     return serverContext;
   }
 
+  private static boolean isWaiting(Thread thread) {
+    return Arrays.stream(thread.getStackTrace())
+        .anyMatch(frame -> frame.getMethodName().equals("awaitInFlight"));
+  }
+
   @Test
   void theSecondShutdownIsANoOp() {
     ScriptedLocalSettings settings = new ScriptedLocalSettings();
@@ -172,12 +178,13 @@ class ServerShutdownIdempotencyTest {
             "shutdown-second");
     second.start();
 
-    // no sleep: the second caller must end up BLOCKED on the shutdown monitor
+    // no sleep: the second caller must end up waiting for the shutdown in flight (T237: a bounded
+    // wait, no longer a monitor)
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-    while (second.getState() != Thread.State.BLOCKED && System.nanoTime() < deadlineNanos) {
+    while (!isWaiting(second) && System.nanoTime() < deadlineNanos) {
       Thread.onSpinWait();
     }
-    assertThat(second.getState()).isEqualTo(Thread.State.BLOCKED);
+    assertThat(isWaiting(second)).isTrue();
     assertThat(secondReturned).isFalse();
 
     settings.releaseSave.countDown();
