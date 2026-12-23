@@ -613,7 +613,7 @@ class HandshakeV24Test {
 
   @Test
   void aVerifyWithMoreEntriesThanABundleHasKeysIsRefusedAsItArrives() {
-    int most = SPEAKERS.verifier().maxSigKeys();
+    int most = SPEAKERS.counting.registry.bundleLimits().maxSigKeys();
     for (boolean knows : new boolean[] {false, true}) {
       for (int count : new int[] {most, most + 1}) {
         Party dialer = alice();
@@ -762,6 +762,33 @@ class HandshakeV24Test {
   }
 
   @Test
+  void aBundleEvictedDuringTheHandshakeDoesNotEndIt() {
+    for (boolean dialerSide : new boolean[] {true, false}) {
+      Party dialer = alice().knows(BOB.speaker());
+      Party acceptor = bob().knows(ALICE.speaker());
+      Party evicting = dialerSide ? dialer : acceptor;
+      var peer = (dialerSide ? BOB : ALICE).speaker().fingerprint();
+      Wire wire = Wire.of(dialer, acceptor);
+      wire.tamper =
+          (to, index, frame) -> {
+            // the Finished of the other side, after its ref was resolved
+            if (to == (dialerSide ? wire.dialer : wire.acceptor) && index == 3) {
+              TestSpeakers.evict(evicting.bundles, peer);
+              assertThat(evicting.bundles.find(peer)).isEmpty();
+            }
+            return frame;
+          };
+
+      wire.run();
+
+      assertThat(wire.dialer.failure).isNull();
+      assertThat(wire.acceptor.failure).isNull();
+      assertThat(wire.dialer.link).isNotNull();
+      assertThat(wire.acceptor.link).isNotNull();
+    }
+  }
+
+  @Test
   void aPolicyThatPrefersAnotherSuiteNeedsARetryBeforeAnyKeyOperation() {
     Party acceptor = bob(L_H2, L_H1);
     Party dialer = alice(L_H1, L_H2);
@@ -883,6 +910,17 @@ class HandshakeV24Test {
     wire.acceptor.link.close();
     assertThatThrownBy(() -> wire.acceptor.link.seal(PING, new byte[0]))
         .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void anUncheckedExceptionWhileSealingClosesTheLink() {
+    Wire wire = Wire.of(alice(), bob()).run();
+
+    assertThatThrownBy(() -> wire.acceptor.link.seal(PING, null))
+        .isInstanceOf(NullPointerException.class);
+
+    assertThat(wire.acceptor.link.maySend()).isFalse();
+    assertThat(wire.acceptor.link.accepts(PONG)).isFalse();
   }
 
   @Test
