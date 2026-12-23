@@ -57,7 +57,9 @@ class MainBuildBehavesAsBeforeTest {
 
     // the start of the node as App runs it
     PolicyStartup.start(context);
+    UpdateStartup.start(context);
 
+    assertThat(context.getUpdateVerifier()).isNull();
     assertThat(context.getNodePolicy()).isNull();
     assertThat(new PolicyFile(new File(Settings.SAVE_DIR), PORT).file()).doesNotExist();
   }

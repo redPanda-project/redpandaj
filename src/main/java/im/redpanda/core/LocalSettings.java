@@ -55,6 +55,11 @@ public class LocalSettings {
   private long updateAndroidTimestamp;
   private byte[] updateAndroidSignature;
 
+  /** The signatures in update format v2 of our jar and apk, or {@code null}. */
+  private volatile UpdateRecord updateV2;
+
+  private volatile UpdateRecord updateAndroidV2;
+
   /**
    * The {@code nodeGraph} member of a pre-T136 settings file, as raw JSON, until the routing side
    * has moved it into its own file and called {@link #dropLegacyNodeGraph()}. {@code null} when the
@@ -84,6 +89,22 @@ public class LocalSettings {
 
   public void setUpdateAndroidSignature(byte[] updateAndroidSignature) {
     this.updateAndroidSignature = updateAndroidSignature;
+  }
+
+  public UpdateRecord getUpdateV2() {
+    return updateV2;
+  }
+
+  public void setUpdateV2(UpdateRecord updateV2) {
+    this.updateV2 = updateV2;
+  }
+
+  public UpdateRecord getUpdateAndroidV2() {
+    return updateAndroidV2;
+  }
+
+  public void setUpdateAndroidV2(UpdateRecord updateAndroidV2) {
+    this.updateAndroidV2 = updateAndroidV2;
   }
 
   /**
@@ -136,6 +157,8 @@ public class LocalSettings {
     json.addProperty("updateSignature", StateFormat.base64(updateSignature));
     json.addProperty("updateAndroidTimestamp", updateAndroidTimestamp);
     json.addProperty("updateAndroidSignature", StateFormat.base64(updateAndroidSignature));
+    addRecord(json, "updateV2", updateV2);
+    addRecord(json, "updateAndroidV2", updateAndroidV2);
 
     JsonArray upHits = new JsonArray();
     for (Long hit : getSystemUpTimeData().snapshotUpHits()) {
@@ -149,6 +172,23 @@ public class LocalSettings {
     JsonObject pending = legacyNodeGraph;
     json.add("nodeGraph", pending != null ? pending : emptyNodeGraph());
     return json;
+  }
+
+  private static void addRecord(JsonObject json, String member, UpdateRecord record) {
+    if (record != null) {
+      json.addProperty(member, StateFormat.base64(record.encode()));
+    }
+  }
+
+  /** An unreadable record counts as none: it must never cost the node the rest of the file. */
+  private static UpdateRecord readRecord(JsonObject json, String member) {
+    try {
+      byte[] encoded = StateFormat.optBase64(json, member);
+      return encoded == null ? null : UpdateRecord.decode(encoded);
+    } catch (IOException | RuntimeException e) {
+      log.warn("ignoring the unreadable member '{}' of the settings: {}", member, e.toString());
+      return null;
+    }
   }
 
   private static JsonObject emptyNodeGraph() {
@@ -214,6 +254,8 @@ public class LocalSettings {
     settings.updateSignature = StateFormat.optBase64(json, "updateSignature");
     settings.updateAndroidTimestamp = StateFormat.optLong(json, "updateAndroidTimestamp", 0L);
     settings.updateAndroidSignature = StateFormat.optBase64(json, "updateAndroidSignature");
+    settings.updateV2 = readRecord(json, "updateV2");
+    settings.updateAndroidV2 = readRecord(json, "updateAndroidV2");
 
     SortedSet<Long> upHits = new TreeSet<>();
     JsonElement upHitsJson = json.get("upHits");

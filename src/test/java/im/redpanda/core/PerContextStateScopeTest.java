@@ -82,6 +82,14 @@ class PerContextStateScopeTest {
   }
 
   @Test
+  void updateExchangeStatesAreSeparatePerContext() {
+    ServerContext a = ServerContext.buildDefaultServerContext();
+    ServerContext b = ServerContext.buildDefaultServerContext();
+
+    assertThat(a.getUpdateV2State()).isNotNull().isNotSameAs(b.getUpdateV2State());
+  }
+
+  @Test
   void dhtStoresAreSeparatePerContext() {
     ServerContext a = ServerContext.buildDefaultServerContext();
     ServerContext b = ServerContext.buildDefaultServerContext();

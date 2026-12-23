@@ -9,6 +9,7 @@ import im.redpanda.ops.Log;
 import im.redpanda.routing.FlaschenpostCommandHandler;
 import im.redpanda.updater.ApkUpdateHandler;
 import im.redpanda.updater.JarUpdateHandler;
+import im.redpanda.updater.UpdateV2Handler;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,6 +30,7 @@ import org.apache.logging.log4j.Logger;
  *   <caption>command → domain</caption>
  *   <tr><td>5–8</td><td>{@link PeerExchangeHandler} (peer list / liveness, this package)</td></tr>
  *   <tr><td>9–16</td><td>{@link JarUpdateHandler} / {@link ApkUpdateHandler} (N-UPDATER)</td></tr>
+ *   <tr><td>17–19</td><td>{@link UpdateV2Handler}, only with an update verifier</td></tr>
  *   <tr><td>120–122, 130</td><td>{@link KademliaCommandHandler} (DHT)</td></tr>
  *   <tr><td>141, 142</td><td>{@link FlaschenpostCommandHandler} (mailbox / garlic routing)</td></tr>
  *   <tr><td>150–159 (requests)</td><td>{@link OutboundCommandHandler} (mailbox)</td></tr>
@@ -70,6 +72,10 @@ public class InboundCommandProcessor {
         new KademliaCommandHandler(serverContext),
         new FlaschenpostCommandHandler(serverContext, serverContext.getOutboundService()),
         new OutboundCommandHandler(serverContext.getOutboundService()));
+    // set before the first reader thread starts, see core.UpdateStartup
+    if (serverContext.getUpdateVerifier() != null) {
+      registerUpdateV2(new UpdateV2Handler(serverContext));
+    }
   }
 
   /**
@@ -92,6 +98,13 @@ public class InboundCommandProcessor {
     this.flaschenpostHandler = flaschenpostHandler;
     this.outboundHandler = outboundHandler;
     initializeHandlers();
+  }
+
+  /** Without a verifier these commands stay unknown ones. */
+  private void registerUpdateV2(UpdateV2Handler handler) {
+    bare(Command.UPDATE_V2_OFFER, (peer, buf, payload) -> handler.handleOffer(buf, peer));
+    bare(Command.UPDATE_V2_REQUEST, (peer, buf, payload) -> handler.handleRequest(buf, peer));
+    bare(Command.UPDATE_V2_ANSWER, (peer, buf, payload) -> handler.handleAnswer(buf, peer));
   }
 
   /** Registers a bare command: one byte on the wire, no payload. */

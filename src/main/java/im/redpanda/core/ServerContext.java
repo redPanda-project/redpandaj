@@ -1,6 +1,7 @@
 package im.redpanda.core;
 
 import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.dht.KadStoreManager;
 import im.redpanda.dht.RecordLookupCoalescer;
@@ -14,6 +15,7 @@ import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerList;
+import im.redpanda.updater.UpdateV2State;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -34,6 +36,15 @@ public class ServerContext {
 
   /** The crypto policy in effect; only set with {@link #protocol24} and a trusted root. */
   private NodePolicy nodePolicy;
+
+  /**
+   * Verifies updates of format v2; only {@link UpdateStartup} sets it, in a build with an embedded
+   * root. With it the node takes updates in format v2 only.
+   */
+  private volatile UpdateVerifier updateVerifier;
+
+  /** What the exchange of update format v2 remembers for this node. */
+  private final UpdateV2State updateV2State = new UpdateV2State();
 
   /** The suites of protocol 24; set together with {@link #nodePolicy}. */
   private SuiteRegistry suiteRegistry;
