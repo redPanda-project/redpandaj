@@ -25,6 +25,9 @@ First byte of every frame on a peer connection.
 | `ANDROID_UPDATE_ANSWER_TIMESTAMP` | 14 | `0x0E` |
 | `ANDROID_UPDATE_REQUEST_CONTENT` | 15 | `0x0F` |
 | `ANDROID_UPDATE_ANSWER_CONTENT` | 16 | `0x10` |
+| `UPDATE_V2_OFFER` | 17 | `0x11` |
+| `UPDATE_V2_REQUEST` | 18 | `0x12` |
+| `UPDATE_V2_ANSWER` | 19 | `0x13` |
 | `KADEMLIA_STORE` | 120 | `0x78` |
 | `KADEMLIA_GET` | 121 | `0x79` |
 | `KADEMLIA_GET_ANSWER` | 122 | `0x7A` |

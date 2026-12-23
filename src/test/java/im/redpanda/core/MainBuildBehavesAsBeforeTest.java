@@ -30,6 +30,11 @@ class MainBuildBehavesAsBeforeTest {
           "im.redpanda.crypto.policy.UpdateSigning",
           "im.redpanda.crypto.policy.PolicyDraft");
 
+  /** What the updater may know of the policy package: the signed update and its verifier. */
+  private static final List<String> UPDATE_SIGNATURE =
+      List.of(
+          "im.redpanda.crypto.policy.UpdateStatement", "im.redpanda.crypto.policy.UpdateVerifier");
+
   @TempDir File directory;
 
   private static ServerContext context() {
@@ -94,6 +99,7 @@ class MainBuildBehavesAsBeforeTest {
             type ->
                 assertThat(type.getDirectDependenciesFromSelf())
                     .extracting(dependency -> dependency.getTargetClass().getName())
+                    .filteredOn(name -> !UPDATE_SIGNATURE.contains(topLevel(name)))
                     .noneMatch(
                         name ->
                             name.startsWith("im.redpanda.crypto.policy.")
