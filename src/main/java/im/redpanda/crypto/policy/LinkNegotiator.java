@@ -22,6 +22,11 @@ public final class LinkNegotiator {
   private final SuiteRegistry registry;
   private final PolicyView policy;
 
+  /**
+   * @param policy one fixed state of the policy for the whole handshake, such as {@code
+   *     PolicyService.current()}. Not the live service: its answers change when a policy is
+   *     applied, so that {@link #offer} and {@link #preferred} could disagree.
+   */
   public LinkNegotiator(SuiteRegistry registry, PolicyView policy) {
     this.registry = registry;
     this.policy = policy;

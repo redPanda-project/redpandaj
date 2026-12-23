@@ -7,6 +7,9 @@ import static im.redpanda.crypto.policy.TestPolicies.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Layer;
+import im.redpanda.crypto.SuiteId;
 import java.security.GeneralSecurityException;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -38,7 +41,7 @@ class LinkNegotiatorTest {
 
     assertThat(negotiator.offer()).containsExactly(H2);
     assertThat(negotiator.acceptance()).containsExactly(H2, H1);
-    assertThat(negotiator.preferred().orElseThrow().number()).isEqualTo(H2);
+    assertThat(negotiator.preferred().orElseThrow().tag()).containsExactly(0x01, 0x12);
   }
 
   @Test
@@ -51,6 +54,58 @@ class LinkNegotiatorTest {
     assertThat(negotiator.select(List.of(P23))).isEmpty();
   }
 
+  /** A real policy never lists a row without a KEM; the negotiator does not rely on that. */
+  @Test
+  void aViewThatListsTheProtocol23LinkFirstIsNotFollowed() throws GeneralSecurityException {
+    PolicyView real = view(rule(L_H1, SuiteState.PREFERRED));
+    PolicyView listsIt =
+        new PolicyView() {
+          @Override
+          public SuiteState stateOf(SuiteId suite) {
+            return real.stateOf(suite);
+          }
+
+          @Override
+          public List<SuiteId> preferenceOrder(Layer layer) {
+            return List.of(L_P23, L_H1);
+          }
+
+          @Override
+          public List<SuiteId> acceptanceOrder(Layer layer) {
+            return List.of(L_P23, L_H1);
+          }
+
+          @Override
+          public boolean accepts(SuiteId suite) {
+            return acceptanceOrder(Layer.LINK).contains(suite);
+          }
+
+          @Override
+          public boolean acceptsSigSet(List<AlgId> algIds) {
+            return real.acceptsSigSet(algIds);
+          }
+
+          @Override
+          public List<Layer> unusableLayers() {
+            return real.unusableLayers();
+          }
+
+          @Override
+          public long epoch() {
+            return real.epoch();
+          }
+
+          @Override
+          public boolean testnetRoot() {
+            return real.testnetRoot();
+          }
+        };
+    LinkNegotiator negotiator = negotiator(listsIt);
+
+    assertThat(negotiator.offer()).containsExactly(H1);
+    assertThat(negotiator.select(List.of(P23, H1)).orElseThrow().suite().id()).isEqualTo(L_H1);
+  }
+
   @Test
   void theOwnOrderDecidesAndUnknownIdsAreSkipped() throws GeneralSecurityException {
     LinkNegotiator negotiator =
@@ -58,7 +113,6 @@ class LinkNegotiatorTest {
 
     NegotiatedSuite selected = negotiator.select(List.of(UNKNOWN, 0xFFFF, H2, H1)).orElseThrow();
 
-    assertThat(selected.number()).isEqualTo(H1);
     assertThat(selected.tag()).containsExactly(0x01, 0x11);
     assertThat(selected.suite().id()).isEqualTo(L_H1);
     assertThat(selected.suite().usesKem()).isTrue();

@@ -31,7 +31,10 @@ public final class HandshakeCodecV24 {
   private static final int NODE = 0;
   private static final int LIGHT_CLIENT = 1;
 
-  /** {@code ClientHello}; {@code share_suite} is always the first of {@code suites}. */
+  /**
+   * {@code ClientHello}; {@code share_suite} is always the first of {@code suites}. Without a suite
+   * there is no offer: {@link IllegalArgumentException}.
+   */
   public record Offer(
       boolean lightClient,
       List<Integer> suites,
@@ -41,6 +44,9 @@ public final class HandshakeCodecV24 {
       int listenPort) {
 
     public Offer {
+      if (suites.isEmpty()) {
+        throw new IllegalArgumentException("no suite to offer");
+      }
       suites = List.copyOf(suites);
       nonce = nonce.clone();
       kemPublic = kemPublic.clone();
