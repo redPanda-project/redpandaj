@@ -135,6 +135,38 @@ class FrameReaderV24Test {
   }
 
   @Test
+  void theBytesOfAFrameSurviveTheGrowthAfterTheFrameBeforeIt() throws HandshakeRejectedV24 {
+    byte[] first = HandshakeCodecV24.frame(FrameTypeV24.IDENTITY, pattern(2));
+    byte[] second = HandshakeCodecV24.frame(FrameTypeV24.IDENTITY, pattern(400));
+    byte[] chunk = java.util.Arrays.copyOf(first, first.length + 205);
+    System.arraycopy(second, 0, chunk, first.length, 205);
+    reader.feed(chunk);
+    assertThat(reader.next(ANY, 0).orElseThrow().body()).isEqualTo(pattern(2));
+
+    reader.feed(java.util.Arrays.copyOfRange(second, 205, second.length));
+
+    assertThat(reader.next(ANY, 0).orElseThrow().body()).isEqualTo(pattern(400));
+  }
+
+  @Test
+  void theBufferGrowsInFewStepsWhenAFrameArrivesByteByByte() throws HandshakeRejectedV24 {
+    byte[] frame = HandshakeCodecV24.frame(FrameTypeV24.IDENTITY, new byte[65_536]);
+    int growths = 0;
+    int capacity = reader.capacity();
+
+    for (byte b : frame) {
+      reader.feed(new byte[] {b});
+      if (reader.capacity() != capacity) {
+        growths++;
+        capacity = reader.capacity();
+      }
+    }
+
+    assertThat(growths).isLessThanOrEqualTo(20);
+    assertThat(reader.next(ANY, 0)).isPresent();
+  }
+
+  @Test
   void theFrameOfTheCodecIsReadBack() throws HandshakeRejectedV24 {
     List<Integer> lengths = new ArrayList<>();
     for (int length : new int[] {0, 1, 300, 4000}) {
@@ -154,6 +186,14 @@ class FrameReaderV24Test {
     assertThatThrownBy(() -> reader.next(accepts, minimum))
         .isInstanceOf(HandshakeRejectedV24.class)
         .hasMessage(reason);
+  }
+
+  private static byte[] pattern(int length) {
+    byte[] bytes = new byte[length];
+    for (int i = 0; i < length; i++) {
+      bytes[i] = (byte) (i % 251 + 1);
+    }
+    return bytes;
   }
 
   private static byte[] header(int type, int length) {
