@@ -2,20 +2,31 @@ package im.redpanda.core;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.suite.Protocol24Suites;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class UpdateStartupTest {
 
+  /** A verifier only in a build with an embedded root, whatever protocol the node speaks. */
   @Test
-  void thisBuildGivesTheNodeNoVerifier() {
-    ServerContext context = new ServerContext();
+  void theStartFollowsTheRootSwitchNotTheProtocolSwitch() {
+    for (boolean protocol24 : new boolean[] {false, true}) {
+      ServerContext context = new ServerContext();
+      context.setProtocol24(protocol24);
 
-    UpdateStartup.start(context);
+      UpdateStartup.start(context);
 
-    assertThat(context.getUpdateVerifier()).isNull();
+      if (EmbeddedRoot.ACTIVE) {
+        TrustedRoot embedded = PolicyRootFile.embedded(Protocol24Suites.registry()).orElseThrow();
+        assertThat(context.getUpdateVerifier().rootProfile()).isEqualTo(embedded.profile().id());
+      } else {
+        assertThat(context.getUpdateVerifier()).isNull();
+      }
+    }
   }
 
   @Test

@@ -14,8 +14,9 @@ class EmbeddedRootTest {
       Optional.of(new TrustedRoot(TestRoots.TESTNET.profile(), 1, new byte[] {2}));
 
   @Test
-  void theSwitchIsOff() {
-    assertThat(EmbeddedRoot.ACTIVE).isFalse();
+  void theSwitchIsOnExactlyInABuildThatEmbedsARoot() {
+    assertThat(EmbeddedRoot.class.getResource("/policy-root.json") != null)
+        .isEqualTo(EmbeddedRoot.ACTIVE);
   }
 
   @Test

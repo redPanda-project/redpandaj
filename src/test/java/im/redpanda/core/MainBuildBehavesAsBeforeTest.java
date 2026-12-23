@@ -17,7 +17,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * A build from main behaves as before with the protocol 24 switch on and no test root: no policy,
- * no file, and updates are verified against the same key as ever.
+ * no file, and updates are verified against the same key as ever. A build whose root switch is on
+ * starts the policy under its embedded root instead; {@link UpdateStartupTest} has its updates.
  */
 class MainBuildBehavesAsBeforeTest {
 
@@ -47,22 +48,23 @@ class MainBuildBehavesAsBeforeTest {
   }
 
   @Test
-  void thisBuildEmbedsNoRoot() {
-    assertThat(EmbeddedRoot.ACTIVE).isFalse();
-    assertThat(PolicyRootFile.class.getResource(PolicyRootFile.EMBEDDED_RESOURCE)).isNull();
+  void thisBuildEmbedsARootExactlyIfItsSwitchIsOn() {
+    assertThat(PolicyRootFile.class.getResource(PolicyRootFile.EMBEDDED_RESOURCE) != null)
+        .isEqualTo(EmbeddedRoot.ACTIVE);
   }
 
   @Test
-  void theSwitchAloneCreatesNeitherServiceNorFile() {
+  void theProtocolSwitchAloneCreatesAServiceOnlyWithAnEmbeddedRootAndNeverAFile() {
     assumeThat(Settings.TEST_ROOT).isNull();
     ServerContext context = context();
 
-    // the start of the node as App runs it
     PolicyStartup.start(context);
-    UpdateStartup.start(context);
 
-    assertThat(context.getUpdateVerifier()).isNull();
-    assertThat(context.getNodePolicy()).isNull();
+    if (EmbeddedRoot.ACTIVE) {
+      assertThat(context.getNodePolicy()).isNotNull();
+    } else {
+      assertThat(context.getNodePolicy()).isNull();
+    }
     assertThat(new PolicyFile(new File(Settings.SAVE_DIR), PORT).file()).doesNotExist();
   }
 

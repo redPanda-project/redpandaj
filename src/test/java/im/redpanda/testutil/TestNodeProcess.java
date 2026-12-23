@@ -31,7 +31,9 @@ public final class TestNodeProcess implements AutoCloseable {
     this.stdinWriter = stdinWriter;
   }
 
-  public static TestNodeProcess start(Path workDir, int port, String knownNodes, int minConnections)
+  /** Starts a node in {@code workDir}; {@code vmOptions} come last and so win. */
+  public static TestNodeProcess start(
+      Path workDir, int port, String knownNodes, int minConnections, String... vmOptions)
       throws IOException {
     List<String> command = new ArrayList<>();
     command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
@@ -50,6 +52,7 @@ public final class TestNodeProcess implements AutoCloseable {
         command.add("-D" + property + "=" + value);
       }
     }
+    command.addAll(List.of(vmOptions));
     command.add("-cp");
     command.add(System.getProperty("java.class.path"));
     command.add("im.redpanda.testutil.TestNodeLauncher");
@@ -101,6 +104,22 @@ public final class TestNodeProcess implements AutoCloseable {
 
   public boolean awaitReady(Duration timeout) throws InterruptedException {
     return readyLatch.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
+  }
+
+  /** Writes a line to the launcher of the node. */
+  public void send(String line) throws IOException {
+    stdinWriter.write(line + "\n");
+    stdinWriter.flush();
+  }
+
+  /** Whether the process ended by itself within {@code timeout}. */
+  public boolean awaitExit(Duration timeout) throws InterruptedException {
+    boolean exited = process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    if (exited) {
+      stdoutReader.join(TimeUnit.SECONDS.toMillis(1));
+      stderrReader.join(TimeUnit.SECONDS.toMillis(1));
+    }
+    return exited;
   }
 
   public void stop(Duration timeout) throws IOException, InterruptedException {
