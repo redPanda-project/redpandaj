@@ -224,6 +224,32 @@ class LinksV24DialTest {
   }
 
   @Test
+  void aDialWhoseLinkClosedBeforeThePeerHeldItReleasesThePeer() throws Exception {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    Peer peer = new Peer("127.0.0.1", b.port);
+    a.context.getPeerList().add(peer);
+    assertThat(OutboundHandler.claimForDial(peer)).isTrue();
+    AtomicBoolean dialed = new AtomicBoolean(true);
+    Thread dialing = new Thread(() -> dialed.set(a.links.dial(peer)));
+    peer.writeBufferLock.lock();
+    try {
+      dialing.start();
+      await(() -> a.links.links().size() == 1 && peer.writeBufferLock.hasQueuedThread(dialing));
+      nodes.advance(Duration.ofSeconds(11));
+      a.links.tick();
+    } finally {
+      peer.writeBufferLock.unlock();
+    }
+    dialing.join(20_000);
+
+    assertThat(dialed).isFalse();
+    assertThat(peer.linkV24).isNull();
+    assertThat(peer.isConnecting).isFalse();
+    assertThat(OutboundHandler.claimForDial(peer)).isTrue();
+  }
+
+  @Test
   void aDialThatPassedReadyBeforeTheStopIsEndedToo() {
     Node a = nodes.node();
     Node b = nodes.node();

@@ -3,12 +3,14 @@ package im.redpanda.transport;
 import im.redpanda.core.Server;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.FrameTypeV24;
 import im.redpanda.transport.v24.HandshakeRejectedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
@@ -57,6 +59,7 @@ final class LinkV24 implements HalfOpenConnection {
 
   private final LinksV24 links;
   private final SocketChannel channel;
+  private final SourceRateLimiter.Source source;
   private final boolean dialer;
 
   /** The dialled peer; null on the accepting side. */
@@ -97,7 +100,24 @@ final class LinkV24 implements HalfOpenConnection {
   private final AtomicLong pongsReceived = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
 
+  /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
+    this(links, channel, peer, ip, port, null);
+  }
+
+  /** A link this node has accepted from {@code address}. */
+  LinkV24(LinksV24 links, SocketChannel channel, InetAddress address, int port) {
+    this(links, channel, null, address.getHostAddress(), port, SourceRateLimiter.sourceOf(address));
+  }
+
+  private LinkV24(
+      LinksV24 links,
+      SocketChannel channel,
+      Peer peer,
+      String ip,
+      int port,
+      SourceRateLimiter.Source source) {
+    this.source = source;
     this.links = links;
     this.channel = channel;
     this.dialer = peer != null;
@@ -351,9 +371,8 @@ final class LinkV24 implements HalfOpenConnection {
     Fingerprint fingerprint = established.peer().orElse(null);
     nodePeer = fingerprint != null;
     // before the state: a tick that sees ESTABLISHED must not see a silent link
-    long now = links.nanoTime();
-    lastPongNanos = now;
-    lastPingNanos = now;
+    lastPongNanos = links.nanoTime();
+    lastPingNanos = lastPongNanos;
     if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
       return false;
     }
@@ -572,6 +591,11 @@ final class LinkV24 implements HalfOpenConnection {
 
   boolean isDialer() {
     return dialer;
+  }
+
+  /** The source of an accepted link; null for a dialled one. */
+  SourceRateLimiter.Source source() {
+    return source;
   }
 
   /** Whether the other side of an established link is a light client. */
