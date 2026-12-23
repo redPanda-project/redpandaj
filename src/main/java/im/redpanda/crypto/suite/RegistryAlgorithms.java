@@ -126,6 +126,9 @@ final class RegistryAlgorithms {
     for (SignatureSet set : registry.anchorSets().values()) {
       set.members().forEach(member -> add(rows, row(member.signer())));
     }
+    for (RootSignatureSet profile : registry.rootProfiles().values()) {
+      profile.members().forEach(member -> add(rows, row(member.signer())));
+    }
     registry.fixedPurposeDigests().values().forEach(digest -> add(rows, row(digest)));
     List<Row> sorted = new ArrayList<>(rows.values());
     sorted.sort(Comparator.comparingInt((Row row) -> u16(row.id())).thenComparing(Row::role));

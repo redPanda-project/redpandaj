@@ -141,7 +141,15 @@ public final class SignatureSet {
   public SignatureBlock sign(Map<AlgId, PrivateKey> keys, byte[] context, byte[] message)
       throws InvalidKeyException {
     Objects.requireNonNull(keys, "keys");
-    byte[] signed = signedBytes(context, message);
+    return signBytes(keys, signedBytes(context, message));
+  }
+
+  /**
+   * Signs finished signed bytes with every member: the mechanics of {@link #sign}, shared with
+   * {@link RootSignatureSet}, which frames the message its own way. Same key checks as {@link
+   * #sign}.
+   */
+  SignatureBlock signBytes(Map<AlgId, PrivateKey> keys, byte[] signed) throws InvalidKeyException {
     if (!keys.keySet().equals(Set.copyOf(algIds))) {
       throw new IllegalArgumentException(
           "signature set "
@@ -194,7 +202,16 @@ public final class SignatureSet {
     if (message == null) {
       return false;
     }
-    byte[] signed = signedBytes(context, message);
+    return verifyBytes(publicKeys, signedBytes(context, message), block, members.size());
+  }
+
+  /**
+   * Verifies the first {@code count} members over finished signed bytes; the block and the keys
+   * must still be those of the whole set. The mechanics of {@link #verify}, shared with {@link
+   * RootSignatureSet}.
+   */
+  boolean verifyBytes(
+      Map<AlgId, PublicKey> publicKeys, byte[] signed, SignatureBlock block, int count) {
     if (block == null || !algIds.equals(block.algIds())) {
       // A foreign or a missing entry: rejected before any verifier runs. Both lists are strictly
       // ascending (SignatureBlock rejects duplicates), so equality is "exactly the members".
@@ -209,7 +226,7 @@ public final class SignatureSet {
         return false;
       }
     }
-    for (int i = 0; i < members.size(); i++) {
+    for (int i = 0; i < count; i++) {
       Member member = members.get(i);
       byte[] signature = block.entries().get(i).signature();
       if (!member.verifier().verify(publicKeys.get(member.algId()), signed, signature)) {

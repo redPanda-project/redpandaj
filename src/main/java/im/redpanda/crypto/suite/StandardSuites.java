@@ -58,6 +58,10 @@ import java.util.function.Function;
  * ChaCha20-Poly1305, HKDF-SHA-512, cell 2048 B). Nothing selects them: {@link Protocol23Suites}
  * picks L-P23, O-C1 and E-C1 by id, and the suite selector of protocol 24 does not exist yet.
  *
+ * <p><b>Root profiles</b> (spec section 7, MS-CA phase 2): {@code 1} root-v1 and {@code 0x8001}
+ * root-testnet, both Ed25519 + SLH-DSA-SHA2-256s ({@link RootSignatureSet}), and the {@link
+ * PolicyLimits}. Not yet part of the generated registry files.
+ *
  * <p>The node does not run end-to-end crypto itself; E-C1 is registered because the registry is
  * shared with the light client. The further post-quantum and drill rows arrive with their phases.
  *
@@ -95,6 +99,15 @@ final class StandardSuites {
 
   /** Name of the one node anchor set at the flag day (§3.1 rule (b)); never renamed. */
   static final String ANCHOR_SET_NODE_V1 = "anchor-node-v1";
+
+  /** Root profile 1 (spec section 7); ids 1..0x7FFF are the rotation. */
+  private static final int ROOT_PROFILE_V1 = 1;
+
+  /** The testnet root profile, outside the rotation ids. */
+  private static final int ROOT_PROFILE_TESTNET = 0x8001;
+
+  /** Policy size and list limits (SPEC-crypto-agility §6). */
+  private static final PolicyLimits POLICY_LIMITS = new PolicyLimits(40960, 64, 8, 8);
 
   private static final AlgId RP_MLKEM1024_X25519 = AlgId.of(0x0120);
   private static final AlgId X25519_RAW = AlgId.of(0x0181);
@@ -282,6 +295,10 @@ final class StandardSuites {
         .signatureSet(new SignatureSet(SIGNATURE_SET_S_H, List.of(ed25519, mlDsa87)))
         .anchorSet(new SignatureSet(ANCHOR_SET_NODE_V1, List.of(ed25519, mlDsa87, slhDsa)))
         .bundleLimits(BUNDLE_LIMITS)
+        .rootProfile(new RootSignatureSet(ROOT_PROFILE_V1, "root-v1", List.of(ed25519, slhDsa)))
+        .rootProfile(
+            new RootSignatureSet(ROOT_PROFILE_TESTNET, "root-testnet", List.of(ed25519, slhDsa)))
+        .policyLimits(POLICY_LIMITS)
         .build();
   }
 
