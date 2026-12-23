@@ -31,8 +31,11 @@ public final class RecordKeyV24 {
     this(aead, key, iv, suiteTag, 0);
   }
 
-  /** With a preset counter, for tests of the limit. */
+  /** With a preset counter, for tests of the limit; {@link #COUNTER_LIMIT} stands for used up. */
   RecordKeyV24(Aead aead, byte[] key, byte[] iv, byte[] suiteTag, long counter) {
+    if (counter < 0 || counter > COUNTER_LIMIT) {
+      throw new IllegalArgumentException("frame counter out of range: " + counter);
+    }
     this.aead = aead;
     this.key = key.clone();
     this.iv = iv.clone();
@@ -41,7 +44,8 @@ public final class RecordKeyV24 {
   }
 
   /**
-   * Seals one frame and advances the counter.
+   * Seals one frame. The counter advances before the AEAD is called, so that no nonce is used twice
+   * whatever that call does.
    *
    * @return the whole frame, header included
    * @throws GeneralSecurityException if the key is dead or used up, or the AEAD fails
@@ -51,8 +55,7 @@ public final class RecordKeyV24 {
     boolean sealed = false;
     try {
       byte[] aad = aad(type, plaintext.length + aead.tagLength());
-      byte[] body = aead.seal(key, nonce(counter), plaintext, aad);
-      counter++;
+      byte[] body = aead.seal(key, nonce(counter++), plaintext, aad);
       sealed = true;
       return HandshakeCodecV24.frame(type, body);
     } finally {
@@ -86,7 +89,11 @@ public final class RecordKeyV24 {
     }
   }
 
-  /** Overwrites key and IV; the key is dead afterwards. */
+  /**
+   * Overwrites key and IV; the key is dead afterwards. Only the thread that uses the key may call
+   * this, never while another one seals or opens: a frame could then be sealed under a partly
+   * overwritten key.
+   */
   public void erase() {
     dead = true;
     Arrays.fill(key, (byte) 0);
