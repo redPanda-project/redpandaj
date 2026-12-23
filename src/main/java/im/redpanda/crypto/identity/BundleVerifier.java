@@ -10,8 +10,11 @@ import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -29,8 +32,8 @@ import java.util.TreeMap;
  *   <li>the negative cache: hashes of {@code SignedKeyBundle} bytes with a bad anchor signature.
  * </ul>
  *
- * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} blocks for as long
- * as that takes: never call it on the selector thread.
+ * <p>Thread safe. Signatures are verified outside the monitor. {@link #verify} and {@link #restore}
+ * block for as long as that takes: never call them on the selector thread.
  *
  * <p>The work is not limited here: threads that deliver the same bytes at once each verify them,
  * and every bundle with a new identity and proof of work is verified in full. The caller must bound
@@ -119,8 +122,8 @@ public final class BundleVerifier {
     if (cached != null) {
       return cached;
     }
-    // the bytes of an evicted bundle passed the proof of work when they were first accepted
-    if (!sameAsKnown && !ProofOfWork.satisfies(registry, fingerprint, content.powNonce())) {
+    // also for a known hash: a tombstone taken over by restore() does not vouch for the work
+    if (!ProofOfWork.satisfies(registry, fingerprint, content.powNonce())) {
       throw new BundleException(Reason.PROOF_OF_WORK);
     }
     checkAnchorSignatures(content, bundle, signed.anchorSigs(), wireHash);
@@ -145,6 +148,120 @@ public final class BundleVerifier {
       return Optional.empty();
     }
     return Optional.of(cached);
+  }
+
+  /** What is known about other identities now, for a {@link BundleCacheStore}. */
+  public synchronized BundleCacheSnapshot snapshot() {
+    List<BundleCacheSnapshot.Entry> entries = new ArrayList<>();
+    for (Known entry : tombstones.values()) {
+      entries.add(snapshotEntry(entry, null));
+    }
+    // the values of an access-ordered map, so that reading them does not change the order
+    for (VerifiedBundle verified : cache.values()) {
+      entries.add(snapshotEntry(known.get(verified.fingerprint()), verified.signedBundle()));
+    }
+    return new BundleCacheSnapshot(entries);
+  }
+
+  private static BundleCacheSnapshot.Entry snapshotEntry(Known entry, byte[] signedBundle) {
+    return new BundleCacheSnapshot.Entry(
+        entry.fingerprint.bytes(),
+        entry.seq,
+        entry.bundleHash.array(),
+        entry.keepUntil,
+        signedBundle);
+  }
+
+  /**
+   * Takes over a stored snapshot, within the limits of this build. An entry whose retention has
+   * passed or that is malformed is dropped. Bytes that do not match their entry, whose anchor
+   * signatures or proof of work do not verify or that have expired leave the tombstone, so that a
+   * good copy is accepted and cached again. Of an identity that is already known, also one that
+   * arrived while this method ran, the higher {@code seq} and the longer retention are kept.
+   *
+   * <p>Verifies the anchor signatures of up to {@code bundleCacheEntries} bundles, about 2 ms each:
+   * never call it on the selector thread.
+   */
+  public void restore(BundleCacheSnapshot snapshot) {
+    long now = clock.unixSeconds();
+    List<BundleCacheSnapshot.Entry> entries = snapshot.entries();
+    VerifiedBundle[] usable = new VerifiedBundle[entries.size()];
+    int left = limits.bundleCacheEntries();
+    // from the end: the most recently used bundles are last
+    for (int i = entries.size() - 1; i >= 0 && left > 0; i--) {
+      if (entries.get(i).signedBundle() != null) {
+        usable[i] = restored(entries.get(i), now);
+        left--;
+      }
+    }
+    synchronized (this) {
+      for (int i = 0; i < entries.size(); i++) {
+        takeOver(entries.get(i), usable[i], now);
+      }
+    }
+  }
+
+  private void takeOver(BundleCacheSnapshot.Entry stored, VerifiedBundle usable, long now) {
+    byte[] fingerprintBytes = stored.fingerprint();
+    byte[] bundleHash = stored.bundleHash();
+    if (fingerprintBytes.length != Fingerprint.LENGTH
+        || bundleHash.length != digest.length()
+        || stored.seq() <= 0
+        || stored.keepUntil() <= now) {
+      return;
+    }
+    Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
+    Known entry = current(fingerprint);
+    boolean newer = entry == null || stored.seq() > entry.seq;
+    if (entry == null) {
+      entry = new Known(fingerprint);
+      known.put(fingerprint, entry);
+    }
+    // its position depends on keepUntil, so it is taken out before that changes
+    unbury(entry);
+    if (stored.keepUntil() > entry.keepUntil) {
+      entry.keepUntil = stored.keepUntil();
+    }
+    if (newer) {
+      entry.seq = stored.seq();
+      entry.bundleHash = ByteBuffer.wrap(bundleHash);
+      if (usable == null) {
+        cache.remove(fingerprint);
+      } else {
+        cache.put(fingerprint, usable);
+      }
+    }
+    if (!cache.containsKey(fingerprint)) {
+      bury(entry);
+    } else if (cache.size() > limits.bundleCacheEntries()) {
+      evict(cache.keySet().iterator().next());
+    }
+  }
+
+  /** The stored bytes of an entry, verified, or null if they are unusable. */
+  private VerifiedBundle restored(BundleCacheSnapshot.Entry stored, long now) {
+    try {
+      SignedBundle signed = SignedBundle.decode(registry, stored.signedBundle());
+      byte[] bundle = signed.bundle();
+      BundleContent content = BundleContent.decode(registry, bundle);
+      boolean matches =
+          Arrays.equals(content.anchor().fingerprint().bytes(), stored.fingerprint())
+              && content.seq() == stored.seq()
+              && content.notAfter() <= stored.keepUntil()
+              && content.notAfter() > now
+              && hash(bundle).equals(ByteBuffer.wrap(stored.bundleHash()));
+      SignatureSet set = content.anchor().signatureSet();
+      if (!matches
+          || !ProofOfWork.satisfies(registry, content.anchor().fingerprint(), content.powNonce())
+          || !hasShapeOf(set, signed.anchorSigs())
+          || !anchorSignaturesVerify(content, bundle, signed.anchorSigs())) {
+        return null;
+      }
+      return new VerifiedBundle(
+          content, SignedBundle.encode(registry, bundle, signed.anchorSigs()));
+    } catch (BundleException e) {
+      return null;
+    }
   }
 
   /** Rule (c) and {@code not_after}: what depends on the policy and the time. */
@@ -178,14 +295,19 @@ public final class BundleVerifier {
     if (!hasShapeOf(set, block)) {
       throw new BundleException(Reason.ANCHOR_SIGNATURE_SHAPE);
     }
+    if (!anchorSignaturesVerify(content, bundle, block)) {
+      rememberFailed(wireHash);
+      throw new BundleException(Reason.ANCHOR_SIGNATURE);
+    }
+  }
+
+  private static boolean anchorSignaturesVerify(
+      BundleContent content, byte[] bundle, SignatureBlock block) {
     Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
     content.anchor().keys().forEach(key -> keys.put(key.algId(), key));
     // verifies ascending by AlgId, which is cheapest first for the anchor sets, and stops at the
     // first failure
-    if (!set.verify(keys, SIGNATURE_CONTEXT, bundle, block)) {
-      rememberFailed(wireHash);
-      throw new BundleException(Reason.ANCHOR_SIGNATURE);
-    }
+    return content.anchor().signatureSet().verify(keys, SIGNATURE_CONTEXT, bundle, block);
   }
 
   private static boolean hasShapeOf(SignatureSet set, SignatureBlock block) {
@@ -224,10 +346,7 @@ public final class BundleVerifier {
     }
     entry.seq = content.seq();
     entry.bundleHash = bundleHash;
-    if (entry.tombstone != null) {
-      tombstones.remove(entry.tombstone);
-      entry.tombstone = null;
-    }
+    unbury(entry);
     // never shorter: an older bundle that is valid longer must stay rejected
     if (content.notAfter() > entry.keepUntil) {
       entry.keepUntil = content.notAfter();
@@ -242,7 +361,17 @@ public final class BundleVerifier {
   /** Drops the bytes and keeps the tombstone. */
   private void evict(Fingerprint fingerprint) {
     cache.remove(fingerprint);
-    Known entry = known.get(fingerprint);
+    bury(known.get(fingerprint));
+  }
+
+  private void unbury(Known entry) {
+    if (entry.tombstone != null) {
+      tombstones.remove(entry.tombstone);
+      entry.tombstone = null;
+    }
+  }
+
+  private void bury(Known entry) {
     entry.tombstone = new Expiry(entry.keepUntil, serials++);
     tombstones.put(entry.tombstone, entry);
     long now = clock.unixSeconds();
@@ -261,9 +390,7 @@ public final class BundleVerifier {
     }
     known.remove(fingerprint);
     cache.remove(fingerprint);
-    if (entry.tombstone != null) {
-      tombstones.remove(entry.tombstone);
-    }
+    unbury(entry);
     return null;
   }
 

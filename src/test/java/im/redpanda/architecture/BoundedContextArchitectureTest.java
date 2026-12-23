@@ -63,10 +63,14 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.identity.BundleCacheSnapshot;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdByValueFixture;
 import im.redpanda.crypto.identity.IdentityLibraryFixture;
+import im.redpanda.crypto.identity.IdentityState;
+import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
@@ -109,6 +113,7 @@ import im.redpanda.identity.crypt.Utils;
 import im.redpanda.identity.crypt.Utils$DollarFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.OwnIdentityAccessFixture;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.routing.RoutingWeakNonceFixture;
 import im.redpanda.transport.EntryPointSuiteFixture;
@@ -1908,10 +1913,13 @@ class BoundedContextArchitectureTest {
           "im.redpanda.transport.PeerInHandshake"); // the link suite of a handshake
 
   /**
-   * The classes outside {@code crypto.suite} that refer to {@code Protocol24Suites}: none so far.
-   * The codecs and rules of {@code crypto.identity} get the registry as a parameter.
+   * The classes outside {@code crypto.suite} that refer to {@code Protocol24Suites}. The codecs and
+   * rules of {@code crypto.identity} get the registry as a parameter.
    */
-  private static final List<String> PROTOCOL_24_ENTRY_POINTS = List.of();
+  private static final List<String> PROTOCOL_24_ENTRY_POINTS =
+      List.of(
+          // forNode: chooses the registry and sets of the node's own identity and passes them down
+          "im.redpanda.crypto.identity.OwnIdentity");
 
   /**
    * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
@@ -1935,6 +1943,96 @@ class BoundedContextArchitectureTest {
         .because(
             "an AlgId or SuiteId as a number is for wire formats only (MS-CA §8.2); add a codec"
                 + " to ID_CODECS on purpose");
+  }
+
+  /**
+   * The state of the node's own identity holds the private seeds of its anchor: outside the two
+   * classes that keep it, only the state file in core touches it.
+   */
+  static ArchRule identityStateIsTouchedByItsStoreOnly() {
+    return noClasses()
+        .that(
+            areNoneOf(
+                IdentityState.class.getName(),
+                OwnIdentity.class.getName(),
+                "im.redpanda.core.IdentityAnchorFile"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of IdentityState",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().isEquivalentTo(IdentityState.class)))
+        .because("its keys are the node's identity; only its store needs them");
+  }
+
+  /**
+   * Writing through the state file adapters would replace the node's identity as surely as writing
+   * the state itself: only the start of the node creates them.
+   */
+  static ArchRule identityFilesAreUsedByTheStartupOnly() {
+    String anchorFile = "im.redpanda.core.IdentityAnchorFile";
+    String cacheFile = "im.redpanda.core.KeyBundleCacheFile";
+    return noClasses()
+        .that(areNoneOf(anchorFile, cacheFile, "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of a state file of the identity",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().getName().equals(anchorFile)
+                        || access.getTargetOwner().getName().equals(cacheFile)))
+        .because("they are the node's identity and bundle cache on disk");
+  }
+
+  /**
+   * Choosing the node's algorithms and signing belong to the start of the node, off the selector.
+   */
+  static ArchRule ownIdentityIsRunByItsStartupOnly() {
+    return noClasses()
+        .that(areNoneOf(OwnIdentity.class.getName(), "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(member(OwnIdentity.class, "forNode", "refresh"))
+        .because("refresh() signs for over a second and must not run on a network thread");
+  }
+
+  private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
+    List<String> allowed = List.of(topLevelClasses);
+    return DescribedPredicate.describe(
+        "are none of " + allowed,
+        (JavaClass javaClass) -> {
+          JavaClass topLevel = javaClass;
+          while (topLevel.getEnclosingClass().isPresent()) {
+            topLevel = topLevel.getEnclosingClass().get();
+          }
+          return !allowed.contains(topLevel.getName());
+        });
+  }
+
+  @Test
+  void theOwnIdentityStaysWithItsAdaptersInCore() {
+    identityStateIsTouchedByItsStoreOnly().check(productionClasses());
+    identityFilesAreUsedByTheStartupOnly().check(productionClasses());
+    ownIdentityIsRunByItsStartupOnly().check(productionClasses());
+  }
+
+  @Test
+  void theOwnIdentityRulesDetectAnotherClass() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(OwnIdentityAccessFixture.class, OwnIdentity.class, IdentityState.class);
+
+    assertThatThrownBy(() -> identityStateIsTouchedByItsStoreOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.anchorKeys")
+        .hasMessageContaining("OwnIdentityAccessFixture.sigKeys");
+    assertThatThrownBy(() -> identityFilesAreUsedByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.overwrite")
+        .hasMessageContaining("KeyBundleCacheFile");
+    assertThatThrownBy(() -> ownIdentityIsRunByItsStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.create")
+        .hasMessageContaining("OwnIdentityAccessFixture.sign");
   }
 
   /** Codecs that take their suite as a parameter (PLAN §2.9) and so must never be entry points. */
@@ -3818,7 +3916,29 @@ class BoundedContextArchitectureTest {
               members(PrivateKey.class, "bytes()"),
               // KademliaId.fromFingerprint cuts the routing id from a fingerprint
               members(Fingerprint.class, "bytes()"),
-              members(BcProviderRegistration.class, "ensureRegistered()"))
+              members(BcProviderRegistration.class, "ensureRegistered()"),
+              // T218: OwnIdentityStartup runs the node's own identity; the two state file adapters
+              // in core map the port types, whose keys are opaque bytes, to JSON and back
+              members(OwnIdentity.class, "forNode(UnixClock, IdentityStore)", "refresh()"),
+              members(
+                  IdentityState.class,
+                  "<init>(List, byte[], long, List, List, byte[])",
+                  "anchorKeys()",
+                  "powNonce()",
+                  "seq()",
+                  "sigKeys()",
+                  "kemKeys()",
+                  "signedBundle()"),
+              members(BundleCacheSnapshot.class, "<init>(List)", "entries()"),
+              members(
+                  BundleCacheSnapshot.Entry.class,
+                  "<init>(byte[], long, byte[], long, byte[])",
+                  "fingerprint()",
+                  "seq()",
+                  "bundleHash()",
+                  "keepUntil()",
+                  "signedBundle()"),
+              members(StoreException.class, "<init>(String)", "<init>(String, Throwable)"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

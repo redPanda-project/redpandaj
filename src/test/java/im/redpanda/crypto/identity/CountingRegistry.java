@@ -14,9 +14,11 @@ import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A registry whose verifiers record every call, with a fast fake in the place of SLH-DSA (same id
@@ -28,6 +30,12 @@ final class CountingRegistry {
 
   /** The algorithm of every executed {@code Verifier.verify}, in order. */
   final List<AlgId> verified = new ArrayList<>();
+
+  /** The bytes of every signature the fake member made. */
+  final List<byte[]> signedByFake = new ArrayList<>();
+
+  /** The number of times the fake member rebuilt a key pair from its private key. */
+  final AtomicInteger rebuiltByFake = new AtomicInteger();
 
   /** Run once, inside the next verification. */
   Runnable duringNextVerify;
@@ -60,7 +68,8 @@ final class CountingRegistry {
 
   private SignatureSet.Member counting(SignatureSet.Member member) {
     boolean fake = member.algId().equals(AlgId.of(0x0210));
-    Signer signer = fake ? new FakeSigner(member.signer()) : member.signer();
+    Signer signer =
+        fake ? new FakeSigner(member.signer(), signedByFake, rebuiltByFake) : member.signer();
     Verifier real = member.verifier();
     Verifier verifier =
         new Verifier() {
@@ -110,8 +119,9 @@ final class CountingRegistry {
     }
   }
 
-  /** Public and private key are the same bytes. */
-  private record FakeSigner(Signer real) implements Signer {
+  /** The private key is the seed, the public key its start. */
+  private record FakeSigner(Signer real, List<byte[]> signed, AtomicInteger rebuilt)
+      implements Signer {
     @Override
     public AlgId algId() {
       return real.algId();
@@ -124,7 +134,7 @@ final class CountingRegistry {
 
     @Override
     public int privateKeyLength() {
-      return real.publicKeyLength();
+      return real.seedLength();
     }
 
     @Override
@@ -139,23 +149,29 @@ final class CountingRegistry {
 
     @Override
     public KeyPair generateKeyPair() {
-      throw new UnsupportedOperationException();
+      byte[] seed = new byte[seedLength()];
+      new SecureRandom().nextBytes(seed);
+      return deriveKeyPair(seed, new byte[0]);
     }
 
     @Override
     public KeyPair deriveKeyPair(byte[] seed, byte[] label) {
-      byte[] key = Arrays.copyOf(seed, publicKeyLength());
-      return new KeyPair(new PrivateKey(algId(), key), new PublicKey(algId(), key));
+      return new KeyPair(
+          new PrivateKey(algId(), seed),
+          new PublicKey(algId(), Arrays.copyOf(seed, publicKeyLength())));
     }
 
     @Override
     public KeyPair keyPairFromPrivate(byte[] encodedPrivateKey) {
-      throw new UnsupportedOperationException();
+      rebuilt.incrementAndGet();
+      return deriveKeyPair(encodedPrivateKey, new byte[0]);
     }
 
     @Override
     public byte[] sign(PrivateKey privateKey, byte[] message) {
-      return fakeSignature(privateKey.bytes(), message, signatureLength());
+      signed.add(message);
+      return fakeSignature(
+          Arrays.copyOf(privateKey.bytes(), publicKeyLength()), message, signatureLength());
     }
   }
 }

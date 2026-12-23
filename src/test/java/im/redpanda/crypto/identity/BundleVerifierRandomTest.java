@@ -24,9 +24,9 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 /**
- * Random deliveries with small stores, a jumping clock and a changing policy. After every step the
- * three stores must fit each other and their bounds, and no older {@code seq} of an identity that
- * is still known may be accepted.
+ * Random deliveries with small stores, a jumping clock, a changing policy and now and then a
+ * restart from a snapshot. After every step the three stores must fit each other and their bounds,
+ * and no older {@code seq} of an identity that is still known may be accepted.
  */
 class BundleVerifierRandomTest {
 
@@ -105,6 +105,11 @@ class BundleVerifierRandomTest {
       policyAccepts = random.nextInt(20) != 0;
       // once its retention has passed an identity may be forgotten, also if the clock goes back
       model.values().removeIf(accepted -> now >= accepted.until());
+      if (random.nextInt(50) == 0) {
+        BundleCacheSnapshot snapshot = verifier.snapshot();
+        verifier = new BundleVerifier(small.registry, () -> now, ids -> policyAccepts);
+        verifier.restore(snapshot);
+      }
 
       Identity identity = identities.get(random.nextInt(identities.size()));
       Fingerprint fingerprint = identity.anchor().fingerprint();

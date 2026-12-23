@@ -1,6 +1,7 @@
 package im.redpanda;
 
 import im.redpanda.core.LocalSettings;
+import im.redpanda.core.OwnIdentityStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -284,6 +285,7 @@ public class App {
     new UpTimeReporterJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
     new OhAnnounceJob(serverContext).start();
+    OwnIdentityStartup.start(serverContext);
     serverContext
         .getOutboundService()
         .setOhRegisteredListener(
