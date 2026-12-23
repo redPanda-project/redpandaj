@@ -43,10 +43,18 @@ public final class CountingRegistry {
 
   public final SuiteRegistry registry;
 
+  /** The algorithm of every signature an operational member made. */
+  public final List<AlgId> signedOperational = new ArrayList<>();
+
   private final boolean fakeSlhDsa;
 
   CountingRegistry(BundleLimits limits) {
     this(limits, true);
+  }
+
+  /** Limits of this build, SLH-DSA faked. */
+  static CountingRegistry faked() {
+    return new CountingRegistry(REAL.bundleLimits(), true);
   }
 
   /** Every member is the real algorithm, for signatures that were made outside this registry. */
@@ -62,7 +70,13 @@ public final class CountingRegistry {
         SuiteRegistry.builder()
             .signature(REAL.signature())
             .onion(Protocol23Suites.onion())
-            .signatureSet(Protocol24Suites.nodeOperationalSet())
+            .signatureSet(
+                new SignatureSet(
+                    Protocol24Suites.nodeOperationalSet().name(),
+                    Protocol24Suites.nodeOperationalSet().members().stream()
+                        .map(this::countingSignatures)
+                        .map(this::counting)
+                        .toList()))
             .anchorSet(new SignatureSet("anchor-node-v1", anchor))
             .bundleLimits(limits);
     var onion = Protocol23Suites.onion();
@@ -77,6 +91,19 @@ public final class CountingRegistry {
     }
     used.forEach(id -> builder.algorithm(id, REAL.algorithmName(id).orElseThrow()));
     this.registry = builder.build();
+  }
+
+  private SignatureSet.Member countingSignatures(SignatureSet.Member member) {
+    Signer real = member.signer();
+    Signer signer =
+        new ForwardingSigner(real) {
+          @Override
+          public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
+            signedOperational.add(algId());
+            return real.sign(privateKey, message);
+          }
+        };
+    return new SignatureSet.Member(signer, member.verifier());
   }
 
   private SignatureSet.Member counting(SignatureSet.Member member) {

@@ -34,6 +34,8 @@ public final class BundleException extends GeneralSecurityException {
     SUITE_DUPLICATE,
     /** These exact bytes failed their signature verification before. */
     KNOWN_BAD,
+    /** Not the fingerprint and {@code seq} the caller asked for. */
+    UNEXPECTED_REF,
     /** A bundle with this {@code seq} or a higher one is already known. */
     SEQ_NOT_HIGHER,
     /** Rule (c): the policy does not accept the algorithms of the {@code sig_keys}. */

@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 
@@ -93,6 +94,22 @@ public final class BundleVerifier {
    * @throws BundleException with the reason of the rejection
    */
   public VerifiedBundle verify(byte[] signedBundle) throws BundleException {
+    return verifyAnnounced(signedBundle, null, 0);
+  }
+
+  /**
+   * {@link #verify(byte[])} for a bundle that a ref announced. Another fingerprint or {@code seq}
+   * is rejected right after decoding, before any signature is verified and before anything is
+   * cached.
+   */
+  public VerifiedBundle verify(byte[] signedBundle, Fingerprint expectedFingerprint, long seq)
+      throws BundleException {
+    return verifyAnnounced(signedBundle, Objects.requireNonNull(expectedFingerprint), seq);
+  }
+
+  /** Without a ref, {@code expected} is null. */
+  private VerifiedBundle verifyAnnounced(byte[] signedBundle, Fingerprint expected, long seq)
+      throws BundleException {
     if (signedBundle.length > limits.maxSignedBundleBytes()) {
       throw new BundleException(Reason.TOO_LARGE);
     }
@@ -103,6 +120,9 @@ public final class BundleVerifier {
     byte[] bundle = signed.bundle();
     BundleContent content = BundleContent.decode(registry, bundle);
     Fingerprint fingerprint = content.anchor().fingerprint();
+    if (expected != null && (!expected.equals(fingerprint) || content.seq() != seq)) {
+      throw new BundleException(Reason.UNEXPECTED_REF);
+    }
     ByteBuffer bundleHash = hash(bundle);
 
     boolean sameAsKnown = false;
@@ -133,18 +153,71 @@ public final class BundleVerifier {
     return accept(new VerifiedBundle(content, kept), bundleHash);
   }
 
+  /** What a ref resolves to. */
+  public enum RefState {
+    /** The cached bundle of exactly this {@code seq}, acceptable now. */
+    FOUND,
+    /** Unknown fingerprint, a higher {@code seq}, or the bytes were evicted. */
+    NEEDS_BUNDLE,
+    /** A lower {@code seq} than the highest one known. */
+    OUTDATED,
+    /** The bundle of the ref is stored and not acceptable now. */
+    REFUSED
+  }
+
+  /** The state of a ref and, only if it is {@link RefState#FOUND}, its bundle. */
+  public record Resolution(RefState state, Optional<VerifiedBundle> bundle) {}
+
+  /** Resolves a ref against the highest {@code seq} known of its fingerprint. */
+  public Resolution resolve(Fingerprint fingerprint, long seq) {
+    VerifiedBundle cached;
+    synchronized (this) {
+      Known entry = current(fingerprint);
+      if (entry != null && seq < entry.seq) {
+        return new Resolution(RefState.OUTDATED, Optional.empty());
+      }
+      cached = entry == null || seq > entry.seq ? null : cache.get(fingerprint);
+    }
+    if (cached == null) {
+      return new Resolution(RefState.NEEDS_BUNDLE, Optional.empty());
+    }
+    if (!isAcceptable(cached)) {
+      return new Resolution(RefState.REFUSED, Optional.empty());
+    }
+    return new Resolution(RefState.FOUND, Optional.of(cached));
+  }
+
+  /** Whether {@code not_after} and the policy accept the bundle at this moment. */
+  public boolean isAcceptable(VerifiedBundle bundle) {
+    try {
+      checkValidNow(bundle.content());
+      return true;
+    } catch (BundleException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Whether the block is the signature of this identity over the message: one entry for every
+   * algorithm of the bundle's {@code sig_keys} and no other, which is compared before anything is
+   * verified, and every entry verifies. The algorithms must form a signature set of the registry.
+   * Blocks while it verifies: never call it on the selector thread.
+   */
+  public boolean verifySignature(
+      VerifiedBundle bundle, byte[] context, byte[] message, SignatureBlock block) {
+    Map<AlgId, PublicKey> keys = new LinkedHashMap<>();
+    bundle.content().sigKeys().forEach(key -> keys.put(key.algId(), key));
+    Optional<SignatureSet> set = registry.signatureSetOf(List.copyOf(keys.keySet()));
+    return set.isPresent() && set.get().verify(keys, context, message, block);
+  }
+
   /** The cached bundle of this identity, if it is acceptable now. */
   public Optional<VerifiedBundle> find(Fingerprint fingerprint) {
     VerifiedBundle cached;
     synchronized (this) {
       cached = current(fingerprint) == null ? null : cache.get(fingerprint);
     }
-    if (cached == null) {
-      return Optional.empty();
-    }
-    try {
-      checkValidNow(cached.content());
-    } catch (BundleException e) {
+    if (cached == null || !isAcceptable(cached)) {
       return Optional.empty();
     }
     return Optional.of(cached);
