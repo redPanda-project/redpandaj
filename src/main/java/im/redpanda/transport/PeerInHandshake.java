@@ -21,7 +21,7 @@ import java.nio.channels.SocketChannel;
  * state and delegates the key schedule to {@link LinkKeySchedule} and the framing to {@link
  * GcmFramedStreams}, each of which takes the suite as a parameter.
  */
-public class PeerInHandshake {
+public class PeerInHandshake implements HalfOpenConnection {
 
   /** v23: HKDF info strings for the per-direction session keys. */
   public static final byte[] HKDF_INFO_TCP_CLIENT = LinkKeySchedule.INFO_TCP_CLIENT;

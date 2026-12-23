@@ -194,6 +194,16 @@ public class Node {
     return true;
   }
 
+  /** Forgets the failed attempts counted for this connection point, after a successful one. */
+  public void resetRetry(String ip, int port) {
+    ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
+    for (ConnectionPoint point : connectionPoints) {
+      if (point.equals(connectionPoint)) {
+        point.resetRetries();
+      }
+    }
+  }
+
   public int incrRetry(String ip, int port) {
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
     for (ConnectionPoint point : connectionPoints) {

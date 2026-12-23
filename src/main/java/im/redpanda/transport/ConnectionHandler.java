@@ -211,7 +211,7 @@ public class ConnectionHandler extends Thread {
    * after the per-source limit grants a connection, released in {@link #removePeerInHandshake}, the
    * one place every end of a handshake goes through.
    */
-  private final SourceConcurrencyCap<PeerInHandshake> halfOpenHandshakes;
+  private final SourceConcurrencyCap<HalfOpenConnection> halfOpenHandshakes;
 
   /** Handshakes the cap on half-open handshakes closed since the last summary; selector thread. */
   private long evictedHalfOpenSinceLastLog;
@@ -255,7 +255,7 @@ public class ConnectionHandler extends Thread {
       ServerContext serverContext,
       boolean startFurther,
       SourceRateLimiter inboundHandshakeLimiter,
-      SourceConcurrencyCap<PeerInHandshake> halfOpenHandshakes) {
+      SourceConcurrencyCap<HalfOpenConnection> halfOpenHandshakes) {
     this.startFurther = startFurther;
     this.serverContext = serverContext;
     this.peerList = serverContext.getPeerList();
@@ -264,8 +264,36 @@ public class ConnectionHandler extends Thread {
   }
 
   /** The cap on half-open inbound handshakes, for tests. */
-  SourceConcurrencyCap<PeerInHandshake> getHalfOpenHandshakeCap() {
+  SourceConcurrencyCap<HalfOpenConnection> getHalfOpenHandshakeCap() {
     return halfOpenHandshakes;
+  }
+
+  /** The protocol-24 links of this node; null while the switch is off or nothing needed them. */
+  private volatile LinksV24 linksV24;
+
+  /**
+   * The protocol-24 links of this node, created on first use; null with the protocol 24 switch off.
+   */
+  LinksV24 linksV24() {
+    if (!serverContext.isProtocol24()) {
+      return null;
+    }
+    synchronized (this) {
+      if (linksV24 == null) {
+        linksV24 = LinksV24.of(serverContext, this);
+      }
+      return linksV24;
+    }
+  }
+
+  /** The links if there are any; never creates them. */
+  LinksV24 startedLinksV24() {
+    return linksV24;
+  }
+
+  /** With links of its own settings, for tests; before anything else uses them. */
+  synchronized void setLinksV24(LinksV24 links) {
+    this.linksV24 = links;
   }
 
   static {
@@ -378,6 +406,8 @@ public class ConnectionHandler extends Thread {
 
     ConnectionReaderThread.init(serverContext);
 
+    linksV24();
+
     while (!Server.isShuttingDown()) {
 
       readPeersBackToSelector();
@@ -412,6 +442,11 @@ public class ConnectionHandler extends Thread {
       }
     }
 
+    LinksV24 links = startedLinksV24();
+    if (links != null) {
+      links.stop();
+    }
+
     Log.putStd("ConnectionHandler thread died...");
   }
 
@@ -437,6 +472,9 @@ public class ConnectionHandler extends Thread {
       if (key.isAcceptable()) {
         keyAccept(key);
         return;
+      } else if (key.attachment() instanceof LinkV24 link) {
+        link.onSelected(key);
+        return;
       } else if (key.attachment() instanceof PeerInHandshake) {
         handlePeerInHandshake(key);
         return;
@@ -456,6 +494,7 @@ public class ConnectionHandler extends Thread {
 
     } catch (IOException e) {
       key.cancel();
+      closeLinkV24(key);
       if (key.attachment() instanceof PeerInHandshake) {
         PeerInHandshake peerInHandshake = (PeerInHandshake) key.attachment();
         Log.putStd("error! " + peerInHandshake.ip);
@@ -473,8 +512,15 @@ public class ConnectionHandler extends Thread {
       e.printStackTrace();
     } catch (Exception e) {
       key.cancel();
+      closeLinkV24(key);
       e.printStackTrace();
       Log.sentry(e);
+    }
+  }
+
+  private static void closeLinkV24(SelectionKey key) {
+    if (key.attachment() instanceof LinkV24 link) {
+      link.close("error on the selector thread");
     }
   }
 
@@ -693,25 +739,17 @@ public class ConnectionHandler extends Thread {
         return;
       }
 
+      // Protocol 24 only, with the switch on: no protocol-23 handshake is ever created. The link
+      // takes its place in the cap on half-open handshakes itself.
+      if (serverContext.isProtocol24()) {
+        success = linksV24().accept(socketChannel, remoteAddress, budgetFull);
+        return;
+      }
+
       String ip = remoteAddress.getHostAddress();
       peerInHandshake = new PeerInHandshake(ip, socketChannel);
 
-      // T211: cap on half-open handshakes per IPv4 address and per IPv6 /48. A source at its cap
-      // loses its oldest half-open handshake, the new one goes on. With the budget full, one
-      // half-open handshake gives way in any case: the oldest of this source if it is at its cap,
-      // else the oldest of all sources (none only if the reaper ended them all in the meantime,
-      // which freed their sockets anyway). From here on every way out ends in
-      // removePeerInHandshake (the finally below on failure), which gives the slot back.
-      Optional<SourceConcurrencyCap.Eviction<PeerInHandshake>> eviction =
-          budgetFull
-              ? halfOpenHandshakes.acquireInPlaceOfOldest(remoteAddress, peerInHandshake)
-              : halfOpenHandshakes
-                  .acquire(remoteAddress, peerInHandshake)
-                  .map(
-                      evicted ->
-                          new SourceConcurrencyCap.Eviction<>(
-                              evicted, SourceConcurrencyCap.EvictionReason.KEY_CAP));
-      eviction.ifPresent(evicted -> evictHalfOpenHandshake(evicted, remoteAddress));
+      admitHalfOpen(remoteAddress, peerInHandshake, budgetFull);
 
       socketChannel.configureBlocking(false);
 
@@ -747,6 +785,32 @@ public class ConnectionHandler extends Thread {
   }
 
   /**
+   * T211: cap on half-open handshakes per IPv4 address and per IPv6 /48. A source at its cap loses
+   * its oldest half-open handshake, the new one goes on. With the budget full, one half-open
+   * handshake gives way in any case: the oldest of this source if it is at its cap, else the oldest
+   * of all sources (none only if the reaper ended them all in the meantime, which freed their
+   * sockets anyway). From here on every way out of the handshake gives the slot back, through
+   * {@link #removePeerInHandshake} or {@link #releaseHalfOpen}.
+   */
+  void admitHalfOpen(InetAddress remoteAddress, HalfOpenConnection handle, boolean budgetFull) {
+    Optional<SourceConcurrencyCap.Eviction<HalfOpenConnection>> eviction =
+        budgetFull
+            ? halfOpenHandshakes.acquireInPlaceOfOldest(remoteAddress, handle)
+            : halfOpenHandshakes
+                .acquire(remoteAddress, handle)
+                .map(
+                    evicted ->
+                        new SourceConcurrencyCap.Eviction<>(
+                            evicted, SourceConcurrencyCap.EvictionReason.KEY_CAP));
+    eviction.ifPresent(evicted -> evictHalfOpenHandshake(evicted, remoteAddress));
+  }
+
+  /** Gives the slot of a protocol-24 link back; a link that holds none is ignored. */
+  void releaseHalfOpen(HalfOpenConnection handle) {
+    halfOpenHandshakes.release(handle);
+  }
+
+  /**
    * Counts a connection closed by the per-source limit and logs a summary at most once per {@link
    * #INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first rejection right away, later ones with the
    * next rejection after the interval has passed.
@@ -777,18 +841,22 @@ public class ConnectionHandler extends Thread {
    * it, then counts it for the summary line.
    */
   private void evictHalfOpenHandshake(
-      SourceConcurrencyCap.Eviction<PeerInHandshake> eviction, InetAddress source) {
-    PeerInHandshake evicted = eviction.handle();
-    SelectionKey evictedKey = evicted.getKey();
-    if (evictedKey != null) {
-      evictedKey.cancel();
+      SourceConcurrencyCap.Eviction<HalfOpenConnection> eviction, InetAddress source) {
+    if (eviction.handle() instanceof LinkV24 link) {
+      link.expire();
+    } else {
+      PeerInHandshake evicted = (PeerInHandshake) eviction.handle();
+      SelectionKey evictedKey = evicted.getKey();
+      if (evictedKey != null) {
+        evictedKey.cancel();
+      }
+      try {
+        evicted.getSocketChannel().close();
+      } catch (IOException e) {
+        logger.debug("could not close an evicted half-open handshake", e);
+      }
+      removePeerInHandshake(evicted);
     }
-    try {
-      evicted.getSocketChannel().close();
-    } catch (IOException e) {
-      logger.debug("could not close an evicted half-open handshake", e);
-    }
-    removePeerInHandshake(evicted);
     noteHalfOpenHandshakeEvicted(
         eviction.reason() == SourceConcurrencyCap.EvictionReason.KEY_CAP
             ? describeHalfOpenCap(source)

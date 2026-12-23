@@ -1,0 +1,573 @@
+package im.redpanda.transport;
+
+import im.redpanda.core.Server;
+import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.transport.v24.EstablishedV24;
+import im.redpanda.transport.v24.FrameReaderV24;
+import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.HandshakeRejectedV24;
+import im.redpanda.transport.v24.HandshakeV24;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.SocketChannel;
+import java.security.GeneralSecurityException;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+/**
+ * One protocol-24 connection: its socket, queues and life cycle. The attachment of its selector key
+ * from the first to the last event.
+ *
+ * <p><b>Threads.</b> The selector thread only moves bytes: it connects, reads and drains the write
+ * queue. Everything that parses or computes is a task of this link, and the tasks of a link run one
+ * after another on the workers of {@link LinksV24}; only they touch the handshake, the keys and the
+ * frame reader. While a read is being processed the link does not read on, which bounds what it
+ * buffers and slows the sender down.
+ *
+ * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}.
+ * Finishing the handshake and {@link #expire()} compete on the same value, so exactly one wins.
+ * {@link #close} works once and from any thread; it takes no lock of another object while holding
+ * one of its own. The keys are erased by the worker that uses them.
+ */
+final class LinkV24 implements HalfOpenConnection {
+
+  private static final Logger logger = LogManager.getLogger();
+
+  /** How much one read event takes from the socket. */
+  static final int READ_CHUNK = 8 * 1024;
+
+  enum State {
+    HANDSHAKING,
+    ESTABLISHED,
+    CLOSED
+  }
+
+  private final LinksV24 links;
+  private final SocketChannel channel;
+  private final boolean dialer;
+
+  /** The dialled peer; null on the accepting side. */
+  private final Peer peer;
+
+  private final String ip;
+  private final int port;
+  private final long createdNanos;
+  private final AtomicReference<State> state = new AtomicReference<>(State.HANDSHAKING);
+
+  private volatile SelectionKey key;
+
+  /** The tasks of this link; {@code running} while a worker has them. Guarded by itself. */
+  private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+
+  private boolean running;
+
+  /** Guards {@link #writeQueue} and {@link #queuedBytes}; held for non-blocking writes only. */
+  private final ReentrantLock writeLock = new ReentrantLock();
+
+  private final ArrayDeque<ByteBuffer> writeQueue = new ArrayDeque<>();
+  private int queuedBytes;
+
+  // used by the tasks only
+  private final FrameReaderV24 reader = new FrameReaderV24();
+  private HandshakeV24 handshake;
+  private EstablishedV24 established;
+  private IdentitySpeaker speaker;
+
+  private volatile Fingerprint peerFingerprint;
+  private volatile long lastPongNanos;
+  private volatile long lastPingNanos;
+  private volatile long pingsReceived;
+  private volatile long pongsReceived;
+  private final AtomicBoolean pingQueued = new AtomicBoolean();
+
+  LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
+    this.links = links;
+    this.channel = channel;
+    this.dialer = peer != null;
+    this.peer = peer;
+    this.ip = ip;
+    this.port = port;
+    this.createdNanos = links.nanoTime();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // called by the thread that opened the connection
+
+  /**
+   * Registers the channel with the selector and starts the handshake: at once, or on the connect
+   * event if {@code connectPending}.
+   */
+  void register(boolean connectPending) throws IOException {
+    SelectionKey registered = channel.register(ConnectionHandler.selector, 0, this);
+    key = registered;
+    if (state.get() == State.CLOSED) {
+      registered.cancel();
+      return;
+    }
+    if (connectPending) {
+      registered.interestOps(SelectionKey.OP_CONNECT);
+    } else if (dialer) {
+      submit(this::start, false);
+    } else {
+      registered.interestOps(SelectionKey.OP_READ);
+    }
+    ConnectionHandler.selector.wakeup();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // selector thread
+
+  void onSelected(SelectionKey selected) {
+    try {
+      if (selected.isConnectable()) {
+        connected(selected);
+      }
+      if (selected.isValid() && selected.isReadable()) {
+        read(selected);
+      }
+      if (selected.isValid() && selected.isWritable()) {
+        flush(selected);
+      }
+    } catch (IOException e) {
+      close("I/O error: " + e.getMessage());
+    } catch (CancelledKeyException e) {
+      close("selection key cancelled");
+    }
+  }
+
+  private void connected(SelectionKey selected) throws IOException {
+    if (!channel.finishConnect()) {
+      close("could not connect");
+      return;
+    }
+    selected.interestOps(0);
+    submit(this::start, false);
+  }
+
+  private void read(SelectionKey selected) throws IOException {
+    ByteBuffer buffer = ByteBuffer.allocate(READ_CHUNK);
+    int read = channel.read(buffer);
+    if (read < 0) {
+      close("closed by the other side");
+      return;
+    }
+    if (read == 0) {
+      return;
+    }
+    Server.addInBytes(read);
+    selected.interestOpsAnd(~SelectionKey.OP_READ);
+    byte[] bytes = new byte[read];
+    buffer.flip().get(bytes);
+    submit(() -> received(bytes), false);
+  }
+
+  private void flush(SelectionKey selected) throws IOException {
+    writeLock.lock();
+    try {
+      while (!writeQueue.isEmpty()) {
+        ByteBuffer next = writeQueue.peek();
+        int written = channel.write(next);
+        queuedBytes -= written;
+        Server.addOutBytes(written);
+        if (next.hasRemaining()) {
+          return;
+        }
+        writeQueue.poll();
+      }
+      selected.interestOpsAnd(~SelectionKey.OP_WRITE);
+    } finally {
+      writeLock.unlock();
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // tasks
+
+  /** Queues a task of this link; {@code force} skips the bound of the worker queue. */
+  private void submit(Runnable task, boolean force) {
+    synchronized (tasks) {
+      tasks.add(task);
+      if (running) {
+        return;
+      }
+      running = true;
+    }
+    if (!links.execute(this::runTask, force)) {
+      synchronized (tasks) {
+        running = false;
+      }
+      if (!force) {
+        close("worker queue full");
+      }
+    }
+  }
+
+  /** Runs one task and hands the link back to the pool if there is another one. */
+  private void runTask() {
+    Runnable task;
+    synchronized (tasks) {
+      task = tasks.poll();
+    }
+    try {
+      if (task != null) {
+        task.run();
+      }
+    } catch (Throwable e) {
+      // whatever it is, it ends this link and no other
+      logger.warn("protocol 24 link with {}:{} failed", ip, port, e);
+      close("internal error");
+    } finally {
+      if (state.get() == State.CLOSED) {
+        eraseKeys();
+      }
+      boolean more;
+      synchronized (tasks) {
+        more = !tasks.isEmpty();
+        running = more;
+      }
+      if (more && !links.execute(this::runTask, true)) {
+        synchronized (tasks) {
+          running = false;
+        }
+      }
+    }
+  }
+
+  private void start() {
+    if (state.get() != State.HANDSHAKING) {
+      return;
+    }
+    if (!createHandshake()) {
+      return;
+    }
+    try {
+      handshake.start().forEach(this::write);
+    } catch (HandshakeRejectedV24 e) {
+      giveUp(e);
+      return;
+    }
+    arm(SelectionKey.OP_READ);
+  }
+
+  private boolean createHandshake() {
+    Optional<HandshakeV24.Environment> environment = links.environment();
+    Optional<IdentitySpeaker> own = links.speaker();
+    if (environment.isEmpty() || own.isEmpty()) {
+      close("not ready");
+      return false;
+    }
+    speaker = own.get();
+    handshake =
+        dialer
+            ? HandshakeV24.dialer(environment.get(), speaker, links.listenPort())
+            : HandshakeV24.acceptor(environment.get(), speaker);
+    return true;
+  }
+
+  private void received(byte[] bytes) {
+    if (state.get() == State.CLOSED
+        || (handshake == null && established == null && !createHandshake())) {
+      return;
+    }
+    reader.feed(bytes);
+    try {
+      while (state.get() != State.CLOSED && processNextFrame()) {
+        // one frame at a time: the state decides about the next header
+      }
+    } catch (HandshakeRejectedV24 e) {
+      giveUp(e);
+      return;
+    } catch (GeneralSecurityException e) {
+      close("cannot seal: " + e.getMessage());
+      return;
+    }
+    arm(SelectionKey.OP_READ);
+  }
+
+  private boolean processNextFrame() throws GeneralSecurityException {
+    Optional<FrameReaderV24.Frame> next =
+        established == null
+            ? reader.next(handshake::accepts, handshake.minimumLength())
+            : reader.next(established::accepts, established.minimumLength());
+    if (next.isEmpty()) {
+      return false;
+    }
+    if (established == null) {
+      List<byte[]> send = handshake.receive(next.get());
+      Optional<EstablishedV24> result = handshake.established();
+      if (result.isEmpty()) {
+        send.forEach(this::write);
+      } else {
+        finish(result.get(), send);
+      }
+    } else {
+      traffic(next.get());
+    }
+    return true;
+  }
+
+  private void finish(EstablishedV24 result, List<byte[]> send) throws GeneralSecurityException {
+    Fingerprint fingerprint = result.peer().orElse(null);
+    if (speaker.fingerprint().equals(fingerprint)) {
+      result.close();
+      connectedToOurselves();
+      return;
+    }
+    if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
+      // expired or closed meanwhile: the result is dropped
+      result.close();
+      return;
+    }
+    established = result;
+    handshake = null;
+    peerFingerprint = fingerprint;
+    long now = links.nanoTime();
+    lastPongNanos = now;
+    lastPingNanos = now;
+    links.authenticated(this);
+    send.forEach(this::write);
+    if (!dialer) {
+      // the accepting side sends first
+      ping();
+    }
+    if (peer != null) {
+      handOver();
+    }
+    logger.info(
+        "protocol 24 link established with {}:{}, fingerprint {}",
+        ip,
+        port,
+        fingerprint == null ? "none (light client)" : fingerprint);
+  }
+
+  private void handOver() {
+    peer.writeBufferLock.lock();
+    try {
+      if (peer.linkV24 != this) {
+        return;
+      }
+      peer.isConnecting = false;
+      peer.retries = 0;
+      peer.setLastPongReceived(System.currentTimeMillis());
+    } finally {
+      peer.writeBufferLock.unlock();
+    }
+    links.dialSucceeded(peer, ip, port);
+  }
+
+  private void connectedToOurselves() {
+    logger.info("connected to ourselves, disconnecting");
+    if (peer != null) {
+      links.forget(peer);
+    }
+    close("connected to ourselves");
+  }
+
+  private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
+    EstablishedV24.Received result = established.receive(frame);
+    if (result.kind() == EstablishedV24.Kind.PING) {
+      pingsReceived++;
+      write(established.seal(FrameTypeV24.PONG, new byte[0]));
+    } else if (result.kind() == EstablishedV24.Kind.PONG) {
+      pongsReceived++;
+      lastPongNanos = links.nanoTime();
+    }
+    result.reply().forEach(this::write);
+  }
+
+  private void ping() {
+    pingQueued.set(false);
+    if (state.get() != State.ESTABLISHED || !established.maySend()) {
+      return;
+    }
+    lastPingNanos = links.nanoTime();
+    try {
+      write(established.seal(FrameTypeV24.PING, new byte[0]));
+    } catch (GeneralSecurityException e) {
+      close("cannot seal: " + e.getMessage());
+    }
+  }
+
+  /** Puts a sealed or plaintext frame on the wire; the order of the calls is the order there. */
+  private void write(byte[] frame) {
+    ByteBuffer buffer = ByteBuffer.wrap(frame);
+    String problem = null;
+    writeLock.lock();
+    try {
+      if (state.get() == State.CLOSED) {
+        return;
+      }
+      if (writeQueue.isEmpty()) {
+        Server.addOutBytes(channel.write(buffer));
+      }
+      if (buffer.hasRemaining()) {
+        if (queuedBytes + buffer.remaining() > links.writeQueueLimit()) {
+          problem = "write queue full";
+        } else {
+          writeQueue.add(buffer);
+          queuedBytes += buffer.remaining();
+          arm(SelectionKey.OP_WRITE);
+        }
+      }
+    } catch (IOException e) {
+      problem = "could not write: " + e.getMessage();
+    } finally {
+      writeLock.unlock();
+    }
+    if (problem != null) {
+      close(problem);
+    }
+  }
+
+  /** Adds an interest and wakes the selector, which would not see it before its next select. */
+  private void arm(int operation) {
+    SelectionKey current = key;
+    if (current == null || state.get() == State.CLOSED) {
+      return;
+    }
+    try {
+      current.interestOpsOr(operation);
+      current.selector().wakeup();
+    } catch (CancelledKeyException e) {
+      // closed: nothing to read or write any more
+      logger.debug("selection key of {}:{} was cancelled", ip, port, e);
+    }
+  }
+
+  private void giveUp(HandshakeRejectedV24 rejection) {
+    close(rejection.failure().name());
+  }
+
+  private void eraseKeys() {
+    if (handshake != null) {
+      handshake.abort();
+      handshake = null;
+    }
+    if (established != null) {
+      established.close();
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // life cycle, any thread
+
+  /** Once a tick: the liveness of an established link. */
+  void tick(long now) {
+    if (state.get() != State.ESTABLISHED) {
+      return;
+    }
+    if (now - lastPongNanos > links.pongTimeoutNanos()) {
+      close("no PONG");
+    } else if (now - lastPongNanos >= links.pingAfterNanos()
+        && now - lastPingNanos >= links.pingAfterNanos()
+        && pingQueued.compareAndSet(false, true)) {
+      // the timer only queues: it neither gets lost nor runs beside another task of this link
+      submit(this::ping, true);
+    }
+  }
+
+  /**
+   * Ends a connection that is not authenticated yet, for the deadline and the cap on half-open
+   * handshakes.
+   *
+   * @return false if the handshake was finished or the link closed already
+   */
+  boolean expire() {
+    if (!state.compareAndSet(State.HANDSHAKING, State.CLOSED)) {
+      return false;
+    }
+    tearDown("handshake not finished in time or evicted");
+    return true;
+  }
+
+  void close(String reason) {
+    if (state.getAndSet(State.CLOSED) != State.CLOSED) {
+      tearDown(reason);
+    }
+  }
+
+  private void tearDown(String reason) {
+    logger.debug("protocol 24 link with {}:{} closed: {}", ip, port, reason);
+    SelectionKey current = key;
+    if (current != null) {
+      current.cancel();
+    }
+    try {
+      channel.close();
+    } catch (IOException e) {
+      logger.debug("could not close the connection with {}:{}", ip, port, e);
+    }
+    writeLock.lock();
+    try {
+      writeQueue.clear();
+      queuedBytes = 0;
+    } finally {
+      writeLock.unlock();
+    }
+    links.removed(this);
+    if (peer != null) {
+      peer.writeBufferLock.lock();
+      try {
+        if (peer.linkV24 == this) {
+          peer.linkV24 = null;
+          peer.isConnecting = false;
+        }
+      } finally {
+        peer.writeBufferLock.unlock();
+      }
+    }
+    // a task, so that a worker erases the keys, not this thread
+    submit(() -> {}, true);
+    // a cancelled key is deregistered, and its socket released, by the next select
+    ConnectionHandler.selector.wakeup();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+
+  long createdNanos() {
+    return createdNanos;
+  }
+
+  State state() {
+    return state.get();
+  }
+
+  boolean isEstablished() {
+    return state.get() == State.ESTABLISHED;
+  }
+
+  boolean isDialer() {
+    return dialer;
+  }
+
+  /** The authenticated fingerprint of the other side, once established. */
+  Optional<Fingerprint> peerFingerprint() {
+    return Optional.ofNullable(peerFingerprint);
+  }
+
+  long pingsReceived() {
+    return pingsReceived;
+  }
+
+  long pongsReceived() {
+    return pongsReceived;
+  }
+
+  int queuedBytes() {
+    writeLock.lock();
+    try {
+      return queuedBytes;
+    } finally {
+      writeLock.unlock();
+    }
+  }
+}

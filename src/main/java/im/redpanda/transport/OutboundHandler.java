@@ -55,7 +55,7 @@ public class OutboundHandler extends Thread {
   static boolean claimForDial(final Peer peer) {
     peer.getWriteBufferLock().lock();
     try {
-      if (peer.isConnected() || peer.isConnecting) {
+      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null) {
         return false;
       }
       peer.retries++;
@@ -68,7 +68,15 @@ public class OutboundHandler extends Thread {
     }
   }
 
-  private static boolean connectTo(ServerContext serverContext, final Peer peer) {
+  static boolean connectTo(ServerContext serverContext, final Peer peer) {
+
+    // null with the protocol 24 switch off
+    LinksV24 links =
+        serverContext.isProtocol24() ? serverContext.getConnectionHandler().linksV24() : null;
+    // without policy or key bundle the node does not dial, and the attempt is not counted
+    if (links != null && !links.ready()) {
+      return false;
+    }
 
     if (!claimForDial(peer)) {
       // Lost the race against a connection that was being established for this peer anyway.
@@ -84,6 +92,10 @@ public class OutboundHandler extends Thread {
       retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
       peer.retries = retries;
       // todo if retries to high disconnect?
+    }
+
+    if (links != null) {
+      return links.dial(peer);
     }
 
     // The channel is owned by this method until the PeerInHandshake has taken it over; anything
@@ -153,7 +165,8 @@ public class OutboundHandler extends Thread {
    */
   static boolean isAddressAlreadyInUse(List<Peer> peers, Peer candidate) {
     for (Peer other : peers) {
-      if (candidate.equalsIpAndPort(other) && (other.isConnected() || other.isConnecting)) {
+      if (candidate.equalsIpAndPort(other)
+          && (other.isConnected() || other.isConnecting || other.linkV24 != null)) {
         return true;
       }
     }
@@ -339,7 +352,7 @@ public class OutboundHandler extends Thread {
         if (dialable) {
           dialableKnown++;
         }
-        if (peer.isConnected()) {
+        if (peer.isConnected() || peer.hasEstablishedLinkV24()) {
           actCons++;
           if (dialable) {
             dialableCons++;
@@ -374,7 +387,7 @@ public class OutboundHandler extends Thread {
 
           if (cnt == 1 && actCons >= Settings.MAX_CONNECTIONS) {
             for (Peer p1 : peers) {
-              if (p1.isConnected()) {
+              if (p1.isConnected() || p1.hasEstablishedLinkV24()) {
                 p1.disconnect("max cons");
 
                 System.out.println("closed one connection...");

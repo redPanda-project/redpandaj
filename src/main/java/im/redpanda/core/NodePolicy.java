@@ -150,6 +150,11 @@ public final class NodePolicy {
     return service;
   }
 
+  /** The policy in effect now as one fixed state, for a whole handshake. */
+  public PolicyView current() {
+    return service.current();
+  }
+
   /** The {@code SignedPolicy} in effect, to pass on. */
   public byte[] signedPolicy() {
     return service.signedPolicy();
