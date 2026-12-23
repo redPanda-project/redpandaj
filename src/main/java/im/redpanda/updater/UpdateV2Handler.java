@@ -210,7 +210,8 @@ public class UpdateV2Handler {
         new UpdateStatement(
             artifact, offered.getRootProfile(), offered.getTimestamp(), offered.getDigest());
     if (!serverContext.getUpdateVerifier().verify(statement, offered.getSignatureBlock())) {
-      // an honest node sends none, and each costs a verification
+      // each costs a verification; an honest node sends one only if it was signed under another
+      // root
       slot.fail();
       logger.warn("update offer {} from {} rejected: signature invalid", statement, peer);
       return;
@@ -286,12 +287,29 @@ public class UpdateV2Handler {
 
   /** One upload at a time on this node; a slow one gives the next its turn after a minute. */
   private void upload(Artifact artifact, UpdateRecord record, Peer peer, SocketChannel channel) {
-    Path file = file(artifact);
     UpdateTransfer.updateUploadLock.acquireUninterruptibly();
     try {
-      if (!sameConnection(peer, channel)) {
+      if (!sameConnection(peer, channel) || !enqueueUpload(artifact, record, peer, channel)) {
         return;
       }
+      awaitSent(peer, channel, TimeUnit.MILLISECONDS.toNanos(UpdateTransfer.uploadHoldMillis));
+    } finally {
+      UpdateTransfer.updateUploadLock.release();
+    }
+    // the upload of this connection counts until its frame has left the write buffer
+    awaitSent(peer, channel, Long.MAX_VALUE);
+  }
+
+  /**
+   * Reads, checks and queues the answer. A method of its own, so that neither the file nor the
+   * frame is reachable while {@link #upload} waits for a slow connection.
+   *
+   * @return whether the frame was queued
+   */
+  private boolean enqueueUpload(
+      Artifact artifact, UpdateRecord record, Peer peer, SocketChannel channel) {
+    Path file = file(artifact);
+    try {
       long size = Files.size(file);
       if (size < 1 || size > UpdateStatement.MAX_FILE_BYTES) {
         logger.warn(
@@ -299,19 +317,19 @@ public class UpdateV2Handler {
             file,
             size,
             UpdateStatement.MAX_FILE_BYTES);
-        return;
+        return false;
       }
       byte[] data = Files.readAllBytes(file);
       // over exactly the bytes that are sent
       if (!Arrays.equals(serverContext.getUpdateVerifier().digest(data), record.getDigest())) {
         logger.warn("not uploading {}: it is not the file our v2 signature is of", file);
-        return;
+        return false;
       }
       ByteBuffer frame =
           UpdateV2Codec.answer(
               artifact.code(), record.getRootProfile(), record.getTimestamp(), data);
       if (!sameConnection(peer, channel) || !appendToWriteBuffer(peer, frame)) {
-        return;
+        return false;
       }
       logger.info(
           "sent our {} ({}, {} bytes) to {}",
@@ -319,16 +337,12 @@ public class UpdateV2Handler {
           record.getTimestamp(),
           data.length,
           peer.getNodeId());
-      awaitSent(peer, channel, TimeUnit.MILLISECONDS.toNanos(UpdateTransfer.uploadHoldMillis));
+      return true;
     } catch (IOException e) {
       logger.warn("could not read {} to upload it", file, e);
       Log.sentry(e);
-      return;
-    } finally {
-      UpdateTransfer.updateUploadLock.release();
+      return false;
     }
-    // the upload of this connection counts until its frame has left the write buffer
-    awaitSent(peer, channel, Long.MAX_VALUE);
   }
 
   private static void awaitSent(Peer peer, SocketChannel channel, long maxNanos) {

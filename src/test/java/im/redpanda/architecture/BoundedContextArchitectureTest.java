@@ -2063,6 +2063,7 @@ class BoundedContextArchitectureTest {
           List.of(
               "class im.redpanda.core.PolicyStartup extends java.lang.Object implements []",
               "class im.redpanda.core.PolicyStartup$RootChoice extends - implements []",
+              "class im.redpanda.core.UpdateStartup extends java.lang.Object implements []",
               "class im.redpanda.crypto.identity.OwnIdentity extends java.lang.Object implements []",
               "class im.redpanda.updater.PolicyTool extends java.lang.Object implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
@@ -2079,7 +2080,9 @@ class BoundedContextArchitectureTest {
               "static im.redpanda.updater.PolicyTool.BASELINE_RESOURCE: java.lang.String",
               "static im.redpanda.updater.PolicyTool.draft(java.lang.String): im.redpanda.crypto.policy.PolicyDraft throws im.redpanda.updater.PolicyToolFiles$Failure",
               "static im.redpanda.updater.PolicyTool.main([Ljava.lang.String;): void",
-              "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int"));
+              "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int",
+              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext): void",
+              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext, java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>): void"));
 
   /**
    * The declarations of the entry points and their nested classes that are not private and not
@@ -2477,6 +2480,13 @@ class BoundedContextArchitectureTest {
             "UpdateVerifier.of",
             "ServerContext.setUpdateVerifier");
     theUpdateVerifierIsSetByItsStartupOnly().check(productionClasses());
+    // nor does App go on without it: nothing there catches around the start
+    assertThat(productionClasses().get(App.class.getName()).getCodeUnits())
+        .flatExtracting(unit -> unit.getTryCatchBlocks())
+        .flatExtracting(block -> block.getAccessesContainedInTryBlock())
+        .extracting(access -> access.getTargetOwner().getSimpleName() + "." + access.getName())
+        .isNotEmpty()
+        .doesNotContain("UpdateStartup.start", "App.startServer");
   }
 
   @Test
