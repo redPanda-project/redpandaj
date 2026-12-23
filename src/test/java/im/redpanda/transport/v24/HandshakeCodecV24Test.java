@@ -226,7 +226,7 @@ class HandshakeCodecV24Test {
                 new SignatureBlock.Entry(AlgId.of(0x0203), new byte[] {2})));
     byte[] body = HandshakeCodecV24.encodeVerify(block);
 
-    assertThat(HandshakeCodecV24.decodeVerify(body)).isEqualTo(block);
+    assertThat(HandshakeCodecV24.decodeVerify(body, 8)).isEqualTo(block);
     for (byte[] bad :
         List.of(
             new byte[0],
@@ -234,7 +234,8 @@ class HandshakeCodecV24Test {
             verify(0x0203, 0x0201),
             verify(0x0201, 0x0201),
             verify(0x1_0000))) {
-      rejects(() -> HandshakeCodecV24.decodeVerify(bad), HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
+      rejects(
+          () -> HandshakeCodecV24.decodeVerify(bad, 8), HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
     }
   }
 
@@ -265,7 +266,7 @@ class HandshakeCodecV24Test {
             () -> decodeServerHello(broken),
             () -> HandshakeCodecV24.decodeBundleRef(broken),
             () -> HandshakeCodecV24.decodeBundle(broken),
-            () -> HandshakeCodecV24.decodeVerify(broken),
+            () -> HandshakeCodecV24.decodeVerify(broken, 8),
             () -> HandshakeCodecV24.decodeFinished(broken, 32))) {
       rejects(decode, HandshakeFailureV24.MALFORMED_MESSAGE);
     }
@@ -337,10 +338,6 @@ class HandshakeCodecV24Test {
 
     decodeServerHello(with(hello, "3000"));
     rejects(() -> decodeServerHello(with(hello, "3001")), HandshakeFailureV24.RETRY_NEEDED);
-    // 2^32: not defined between implementations; this one reads all 64 bits
-    rejects(
-        () -> decodeServerHello(with(hello, "30" + "8080808010")),
-        HandshakeFailureV24.RETRY_NEEDED);
   }
 
   @Test
@@ -354,7 +351,7 @@ class HandshakeCodecV24Test {
   }
 
   @Test
-  void aKnownFieldNumberWithAnotherWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
+  void aBytesFieldWithAnotherWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
     // signed_key_bundle (1) as a varint
     byte[] body = with(ref(32, 1), "0801");
 
@@ -362,10 +359,22 @@ class HandshakeCodecV24Test {
   }
 
   @Test
+  void aNumberWithAFixedWidthWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
+    // policy_epoch (3) as fixed64 9, listen_port (7) as fixed32 80
+    byte[] body =
+        with(client().build().toByteArray(), "19" + "0900000000000000" + "3d" + "50000000");
+
+    HandshakeCodecV24.Offer offer = HandshakeCodecV24.decodeClientHello(body);
+
+    assertThat(offer.policyEpoch()).isEqualTo(1);
+    assertThat(offer.listenPort()).isZero();
+  }
+
+  @Test
   void aMessageFieldThatOccursTwiceIsMerged() throws HandshakeRejectedV24 {
     byte[] body = with(verify(0x0201), HexFormat.of().formatHex(verify(0x0203)));
 
-    assertThat(HandshakeCodecV24.decodeVerify(body).size()).isEqualTo(2);
+    assertThat(HandshakeCodecV24.decodeVerify(body, 8).size()).isEqualTo(2);
   }
 
   // ----- helpers ------------------------------------------------------------------------------

@@ -108,10 +108,12 @@ message SignedPolicy {
 //   - of a scalar (number, bool, bytes) field that occurs more than once, the last occurrence wins;
 //     a message field that occurs more than once is merged, so its repeated entries add up;
 //   - repeated numbers are read packed, unpacked or mixed, in the order of occurrence;
-//   - a known field number with another wire type is an unknown field.
-// Senders write canonical encodings: each field at most once, repeated numbers packed, shortest
-// varints. retry is written as 0 or 1; what another value does is not defined between
-// implementations.
+//   - a bytes or message field with another wire type, and a number with a fixed-width wire type,
+//     are unknown fields; what a single number or bool sent length-delimited does is not defined
+//     between implementations.
+// Senders write canonical encodings: each field at most once, a singular number or bool with the
+// value 0 and an empty bytes field left out, repeated numbers packed, shortest varints. retry is 0
+// or 1; what another value does is not defined between implementations.
 
 message ClientHello {
   uint32 client_type = 1;  // 0 = node, 1 = light client

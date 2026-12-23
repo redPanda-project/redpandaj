@@ -68,17 +68,17 @@ public final class TestSpeakers {
     return Protocol24Suites.nodeOperationalSet().name();
   }
 
-  /** The same bundle, signed with only the first member of the operational set. */
-  public IdentitySpeaker withOneSignature(IdentitySpeaker speaker) {
-    SignatureSet.Member first =
-        counting.registry.signatureSet(operationalSetName()).orElseThrow().members().get(0);
-    PrivateKey key =
-        first
-            .signer()
-            .deriveKeyPair(new byte[first.signer().seedLength()], new byte[0])
-            .privateKey();
+  /**
+   * The same bundle, signed with the genuine key of only one member of the operational set.
+   *
+   * @param member the position of that member, 0 or 1
+   */
+  public IdentitySpeaker withOneSignature(IdentitySpeaker speaker, int member) {
+    SignatureSet.Member one = operationalSet().members().get(member);
     return new IdentitySpeaker(
-        speaker.bundle(), new SignatureSet("one", List.of(first)), Map.of(first.algId(), key));
+        speaker.bundle(),
+        new SignatureSet("one", List.of(one)),
+        Map.of(one.algId(), keysOf(speaker).get(one.algId())));
   }
 
   /** The bundle of {@code speaker} with the operational keys of {@code other}. */

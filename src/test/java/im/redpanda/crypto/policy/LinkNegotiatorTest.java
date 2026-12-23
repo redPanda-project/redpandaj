@@ -105,6 +105,7 @@ class LinkNegotiatorTest {
     LinkNegotiator negotiator = negotiator(listsIt);
 
     assertThat(negotiator.offer()).containsExactly(H1);
+    assertThat(negotiator.preferred().orElseThrow().suite().id()).isEqualTo(L_H1);
     assertThat(negotiator.select(List.of(P23, H1)).orElseThrow().suite().id()).isEqualTo(L_H1);
   }
 

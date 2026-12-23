@@ -91,7 +91,7 @@ final class Handshakes {
   }
 
   /** Counts the key agreement operations of one side. */
-  static final class CountingKem implements HandshakeV24.KemOps {
+  static class CountingKem implements HandshakeV24.KemOps {
     int generated;
     int encapsulated;
     int decapsulated;
@@ -230,7 +230,7 @@ final class Handshakes {
 
   static final class Wire {
     final End dialer;
-    final End acceptor;
+    End acceptor;
     Delivery delivery = Delivery.FRAME_BY_FRAME;
     Tamper tamper = (to, index, frame) -> frame;
     private int toAcceptor;

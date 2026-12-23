@@ -489,7 +489,8 @@ class HandshakeV24Test {
   void aTranscriptSignatureMustBeThatOfEveryOwnKeyOverThisTranscript() {
     List<Consumer<Party>> wrongSigners =
         List.of(
-            party -> party.speaker = SPEAKERS.withOneSignature(party.speaker),
+            party -> party.speaker = SPEAKERS.withOneSignature(party.speaker, 0),
+            party -> party.speaker = SPEAKERS.withOneSignature(party.speaker, 1),
             party ->
                 party.speaker =
                     SPEAKERS.withForeignKeys(
@@ -571,6 +572,19 @@ class HandshakeV24Test {
     Wire delivered = Wire.of(fresh, new Party(speakers, node, L_H1)).run();
 
     assertThat(late.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
+    // the same at the acceptor, which has its own look at the dialer's bundle
+    speakers.now = TestSpeakers.START;
+    Party acceptor = new Party(speakers, node, L_H1).knows(dialing);
+    Wire acceptorLate = Wire.of(new Party(speakers, dialing, L_H1).knows(node), acceptor);
+    acceptorLate.tamper =
+        (to, index, bytes) -> {
+          if (to == acceptorLate.acceptor && index == 3) {
+            speakers.now = dialing.bundle().content().notAfter();
+          }
+          return bytes;
+        };
+    acceptorLate.run();
+    assertThat(acceptorLate.acceptor.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
     assertThat(cachedAndExpired.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
     assertThat(delivered.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
   }
@@ -583,6 +597,84 @@ class HandshakeV24Test {
       }
       return bytes;
     };
+  }
+
+  /** A {@code Verify} with this many entries, ascending, with empty signatures. */
+  private static byte[] verifyWithEntries(int count) {
+    var block = im.redpanda.crypto.proto.SignatureBlock.newBuilder();
+    for (int id = 1; id <= count; id++) {
+      block.addSigs(im.redpanda.crypto.proto.Signature.newBuilder().setAlgId(id));
+    }
+    return im.redpanda.crypto.proto.Verify.newBuilder()
+        .setTranscriptSig(block)
+        .build()
+        .toByteArray();
+  }
+
+  @Test
+  void aVerifyWithMoreEntriesThanABundleHasKeysIsRefusedAsItArrives() {
+    int most = SPEAKERS.verifier().maxSigKeys();
+    for (boolean knows : new boolean[] {false, true}) {
+      for (int count : new int[] {most, most + 1}) {
+        Party dialer = alice();
+        if (knows) {
+          dialer.knows(BOB.speaker());
+        }
+        Party acceptor = bob().knows(ALICE.speaker());
+        Wire wire = Wire.of(dialer, acceptor);
+        KeyedWire keyed = new KeyedWire(wire, acceptor);
+        wire.tamper =
+            (to, index, frame) -> {
+              keyed.saw(to, frame);
+              if (to == wire.dialer && frame[0] == VERIFY) {
+                SPEAKERS.counting.verified.clear();
+                return keyed.rewrite(to, frame, body -> verifyWithEntries(count));
+              }
+              return frame;
+            };
+
+        wire.run();
+
+        // at the limit the block is kept, and the handshake goes on to the MAC
+        assertThat(wire.dialer.failure)
+            .isEqualTo(
+                count > most
+                    ? HandshakeFailureV24.BAD_SIGNATURE_BLOCK
+                    : HandshakeFailureV24.MAC_MISMATCH);
+        assertThat(wire.dialer.received).hasSize(count > most ? 3 : 4);
+        assertThat(SPEAKERS.counting.verified).isEmpty();
+      }
+    }
+  }
+
+  @Test
+  void aDeliveredBundleForOtherAlgorithmsThanTheSignatureCostsNoSignatureCheck() {
+    for (boolean dialerSide : new boolean[] {true, false}) {
+      Party dialer = alice();
+      Party acceptor = bob();
+      Party signing = dialerSide ? acceptor : dialer;
+      Party receiving = dialerSide ? dialer : acceptor;
+      // the signing side knows the other one, so that only its own bundle is delivered
+      signing.knows(receiving.speaker);
+      var peer = signing.speaker.fingerprint();
+      signing.speaker = SPEAKERS.withOneSignature(signing.speaker, 0);
+      Wire wire = Wire.of(dialer, acceptor);
+      wire.tamper =
+          (to, index, frame) -> {
+            if (to == (dialerSide ? wire.dialer : wire.acceptor) && frame[0] == VERIFY) {
+              SPEAKERS.counting.verified.clear();
+            }
+            return frame;
+          };
+
+      wire.run();
+
+      End end = dialerSide ? wire.dialer : wire.acceptor;
+      assertThat(end.failure).isEqualTo(HandshakeFailureV24.SIGNATURE_INVALID);
+      assertThat(needBundles(dialerSide ? wire.acceptor : wire.dialer)).isOne();
+      assertThat(SPEAKERS.counting.verified).isEmpty();
+      assertThat(receiving.bundles.find(peer)).isEmpty();
+    }
   }
 
   // --- policy ---
@@ -612,21 +704,61 @@ class HandshakeV24Test {
 
   @Test
   void theSignatureSetIsJudgedAgainByThePolicyInForceAtTheEnd() {
-    Party dialer = alice().knows(BOB.speaker());
-    Party acceptor = bob();
-    Wire wire = Wire.of(dialer, acceptor);
-    wire.tamper =
-        (to, index, frame) -> {
-          if (to == wire.dialer && index == 3) {
-            dialer.acceptsSigSet = false;
-          }
-          return frame;
-        };
+    for (boolean dialerSide : new boolean[] {true, false}) {
+      Party dialer = alice().knows(BOB.speaker());
+      Party acceptor = bob().knows(ALICE.speaker());
+      Party changing = dialerSide ? dialer : acceptor;
+      Wire wire = Wire.of(dialer, acceptor);
+      // the Finished of the other side, after its ref was resolved
+      wire.tamper =
+          (to, index, frame) -> {
+            if (to == (dialerSide ? wire.dialer : wire.acceptor) && index == 3) {
+              changing.acceptsSigSet = false;
+            }
+            return frame;
+          };
 
-    wire.run();
+      wire.run();
 
-    assertThat(wire.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
-    assertThat(wire.acceptor.link).isNull();
+      End end = dialerSide ? wire.dialer : wire.acceptor;
+      assertThat(end.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
+      assertThat(end.link).isNull();
+    }
+  }
+
+  @Test
+  void aBundleSupersededDuringTheHandshakeEndsIt() {
+    TestSpeakers speakers = new TestSpeakers();
+    TestSpeakers.Node first = speakers.node();
+    TestSpeakers.Node second = speakers.node();
+    IdentitySpeaker oldFirst = first.speaker();
+    IdentitySpeaker oldSecond = second.speaker();
+    speakers.now += 20 * 24 * 60 * 60;
+    first.renew();
+    second.renew();
+    for (boolean dialerSide : new boolean[] {true, false}) {
+      Party dialer = new Party(speakers, oldFirst, L_H1).knows(oldSecond);
+      Party acceptor = new Party(speakers, oldSecond, L_H1).knows(oldFirst);
+      Wire wire = Wire.of(dialer, acceptor);
+      wire.tamper =
+          (to, index, frame) -> {
+            // another connection brings the newer bundle of the peer
+            if (to == (dialerSide ? wire.dialer : wire.acceptor) && index == 3) {
+              if (dialerSide) {
+                dialer.knows(second.speaker());
+              } else {
+                acceptor.knows(first.speaker());
+              }
+            }
+            return frame;
+          };
+
+      wire.run();
+
+      End end = dialerSide ? wire.dialer : wire.acceptor;
+      assertThat(end.failure).isEqualTo(HandshakeFailureV24.REF_OUTDATED);
+      assertThat(end.link).isNull();
+    }
   }
 
   @Test
@@ -677,6 +809,39 @@ class HandshakeV24Test {
         };
     during.run();
     assertThat(during.acceptor.failure).isEqualTo(HandshakeFailureV24.UNEXPECTED_TYPE);
+  }
+
+  @Test
+  void aNeedBundleWithABodyClosesInTheHandshakeAndAfterIt() {
+    for (boolean toDialer : new boolean[] {true, false}) {
+      Party dialer = alice();
+      Party acceptor = bob();
+      Wire wire = Wire.of(dialer, acceptor);
+      KeyedWire keyed = new KeyedWire(wire, acceptor);
+      wire.tamper =
+          (to, index, frame) -> {
+            keyed.saw(to, frame);
+            return to == (toDialer ? wire.dialer : wire.acceptor) && frame[0] == NEED_BUNDLE
+                ? keyed.rewrite(to, frame, body -> new byte[1])
+                : frame;
+          };
+
+      wire.run();
+
+      End end = toDialer ? wire.dialer : wire.acceptor;
+      assertThat(end.failure).isEqualTo(HandshakeFailureV24.BODY_NOT_EMPTY);
+    }
+  }
+
+  @Test
+  void theLinkItselfRefusesATypeThatMayNotCome() {
+    Wire wire = Wire.of(alice(), bob()).run();
+
+    assertThatThrownBy(
+            () -> wire.acceptor.link.receive(new FrameReaderV24.Frame(FINISHED, new byte[48])))
+        .isInstanceOfSatisfying(
+            HandshakeRejectedV24.class,
+            e -> assertThat(e.failure()).isEqualTo(HandshakeFailureV24.UNEXPECTED_TYPE));
   }
 
   @Test

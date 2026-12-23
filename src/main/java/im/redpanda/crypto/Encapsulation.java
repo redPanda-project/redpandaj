@@ -1,11 +1,12 @@
 package im.redpanda.crypto;
 
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Result of {@link Kem#encapsulate}: the ciphertext to send and the shared secret to keep.
- * Immutable; bytes are copied on the way in and out, and {@link #toString()} never shows the
- * secret.
+ * Result of {@link Kem#encapsulate}: the ciphertext to send and the shared secret to keep. Bytes
+ * are copied on the way in and out, and {@link #toString()} never shows the secret. It does not
+ * change, except that {@link #destroy()} overwrites the secret.
  */
 public final class Encapsulation {
 
@@ -25,6 +26,11 @@ public final class Encapsulation {
   /** A copy of the shared secret. */
   public byte[] sharedSecret() {
     return sharedSecret.clone();
+  }
+
+  /** Overwrites the kept shared secret; {@link #sharedSecret()} returns zeros afterwards. */
+  public void destroy() {
+    Arrays.fill(sharedSecret, (byte) 0);
   }
 
   @Override

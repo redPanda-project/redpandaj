@@ -2052,11 +2052,6 @@ class BoundedContextArchitectureTest {
           "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
 
   /**
-   * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
-   * the two formats whose entries are ordered by that number. Anywhere else the number would let
-   * code branch on an algorithm or a suite by value (§8.2).
-   */
-  /**
    * Every declaration of the {@link #PROTOCOL_24_ENTRY_POINTS} that another class can reach, with
    * its full signature. An entry point holds the registry and the sets of protocol 24, and can hand
    * them on through a type that names neither (a record, {@code Object}, a callback, a field), so
@@ -2065,6 +2060,10 @@ class BoundedContextArchitectureTest {
   private static final SortedSet<String> PROTOCOL_24_ENTRY_POINT_DECLARATIONS =
       new TreeSet<>(
           List.of(
+              "class im.redpanda.core.PolicyStartup extends java.lang.Object implements []",
+              "class im.redpanda.core.PolicyStartup$RootChoice extends - implements []",
+              "class im.redpanda.crypto.identity.OwnIdentity extends java.lang.Object implements []",
+              "class im.redpanda.updater.PolicyTool extends java.lang.Object implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
@@ -2084,7 +2083,8 @@ class BoundedContextArchitectureTest {
   /**
    * The declarations of the entry points and their nested classes that are not private and not
    * synthetic, outside private classes: {@code owner.name(parameter types): type}, generic types in
-   * full, with {@code static} and thrown types.
+   * full, with {@code static} and thrown types; and of each of these classes what it inherits from,
+   * {@code class name extends superclass implements [interfaces]}.
    */
   static SortedSet<String> entryPointDeclarations(JavaClasses classes, List<String> entryPoints) {
     DescribedPredicate<JavaClass> names = classOrNestedIn(entryPoints.toArray(String[]::new));
@@ -2093,6 +2093,7 @@ class BoundedContextArchitectureTest {
       if (!names.test(javaClass) || isHidden(javaClass)) {
         continue;
       }
+      result.add(inheritance(javaClass));
       Stream.concat(javaClass.getFields().stream(), javaClass.getCodeUnits().stream())
           .filter(
               member ->
@@ -2103,6 +2104,15 @@ class BoundedContextArchitectureTest {
           .forEach(result::add);
     }
     return result;
+  }
+
+  private static String inheritance(JavaClass javaClass) {
+    return "class "
+        + javaClass.getName()
+        + " extends "
+        + javaClass.getSuperclass().map(JavaType::getName).orElse("-")
+        + " implements "
+        + javaClass.getInterfaces().stream().map(JavaType::getName).sorted().toList();
   }
 
   /** Private, anonymous or local, itself or by an enclosing class. */
@@ -2154,17 +2164,29 @@ class BoundedContextArchitectureTest {
     JavaClasses offender =
         new ClassFileImporter()
             .importClasses(
-                EntryPointSignatureFixture.class, EntryPointSignatureFixture.Holder.class);
+                EntryPointSignatureFixture.class,
+                EntryPointSignatureFixture.Holder.class,
+                EntryPointSignatureFixture.Inheriting.class);
 
     assertThat(entryPointDeclarations(offender, List.of(fixture)))
         .contains(
             fixture + ".anything: java.lang.Object",
             fixture + ".callback(java.util.function.Consumer<java.util.List<?>>): void",
             "static " + fixture + ".holder(): " + fixture + "$Holder",
+            "class " + fixture + "$Holder extends java.lang.Record implements []",
+            "class "
+                + fixture
+                + "$Inheriting extends java.util.ArrayList<java.lang.Object>"
+                + " implements [java.util.function.Supplier<java.lang.Object>]",
             fixture + "$Holder.held(): java.lang.Object")
         .noneMatch(declaration -> declaration.contains("ownValue"));
   }
 
+  /**
+   * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
+   * the two formats whose entries are ordered by that number. Anywhere else the number would let
+   * code branch on an algorithm or a suite by value (§8.2).
+   */
   private static final List<String> ID_CODECS =
       List.of(
           "im.redpanda.crypto.identity.BundleContent",
@@ -4350,17 +4372,18 @@ class BoundedContextArchitectureTest {
                   "ciphertextLength()",
                   "encapsulate(PublicKey)",
                   "decapsulate(PrivateKey, byte[])"),
-              members(Encapsulation.class, "ciphertext()", "sharedSecret()"),
+              members(Encapsulation.class, "ciphertext()", "sharedSecret()", "destroy()"),
               members(
                   BundleVerifier.class,
                   "resolve(Fingerprint, long)",
-                  "verify(byte[], Fingerprint, long)",
+                  "verify(byte[], Fingerprint, long, SignatureBlock)",
+                  "maxSigKeys()",
                   "verifySignature(VerifiedBundle, byte[], byte[], SignatureBlock)",
                   "isAcceptable(VerifiedBundle)"),
               members(BundleVerifier.Resolution.class, "state()", "bundle()"),
               members(BundleVerifier.RefState.class, "OUTDATED", "REFUSED"),
               members(BundleException.class, "reason()"),
-              members(BundleException.Reason.class, "UNEXPECTED_REF"),
+              members(BundleException.Reason.class, "UNEXPECTED_REF", "SIGNATURE_ALGORITHMS"),
               members(
                   IdentitySpeaker.class,
                   "bundle()",
@@ -4585,6 +4608,8 @@ class BoundedContextArchitectureTest {
                   "toByteArray()",
                   "getTranscriptSig()"),
               members(Verify.Builder.class, "setTranscriptSig(SignatureBlock)", "build()"),
+              // the number of entries, bounded before the block is translated
+              members(im.redpanda.crypto.proto.SignatureBlock.class, "getSigsCount()"),
               members(
                   Finished.class, "parseFrom(byte[])", "newBuilder()", "toByteArray()", "getMac()"),
               members(Finished.Builder.class, "setMac(ByteString)", "build()"))
@@ -5109,17 +5134,14 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("im.redpanda.core.Command");
   }
 
-  /** The classes that put the two wire bytes of a negotiated suite into messages and keys. */
-  private static final Set<String> SUITE_TAG_READERS =
-      Set.of(
-          PROTOCOL_24 + ".HandshakeCodecV24",
-          PROTOCOL_24 + ".KeyScheduleV24",
-          PROTOCOL_24 + ".RecordKeyV24");
+  /** The class that puts the two wire bytes of a negotiated suite into the key derivation. */
+  private static final Set<String> SUITE_TAG_READERS = Set.of(PROTOCOL_24 + ".KeyScheduleV24");
 
   /**
    * The wire bytes of a {@code NegotiatedSuite} name its suite, so only {@link #SUITE_TAG_READERS}
-   * read them; no other class can tell suites apart through it. This does not see a comparison of
-   * the plain suite numbers of a hello with literals.
+   * read them; no other class can tell suites apart through it. This does not see a comparison with
+   * literals of the plain suite numbers of a hello, or of lengths of a suite's algorithms, such as
+   * a KEM public key's, once such a member is pinned.
    */
   static ArchRule onlyNamedClassesReadTheSuiteTag() {
     return noClasses()
@@ -5138,6 +5160,22 @@ class BoundedContextArchitectureTest {
   @Test
   void theSuiteTagIsReadByNamedClassesOnly() {
     onlyNamedClassesReadTheSuiteTag().check(productionClasses());
+  }
+
+  @Test
+  void theListOfSuiteTagReadersIsExact() {
+    SortedSet<String> readers = new TreeSet<>();
+    for (JavaClass javaClass : productionClasses()) {
+      javaClass.getAccessesFromSelf().stream()
+          .filter(
+              access ->
+                  access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget
+                      && access.getTargetOwner().isEquivalentTo(NegotiatedSuite.class)
+                      && access.getName().equals("tag"))
+          .forEach(access -> readers.add(javaClass.getName()));
+    }
+
+    assertThat(readers).containsExactlyInAnyOrderElementsOf(SUITE_TAG_READERS);
   }
 
   @Test

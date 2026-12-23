@@ -36,6 +36,10 @@ public final class BundleException extends GeneralSecurityException {
     KNOWN_BAD,
     /** Not the fingerprint and {@code seq} the caller asked for. */
     UNEXPECTED_REF,
+    /**
+     * The announced bundle's {@code sig_keys} are not of the algorithms of the peer's signature.
+     */
+    SIGNATURE_ALGORITHMS,
     /** A bundle with this {@code seq} or a higher one is already known. */
     SEQ_NOT_HIGHER,
     /** Rule (c): the policy does not accept the algorithms of the {@code sig_keys}. */
