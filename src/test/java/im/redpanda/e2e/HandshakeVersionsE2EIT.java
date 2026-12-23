@@ -303,7 +303,10 @@ public class HandshakeVersionsE2EIT {
   }
 
   /** Protocol v23: Ed25519/X25519 identity, ephemeral X25519, HKDF, framed AES-256-GCM. */
-  private static final class V23Client extends LightClientBase {
+  static final class V23Client extends LightClientBase {
+    /** The node's 64-byte public key export, as sent in the handshake. */
+    byte[] nodePublicKey;
+
     private GcmFramedStreams streams;
     private final ByteBuffer decrypted = ByteBuffer.allocate(64 * 1024);
 
@@ -387,7 +390,7 @@ public class HandshakeVersionsE2EIT {
       out.write(new byte[] {Command.REQUEST_PUBLIC_KEY});
       out.flush();
       readPlaintextCommandAnswering(identity.exportPublic(), Command.SEND_PUBLIC_KEY);
-      byte[] nodePublicKey = readFully(NodeId.PUBLIC_KEYLEN);
+      nodePublicKey = readFully(NodeId.PUBLIC_KEYLEN);
 
       // exchange ephemeral X25519 keys
       pause();
@@ -421,7 +424,11 @@ public class HandshakeVersionsE2EIT {
     }
 
     byte readEncryptedCommand() throws Exception {
-      while (decrypted.position() == 0) {
+      return readEncrypted(1)[0];
+    }
+
+    byte[] readEncrypted(int n) throws Exception {
+      while (decrypted.position() < n) {
         byte[] chunk = new byte[4096];
         int read = in.read(chunk);
         if (read == -1) {
@@ -429,10 +436,11 @@ public class HandshakeVersionsE2EIT {
         }
         streams.decrypt(ByteBuffer.wrap(chunk, 0, read), decrypted);
       }
+      byte[] bytes = new byte[n];
       decrypted.flip();
-      byte command = decrypted.get();
+      decrypted.get(bytes);
       decrypted.compact();
-      return command;
+      return bytes;
     }
 
     void sendEncrypted(byte[] plaintext) throws IOException {
