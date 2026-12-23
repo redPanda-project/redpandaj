@@ -5331,7 +5331,8 @@ class BoundedContextArchitectureTest {
         classOrNestedIn(
             "im.redpanda.core.LocalSettings",
             "im.redpanda.core.StateFormat",
-            "im.redpanda.core.NodeIdCodec");
+            "im.redpanda.core.NodeIdCodec",
+            "im.redpanda.core.UpdateRecord");
     DescribedPredicate<JavaClass> opsLeaves =
         classOrNestedIn(
             "im.redpanda.ops.Settings", "im.redpanda.ops.SystemUpTimeData", "im.redpanda.ops.Log");
