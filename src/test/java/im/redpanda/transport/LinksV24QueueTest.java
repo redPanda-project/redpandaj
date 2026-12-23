@@ -1,0 +1,503 @@
+package im.redpanda.transport;
+
+import static im.redpanda.transport.LinkTestNodes.await;
+import static im.redpanda.transport.LinkTestNodes.inLinkMethod;
+import static im.redpanda.transport.LinkTestNodes.keyOf;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.transport.LinkTestNodes.Node;
+import im.redpanda.transport.LinkTestNodes.RawClient;
+import im.redpanda.transport.LinkTestNodes.Settings24;
+import im.redpanda.transport.v24.EstablishedV24;
+import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.TestEnvironments;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.channels.CancelledKeyException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.security.GeneralSecurityException;
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/** The queues, tasks and timer of a protocol-24 link. */
+class LinksV24QueueTest {
+
+  private final LinkTestNodes nodes = new LinkTestNodes();
+
+  /** Holds a worker of a node until released. */
+  private static final class Gate {
+    final AtomicBoolean closed = new AtomicBoolean();
+    final CountDownLatch reached = new CountDownLatch(1);
+    private final CountDownLatch release = new CountDownLatch(1);
+
+    void pass() {
+      if (closed.get()) {
+        reached.countDown();
+        try {
+          assertThat(release.await(20, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+          throw new IllegalStateException(e);
+        }
+      }
+    }
+
+    void awaitReached() throws InterruptedException {
+      assertThat(reached.await(20, TimeUnit.SECONDS)).isTrue();
+    }
+
+    void open() {
+      closed.set(false);
+      release.countDown();
+    }
+  }
+
+  private final Gate gate = new Gate();
+
+  @AfterEach
+  void tearDown() {
+    gate.open();
+    nodes.close();
+  }
+
+  private Node gatedNode(int workers) {
+    Settings24 settings = new Settings24();
+    settings.workers = workers;
+    settings.onKem = gate::pass;
+    return nodes.node(settings);
+  }
+
+  private static void pause() throws InterruptedException {
+    Thread.sleep(200);
+  }
+
+  @Test
+  void aLinkDoesNotReadOnWhileItsBytesAreProcessed() throws Exception {
+    gate.closed.set(true);
+    Node a = gatedNode(1);
+    Node b = nodes.node();
+    b.dial(a);
+    gate.awaitReached();
+    LinkV24 link = a.links.links().get(0);
+
+    assertThat(keyOf(link).interestOps() & SelectionKey.OP_READ).isZero();
+
+    gate.open();
+    a.awaitLink();
+    await(() -> (keyOf(link).interestOps() & SelectionKey.OP_READ) != 0);
+  }
+
+  @Test
+  void aSlowReaderGetsEveryAnswerInOrder() throws Exception {
+    Settings24 small = new Settings24();
+    small.sendBuffer = 4096;
+    Node a = nodes.node(small);
+
+    try (RawClient client = new RawClient(a.port, 4096)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+      client.send(pings(session, 3000));
+      await(() -> link.queuedBytes() > 0);
+
+      // more answers are written while the queue drains
+      AtomicReference<Exception> failed = new AtomicReference<>();
+      Thread sender =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 500; i++) {
+                    client.send(pings(session, 10));
+                  }
+                } catch (IOException | GeneralSecurityException e) {
+                  failed.set(e);
+                }
+              });
+      sender.start();
+      for (int pongs = 0; pongs < 8000; ) {
+        if (session.receive(client.next(session::accepts, session.minimumLength())).kind()
+            == EstablishedV24.Kind.PONG) {
+          pongs++;
+        }
+      }
+      sender.join();
+
+      assertThat(failed.get()).isNull();
+      await(() -> link.queuedBytes() == 0);
+      await(() -> (keyOf(link).interestOps() & SelectionKey.OP_WRITE) == 0);
+      assertThat(link.isEstablished()).isTrue();
+    }
+  }
+
+  private static byte[] pings(EstablishedV24 session, int count) throws GeneralSecurityException {
+    ByteArrayOutputStream pings = new ByteArrayOutputStream();
+    for (int i = 0; i < count; i++) {
+      pings.writeBytes(session.seal(FrameTypeV24.PING, new byte[0]));
+    }
+    return pings.toByteArray();
+  }
+
+  @Test
+  void aPingWaitsForTheRunningTaskOfItsLink() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.onClock =
+        () -> {
+          if (inLinkMethod("traffic") && !inLinkMethod("establish")) {
+            gate.pass();
+          }
+        };
+    Node a = nodes.node(settings);
+    Node b = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+    LinkV24 accepted = b.awaitLink();
+    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+
+    gate.closed.set(true);
+    nodes.advance(Duration.ofSeconds(2));
+    a.links.tick();
+    // the task with the PONG of this PING stays
+    gate.awaitReached();
+    nodes.advance(Duration.ofSeconds(2));
+    a.links.tick();
+    pause();
+    assertThat(accepted.pingsReceived()).isOne();
+
+    gate.open();
+    await(() -> accepted.pingsReceived() == 2);
+  }
+
+  @Test
+  void onlyOnePingWaitsForABusyWorker() throws Exception {
+    Node a = gatedNode(1);
+    Node b = nodes.node();
+    Node c = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+    LinkV24 accepted = b.awaitLink();
+    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+
+    gate.closed.set(true);
+    a.dial(c);
+    gate.awaitReached();
+    nodes.advance(Duration.ofSeconds(2));
+    a.links.tick();
+    a.links.tick();
+    a.links.tick();
+    gate.open();
+
+    await(() -> accepted.pingsReceived() >= 1);
+    pause();
+    assertThat(accepted.pingsReceived()).isOne();
+  }
+
+  @Test
+  void aPingIsSentOnlyAfterSilenceAndNotAgainAtOnce() throws Exception {
+    Node a = nodes.node();
+    Node b = gatedNode(1);
+    Node c = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+    LinkV24 accepted = b.awaitLink();
+    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+
+    gate.closed.set(true);
+    c.dial(b);
+    gate.awaitReached();
+    nodes.advance(Duration.ofSeconds(2));
+    a.links.tick();
+    pause();
+    // unanswered, but sent just now
+    a.links.tick();
+    pause();
+    nodes.advance(Duration.ofSeconds(5));
+    gate.open();
+    await(() -> dialed.pongsReceived() == 1);
+    // the PONG has just come, although the PING is old
+    a.links.tick();
+    pause();
+
+    assertThat(accepted.pingsReceived()).isOne();
+  }
+
+  @Test
+  void aKeyCancelledByAnotherThreadClosesTheLinkQuietly() {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+    SelectionKey key = keyOf(dialed);
+    key.cancel();
+
+    dialed.onSelected(key);
+
+    assertThat(dialed.state()).isEqualTo(LinkV24.State.CLOSED);
+  }
+
+  @Test
+  void theKeysOfAClosedLinkAreErased() {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+    LinkV24 accepted = b.awaitLink();
+    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+    EstablishedV24 keys = keys(dialed);
+    assertThat(keys.maySend()).isTrue();
+
+    dialed.close("test");
+
+    await(() -> !keys.maySend());
+  }
+
+  private static EstablishedV24 keys(LinkV24 link) {
+    try {
+      var field = LinkV24.class.getDeclaredField("established");
+      field.setAccessible(true);
+      return (EstablishedV24) field.get(link);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  @Test
+  void aFullWorkerQueueSparesEstablishedLinks() throws Exception {
+    Settings24 narrow = new Settings24();
+    narrow.workers = 1;
+    narrow.workerQueue = 1;
+    narrow.onKem = gate::pass;
+    Node b = nodes.node(narrow);
+    Node a = nodes.node();
+
+    try (RawClient client = new RawClient(b.port)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = b.awaitLink();
+      gate.closed.set(true);
+      a.dial(b);
+      gate.awaitReached();
+      try (RawClient waiting = new RawClient(b.port)) {
+        waiting.send(new byte[] {FrameTypeV24.CLIENT_HELLO});
+        await(() -> b.links.waitingLinks() == 1);
+        client.send(pings(session, 1));
+        await(() -> b.links.waitingLinks() == 2);
+      }
+      gate.open();
+
+      await(() -> link.pingsReceived() == 1);
+      assertThat(link.isEstablished()).isTrue();
+    }
+  }
+
+  @Test
+  void aLinkClosedBeforeItsAdmissionKeepsNoSlot() throws IOException {
+    Node a = nodes.node();
+    ConnectionHandler closing =
+        new ConnectionHandler(
+            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+          @Override
+          void admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+            ((LinkV24) link).close("stopped meanwhile");
+            super.admitHalfOpen(source, link, budgetFull);
+          }
+        };
+    LinksV24 links = linksOf(a, closing);
+
+    try (Accepted accepted = new Accepted()) {
+      assertThatThrownBy(
+              () -> links.accept(accepted.channel, InetAddress.getLoopbackAddress(), false))
+          .isInstanceOf(IOException.class);
+
+      assertThat(closing.halfOpenCount()).isZero();
+      assertThat(links.links()).isEmpty();
+    } finally {
+      links.stop();
+    }
+  }
+
+  @Test
+  void aNodeThatStopsDuringAnAcceptDoesNotTakeTheConnection() throws IOException {
+    Node a = nodes.node();
+    AtomicReference<LinksV24> links = new AtomicReference<>();
+    ConnectionHandler stopping =
+        new ConnectionHandler(
+            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+          @Override
+          void admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+            super.admitHalfOpen(source, link, budgetFull);
+            links.get().stop();
+          }
+        };
+    links.set(linksOf(a, stopping));
+
+    try (Accepted accepted = new Accepted()) {
+      assertThat(links.get().accept(accepted.channel, InetAddress.getLoopbackAddress(), false))
+          .isFalse();
+
+      assertThat(stopping.halfOpenCount()).isZero();
+      assertThat(links.get().links()).isEmpty();
+    }
+  }
+
+  @Test
+  void anErrorForOneLinkDoesNotEndTheTimer() throws Exception {
+    Node a = nodes.node();
+    AtomicBoolean fail = new AtomicBoolean();
+    ConnectionHandler failing =
+        new ConnectionHandler(
+            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+          @Override
+          void releaseHalfOpen(HalfOpenConnection link) {
+            super.releaseHalfOpen(link);
+            if (fail.compareAndSet(true, false)) {
+              throw new AssertionError("injected");
+            }
+          }
+        };
+    AtomicLong offset = new AtomicLong();
+    LinksV24 links = linksOf(a, failing, () -> System.nanoTime() + offset.get());
+
+    try (Accepted accepted = new Accepted()) {
+      assertThat(links.accept(accepted.channel, InetAddress.getLoopbackAddress(), false)).isTrue();
+      EstablishedV24 session = nodes.lightClient(new RawClient(accepted.client()), List.of());
+      await(() -> links.links().stream().anyMatch(LinkV24::isEstablished));
+      assertThat(session).isNotNull();
+
+      // the link has had no PONG for too long: the tick closes it, and that fails
+      offset.addAndGet(Duration.ofSeconds(66).toNanos());
+      fail.set(true);
+
+      assertThatCode(links::tick).doesNotThrowAnyException();
+      assertThat(fail).isFalse();
+    } finally {
+      links.stop();
+    }
+  }
+
+  @Test
+  void anErrorOnTheSelectorThreadStopsTheLinks() {
+    Node a = nodes.node();
+    Peer failing =
+        new Peer("127.0.0.1", 1) {
+          @Override
+          public SelectionKey getSelectionKey() {
+            throw new AssertionError("injected");
+          }
+        };
+
+    ConnectionHandler.doneRead.add(failing);
+    ConnectionHandler.selector.wakeup();
+
+    await(a.links::isTerminated);
+    assertThat(a.links.ready()).isFalse();
+  }
+
+  @Test
+  void theWorkerThreadsRunFromTheStart() {
+    Settings24 settings = new Settings24();
+    settings.workers = 3;
+
+    assertThat(nodes.node(settings).links.workerThreads()).isEqualTo(3);
+  }
+
+  @Test
+  void aLinkThatCannotBeRegisteredLeavesNothingBehind() throws IOException {
+    nodes.node();
+    Node b = nodes.node();
+    // without its thread the selector keeps a cancelled key, which makes the next register fail
+    nodes.stopSelectorThread();
+
+    try (Accepted accepted = new Accepted()) {
+      accepted.channel.configureBlocking(false);
+      accepted.channel.register(ConnectionHandler.selector, 0).cancel();
+
+      assertThatThrownBy(
+              () -> b.links.accept(accepted.channel, InetAddress.getLoopbackAddress(), false))
+          .isInstanceOf(CancelledKeyException.class);
+
+      assertThat(b.links.links()).isEmpty();
+      assertThat(b.halfOpen()).isZero();
+    }
+  }
+
+  @Test
+  void theTimerOfTheLinksEndsAHandshakeAfterTenSeconds() throws IOException {
+    Node a = nodes.node();
+    try (RawClient silent = new RawClient(a.port)) {
+      await(() -> a.halfOpen() == 1);
+      nodes.advance(Duration.ofSeconds(9));
+      a.links.tick();
+      assertThat(a.halfOpen()).isOne();
+
+      nodes.advance(Duration.ofSeconds(2));
+      a.links.tick();
+
+      assertThat(a.halfOpen()).isZero();
+      assertThat(silent.closedByNode()).isTrue();
+    }
+  }
+
+  private LinksV24 linksOf(Node node, ConnectionHandler handler) {
+    return linksOf(node, handler, System::nanoTime);
+  }
+
+  /** Links without a timer. */
+  private LinksV24 linksOf(Node node, ConnectionHandler handler, LongSupplier nanoClock) {
+    LinksV24.Config standard = LinksV24.Config.standard();
+    return new LinksV24(
+        node.context,
+        handler,
+        () ->
+            Optional.of(
+                TestEnvironments.environment(
+                    nodes.speakers.verifier(), () -> new byte[32], () -> {}, LinkTestNodes.L_H1)),
+        () -> Optional.of(node.speaker),
+        new LinksV24.Config(
+            standard.workers(),
+            standard.workerQueue(),
+            standard.writeQueueBytes(),
+            0,
+            standard.pingAfterMillis(),
+            standard.pongTimeoutMillis()),
+        nanoClock);
+  }
+
+  /** A connection as the server socket of a node would hand it over. */
+  private static final class Accepted implements AutoCloseable {
+    private final SocketChannel client;
+    final SocketChannel channel;
+
+    /** The other end of the connection. */
+    Socket client() {
+      return client.socket();
+    }
+
+    Accepted() throws IOException {
+      try (ServerSocketChannel listening = ServerSocketChannel.open()) {
+        listening.bind(new InetSocketAddress("127.0.0.1", 0));
+        client = SocketChannel.open(listening.getLocalAddress());
+        channel = listening.accept();
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      channel.close();
+      client.close();
+    }
+  }
+}
