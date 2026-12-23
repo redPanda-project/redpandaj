@@ -60,6 +60,7 @@ final class LinkV24 implements HalfOpenConnection {
   private final LinksV24 links;
   private final SocketChannel channel;
   private final SourceRateLimiter.Source source;
+  private final String aggregate;
   private final boolean dialer;
 
   /** The dialled peer; null on the accepting side. */
@@ -102,12 +103,19 @@ final class LinkV24 implements HalfOpenConnection {
 
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
-    this(links, channel, peer, ip, port, null);
+    this(links, channel, peer, ip, port, null, null);
   }
 
   /** A link this node has accepted from {@code address}. */
   LinkV24(LinksV24 links, SocketChannel channel, InetAddress address, int port) {
-    this(links, channel, null, address.getHostAddress(), port, SourceRateLimiter.sourceOf(address));
+    this(
+        links,
+        channel,
+        null,
+        address.getHostAddress(),
+        port,
+        SourceRateLimiter.sourceOf(address),
+        SourceRateLimiter.aggregateOf(address));
   }
 
   private LinkV24(
@@ -116,8 +124,10 @@ final class LinkV24 implements HalfOpenConnection {
       Peer peer,
       String ip,
       int port,
-      SourceRateLimiter.Source source) {
+      SourceRateLimiter.Source source,
+      String aggregate) {
     this.source = source;
+    this.aggregate = aggregate;
     this.links = links;
     this.channel = channel;
     this.dialer = peer != null;
@@ -596,6 +606,11 @@ final class LinkV24 implements HalfOpenConnection {
   /** The source of an accepted link; null for a dialled one. */
   SourceRateLimiter.Source source() {
     return source;
+  }
+
+  /** The /48 of an accepted link, or its IPv4 address; null for a dialled one. */
+  String aggregate() {
+    return aggregate;
   }
 
   /** Whether the other side of an established link is a light client. */

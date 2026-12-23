@@ -236,18 +236,25 @@ final class LinksV24 {
   }
 
   /**
-   * The established inbound link to close for a new connection: among the links of the addresses
-   * that have the most of them, a light client before a node, then the oldest. An address is what
-   * the inbound rate limit takes as one source ({@link SourceRateLimiter#sourceOf}).
+   * The established inbound link to close for a new connection. First the links of the /48s that
+   * have the most of them count (an IPv4 address is its own group, {@link
+   * SourceRateLimiter#aggregateOf}), among those the links of the sources with the most (address or
+   * /64, {@link SourceRateLimiter#sourceOf}), then a light client goes before a node, then the
+   * oldest.
    */
   private Optional<LinkV24> linkToCloseForRoom() {
     List<LinkV24> inbound = links.stream().filter(LinksV24::canGiveWay).toList();
+    Map<String, Integer> perAggregate = new HashMap<>();
     Map<SourceRateLimiter.Source, Integer> perSource = new HashMap<>();
-    inbound.forEach(link -> perSource.merge(link.source(), 1, Integer::sum));
+    for (LinkV24 link : inbound) {
+      perAggregate.merge(link.aggregate(), 1, Integer::sum);
+      perSource.merge(link.source(), 1, Integer::sum);
+    }
     long now = nanoClock.getAsLong();
     return inbound.stream()
         .max(
-            Comparator.<LinkV24>comparingInt(link -> perSource.get(link.source()))
+            Comparator.<LinkV24>comparingInt(link -> perAggregate.get(link.aggregate()))
+                .thenComparingInt(link -> perSource.get(link.source()))
                 .thenComparing(LinkV24::isLightClient)
                 .thenComparingLong(link -> now - link.createdNanos()));
   }
@@ -398,7 +405,7 @@ final class LinksV24 {
       workers.execute(task);
       return true;
     } catch (RejectedExecutionException e) {
-      logger.debug("link workers are stopped", e);
+      logger.debug("task dropped: the link workers are stopped");
       return false;
     }
   }

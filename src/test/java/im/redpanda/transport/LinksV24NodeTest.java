@@ -22,6 +22,7 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -121,6 +122,22 @@ class LinksV24NodeTest {
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void oneAddressCannotPushOutTheSingleLinksOfOtherAddresses(boolean asNode) throws Exception {
+    assertThatOnlyTheManyGiveWay(asNode, i -> "198.51.100.1");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void oneIpv6Slash48CannotPushOutTheSingleLinksOfOtherAddresses(boolean asNode) throws Exception {
+    // every link from a /64 of its own
+    assertThatOnlyTheManyGiveWay(asNode, i -> "2001:db8:7:" + (i + 1) + "::1");
+  }
+
+  /**
+   * Four single links, then six from the addresses {@code manyFrom} gives, the last four of them
+   * with no socket left: only those six give way to each other.
+   */
+  private void assertThatOnlyTheManyGiveWay(boolean asNode, IntFunction<String> manyFrom)
+      throws Exception {
     Node a = nodes.node();
     IdentitySpeaker own = nodes.speakers.node().speaker();
     IdentitySpeaker honest = nodes.speakers.node().speaker();
@@ -136,8 +153,8 @@ class LinksV24NodeTest {
       boolean budgetFull = i >= 2;
       many.add(
           asNode
-              ? nodeFrom(a, "198.51.100.1", own, budgetFull)
-              : lightClientFrom(a, "198.51.100.1", budgetFull));
+              ? nodeFrom(a, manyFrom.apply(i), own, budgetFull)
+              : lightClientFrom(a, manyFrom.apply(i), budgetFull));
     }
 
     for (RawClient client : others) {

@@ -713,7 +713,8 @@ public class ConnectionHandler extends Thread {
       //
       // With the switch on an inbound link has no Peer, so the outbound loop never trims it, and
       // closing it takes no peer lock. With the budget full and nothing half-open, LinksV24 closes
-      // the oldest established inbound link, light clients first, and takes the new connection.
+      // an established inbound link from where the most of them come (its class says which one) and
+      // takes the new connection.
       //
       // T211: a full budget only refuses while no inbound handshake is half-open. Otherwise the new
       // connection, once the per-source limit grants it, takes the place of the oldest half-open
