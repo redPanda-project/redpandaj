@@ -24,10 +24,10 @@ class TranscriptV24Test {
     byte[] expected = HexFormat.of().parseHex("20000000030102032500000000");
     assertThat(transcript.bytes()).isEqualTo(expected);
     assertThat(transcript.hash(kdf))
-        .isEqualTo(MessageDigest.getInstance("SHA-512").digest(expected));
+        .isEqualTo(MessageDigest.getInstance("SHA-384").digest(expected));
     assertThat(first)
         .isEqualTo(
-            MessageDigest.getInstance("SHA-512")
+            MessageDigest.getInstance("SHA-384")
                 .digest(HexFormat.of().parseHex("2000000003010203")));
   }
 }
