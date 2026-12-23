@@ -26,6 +26,11 @@ import java.util.Arrays;
  *
  * <p>Each record key is made once, so that no counter starts again under the same key. Not
  * thread-safe.
+ *
+ * <p>Who erases what: the schedule erases its own secrets in {@link #erase}. Each record key
+ * belongs to whoever seals or opens with it, who erases it with {@link RecordKeyV24#erase}, the two
+ * handshake keys as well as the two traffic keys. The KEM shared secret stays the caller's: the
+ * schedule keeps no copy of the array, and the caller overwrites it.
  */
 final class KeyScheduleV24 {
 
@@ -50,14 +55,16 @@ final class KeyScheduleV24 {
   final byte[] clientFinishedKey;
 
   /**
-   * @param kemSecret the shared secret of the suite's KEM
+   * @param kemSecret the shared secret of the suite's KEM; the caller erases it
    * @param serverHelloHash {@code TH(ServerHello)}
+   * @throws IllegalArgumentException if one of them has the wrong length
    */
   KeyScheduleV24(NegotiatedSuite negotiated, byte[] kemSecret, byte[] serverHelloHash) {
     if (kemSecret.length != negotiated.suite().kem().sharedSecretLength()) {
       throw new IllegalArgumentException("not a shared secret of the suite's KEM");
     }
     this.kdf = negotiated.suite().kdf();
+    requireHash(serverHelloHash);
     this.aead = negotiated.suite().aead();
     this.suiteTag = negotiated.tag();
     byte[] zeros = new byte[kdf.hashLength()];
@@ -108,6 +115,7 @@ final class KeyScheduleV24 {
    */
   Traffic traffic(byte[] clientFinishedHash) {
     requireSecrets();
+    requireHash(clientFinishedHash);
     if (trafficDerived) {
       throw new IllegalStateException("traffic keys were derived already");
     }
@@ -118,8 +126,9 @@ final class KeyScheduleV24 {
   }
 
   /**
-   * Overwrites the secrets; no MAC and no key comes out afterwards. The record keys handed out have
-   * their own {@link RecordKeyV24#erase}.
+   * Overwrites the secrets of the schedule; no MAC and no further key comes out afterwards. The
+   * record keys handed out live on until their holder calls {@link RecordKeyV24#erase}; the KEM
+   * shared secret is the caller's to overwrite.
    */
   void erase() {
     erased = true;
@@ -137,9 +146,16 @@ final class KeyScheduleV24 {
     }
   }
 
-  /** The {@code info} of one expand step. */
+  /**
+   * The {@code info} of one expand step.
+   *
+   * @throws IllegalArgumentException if label or context do not fit their one-byte length
+   */
   static byte[] info(byte[] suiteTag, String label, byte[] context, int length) {
     byte[] name = label.getBytes(StandardCharsets.US_ASCII);
+    if (name.length > 0xFF || context.length > 0xFF) {
+      throw new IllegalArgumentException("label or context longer than 255 bytes");
+    }
     return ByteBuffer.allocate(Short.BYTES + suiteTag.length + 1 + name.length + 1 + context.length)
         .putShort((short) length)
         .put(suiteTag)
@@ -165,7 +181,14 @@ final class KeyScheduleV24 {
 
   private byte[] mac(byte[] finishedKey, byte[] transcriptHash) {
     requireSecrets();
+    requireHash(transcriptHash);
     return kdf.extract(finishedKey, transcriptHash);
+  }
+
+  private void requireHash(byte[] transcriptHash) {
+    if (transcriptHash.length != kdf.hashLength()) {
+      throw new IllegalArgumentException("not a transcript hash of the suite");
+    }
   }
 
   private void requireSecrets() {
