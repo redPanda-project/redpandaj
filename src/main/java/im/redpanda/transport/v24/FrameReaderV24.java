@@ -1,0 +1,112 @@
+package im.redpanda.transport.v24;
+
+import java.nio.ByteBuffer;
+import java.util.Optional;
+
+/**
+ * Cuts a byte stream into protocol-24 frames, one per call of {@link #next}. Type and length are
+ * judged as soon as the header is there, before the body is waited for; the next header is judged
+ * only by the next call, after the caller has processed the frame before it. Holds no more than the
+ * bytes it was fed and has not handed out yet, in a buffer at most about twice their size. Not
+ * thread-safe.
+ */
+public final class FrameReaderV24 {
+
+  /** {@code u8(type) ‖ u32(length)}. */
+  public static final int HEADER_LENGTH = 5;
+
+  /** One frame; the body is as on the wire. */
+  public record Frame(byte type, byte[] body) {
+
+    public Frame {
+      body = body.clone();
+    }
+
+    @Override
+    public byte[] body() {
+      return body.clone();
+    }
+  }
+
+  /** The frame types the caller expects next. */
+  @FunctionalInterface
+  public interface Accepts {
+    boolean type(byte type);
+  }
+
+  private ByteBuffer buffer = ByteBuffer.allocate(0);
+  private int start;
+  private HandshakeFailureV24 failure;
+
+  /** Adds received bytes. After a rejection they are dropped. */
+  public void feed(byte[] bytes) {
+    if (failure != null) {
+      return;
+    }
+    if (buffer.remaining() < bytes.length) {
+      int pending = buffered();
+      ByteBuffer larger = ByteBuffer.allocate(Math.max(pending + bytes.length, 2 * pending));
+      larger.put(buffer.array(), start, pending);
+      buffer = larger;
+      start = 0;
+    }
+    buffer.put(bytes);
+  }
+
+  /**
+   * The next frame, or empty if it is not complete yet.
+   *
+   * @param accepts the types acceptable now
+   * @param minimumLength the smallest acceptable length: the tag length for an encrypted frame
+   * @throws HandshakeRejectedV24 if the header is not acceptable; the reader stays unusable
+   */
+  public Optional<Frame> next(Accepts accepts, int minimumLength) throws HandshakeRejectedV24 {
+    if (failure != null) {
+      throw new HandshakeRejectedV24(failure);
+    }
+    if (buffered() < HEADER_LENGTH) {
+      return Optional.empty();
+    }
+    byte type = buffer.get(start);
+    long length = Integer.toUnsignedLong(buffer.getInt(start + 1));
+    if (!accepts.type(type)) {
+      throw reject(HandshakeFailureV24.UNEXPECTED_TYPE);
+    }
+    if (length > FrameTypeV24.maxLength(type)) {
+      throw reject(HandshakeFailureV24.FRAME_TOO_LONG);
+    }
+    if (length < minimumLength) {
+      throw reject(HandshakeFailureV24.FRAME_TOO_SHORT);
+    }
+    if (buffered() - HEADER_LENGTH < length) {
+      return Optional.empty();
+    }
+    byte[] body = new byte[(int) length];
+    buffer.get(start + HEADER_LENGTH, body);
+    start += HEADER_LENGTH + body.length;
+    if (buffered() == 0) {
+      drop();
+    }
+    return Optional.of(new Frame(type, body));
+  }
+
+  /** The bytes fed and not handed out yet. */
+  int buffered() {
+    return buffer.position() - start;
+  }
+
+  int capacity() {
+    return buffer.capacity();
+  }
+
+  private void drop() {
+    buffer = ByteBuffer.allocate(0);
+    start = 0;
+  }
+
+  private HandshakeRejectedV24 reject(HandshakeFailureV24 reason) {
+    failure = reason;
+    drop();
+    return new HandshakeRejectedV24(reason);
+  }
+}

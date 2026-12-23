@@ -1,6 +1,6 @@
 <!-- Redpanda wire registry - GENERATED FILE, do not edit by hand.
      Sources: im.redpanda.core.Command, im.redpanda.routing.FlaschenpostV2,
-     src/main/proto/*.proto
+     im.redpanda.transport.v24.FrameTypeV24, src/main/proto/*.proto
      Regenerate: mvn -q compile && java -cp target/classes im.redpanda.core.WireRegistry
      Verified by: im.redpanda.core.WireRegistryTest -->
 
@@ -57,6 +57,22 @@ First byte of a decrypted garlic layer, inside a `FLASCHENPOST_V2` (142) packet.
 | `CMD_RECORD_STORE` | 5 | `0x05` |
 | `CMD_RECORD_LOOKUP` | 6 | `0x06` |
 
+## Protocol 24 handshake types (`im.redpanda.transport.v24.FrameTypeV24`)
+
+Type byte of a protocol-24 frame `u8(type) || u32(length) || body`; the types share
+the u8 space of the top-level commands. `PING` and `PONG` keep their command bytes.
+
+| Constant | Dec | Hex |
+| --- | ---: | --- |
+| `CLIENT_HELLO` | 32 | `0x20` |
+| `SERVER_HELLO` | 33 | `0x21` |
+| `POLICY_OFFER` | 34 | `0x22` |
+| `IDENTITY` | 35 | `0x23` |
+| `NEED_BUNDLE` | 36 | `0x24` |
+| `VERIFY` | 37 | `0x25` |
+| `FINISHED` | 38 | `0x26` |
+| `ALERT` | 39 | `0x27` |
+
 ## Protobuf definitions (`src/main/proto`)
 
 | File | Kind | Name |
@@ -84,6 +100,14 @@ First byte of a decrypted garlic layer, inside a `FLASCHENPOST_V2` (142) packet.
 | `crypto.proto` | message | `SigSet` |
 | `crypto.proto` | message | `CryptoPolicy` |
 | `crypto.proto` | message | `SignedPolicy` |
+| `crypto.proto` | message | `ClientHello` |
+| `crypto.proto` | message | `ServerHello` |
+| `crypto.proto` | message | `PolicyOffer` |
+| `crypto.proto` | message | `Identity` |
+| `crypto.proto` | message | `NeedBundle` |
+| `crypto.proto` | message | `Verify` |
+| `crypto.proto` | message | `Finished` |
+| `crypto.proto` | message | `Alert` |
 | `outbound.proto` | enum | `Status` |
 | `outbound.proto` | message | `RegisterOhRequest` |
 | `outbound.proto` | message | `RegisterOhResponse` |

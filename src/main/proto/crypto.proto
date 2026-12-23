@@ -96,3 +96,55 @@ message SignedPolicy {
   bytes policy = 1;
   repeated Signature root_sigs = 2;  // strictly ascending by alg_id
 }
+
+// Protocol 24 handshake (SPEC-crypto-agility §4.2). Each message is the body of one frame
+// u8(type) || u32(length) || body; the type bytes are in the wire registry. Suite ids are unsigned
+// 16-bit values. A receiver ignores unknown fields; the transcript covers the bytes as received.
+// A value that breaks one of the rules below closes the connection.
+
+message ClientHello {
+  uint32 client_type = 1;  // 0 = node, 1 = light client
+  // Offered LINK suites in preference order: 1 .. 16 entries, no duplicates.
+  repeated uint32 suites = 2;
+  uint64 policy_epoch = 3;  // 1 .. 2^63-1
+  bytes nonce = 4;          // 32 bytes
+  uint32 share_suite = 5;   // equals suites[0]
+  bytes kem_public = 6;     // ephemeral (hybrid) KEM public key of share_suite
+  uint32 listen_port = 7;   // 0 .. 65535
+}
+
+message ServerHello {
+  uint32 selected_suite = 1;  // offered; without retry it is share_suite and listed in suites
+  // Everything the node would accept, preference order: 1 .. 16 entries, no duplicates.
+  repeated uint32 suites = 2;
+  uint64 policy_epoch = 3;    // 1 .. 2^63-1
+  bytes nonce = 4;            // 32 bytes
+  bytes kem_ciphertext = 5;   // exactly the ciphertext length of selected_suite; empty in a retry
+  bool retry = 6;
+}
+
+message PolicyOffer {
+  bytes signed_policy = 1;  // a serialized SignedPolicy; self-authenticating, sent in plaintext
+}
+
+// Exactly one of the two fields is set.
+message Identity {
+  bytes signed_key_bundle = 1;  // a serialized SignedKeyBundle, only as the answer to NeedBundle
+  bytes key_bundle_ref = 2;     // 32-byte fingerprint || u64 seq (big-endian, 1 .. 2^63-1)
+}
+
+// Answer to a ref the receiver cannot resolve, at most once. Its body is empty.
+message NeedBundle {}
+
+message Verify {
+  SignatureBlock transcript_sig = 1;
+}
+
+message Finished {
+  bytes mac = 1;  // as long as the hash of the suite
+}
+
+message Alert {
+  uint32 code = 1;
+  bytes signed_policy = 2;
+}
