@@ -22,7 +22,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * The public start of the policy with its real parts. A second copy of the node's classes reads the
- * settings anew, so that the test root property takes effect. SLH-DSA is real here.
+ * settings anew, so that the test root property takes effect; a build with an embedded root ignores
+ * it. SLH-DSA is real here.
  */
 class PolicyStartupWiringTest {
 
@@ -40,10 +41,8 @@ class PolicyStartupWiringTest {
   }
 
   @Test
-  void theTestRootOfThePropertyIsUsedWithThePolicyFileInTheSaveDirectory() throws Throwable {
+  void theTestRootOfThePropertyCountsOnlyInABuildWithoutARootOfItsOwn() throws Throwable {
     assumeThat(Settings.TEST_ROOT).isNull();
-    // a build with a root of its own takes no test root
-    assumeThat(EmbeddedRoot.ACTIVE).isFalse();
     TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
     byte[] content = policies.bytes(1, 0, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
     byte[] baseline =
@@ -70,7 +69,7 @@ class PolicyStartupWiringTest {
       assertThat(log.at(Level.WARN))
           .singleElement()
           .asString()
-          .contains("TEST ROOT", root.getPath());
+          .contains(EmbeddedRoot.ACTIVE ? "ignoring the test root" : "TEST ROOT", root.getPath());
       assertThat(log.at(Level.INFO))
           .containsExactly(
               "crypto policy file: "

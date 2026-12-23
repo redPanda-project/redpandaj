@@ -6,6 +6,8 @@ import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.core.UpdateStartup;
+import im.redpanda.crypto.policy.TestRoots;
+import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.mailbox.OutboundCleanupJob;
 import im.redpanda.mailbox.OutboundService;
@@ -36,8 +38,10 @@ import java.nio.file.Path;
 import java.security.Security;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 /**
@@ -46,6 +50,12 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
  * shutdown.
  */
 public final class TestNodeLauncher {
+
+  /**
+   * Names a {@link TestRoots} root ({@code testnet} or {@code production}) under which this node
+   * takes updates in format v2. Only this class reads it.
+   */
+  public static final String UPDATE_ROOT_PROPERTY = "redpanda.e2e.updateRoot";
 
   private static final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
@@ -69,6 +79,7 @@ public final class TestNodeLauncher {
     // as in App; redpanda.testRoot gives a test run its own root
     PolicyStartup.start(serverContext);
     UpdateStartup.start(serverContext);
+    UpdateStartup.start(serverContext, testUpdateRoot());
     serverContext.setLocalSettings(LocalSettings.load(port));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));
@@ -93,9 +104,23 @@ public final class TestNodeLauncher {
 
     System.out.println("NODE_READY port=" + port + " kad=" + serverContext.getOwnNodeId());
 
-    waitForStopSignal();
+    waitForStopSignal(serverContext);
     shutdown(serverContext, connectionHandler);
     System.exit(0);
+  }
+
+  private static Optional<TrustedRoot> testUpdateRoot() {
+    String name = System.getProperty(UPDATE_ROOT_PROPERTY);
+    if (name == null) {
+      return Optional.empty();
+    }
+    TestRoots.TestRoot root =
+        switch (name) {
+          case "testnet" -> TestRoots.TESTNET;
+          case "production" -> TestRoots.PRODUCTION;
+          default -> throw new IllegalArgumentException("unknown test root " + name);
+        };
+    return Optional.of(new TrustedRoot(root.profile(), 1, new byte[1]));
   }
 
   private static void configureSettings() {
@@ -150,14 +175,28 @@ public final class TestNodeLauncher {
     OwnIdentityStartup.start(serverContext);
   }
 
-  private static void waitForStopSignal() throws IOException {
+  /** Reads commands until {@code stop}; {@code peers} prints the connected peers. */
+  private static void waitForStopSignal(ServerContext serverContext) throws IOException {
     BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
     String line;
     while ((line = reader.readLine()) != null) {
       if ("stop".equalsIgnoreCase(line.trim())) {
         break;
       }
+      if ("peers".equalsIgnoreCase(line.trim())) {
+        System.out.println(connectedPeers(serverContext));
+      }
     }
+  }
+
+  /** {@code NODE_PEERS} and, per connected peer, its id and an identity of the connection. */
+  private static String connectedPeers(ServerContext serverContext) {
+    return serverContext.getPeerList().snapshot().stream()
+        .filter(peer -> peer.isConnected() && peer.getKademliaId() != null)
+        .map(
+            peer ->
+                " " + peer.getKademliaId() + "@" + System.identityHashCode(peer.getSocketChannel()))
+        .collect(Collectors.joining("", "NODE_PEERS", ""));
   }
 
   private static void shutdown(ServerContext serverContext, ConnectionHandler connectionHandler) {

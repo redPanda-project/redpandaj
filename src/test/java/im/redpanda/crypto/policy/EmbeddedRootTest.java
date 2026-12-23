@@ -13,9 +13,18 @@ class EmbeddedRootTest {
   private static final Optional<TrustedRoot> INJECTED =
       Optional.of(new TrustedRoot(TestRoots.TESTNET.profile(), 1, new byte[] {2}));
 
+  /**
+   * Main ships without a root. The bridge release changes this line on purpose, together with the
+   * switch and the root file; every other test holds in both builds.
+   */
+  private static final boolean THIS_BUILD_EMBEDS_A_ROOT = false;
+
+  /** The one test that pins the position of the switch and the presence of the root file. */
   @Test
-  void theSwitchIsOff() {
-    assertThat(EmbeddedRoot.ACTIVE).isFalse();
+  void mainBuildsWithoutAnEmbeddedRoot() {
+    assertThat(EmbeddedRoot.ACTIVE).isEqualTo(THIS_BUILD_EMBEDS_A_ROOT);
+    assertThat(EmbeddedRoot.class.getResource("/policy-root.json") != null)
+        .isEqualTo(THIS_BUILD_EMBEDS_A_ROOT);
   }
 
   @Test
