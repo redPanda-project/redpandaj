@@ -5,6 +5,7 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.transport.v24.HandshakeV24;
 import java.io.IOException;
@@ -13,7 +14,9 @@ import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.channels.SocketChannel;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -84,6 +87,15 @@ final class LinksV24 {
   private final ScheduledExecutorService timer;
   private volatile boolean stopped;
 
+  /** Links closed for a new connection since the last summary line; selector thread only. */
+  private long closedForRoomSinceLastLog;
+
+  /** Reading of the clock at the last summary line; selector thread only. */
+  private long lastRoomLogNanos;
+
+  /** Whether a summary line was logged yet; selector thread only. */
+  private boolean roomLogged;
+
   LinksV24(
       ServerContext serverContext,
       ConnectionHandler connectionHandler,
@@ -105,6 +117,8 @@ final class LinksV24 {
             TimeUnit.MILLISECONDS,
             new LinkedBlockingQueue<>(),
             daemons("link24-worker-"));
+    // all at once: no thread has to be started while a task of a link is handed over
+    workers.prestartAllCoreThreads();
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -175,13 +189,13 @@ final class LinksV24 {
     if (!ready()) {
       return false;
     }
-    // no half-open handshake can give way: the oldest established link does
+    // no half-open handshake can give way: an established link does
     if (budgetFull && connectionHandler.halfOpenCount() == 0) {
-      oldestInbound().ifPresent(oldest -> oldest.close("made room for a new connection"));
+      makeRoom();
     }
     int port = channel.socket().getPort();
     configure(channel);
-    LinkV24 link = new LinkV24(this, channel, null, source.getHostAddress(), port);
+    LinkV24 link = new LinkV24(this, channel, source, port);
     links.add(link);
     boolean registered = false;
     try {
@@ -205,17 +219,60 @@ final class LinksV24 {
 
   /** Whether there is an established inbound link that can give way to a new connection. */
   boolean hasEstablishedInbound() {
-    return oldestInbound().isPresent();
+    return links.stream().anyMatch(LinksV24::canGiveWay);
   }
 
-  /** The established inbound link to close first: the oldest, light clients before nodes. */
-  private Optional<LinkV24> oldestInbound() {
+  private static boolean canGiveWay(LinkV24 link) {
+    return !link.isDialer() && link.isEstablished();
+  }
+
+  private void makeRoom() {
+    linkToCloseForRoom()
+        .ifPresent(
+            link -> {
+              link.close("made room for a new connection");
+              noteClosedForRoom();
+            });
+  }
+
+  /**
+   * The established inbound link to close for a new connection: among the links of the addresses
+   * that have the most of them, a light client before a node, then the oldest. An address is what
+   * the inbound rate limit takes as one source ({@link SourceRateLimiter#sourceOf}).
+   */
+  private Optional<LinkV24> linkToCloseForRoom() {
+    List<LinkV24> inbound = links.stream().filter(LinksV24::canGiveWay).toList();
+    Map<SourceRateLimiter.Source, Integer> perSource = new HashMap<>();
+    inbound.forEach(link -> perSource.merge(link.source(), 1, Integer::sum));
     long now = nanoClock.getAsLong();
-    return links.stream()
-        .filter(link -> !link.isDialer() && link.isEstablished())
+    return inbound.stream()
         .max(
-            Comparator.comparing(LinkV24::isLightClient)
+            Comparator.<LinkV24>comparingInt(link -> perSource.get(link.source()))
+                .thenComparing(LinkV24::isLightClient)
                 .thenComparingLong(link -> now - link.createdNanos()));
+  }
+
+  /**
+   * Counts a link closed for a new connection and logs a summary at most once per {@link
+   * ConnectionHandler#INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first one right away, later
+   * ones with the next one after the interval has passed.
+   */
+  private void noteClosedForRoom() {
+    closedForRoomSinceLastLog++;
+    long now = nanoClock.getAsLong();
+    if (roomLogged
+        && now - lastRoomLogNanos
+            < TimeUnit.MILLISECONDS.toNanos(
+                ConnectionHandler.INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS)) {
+      return;
+    }
+    logger.warn(
+        "inbound socket budget full: closed {} established inbound link(s) for new connections"
+            + " since the last report",
+        closedForRoomSinceLastLog);
+    closedForRoomSinceLastLog = 0;
+    lastRoomLogNanos = now;
+    roomLogged = true;
   }
 
   /**
@@ -241,7 +298,8 @@ final class LinksV24 {
       peer.writeBufferLock.lock();
       try {
         // a disconnect since the claim ends the attempt
-        if (!peer.isConnecting || peer.linkV24 != null) {
+        // so does a link that has closed meanwhile: it would not release the peer any more
+        if (!peer.isConnecting || peer.linkV24 != null || link.state() == LinkV24.State.CLOSED) {
           return false;
         }
         peer.linkV24 = link;
@@ -400,6 +458,10 @@ final class LinksV24 {
 
   List<LinkV24> links() {
     return List.copyOf(links);
+  }
+
+  int workerThreads() {
+    return workers.getPoolSize();
   }
 
   /** Links waiting for a worker. */

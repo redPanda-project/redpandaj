@@ -3,19 +3,30 @@ package im.redpanda.transport;
 import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Settings;
+import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.v24.EstablishedV24;
+import im.redpanda.transport.v24.HandshakeV24;
+import im.redpanda.transport.v24.TestEnvironments;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.channels.SelectionKey;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.security.GeneralSecurityException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** How the rest of the node sees its protocol-24 links. */
 class LinksV24NodeTest {
@@ -41,6 +52,175 @@ class LinksV24NodeTest {
     // the node sends its first PING once it has established the link
     session.receive(client.next(session::accepts, session.minimumLength()));
     return client;
+  }
+
+  /**
+   * A connection from {@code address}, handed to the links of the node.
+   *
+   * @param budgetFull whether the node has no socket left for it
+   */
+  private RawClient connectFrom(Node node, String address, boolean budgetFull) throws IOException {
+    try (ServerSocketChannel listening = ServerSocketChannel.open()) {
+      listening.bind(new InetSocketAddress("127.0.0.1", 0));
+      RawClient client = new RawClient(listening.socket().getLocalPort());
+      open.add(client);
+      SocketChannel channel = listening.accept();
+      open.add(channel);
+      assertThat(node.links.accept(channel, InetAddress.getByName(address), budgetFull)).isTrue();
+      return client;
+    }
+  }
+
+  /** A light client from {@code address}, established on both sides. */
+  private RawClient lightClientFrom(Node node, String address, boolean budgetFull)
+      throws IOException, GeneralSecurityException {
+    RawClient client = connectFrom(node, address, budgetFull);
+    EstablishedV24 session = nodes.lightClient(client, List.of());
+    session.receive(client.next(session::accepts, session.minimumLength()));
+    return client;
+  }
+
+  /** A node with {@code speaker} from {@code address}, established on both sides. */
+  private RawClient nodeFrom(Node node, String address, IdentitySpeaker speaker, boolean budgetFull)
+      throws IOException, GeneralSecurityException {
+    RawClient client = connectFrom(node, address, budgetFull);
+    HandshakeV24 handshake =
+        HandshakeV24.dialer(
+            TestEnvironments.environment(
+                nodes.speakers.verifier(), () -> new byte[32], () -> {}, LinkTestNodes.L_H1),
+            speaker,
+            0);
+    for (byte[] frame : handshake.start()) {
+      client.send(frame);
+    }
+    while (handshake.established().isEmpty()) {
+      for (byte[] frame :
+          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()))) {
+        client.send(frame);
+      }
+    }
+    EstablishedV24 session = handshake.established().orElseThrow();
+    EstablishedV24.Received received;
+    do {
+      received = session.receive(client.next(session::accepts, session.minimumLength()));
+      for (byte[] frame : received.reply()) {
+        client.send(frame);
+      }
+    } while (received.kind() != EstablishedV24.Kind.PING);
+    return client;
+  }
+
+  /** Whether the node has not closed the connection; drops what it has sent. */
+  private static boolean isOpen(RawClient client) throws IOException {
+    client.socket.setSoTimeout(100);
+    boolean closed = client.closedByNode();
+    client.socket.setSoTimeout(20_000);
+    return !closed;
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void oneAddressCannotPushOutTheSingleLinksOfOtherAddresses(boolean asNode) throws Exception {
+    Node a = nodes.node();
+    IdentitySpeaker own = nodes.speakers.node().speaker();
+    IdentitySpeaker honest = nodes.speakers.node().speaker();
+    List<RawClient> others =
+        List.of(
+            lightClientFrom(a, "192.0.2.1", false),
+            nodeFrom(a, "192.0.2.2", honest, false),
+            lightClientFrom(a, "192.0.2.3", false),
+            nodeFrom(a, "2001:db8:0:9::1", honest, false));
+
+    List<RawClient> many = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      boolean budgetFull = i >= 2;
+      many.add(
+          asNode
+              ? nodeFrom(a, "198.51.100.1", own, budgetFull)
+              : lightClientFrom(a, "198.51.100.1", budgetFull));
+    }
+
+    for (RawClient client : others) {
+      assertThat(isOpen(client)).isTrue();
+    }
+    for (int i = 0; i < 4; i++) {
+      assertThat(many.get(i).closedByNode()).isTrue();
+    }
+    assertThat(isOpen(many.get(4))).isTrue();
+    assertThat(isOpen(many.get(5))).isTrue();
+    assertThat(a.established()).hasSize(6);
+  }
+
+  @Test
+  void theAddressesOfOneIpv6PrefixCountAsOne() throws Exception {
+    Node a = nodes.node();
+    RawClient single = lightClientFrom(a, "2001:db8:0:2::1", false);
+    RawClient first = lightClientFrom(a, "2001:db8:0:1::1", false);
+    RawClient second = lightClientFrom(a, "2001:db8:0:1::2", false);
+
+    lightClientFrom(a, "192.0.2.1", true);
+
+    assertThat(first.closedByNode()).isTrue();
+    assertThat(isOpen(single)).isTrue();
+    assertThat(isOpen(second)).isTrue();
+  }
+
+  @Test
+  void aDialledLinkIsNotClosedForANewConnection() throws Exception {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    a.dial(b);
+    LinkV24 dialed = a.awaitLink();
+
+    lightClientFrom(a, "192.0.2.1", true);
+
+    assertThat(dialed.isEstablished()).isTrue();
+    assertThat(a.established()).hasSize(2);
+  }
+
+  @Test
+  void aHalfOpenHandshakeGivesWayBeforeAnEstablishedLink() throws Exception {
+    Node a = nodes.node();
+    RawClient established = lightClientFrom(a, "192.0.2.1", false);
+    RawClient halfOpen = connectFrom(a, "192.0.2.2", false);
+
+    lightClientFrom(a, "192.0.2.3", true);
+
+    assertThat(halfOpen.closedByNode()).isTrue();
+    assertThat(isOpen(established)).isTrue();
+  }
+
+  @Test
+  void linksClosedForNewConnectionsAreSummedUpOnceAMinute() throws Exception {
+    Node a = nodes.node();
+    try (Logged log = new Logged(Level.WARN, LinksV24.class)) {
+      lightClientFrom(a, "192.0.2.1", false);
+      for (int i = 0; i < 3; i++) {
+        lightClientFrom(a, "192.0.2.1", true);
+      }
+      assertThat(log.messages).singleElement().asString().contains("closed 1 ");
+
+      nodes.advance(Duration.ofSeconds(61));
+      lightClientFrom(a, "192.0.2.1", true);
+
+      assertThat(log.messages).hasSize(2).last().asString().contains("closed 3 ");
+    }
+  }
+
+  @Test
+  void aFullBudgetWithoutAnyInboundLinkRefuses() throws Exception {
+    int budget = Settings.MAX_INBOUND_CONNECTIONS;
+    Settings.MAX_INBOUND_CONNECTIONS = 0;
+    try {
+      Node a = nodes.node();
+      try (RawClient client = new RawClient(a.port)) {
+        client.socket.setSoTimeout(5_000);
+        assertThat(client.closedByNode()).isTrue();
+      }
+      assertThat(a.links.links()).isEmpty();
+    } finally {
+      Settings.MAX_INBOUND_CONNECTIONS = budget;
+    }
   }
 
   /**
