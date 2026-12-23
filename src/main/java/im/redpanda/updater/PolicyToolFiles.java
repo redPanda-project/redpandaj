@@ -33,8 +33,8 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * The files of {@link PolicyTool}. Its messages name the option a file was given with, never the
- * value: that could be a key typed in the wrong place.
+ * The files of {@link PolicyTool} and the other tools of the operator. Its messages name the option
+ * a file was given with, never the value: that could be a key typed in the wrong place.
  */
 final class PolicyToolFiles {
 

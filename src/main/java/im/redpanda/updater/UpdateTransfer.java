@@ -292,11 +292,16 @@ public final class UpdateTransfer {
    * Surefire forks sharing the working directory don't collide).
    */
   static Path updateJarPath() {
+    return updateJarPath(Settings.isSeedNode());
+  }
+
+  /** {@link #updateJarPath()} of a node that is a seed node or not. */
+  static Path updateJarPath(boolean seedNode) {
     Path override = pathOverride(JAR_PATH_PROPERTY);
     if (override != null) {
       return override;
     }
-    return Settings.isSeedNode() ? Path.of("target/redpanda.jar") : Path.of("redpanda.jar");
+    return seedNode ? Path.of("target/redpanda.jar") : Path.of("redpanda.jar");
   }
 
   /**

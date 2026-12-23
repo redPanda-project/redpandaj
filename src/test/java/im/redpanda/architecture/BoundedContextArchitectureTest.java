@@ -102,6 +102,7 @@ import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.policy.UpdateSigning;
 import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.proto.ClientHello;
@@ -2054,7 +2055,8 @@ class BoundedContextArchitectureTest {
           "im.redpanda.core.UpdateStartup", // chooses the registry of the update verifier
           // forNode: chooses the registry and sets of the node's own identity and passes them down
           "im.redpanda.crypto.identity.OwnIdentity",
-          "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
+          "im.redpanda.updater.PolicyTool", // chooses the registry the operator signs over
+          "im.redpanda.updater.UpdateTool"); // the same for an update
 
   /**
    * Every declaration of the {@link #PROTOCOL_24_ENTRY_POINTS} that another class can reach, with
@@ -2070,11 +2072,14 @@ class BoundedContextArchitectureTest {
               "class im.redpanda.core.UpdateStartup extends java.lang.Object implements []",
               "class im.redpanda.crypto.identity.OwnIdentity extends java.lang.Object implements []",
               "class im.redpanda.updater.PolicyTool extends java.lang.Object implements []",
+              "class im.redpanda.updater.UpdateTool extends java.lang.Object implements []",
+              "class im.redpanda.updater.UpdateTool$RecordWriter extends - implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
               "im.redpanda.crypto.identity.OwnIdentity.refresh(): java.util.Optional<java.lang.String> throws java.security.GeneralSecurityException",
               "im.redpanda.crypto.identity.OwnIdentity.speaker(): java.util.Optional<im.redpanda.crypto.identity.IdentitySpeaker>",
+              "im.redpanda.updater.UpdateTool$RecordWriter.write(int, boolean, im.redpanda.core.UpdateRecord): void throws java.io.IOException",
               "static im.redpanda.core.PolicyStartup.chooseByTheSwitch(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext): void",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext, java.io.File, java.util.function.Supplier<im.redpanda.crypto.suite.SuiteRegistry>, java.util.function.Supplier<java.lang.String>, im.redpanda.core.PolicyStartup$RootChoice): void",
@@ -2086,7 +2091,10 @@ class BoundedContextArchitectureTest {
               "static im.redpanda.updater.PolicyTool.main([Ljava.lang.String;): void",
               "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int",
               "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext): void",
-              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext, java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>): void"));
+              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext, java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>): void",
+              "static im.redpanda.updater.UpdateTool.main([Ljava.lang.String;): void",
+              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int",
+              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock, im.redpanda.updater.UpdateTool$RecordWriter): int"));
 
   /**
    * The declarations of the entry points and their nested classes that are not private and not
@@ -2504,6 +2512,35 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("UpdateStartupAccessFixture.set")
         .hasMessageContaining("UpdateStartupAccessFixture.startWithARootOfItsOwn")
         .hasMessageContaining("UpdateStartupAccessFixture.startAgain");
+  }
+
+  /**
+   * Reading the settings file as it is and writing into it are for the tool that runs while the
+   * node is stopped: in a running node the next save would undo such a write.
+   */
+  static ArchRule theSettingsFileIsEditedByTheUpdateToolOnly() {
+    return noClasses()
+        .that(areNoneOf("im.redpanda.updater.UpdateTool"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "reads or writes the settings file past the node",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().getName().equals("im.redpanda.core.LocalSettings")
+                        && (access.getName().equals("read")
+                            || access.getName().equals("writeUpdateRecord"))))
+        .because("a running node holds its settings in memory");
+  }
+
+  @Test
+  void onlyTheUpdateToolEditsTheSettingsFile() {
+    theSettingsFileIsEditedByTheUpdateToolOnly().check(productionClasses());
+    JavaClasses offender = new ClassFileImporter().importClasses(UpdateStartupAccessFixture.class);
+
+    assertThatThrownBy(() -> theSettingsFileIsEditedByTheUpdateToolOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("UpdateStartupAccessFixture.readSettings")
+        .hasMessageContaining("UpdateStartupAccessFixture.writeSettings");
   }
 
   private static List<String> targetsOf(Class<?> type) {
@@ -3776,9 +3813,11 @@ class BoundedContextArchitectureTest {
     "java.util.concurrent.atomic",
     "java.util.concurrent.locks",
     "java.util.function",
+    "java.util.jar", // updater.UpdateTool looks at the manifest of the jar it signs
     "java.util.logging", // transport.ConnectionHandler
     "java.util.regex",
     "java.util.stream",
+    "java.util.zip", // updater.UpdateTool opens the jar or apk it signs
   };
 
   /**
@@ -4754,7 +4793,14 @@ class BoundedContextArchitectureTest {
                   "rootProfile()",
                   "digest(byte[])",
                   "verify(UpdateStatement, byte[])"),
-              members(UpdateStatement.class, "<init>(Artifact, int, long, byte[])"),
+              members(
+                  UpdateStatement.class,
+                  "<init>(Artifact, int, long, byte[])",
+                  "checkFileLength(long)",
+                  "digest()"),
+              // the operator's tool signs an update file with the keys it reads
+              members(UpdateSigning.class, "sign(SuiteRegistry, Artifact, long, byte[], RootKeys)"),
+              members(UpdateSigning.Signed.class, "statement()", "signatureBlock()"),
               members(
                   UpdateStatement.Artifact.class,
                   "NODE_JAR",

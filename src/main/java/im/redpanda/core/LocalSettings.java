@@ -11,6 +11,14 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.GroupPrincipal;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import lombok.extern.slf4j.Slf4j;
@@ -242,6 +250,92 @@ public class LocalSettings {
     LocalSettings localSettings = new LocalSettings();
     localSettings.save(port);
     return localSettings;
+  }
+
+  /**
+   * The settings of {@code port} as they are on disk. Unlike {@link #load} this never generates or
+   * writes anything.
+   *
+   * @throws IOException if there is no settings file or it cannot be read
+   */
+  public static LocalSettings read(int port) throws IOException {
+    NodeId.requireCryptoAvailable();
+    return fromJson(
+        StateFormat.parse(Files.readAllBytes(settingsFile(port).toPath()), FORMAT, VERSION));
+  }
+
+  /**
+   * Sets the v2 signature of one artifact in the settings file of a node that is not running. Every
+   * other member of the file stays as it is, and so do its group and permissions. A symbolic link
+   * and a file of another user are not replaced, nor is a file whose group cannot be kept. The
+   * temporary file is not the one of {@link #save}.
+   *
+   * @throws IOException if the file cannot be read or written
+   */
+  public static void writeUpdateRecord(int port, boolean android, UpdateRecord record)
+      throws IOException {
+    writeRecord(port, android, record, new Ownership() {});
+  }
+
+  /** Whose a file is, and giving it to a group; a test stands in for files of others. */
+  interface Ownership {
+    default UserPrincipal owner(Path file) throws IOException {
+      return Files.getOwner(file);
+    }
+
+    default GroupPrincipal group(Path file) throws IOException {
+      return Files.readAttributes(file, PosixFileAttributes.class).group();
+    }
+
+    default void setGroup(Path file, GroupPrincipal group) throws IOException {
+      Files.getFileAttributeView(file, PosixFileAttributeView.class).setGroup(group);
+    }
+  }
+
+  static void writeRecord(int port, boolean android, UpdateRecord record, Ownership ownership)
+      throws IOException {
+    File file = settingsFile(port);
+    Path path = file.toPath();
+    if (Files.isSymbolicLink(path)) {
+      throw new IOException("the settings file is a symbolic link");
+    }
+    JsonObject json = StateFormat.parse(Files.readAllBytes(path), FORMAT, VERSION);
+    json.addProperty(android ? "updateAndroidV2" : "updateV2", StateFormat.base64(record.encode()));
+    byte[] bytes = new Gson().toJson(json).getBytes(StandardCharsets.UTF_8);
+    File tmp = new File(file.getPath() + ".tool.tmp");
+    if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      StateFormat.writeAtomically(file, tmp, bytes);
+      return;
+    }
+    // the file holds the private identity: who may read it must not change
+    Path written = tmp.toPath();
+    Files.deleteIfExists(written);
+    Files.createFile(
+        written,
+        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+    try {
+      if (!ownership.owner(written).equals(ownership.owner(path))) {
+        throw new IOException("the settings file belongs to another user");
+      }
+      keepGroup(path, written, ownership);
+      Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(path);
+      // set after writing: the permissions of the file need not let its owner write
+      StateFormat.writeAtomically(
+          file, tmp, bytes, () -> Files.setPosixFilePermissions(written, permissions));
+    } finally {
+      Files.deleteIfExists(written);
+    }
+  }
+
+  private static void keepGroup(Path from, Path to, Ownership ownership) throws IOException {
+    GroupPrincipal group = ownership.group(from);
+    if (!ownership.group(to).equals(group)) {
+      try {
+        ownership.setGroup(to, group);
+      } catch (IOException e) {
+        throw new IOException("the group of the settings file cannot be kept", e);
+      }
+    }
   }
 
   private static LocalSettings fromJson(JsonObject json) throws IOException {

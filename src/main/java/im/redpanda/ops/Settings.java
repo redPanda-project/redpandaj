@@ -181,14 +181,23 @@ public class Settings {
       System.out.println("No jar to update found, disable auto update");
       loadUpdates = false;
 
-      file = new File("target/redpanda.jar");
-      if (file.exists() && serverContext.getPort() == DEFAULT_PORT) {
+      if (isSeedSetup(serverContext.getPort())) {
         System.out.println("found compiled jar, this is a seed node");
         seedNode = true;
       }
     } else {
       loadUpdates = true;
     }
+  }
+
+  /**
+   * Whether a node on {@code port} in this directory is a seed node: it has no jar to update, but a
+   * compiled one, and listens on the default port.
+   */
+  public static boolean isSeedSetup(int port) {
+    return !new File("redpanda.jar").exists()
+        && new File("target/redpanda.jar").exists()
+        && port == DEFAULT_PORT;
   }
 
   /**
