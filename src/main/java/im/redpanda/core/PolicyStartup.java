@@ -87,6 +87,7 @@ public final class PolicyStartup {
       String origin = injected ? "test root file " + path : "embedded root";
       throw new IllegalStateException("cannot use the " + origin + ": " + e.getMessage(), e);
     }
+    serverContext.setSuiteRegistry(registry);
     serverContext.setNodePolicy(new NodePolicy(service));
   }
 

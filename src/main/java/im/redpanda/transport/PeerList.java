@@ -244,7 +244,7 @@ public class PeerList {
         // ip/port/identity triple). Exactly one of the two objects may keep the address, otherwise
         // the outbound thread has two dial candidates for one socket; which one depends on who can
         // actually be reached there:
-        if (oldPeer.isConnected() || oldPeer.isConnecting) {
+        if (oldPeer.isConnected() || oldPeer.isConnecting || oldPeer.linkV24 != null) {
           // We are talking to the old identity at this address right now, or a dial to it is in
           // flight, so the claim is wrong or stale. Register the newcomer without connection
           // details — this class explicitly allows peers without them — instead of letting anyone
