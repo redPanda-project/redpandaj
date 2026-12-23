@@ -21,15 +21,16 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * A registry whose verifiers record every call, with a fast fake in the place of SLH-DSA (same id
- * and lengths), so that logic tests can sign as often as they like.
+ * A registry whose verifiers record every call. For logic tests a fast fake takes the place of
+ * SLH-DSA (same id and lengths), so that they can sign as often as they like; {@link #real} keeps
+ * the real algorithms.
  */
-final class CountingRegistry {
+public final class CountingRegistry {
 
   private static final SuiteRegistry REAL = Protocol24Suites.registry();
 
   /** The algorithm of every executed {@code Verifier.verify}, in order. */
-  final List<AlgId> verified = new ArrayList<>();
+  public final List<AlgId> verified = new ArrayList<>();
 
   /** The bytes of every signature the fake member made. */
   final List<byte[]> signedByFake = new ArrayList<>();
@@ -40,9 +41,21 @@ final class CountingRegistry {
   /** Run once, inside the next verification. */
   Runnable duringNextVerify;
 
-  final SuiteRegistry registry;
+  public final SuiteRegistry registry;
+
+  private final boolean fakeSlhDsa;
 
   CountingRegistry(BundleLimits limits) {
+    this(limits, true);
+  }
+
+  /** Every member is the real algorithm, for signatures that were made outside this registry. */
+  public static CountingRegistry real(BundleLimits limits) {
+    return new CountingRegistry(limits, false);
+  }
+
+  private CountingRegistry(BundleLimits limits, boolean fakeSlhDsa) {
+    this.fakeSlhDsa = fakeSlhDsa;
     List<SignatureSet.Member> anchor =
         Protocol24Suites.nodeAnchorSet().members().stream().map(this::counting).toList();
     var builder =
@@ -67,7 +80,7 @@ final class CountingRegistry {
   }
 
   private SignatureSet.Member counting(SignatureSet.Member member) {
-    boolean fake = member.algId().equals(AlgId.of(0x0210));
+    boolean fake = fakeSlhDsa && member.algId().equals(AlgId.of(0x0210));
     Signer signer =
         fake ? new FakeSigner(member.signer(), signedByFake, rebuiltByFake) : member.signer();
     Verifier real = member.verifier();
