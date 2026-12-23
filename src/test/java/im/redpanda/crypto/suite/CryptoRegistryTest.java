@@ -54,11 +54,21 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .contains("(format version 2)")
         .endsWith(
-            "\n## Values\n\n- limits: none yet\n- lifetimes: none yet\n- signatureSets: S-C"
+            "\n## Values\n\n- limits: signedKeyBundleMaxBytes 57344, powNonceBytes 8,"
+                + " powLeadingZeroBits 8, bundleMaxKemKeys 8, bundleMaxSigKeys 8,"
+                + " bundleMaxAnchorSigs 8, bundleMaxSuites 16, nodeBundleCacheMaxEntries 256,"
+                + " nodeBundleTombstoneMaxEntries 65536, nodeBundleNegativeCacheMaxEntries 4096,"
+                + " signedPolicyMaxBytes 40960, policyMaxRules 64, policyMaxSigSets 8,"
+                + " policyMaxSigSetAlgorithms 8\n"
+                + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
+                + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600\n"
+                + "- signatureSets: S-C"
                 + " [`0x0201`], S-H [`0x0201` `0x0203`]\n- anchorSets: anchor-node-v1 [`0x0201`"
                 + " `0x0203` `0x0210`]\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
                 + " `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion"
-                + " `0x0501`\n");
+                + " `0x0501`\n- rootProfiles: root-v1 {id `0x0001`, algorithms [`0x0201` `0x0210`],"
+                + " use `rotation`}, root-testnet {id `0x8001`, algorithms [`0x0201` `0x0210`], use"
+                + " `testnet`}\n");
   }
 
   /**
@@ -99,7 +109,7 @@ class CryptoRegistryTest {
     assertThat(CryptoRegistry.renderMarkdown(standard))
         .isEqualTo(CryptoRegistry.renderMarkdown(standard))
         .doesNotContain("\r")
-        .endsWith("`\n");
+        .endsWith("}\n");
     assertThat(CryptoRegistry.renderJson(standard))
         .isEqualTo(CryptoRegistry.renderJson(standard))
         .doesNotContain("\r")
@@ -124,11 +134,27 @@ class CryptoRegistryTest {
             "values");
     assertThat(root.get("formatVersion").getAsInt()).isEqualTo(2);
     assertThat(root.getAsJsonObject("values").keySet())
-        .containsExactly("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
+        .containsExactly(
+            "limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose", "rootProfiles");
     JsonObject values = root.getAsJsonObject("values");
-    for (String section : List.of("limits", "lifetimes")) {
-      assertThat(values.getAsJsonObject(section).keySet()).isEmpty();
-    }
+    assertThat(values.getAsJsonObject("limits").toString())
+        .isEqualTo(
+            "{\"signedKeyBundleMaxBytes\":57344,\"powNonceBytes\":8,\"powLeadingZeroBits\":8,"
+                + "\"bundleMaxKemKeys\":8,\"bundleMaxSigKeys\":8,\"bundleMaxAnchorSigs\":8,"
+                + "\"bundleMaxSuites\":16,\"nodeBundleCacheMaxEntries\":256,"
+                + "\"nodeBundleTombstoneMaxEntries\":65536,"
+                + "\"nodeBundleNegativeCacheMaxEntries\":4096,"
+                + "\"signedPolicyMaxBytes\":40960,\"policyMaxRules\":64,\"policyMaxSigSets\":8,"
+                + "\"policyMaxSigSetAlgorithms\":8}");
+    assertThat(values.getAsJsonObject("rootProfiles").toString())
+        .isEqualTo(
+            "{\"root-v1\":{\"id\":\"0x0001\",\"algorithms\":[\"0x0201\",\"0x0210\"],"
+                + "\"use\":\"rotation\"},\"root-testnet\":{\"id\":\"0x8001\","
+                + "\"algorithms\":[\"0x0201\",\"0x0210\"],\"use\":\"testnet\"}}");
+    assertThat(values.getAsJsonObject("lifetimes").toString())
+        .isEqualTo(
+            "{\"bundleMaxLifetimeSeconds\":2592000,\"bundleNotAfterToleranceSeconds\":86400,"
+                + "\"bundleRenewAfterSeconds\":1296000,\"nodeBundleNegativeCacheSeconds\":600}");
     JsonObject signatureSets = values.getAsJsonObject("signatureSets");
     assertThat(signatureSets.keySet()).containsExactly("S-C", "S-H");
     assertThat(signatureSets.get("S-C").toString()).isEqualTo("[\"0x0201\"]");
@@ -349,7 +375,21 @@ class CryptoRegistryTest {
         .endsWith(
             "Set names are a namespace of their own, apart from the signature scheme: the"
                 + " signature set S-C (rp-sig-v1) is not the signature scheme S-C (raw).");
-    assertThat(notes).hasSize(12);
+    assertThat(notes.get(12))
+        .startsWith("Identity key bundles")
+        .contains("powNonceBytes is an exact length")
+        .endsWith(
+            "bundleRenewAfterSeconds is a rule for the issuer of a bundle only; no receiver"
+                + " checks it.");
+    assertThat(notes.get(13))
+        .startsWith("values.rootProfiles")
+        .contains(
+            "Ids 1..0x7FFF are the rotation, 0x8000..0xFFFF are testnet profiles, every other"
+                + " value is invalid.")
+        .contains("policyMaxSigSetAlgorithms bounds both")
+        .contains("the entries of root_sigs")
+        .contains("over \"rp-policy-v1\" || policy bytes");
+    assertThat(notes).hasSize(14);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
@@ -422,6 +462,85 @@ class CryptoRegistryTest {
           suite.get("layer").getAsString().equals("LINK")
               && List.of("L-H1", "L-H2").contains(suite.get("name").getAsString());
       assertThat(role).as(suite.get("name").getAsString()).isEqualTo(kemLink ? "KEM" : "DH");
+    }
+  }
+
+  /** The numbers are read from the registry the code uses, not written down a second time. */
+  @Test
+  void theLimitsAndLifetimesFollowTheRegistry() {
+    SuiteRegistry other =
+        SuiteRegistry.builder()
+            .from(standard)
+            .bundleLimits(
+                new BundleLimits(
+                    101, 103, 107, 61, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163))
+            .policyLimits(new PolicyLimits(167, 173, 179, 181))
+            .rootProfile(
+                new RootSignatureSet(
+                    0x7FFF, "root-other", standard.rootProfile(1).orElseThrow().members()))
+            .rootProfile(
+                new RootSignatureSet(
+                    0x8000, "root-lab", standard.rootProfile(1).orElseThrow().members()))
+            .build();
+
+    JsonObject values =
+        JsonParser.parseString(CryptoRegistry.renderJson(other))
+            .getAsJsonObject()
+            .getAsJsonObject("values");
+
+    assertThat(numbers(values.getAsJsonObject("limits")))
+        .containsExactly(
+            101L, 109L, 113L, 127L, 131L, 137L, 139L, 149L, 151L, 157L, 167L, 173L, 179L, 181L);
+    JsonObject profiles = values.getAsJsonObject("rootProfiles");
+    assertThat(profiles.getAsJsonObject("root-other").get("id").getAsString()).isEqualTo("0x7FFF");
+    assertThat(profiles.getAsJsonObject("root-other").get("use").getAsString())
+        .isEqualTo("rotation");
+    assertThat(profiles.getAsJsonObject("root-lab").get("id").getAsString()).isEqualTo("0x8000");
+    assertThat(profiles.getAsJsonObject("root-lab").get("use").getAsString()).isEqualTo("testnet");
+    assertThat(numbers(values.getAsJsonObject("lifetimes"))).containsExactly(103L, 107L, 61L, 163L);
+    // no component is left out
+    assertThat(values.getAsJsonObject("limits").size() + values.getAsJsonObject("lifetimes").size())
+        .isEqualTo(
+            BundleLimits.class.getRecordComponents().length
+                + PolicyLimits.class.getRecordComponents().length);
+  }
+
+  /** The checked-in JSON holds exactly the root profiles and policy limits of the Java registry. */
+  @Test
+  void theCheckedInRootProfilesAndPolicyLimitsAreTheRegistrys() throws IOException {
+    JsonObject values =
+        JsonParser.parseString(resource(CryptoRegistry.JSON_RESOURCE))
+            .getAsJsonObject()
+            .getAsJsonObject("values");
+
+    JsonObject limits = values.getAsJsonObject("limits");
+    PolicyLimits policy = standard.policyLimits();
+    assertThat(limits.keySet().stream().filter(name -> name.matches(".*[pP]olicy.*")))
+        .containsExactly(
+            "signedPolicyMaxBytes",
+            "policyMaxRules",
+            "policyMaxSigSets",
+            "policyMaxSigSetAlgorithms");
+    assertThat(limits.get("signedPolicyMaxBytes").getAsInt())
+        .isEqualTo(policy.maxSignedPolicyBytes());
+    assertThat(limits.get("policyMaxRules").getAsInt()).isEqualTo(policy.maxRules());
+    assertThat(limits.get("policyMaxSigSets").getAsInt()).isEqualTo(policy.maxSigSets());
+    assertThat(limits.get("policyMaxSigSetAlgorithms").getAsInt())
+        .isEqualTo(policy.maxSigSetAlgorithms());
+
+    JsonObject profiles = values.getAsJsonObject("rootProfiles");
+    assertThat(profiles.keySet())
+        .containsExactlyElementsOf(
+            standard.rootProfiles().values().stream().map(RootSignatureSet::name).toList());
+    for (RootSignatureSet profile : standard.rootProfiles().values()) {
+      JsonObject entry = profiles.getAsJsonObject(profile.name());
+      assertThat(entry.keySet()).containsExactly("id", "algorithms", "use");
+      assertThat(Integer.decode(entry.get("id").getAsString())).isEqualTo(profile.profileId());
+      assertThat(entry.getAsJsonArray("algorithms").asList())
+          .extracting(JsonElement::getAsString)
+          .containsExactlyElementsOf(profile.algIds().stream().map(AlgId::toString).toList());
+      assertThat(entry.get("use").getAsString())
+          .isEqualTo(profile.testnet() ? "testnet" : "rotation");
     }
   }
 
@@ -562,6 +681,10 @@ class CryptoRegistryTest {
       assertThat(lengths.get(name).getAsInt()).as(name).isEqualTo(namesAndValues[i + 1]);
     }
     assertThat(lengths.keySet()).containsExactlyElementsOf(expectedNames);
+  }
+
+  private static List<Long> numbers(JsonObject section) {
+    return section.entrySet().stream().map(entry -> entry.getValue().getAsLong()).toList();
   }
 
   private static List<String> ids(JsonArray rows) {

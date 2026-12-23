@@ -1,6 +1,8 @@
 package im.redpanda;
 
 import im.redpanda.core.LocalSettings;
+import im.redpanda.core.OwnIdentityStartup;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -12,6 +14,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.ServerRestartJob;
+import im.redpanda.ops.Settings;
 import im.redpanda.ops.UpTimeReporterJob;
 import im.redpanda.ops.driver.ListenConsole;
 import im.redpanda.ops.driver.SaveJobs;
@@ -170,6 +173,9 @@ public class App {
     serverContext.setConnectionHandler(connectionHandler);
     int port = connectionHandler.bind();
     serverContext.setPort(port);
+    serverContext.setProtocol24(Settings.PROTOCOL_24);
+    // before any thread starts, so that an unusable test root stops the node as a whole
+    PolicyStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));
@@ -282,6 +288,7 @@ public class App {
     new UpTimeReporterJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
     new OhAnnounceJob(serverContext).start();
+    OwnIdentityStartup.start(serverContext);
     serverContext
         .getOutboundService()
         .setOhRegisteredListener(

@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package im.redpanda.crypto.proto;
+
+option java_package = "im.redpanda.crypto.proto";
+option java_multiple_files = true;
+option java_outer_classname = "CryptoProto";
+
+// Identity anchor and key bundle (SPEC-crypto-agility §3.2). Ids are unsigned 16-bit values: a parsed value
+// above 0xFFFF is rejected. Parsing keeps only the low 32 bits of a longer varint in a uint32 field,
+// so 0x1_0000_0181 on the wire reads as 0x0181.
+
+message TypedKey {
+  uint32 alg_id = 1;
+  bytes key = 2;
+}
+
+// The operational keys of one identity. Signatures cover the exact serialized bytes of this
+// message, so a receiver verifies the bytes it got and never a re-serialization.
+message KeyBundle {
+  bytes identity_tlv = 1;  // anchor keys, §3.1, exact bytes
+  bytes pow_nonce = 2;     // 8 bytes
+  // Strictly increasing per identity; 1 .. 2^63-1.
+  uint64 seq = 3;
+  // Unix seconds, 1 .. 2^63-1; receivers reject an expired bundle.
+  uint64 not_after = 4;
+  // Operational signature set, strictly ascending by alg_id.
+  repeated TypedKey sig_keys = 5;
+  // Static KEM/DH keys, one per alg_id, strictly ascending by alg_id.
+  repeated TypedKey kem_keys = 6;
+  // ONION suites this node accepts, preference order.
+  repeated uint32 suites = 7;
+  // For signed, rotating onion key entries. Receivers ignore unknown fields; the signature covers
+  // the exact bytes, unknown fields included.
+  reserved 8;
+}
+
+message Signature {
+  uint32 alg_id = 1;
+  bytes sig = 2;
+}
+
+// A composite signature: strictly ascending by alg_id, one entry per signing key.
+message SignatureBlock {
+  repeated Signature sigs = 1;
+}
+
+message SignedKeyBundle {
+  // Serialized KeyBundle; the signed bytes, context "key bundle" under "rp-sig-v1".
+  bytes bundle = 1;
+  SignatureBlock anchor_sigs = 2;  // one per anchor key
+}
+
+// Crypto policy (SPEC-crypto-agility §6.1).
+
+// A state this build does not know counts as FORBIDDEN. Generated readers report it differently per
+// language: as unrecognized, or as an unknown field 2 of the SuiteRule next to the default or an
+// earlier value. Any unknown field 2 means FORBIDDEN; the receiver has to tell this apart itself.
+// A missing state is EXPERIMENTAL.
+enum SuiteState {
+  EXPERIMENTAL = 0;
+  ACTIVE = 1;
+  PREFERRED = 2;
+  SUNSET = 3;
+  FORBIDDEN = 4;
+}
+
+message SuiteRule {
+  uint32 suite_id = 1;
+  SuiteState state = 2;
+  // A hint for logs and UI only.
+  uint64 sunset_hint = 3;
+}
+
+// One accepted operational signature set.
+message SigSet {
+  repeated uint32 alg_ids = 1;
+}
+
+message CryptoPolicy {
+  // Inside the signed bytes.
+  uint32 root_profile = 1;
+  // Strictly increasing; 1 .. 2^63-1.
+  uint64 epoch = 2;
+  // Unix seconds, information only.
+  uint64 issued_at = 3;
+  // All layers; order = preference within a layer.
+  repeated SuiteRule rules = 4;
+  // Preference order.
+  repeated SigSet node_sig_sets = 5;
+}
+
+message SignedPolicy {
+  // Serialized CryptoPolicy. Signed are the ASCII bytes "rp-policy-v1" followed by the exact bytes
+  // of this field.
+  bytes policy = 1;
+  repeated Signature root_sigs = 2;  // strictly ascending by alg_id
+}

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 
 /**
@@ -41,12 +42,16 @@ import java.util.stream.IntStream;
  * <p><b>Values</b> (format version 2): the top-level {@code values} object holds the registry
  * values that are not rows (SPEC-crypto-agility §8, {@code fixedPurpose} from §8.2), in five
  * objects in a fixed order: {@code limits}, {@code lifetimes}, {@code signatureSets}, {@code
- * anchorSets}, {@code fixedPurpose}. Keys are lower camel case, integers are bytes or seconds,
- * algorithm ids are {@code 0xNNNN} strings. A mirror compares {@code values} exactly and fails on a
- * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
- * needs a mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of
- * its algorithm ids (ascending); {@code limits} and {@code lifetimes} are empty until later steps
- * fill them.
+ * anchorSets}, {@code fixedPurpose}, followed by {@code rootProfiles}. Keys are lower camel case,
+ * algorithm ids are {@code 0xNNNN} strings. Integers in {@code limits} are counts, bytes or bits
+ * and in {@code lifetimes} seconds, as the name says; they hold the registry's {@link BundleLimits}
+ * and, in {@code limits}, its {@link PolicyLimits}, and a name that starts with {@code node} is the
+ * node's default for its own stores, not a rule both sides must share. A mirror compares {@code
+ * values} exactly and fails on a key it does not know; a new key inside {@code values} does not
+ * raise {@link #FORMAT_VERSION} but needs a mirror sync. {@code signatureSets} and {@code
+ * anchorSets} map a set name to the list of its algorithm ids (ascending). {@code rootProfiles}
+ * maps a profile name to its {@code id} (written like other ids), its {@code algorithms}
+ * (ascending) and its {@code use}: {@code rotation} or {@code testnet}.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -56,7 +61,8 @@ import java.util.stream.IntStream;
  * or two lines for one (id, role) or suite id. So a row of this registry cannot change its name or
  * composition under a published id. Whether a line was edited or deleted relative to an earlier
  * release is not checked (that needs the previous release's ledger); rows may leave the registry,
- * their lines stay.
+ * their lines stay. The ledger also has one line per root profile, whose id and name are each
+ * unique, and one per published value of a policy limit: a limit is never below any of its lines.
  *
  * <p>Regenerate after changing {@link StandardSuites} or an adapter's lengths:
  *
@@ -65,8 +71,8 @@ import java.util.stream.IntStream;
  * java -cp target/redpanda.jar im.redpanda.crypto.suite.CryptoRegistry
  * }</pre>
  *
- * <p>and append a line to {@value #PUBLISHED_PATH} for every new row (by hand; never edit or delete
- * a line).
+ * <p>and append a line to {@value #PUBLISHED_PATH} for every new row, root profile or policy limit
+ * value (by hand; never edit or delete a line).
  */
 public final class CryptoRegistry {
 
@@ -100,7 +106,7 @@ public final class CryptoRegistry {
 
   /** The objects of the top-level {@code values} section, in file order. */
   static final List<String> VALUE_SECTIONS =
-      List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose");
+      List.of("limits", "lifetimes", "signatureSets", "anchorSets", "fixedPurpose", "rootProfiles");
 
   /**
    * The registry phase: 1 while the suite rows were those protocol 23 runs (MS-CA phase 1); 2 since
@@ -114,6 +120,11 @@ public final class CryptoRegistry {
    * {@code SignatureBlock} around it. {@code CryptoRegistryTest} checks that against the scheme.
    */
   static final String SIGNATURE_ENCODING_RAW = "raw";
+
+  /** {@code use} of a root profile of the rotation and of a testnet profile. */
+  static final String USE_ROTATION = "rotation";
+
+  static final String USE_TESTNET = "testnet";
 
   private CryptoRegistry() {}
 
@@ -217,9 +228,12 @@ public final class CryptoRegistry {
             + " must not compare them.",
         "Values (JSON values, format 2) hold registry values that are not rows: "
             + String.join(", ", VALUE_SECTIONS)
-            + ". Keys are lower camel case, integers are bytes or seconds, algorithm ids are"
-            + " 0xNNNN strings. A mirror compares values exactly and fails on an unknown key; a"
-            + " new key inside values does not raise formatVersion but needs a mirror sync.",
+            + ". Keys are lower camel case, algorithm ids are 0xNNNN strings. Integers in limits"
+            + " are counts, bytes or bits and in lifetimes seconds, as the name says. A name with"
+            + " Max is an inclusive upper bound, and a name that starts with node is the node's"
+            + " default for its own stores, not a rule both sides must share. A mirror compares"
+            + " values exactly and fails on an unknown key; a new key inside values does not raise"
+            + " formatVersion but needs a mirror sync.",
         "values.signatureSets (protocol 24, SPEC-crypto-agility 2.3) and values.anchorSets"
             + " (3.1) map a set name to its algorithm ids, ascending. Every member signs with the"
             + " encoding "
@@ -231,7 +245,24 @@ public final class CryptoRegistry {
             + " signature per member. Set names are a namespace of their own, apart from the"
             + " signature scheme"
             + sharedSchemeNameExample(registry)
-            + ".");
+            + ".",
+        "Identity key bundles (SPEC-crypto-agility 3.2), the limits and lifetimes whose names"
+            + " contain bundle, Bundle or pow: powNonceBytes is an exact length and"
+            + " powLeadingZeroBits the least number of zero bits. A bundle has at least one sig key,"
+            + " and its seq and not_after are 1 to 2^63-1. A receiver rejects it once now >="
+            + " not_after, and accepts a not_after up to and including now +"
+            + " bundleMaxLifetimeSeconds + bundleNotAfterToleranceSeconds. bundleRenewAfterSeconds"
+            + " is a rule for the issuer of a bundle only; no receiver checks it.",
+        "values.rootProfiles (SPEC-crypto-agility 7) maps the name of a root profile to its id,"
+            + " its algorithm ids and its use. Ids 1..0x7FFF are the rotation, 0x8000..0xFFFF"
+            + " are testnet profiles, every other value is invalid. Every member signs a crypto policy over \""
+            + new String(RootPurpose.POLICY.signedBytes(new byte[0]), StandardCharsets.US_ASCII)
+            + "\" || policy bytes, without the id list and context of "
+            + SignatureSet.ENCODING
+            + ". The values.limits whose names contain policy or Policy are the limits of a signed"
+            + " policy; policyMaxSigSetAlgorithms bounds both the algorithms of one node signature"
+            + " set and the entries of root_sigs. None of these limits is ever lowered below a published value, and a published root profile"
+            + " id is never redefined.");
   }
 
   /**
@@ -412,18 +443,13 @@ public final class CryptoRegistry {
 
     sb.append("\n## Values\n\n");
     for (String section : VALUE_SECTIONS) {
-      Map<String, List<String>> entries = valueSection(registry, section);
       StringJoiner text = new StringJoiner(", ");
-      entries.forEach(
-          (name, ids) -> {
-            StringJoiner idText = new StringJoiner(" ");
-            ids.forEach(id -> idText.add("`" + id + "`"));
-            text.add(name + " " + (isListSection(section) ? "[" + idText + "]" : idText));
-          });
+      valueSection(registry, section, id -> "`" + id + "`", " ", key -> key + " ")
+          .forEach((name, value) -> text.add(name + " " + value));
       sb.append("- ")
           .append(section)
           .append(": ")
-          .append(entries.isEmpty() ? "none yet" : text.toString())
+          .append(text.length() == 0 ? "none yet" : text.toString())
           .append("\n");
     }
     return sb.toString();
@@ -513,16 +539,8 @@ public final class CryptoRegistry {
     StringJoiner values = new StringJoiner(", ", "{", "}");
     for (String section : VALUE_SECTIONS) {
       StringJoiner entries = new StringJoiner(", ", "{", "}");
-      valueSection(registry, section)
-          .forEach(
-              (name, ids) -> {
-                StringJoiner idList = new StringJoiner(", ", "[", "]");
-                ids.forEach(id -> idList.add(quote(id)));
-                entries.add(
-                    quote(name)
-                        + ": "
-                        + (isListSection(section) ? idList.toString() : quote(ids.get(0))));
-              });
+      valueSection(registry, section, CryptoRegistry::quote, ", ", key -> quote(key) + ": ")
+          .forEach((name, value) -> entries.add(quote(name) + ": " + value));
       values.add(quote(section) + ": " + entries);
     }
     sb.append("  \"values\": ").append(values).append("\n");
@@ -531,32 +549,90 @@ public final class CryptoRegistry {
   }
 
   /**
-   * The entries of one object of the {@code values} section, in file order; only {@code
-   * fixedPurpose} has entries so far (purpose to algorithm id).
+   * The entries of one object of the {@code values} section, in file order, each value already in
+   * the target format: a number, an algorithm id, a list of algorithm ids or a root profile.
+   *
+   * @param id writes one algorithm id (or other string)
+   * @param listSeparator stands between the ids of a list
+   * @param field writes what stands before the value of an object's field
    */
-  private static Map<String, List<String>> valueSection(SuiteRegistry registry, String section) {
-    Map<String, List<String>> entries = new LinkedHashMap<>();
+  private static Map<String, String> valueSection(
+      SuiteRegistry registry,
+      String section,
+      Function<String, String> id,
+      String listSeparator,
+      Function<String, String> field) {
+    Map<String, String> entries = new LinkedHashMap<>();
     switch (section) {
+      case "limits" -> {
+        BundleLimits limits = registry.bundleLimits();
+        entries.put("signedKeyBundleMaxBytes", String.valueOf(limits.maxSignedBundleBytes()));
+        entries.put("powNonceBytes", String.valueOf(limits.powNonceLength()));
+        entries.put("powLeadingZeroBits", String.valueOf(limits.powLeadingZeroBits()));
+        entries.put("bundleMaxKemKeys", String.valueOf(limits.maxKemKeys()));
+        entries.put("bundleMaxSigKeys", String.valueOf(limits.maxSigKeys()));
+        entries.put("bundleMaxAnchorSigs", String.valueOf(limits.maxAnchorSigs()));
+        entries.put("bundleMaxSuites", String.valueOf(limits.maxSuites()));
+        entries.put("nodeBundleCacheMaxEntries", String.valueOf(limits.bundleCacheEntries()));
+        entries.put("nodeBundleTombstoneMaxEntries", String.valueOf(limits.tombstoneEntries()));
+        entries.put(
+            "nodeBundleNegativeCacheMaxEntries", String.valueOf(limits.negativeCacheEntries()));
+        PolicyLimits policy = registry.policyLimits();
+        entries.put("signedPolicyMaxBytes", String.valueOf(policy.maxSignedPolicyBytes()));
+        entries.put("policyMaxRules", String.valueOf(policy.maxRules()));
+        entries.put("policyMaxSigSets", String.valueOf(policy.maxSigSets()));
+        entries.put("policyMaxSigSetAlgorithms", String.valueOf(policy.maxSigSetAlgorithms()));
+      }
+      case "lifetimes" -> {
+        BundleLimits limits = registry.bundleLimits();
+        entries.put("bundleMaxLifetimeSeconds", String.valueOf(limits.maxLifetimeSeconds()));
+        entries.put(
+            "bundleNotAfterToleranceSeconds", String.valueOf(limits.notAfterToleranceSeconds()));
+        entries.put("bundleRenewAfterSeconds", String.valueOf(limits.renewAfterSeconds()));
+        entries.put(
+            "nodeBundleNegativeCacheSeconds", String.valueOf(limits.negativeCacheSeconds()));
+      }
       case "fixedPurpose" ->
           registry
               .fixedPurposeDigests()
-              .forEach((purpose, digest) -> entries.put(purpose, List.of(hex(digest.algId()))));
+              .forEach((purpose, digest) -> entries.put(purpose, id.apply(hex(digest.algId()))));
       case "signatureSets" ->
-          registry.signatureSets().forEach((name, set) -> entries.put(name, hexList(set)));
+          registry
+              .signatureSets()
+              .forEach((name, set) -> entries.put(name, idList(set.algIds(), id, listSeparator)));
       case "anchorSets" ->
-          registry.anchorSets().forEach((name, set) -> entries.put(name, hexList(set)));
-      default -> {}
+          registry
+              .anchorSets()
+              .forEach((name, set) -> entries.put(name, idList(set.algIds(), id, listSeparator)));
+      case "rootProfiles" ->
+          registry
+              .rootProfiles()
+              .values()
+              .forEach(
+                  profile ->
+                      entries.put(profile.name(), rootProfile(profile, id, listSeparator, field)));
+      default -> throw new IllegalStateException("unknown values section " + section);
     }
     return entries;
   }
 
-  /** Sections whose values are lists of algorithm ids rather than one id. */
-  private static boolean isListSection(String section) {
-    return section.equals("signatureSets") || section.equals("anchorSets");
+  private static String idList(
+      List<AlgId> algIds, Function<String, String> id, String listSeparator) {
+    StringJoiner list = new StringJoiner(listSeparator, "[", "]");
+    algIds.forEach(algId -> list.add(id.apply(hex(algId))));
+    return list.toString();
   }
 
-  private static List<String> hexList(SignatureSet set) {
-    return set.algIds().stream().map(RegistryAlgorithms::hex).toList();
+  private static String rootProfile(
+      RootSignatureSet profile,
+      Function<String, String> id,
+      String listSeparator,
+      Function<String, String> field) {
+    return new StringJoiner(", ", "{", "}")
+        .add(field.apply("id") + id.apply(String.format("0x%04X", profile.profileId())))
+        .add(field.apply("algorithms") + idList(profile.algIds(), id, listSeparator))
+        .add(field.apply("use") + id.apply(profile.testnet() ? USE_TESTNET : USE_ROTATION))
+        .toString();
   }
 
   private static String nameOf(SuiteRegistry registry, AlgId algId) {

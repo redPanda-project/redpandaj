@@ -41,6 +41,8 @@ import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.App;
 import im.redpanda.App$DollarFixture;
 import im.redpanda.CompositionRootCryptoFixture;
+import im.redpanda.core.PolicyAccessFixture;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.ReflectionHomeFixture;
 import im.redpanda.core.WireRegistry;
 import im.redpanda.core.WireRegistry$DollarFixture;
@@ -63,7 +65,35 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import im.redpanda.crypto.identity.BundleCacheSnapshot;
+import im.redpanda.crypto.identity.BundleContent;
+import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.identity.IdByValueFixture;
+import im.redpanda.crypto.identity.IdentityLibraryFixture;
+import im.redpanda.crypto.identity.IdentityState;
+import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.StoreException;
+import im.redpanda.crypto.policy.AppliedPolicy;
+import im.redpanda.crypto.policy.EmbeddedRoot;
+import im.redpanda.crypto.policy.Equivocation;
+import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
+import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.PolicyResult;
+import im.redpanda.crypto.policy.PolicyRootChoiceFixture;
+import im.redpanda.crypto.policy.PolicyRootHolderFixture;
+import im.redpanda.crypto.policy.PolicyRootProfileFixture;
+import im.redpanda.crypto.policy.PolicyService;
+import im.redpanda.crypto.policy.PolicySigning;
+import im.redpanda.crypto.policy.PolicyStoreException;
+import im.redpanda.crypto.policy.RootProfile;
+import im.redpanda.crypto.policy.StoredPolicy;
+import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.proto.CryptoProto;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.ProtoCodecDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
@@ -79,6 +109,8 @@ import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol23Suites$DollarFixture;
+import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.RootSignatureSet;
 import im.redpanda.crypto.suite.SignatureScheme;
 import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.Suite;
@@ -100,12 +132,14 @@ import im.redpanda.identity.crypt.Utils;
 import im.redpanda.identity.crypt.Utils$DollarFixture;
 import im.redpanda.ops.OpsCycleFixture;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.routing.OwnIdentityAccessFixture;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.routing.RoutingWeakNonceFixture;
 import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.EntryPointUntypedFixture;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerInHandshake;
+import im.redpanda.transport.RootProfileIntrospectionFixture;
 import im.redpanda.transport.SuiteHandOverFixture;
 import im.redpanda.transport.TransportBypassFixture;
 import im.redpanda.transport.TransportCodeByNameFixture;
@@ -118,6 +152,7 @@ import im.redpanda.transport.TransportOpaqueIdFixture;
 import im.redpanda.transport.TransportSentryIdFixture;
 import im.redpanda.transport.TransportSentryRandomFixture;
 import im.redpanda.transport.TransportSystemPropertyFixture;
+import im.redpanda.updater.PolicyRootReachFixture;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
@@ -174,8 +209,9 @@ class BoundedContextArchitectureTest {
     "im.redpanda.crypto", // MS-CA crypto core: ports, AlgId/SuiteId, key handles (JDK only)
     "im.redpanda.crypto.suite", // MS-CA registry: suite types, SuiteRegistry, StandardSuites
     "im.redpanda.crypto.provider.bc", // MS-CA adapters: the one home of BouncyCastle/javax.crypto
-    // MS-CA phase 2 adds im.redpanda.crypto.policy and im.redpanda.crypto.proto (spec §8.1 lists
-    // five packages); they do not exist yet and get their entry together with their first class.
+    "im.redpanda.crypto.proto", // MS-CA schema: generated from crypto.proto, plus its codec
+    "im.redpanda.crypto.identity", // MS-CA anchor, fingerprint, proof of work, bundle codec
+    "im.redpanda.crypto.policy", // MS-CA root profiles and the signed crypto policy
     "im.redpanda.ops", // N-OPS leaf utilities (Log, Settings, Job, JobScheduler, ...)
     "im.redpanda.ops.driver", // N-OPS drivers that reach into other contexts (console, autosave)
     "im.redpanda.updater", // N-UPDATER
@@ -314,10 +350,11 @@ class BoundedContextArchitectureTest {
    * Identity is used by every other context, so it depends on none of them. The one edge it has is
    * the crypto core (SPEC-crypto-agility §8.1 "identity → crypto"): the key handles and ports of
    * {@code im.redpanda.crypto}, and {@code im.redpanda.crypto.suite} for the protocol-23 suite
-   * accessor that names which ports those are. Never an adapter: {@code crypto.provider.bc} is
+   * accessor that names which ports those are, and {@code im.redpanda.crypto.identity} for the
+   * fingerprint a {@code KademliaId} is cut from. Never an adapter: {@code crypto.provider.bc} is
    * reached through the ports only. The edge cannot close a cycle, because {@link
-   * #cryptoPackagesFollowTheirDependencyTable()} keeps all three crypto packages away from every
-   * context, identity included.
+   * #cryptoPackagesFollowTheirDependencyTable()} keeps all crypto packages away from every context,
+   * identity included.
    */
   static ArchRule identityDependsOnlyOnTheCryptoCore() {
     return noClasses()
@@ -331,6 +368,7 @@ class BoundedContextArchitectureTest {
                         resideInAnyPackage(
                             "im.redpanda.identity..",
                             "im.redpanda.crypto",
+                            "im.redpanda.crypto.identity",
                             "im.redpanda.crypto.suite"))))
         .because(
             "NodeId/KademliaId/crypt are used by every other context, so identity must not"
@@ -514,13 +552,6 @@ class BoundedContextArchitectureTest {
   // and the classes nested in it by the class file's attributes, never a name pattern — a top-level
   // class named App$Zz is legal Java and is no part of App (round 1 pass 2, finding 6).
   //
-  // The spec lists five crypto packages; crypto.policy and crypto.proto arrive in phase 2 and are
-  // deliberately not in CONTEXT_PACKAGES yet (an entry without classes would only hide a typo).
-  // They fall under CRYPTO_CORE, so the rules "outside im.redpanda.crypto.." exempt them: with
-  // their CONTEXT_PACKAGES entry they need their row in cryptoPackagesFollowTheirDependencyTable()
-  // (spec §8.1: crypto.policy on crypto, crypto.suite, crypto.proto; crypto.proto on protobuf),
-  // or a class there is held to nothing but IMPURE_JDK_MEMBERS.
-  //
   // All rules run on the production classes: every class file of the output directory, in whatever
   // package (allClassesUnder(productionClassesRoot())), so a facade around a crypto library in a
   // root package of its own (shim.Aes) is checked like any other class and is not in the context
@@ -570,6 +601,11 @@ class BoundedContextArchitectureTest {
   //    `byte[] idBytes()`, `String name(Suite)`, `int idLength(Suite)` — is caught on its first
   //    use from outside, whatever it returns and whatever it is called: only the members of
   //    CRYPTO_MEMBERS_USED_OUTSIDE may be accessed there.
+  //  - ids as numbers outside the codec's wireValue/algId/suiteId, which alone are confined
+  //    (idsBecomeNumbersInTheIdCodecsOnly()): AlgId and SuiteId write themselves into a buffer
+  //    (writeTo) and are read from one (readFrom), and the generated crypto messages hand out and
+  //    take the number (getAlgId, setAlgId, getSuites), also for a message the codec has built.
+  //    Code could branch on such a number, or build a key with an id from a literal.
   //  - ids encoded as other types: a public enum, int or String constant in im.redpanda.crypto
   //    that stands for an algorithm or a suite. javac inlines int and String constants, so their
   //    use leaves no reference at all; an enum constant is a reference, but to a type no rule
@@ -747,6 +783,7 @@ class BoundedContextArchitectureTest {
           "java.util.StringJoiner",
           "java.util.TreeMap",
           "java.util.function.Function",
+          "java.util.function.Supplier", // T219: the root choice reads only the root it takes
           "java.util.stream.IntStream",
           "java.util.stream.Stream");
 
@@ -894,11 +931,20 @@ class BoundedContextArchitectureTest {
    * {@link #cryptoPackagesFollowTheirDependencyTable()}.
    */
   static ArchRule cryptoPackagesCallNoBannedJdkMethod() {
+    // protoc's hashCode() of a message mixes in getDescriptor().hashCode(), an identity hash: that
+    // one call, in that one method of the generated classes, is left out
+    DescribedPredicate<JavaAccess<?>> generatedMessageHash =
+        DescribedPredicate.describe(
+            "Object.hashCode in the hashCode() of a generated message",
+            access ->
+                access.getName().equals("hashCode")
+                    && access.getOrigin().getName().equals("hashCode")
+                    && GENERATED_PROTO.test(access.getOriginOwner()));
     return noClasses()
         .that()
         .resideInAPackage(CRYPTO_CORE)
         .should()
-        .accessTargetWhere(IMPURE_JDK_MEMBERS)
+        .accessTargetWhere(IMPURE_JDK_MEMBERS.and(not(generatedMessageHash)))
         .because(
             "the crypto packages compute from their inputs (MS-CA §8.1): randomness comes from"
                 + " an adapter's SecureRandom, and no crypto class reads or writes the process"
@@ -993,17 +1039,53 @@ class BoundedContextArchitectureTest {
           "the adapters' library classes (ADAPTER_LIBRARY_CLASSES)", ADAPTER_LIBRARY_CLASSES);
 
   /**
+   * What protoc's output in {@code crypto.proto} is: the outer class of {@code crypto.proto}, per
+   * message its class and {@code OrBuilder} interface and per enum its class, with nested classes,
+   * read off the descriptor. Every other class of the package is hand-written.
+   */
+  private static final DescribedPredicate<JavaClass> GENERATED_PROTO =
+      classOrNestedIn(
+          Stream.of(
+                  Stream.of(CryptoProto.class.getName()),
+                  CryptoProto.getDescriptor().getMessageTypes().stream()
+                      .map(message -> CryptoProto.class.getPackageName() + "." + message.getName())
+                      .flatMap(name -> Stream.of(name, name + "OrBuilder")),
+                  CryptoProto.getDescriptor().getEnumTypes().stream()
+                      .map(type -> CryptoProto.class.getPackageName() + "." + type.getName()))
+              .flatMap(names -> names)
+              .toArray(String[]::new));
+
+  /**
+   * What protoc's output takes of the JDK beyond {@link #PURE_JDK_CLASSES}; exact in both
+   * directions ({@link #theJdkAndLibraryListsAreExact()}). Not for hand-written classes.
+   */
+  private static final Set<String> GENERATED_PROTO_JDK_CLASSES =
+      Set.of(
+          "java.io.IOException", // parseFrom, writeTo
+          "java.io.InputStream", // parseFrom(InputStream)
+          "java.lang.Deprecated", // valueOf(int) of a generated enum
+          "java.lang.Iterable", // Builder.addAll*
+          "java.lang.NullPointerException"); // Builder setters
+
+  private static final String PROTOBUF = "com.google.protobuf";
+
+  private static final String PROTOBUF_BYTE_STRING = PROTOBUF + ".ByteString";
+
+  /**
    * The dependency table of the crypto packages (SPEC-crypto-agility §8.1), as far as the packages
    * exist: the ports know only the pure JDK ({@link #PURE_JDK}), the registry only the ports, the
-   * adapters only the ports (and their libraries). {@code crypto.suite} in particular must not see
-   * an adapter: port implementations reach it through the {@code AlgorithmProvider} SPI.
+   * adapters only the ports (and their libraries), the schema package only the ports and protobuf
+   * (its generated classes also {@link #GENERATED_PROTO_JDK_CLASSES}), the identity package only
+   * the ports, the registry, the schema and, of protobuf, {@code ByteString}, the policy package
+   * the same. {@code crypto.suite} in particular must not see an adapter: port implementations
+   * reach it through the {@code AlgorithmProvider} SPI.
    *
    * <p>Written as whitelists: whatever is not listed is forbidden, so a new library on the class
    * path (a JSON library in the registry generator, a logging facade in a port) fails the rule
    * without anybody having to think of it first. Ports and registry get the narrowed {@link
    * #PURE_JDK} (no {@code MessageDigest}, {@code SecureRandom}, {@code Signature}, {@code
    * KeyAgreement}, {@code KeyPairGenerator}, no reflection, no file, no randomness); the adapters
-   * get {@link #PURE_JDK} plus {@link #ADAPTER_LIBRARY_CLASSES}, named for them alone. All three
+   * get {@link #PURE_JDK} plus {@link #ADAPTER_LIBRARY_CLASSES}, named for them alone. All of them
    * keep off {@link #IMPURE_JDK_MEMBERS}. {@link
    * #javaSecurityOutsideItsTwoHomesIsExceptionTypesOnly()} and {@link
    * #reflectionIsConfinedToTheWireRegistry()} hold for the crypto packages as for everybody else.
@@ -1052,10 +1134,71 @@ class BoundedContextArchitectureTest {
                 "an adapter implements ports and wraps a library (MS-CA §8.1); it knows neither"
                     + " the registry nor any context, and of the JDK and the libraries the pure"
                     + " part and the crypto classes it uses today (ADAPTER_LIBRARY_CLASSES)");
+    String schema =
+        "the wire schema and its codec translate to the ports' types with protobuf (MS-CA §8.1):"
+            + " no adapter, no registry, no context, no other library";
+    ArchRule codec =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.proto")
+            .and(not(GENERATED_PROTO))
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto", "im.redpanda.crypto.proto", PROTOBUF)
+                    .or(PURE_JDK))
+            .because(schema);
+    ArchRule generated =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.proto")
+            .and(GENERATED_PROTO)
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage("im.redpanda.crypto.proto", PROTOBUF)
+                    .or(PURE_JDK)
+                    .or(classesNamed("GENERATED_PROTO_JDK_CLASSES", GENERATED_PROTO_JDK_CLASSES)))
+            .because(schema);
+    // ByteString: the one protobuf type the generated messages' bytes fields are read and set with
+    ArchRule identity =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.identity")
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.identity",
+                        "im.redpanda.crypto.proto",
+                        "im.redpanda.crypto.suite")
+                    .or(PURE_JDK)
+                    .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
+            .because(
+                "anchor and bundle are formats and rules over the ports and the registry (MS-CA"
+                    + " §8.1): no adapter, no context, no library");
+    ArchRule policy =
+        classes()
+            .that()
+            .resideInAPackage("im.redpanda.crypto.policy")
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.policy",
+                        "im.redpanda.crypto.proto",
+                        "im.redpanda.crypto.suite")
+                    .or(PURE_JDK)
+                    .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
+            .because(
+                "the policy is a format and rules over the ports and the registry (MS-CA §8.1):"
+                    + " no adapter, no context, no library, no logging");
     return CompositeArchRule.of(ports)
         .and(suites)
         .and(generator)
         .and(adapters)
+        .and(codec)
+        .and(generated)
+        .and(identity)
+        .and(policy)
         .and(cryptoPackagesCallNoBannedJdkMethod());
   }
 
@@ -1694,13 +1837,82 @@ class BoundedContextArchitectureTest {
                 .or(constructorOf(E2eSuite.class))
                 .or(constructorOf(SignatureScheme.class))
                 .or(constructorOf(SignatureSet.class))
-                .or(constructorOf(SignatureSet.Member.class)))
+                .or(constructorOf(SignatureSet.Member.class))
+                .or(constructorOf(RootSignatureSet.class)))
         .orShould()
         .dependOnClassesThat()
         .areAssignableTo(SuiteRegistry.Builder.class)
         .because(
             "suites and the registry are composed in im.redpanda.crypto.suite and nowhere else"
                 + " (MS-CA §8.2); constructor calls and constructor references are both covered");
+  }
+
+  /**
+   * T219: the variants of the root choice that take the switch position as an argument exist for
+   * tests. Production code outside {@code EmbeddedRoot} asks the ones that follow the build switch.
+   */
+  static ArchRule theRootSwitchPositionIsChosenByEmbeddedRootOnly() {
+    DescribedPredicate<JavaAccess<?>> takesThePosition =
+        DescribedPredicate.describe(
+            "EmbeddedRoot.choose/forUpdates(boolean, ..)",
+            access ->
+                member(EmbeddedRoot.class, "choose", "forUpdates").test(access)
+                    && access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget target
+                    && !target.getRawParameterTypes().isEmpty()
+                    && target.getRawParameterTypes().get(0).isEquivalentTo(boolean.class));
+    return noClasses()
+        .that()
+        .doNotHaveFullyQualifiedName(EmbeddedRoot.class.getName())
+        .should()
+        .accessTargetWhere(takesThePosition)
+        .because("only the build switch decides which root a build trusts (T219)");
+  }
+
+  @Test
+  void theRootSwitchPositionIsNotChosenByCallers() {
+    theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(productionClasses());
+  }
+
+  @Test
+  void rootChoiceRule_rejectsACallerThatPicksTheSwitchPosition() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(PolicyRootChoiceFixture.class, EmbeddedRoot.class);
+
+    assertThatThrownBy(() -> theRootSwitchPositionIsChosenByEmbeddedRootOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootChoiceFixture.chooseWithTheSwitchOff")
+        .hasMessageContaining("PolicyRootChoiceFixture.updatesWithTheSwitchOn")
+        .hasMessageContaining("PolicyRootChoiceFixture.chooserByReference")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("PolicyRootChoiceFixture.allowed"));
+  }
+
+  @Test
+  void introspectionRule_rejectsAskingARootProfileWhatItIs() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(RootProfileIntrospectionFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(() -> protocolCodeDoesNotAskASuiteWhatItIs().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("RootProfileIntrospectionFixture.nameOfAProfile")
+        .hasMessageContaining("RootProfileIntrospectionFixture.algorithmsOfAProfile");
+  }
+
+  @Test
+  void entryPointRule_rejectsAnEntryPointThatHandsOutARootProfile() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(PolicyRootHolderFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(
+            () ->
+                entryPointsKeepTheirSuiteToThemselves(
+                        List.of(PolicyRootHolderFixture.class.getName()))
+                    .check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootHolderFixture.published")
+        .hasMessageContaining("PolicyRootHolderFixture.profile()");
   }
 
   /**
@@ -1738,6 +1950,7 @@ class BoundedContextArchitectureTest {
                 .or(member(Suite.class, "layer", "name", "id"))
                 .or(member(SignatureScheme.class, "name"))
                 .or(member(SignatureSet.class, "name", "algIds"))
+                .or(member(RootSignatureSet.class, "name", "algIds"))
                 .or(member(SuiteRegistry.class, "algorithmName", "shipped"))
                 .or(ALG_ID_OF_A_CRYPTO_TYPE))
         .because(
@@ -1805,6 +2018,323 @@ class BoundedContextArchitectureTest {
           "im.redpanda.routing.ReverseGarlic", // builds the reply onion
           "im.redpanda.transport.PeerInHandshake"); // the link suite of a handshake
 
+  /**
+   * The classes outside {@code crypto.suite} that refer to {@code Protocol24Suites}. The codecs and
+   * rules of {@code crypto.identity} get the registry as a parameter.
+   */
+  private static final List<String> PROTOCOL_24_ENTRY_POINTS =
+      List.of(
+          "im.redpanda.core.PolicyStartup", // chooses the registry of the node's crypto policy
+          // forNode: chooses the registry and sets of the node's own identity and passes them down
+          "im.redpanda.crypto.identity.OwnIdentity",
+          "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
+
+  /**
+   * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
+   * the two formats whose entries are ordered by that number. Anywhere else the number would let
+   * code branch on an algorithm or a suite by value (§8.2).
+   */
+  private static final List<String> ID_CODECS =
+      List.of(
+          "im.redpanda.crypto.identity.BundleContent",
+          "im.redpanda.crypto.identity.IdentityAnchor",
+          "im.redpanda.crypto.policy.PolicyContent",
+          "im.redpanda.crypto.proto.CryptoProtoCodec");
+
+  static ArchRule idsBecomeNumbersInTheIdCodecsOnly() {
+    return noClasses()
+        .that(
+            DescribedPredicate.describe(
+                "are not an id codec",
+                (JavaClass javaClass) -> !ID_CODECS.contains(javaClass.getName())))
+        .should()
+        .accessTargetWhere(member(CryptoProtoCodec.class, "wireValue", "algId", "suiteId"))
+        .because(
+            "an AlgId or SuiteId as a number is for wire formats only (MS-CA §8.2); add a codec"
+                + " to ID_CODECS on purpose");
+  }
+
+  /**
+   * The state of the node's own identity holds the private seeds of its anchor: outside the two
+   * classes that keep it, only the state file in core touches it.
+   */
+  static ArchRule identityStateIsTouchedByItsStoreOnly() {
+    return noClasses()
+        .that(
+            areNoneOf(
+                IdentityState.class.getName(),
+                OwnIdentity.class.getName(),
+                "im.redpanda.core.IdentityAnchorFile"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of IdentityState",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().isEquivalentTo(IdentityState.class)))
+        .because("its keys are the node's identity; only its store needs them");
+  }
+
+  /**
+   * Writing through the state file adapters would replace the node's identity as surely as writing
+   * the state itself: only the start of the node creates them.
+   */
+  static ArchRule identityFilesAreUsedByTheStartupOnly() {
+    String anchorFile = "im.redpanda.core.IdentityAnchorFile";
+    String cacheFile = "im.redpanda.core.KeyBundleCacheFile";
+    return noClasses()
+        .that(areNoneOf(anchorFile, cacheFile, "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a member of a state file of the identity",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().getName().equals(anchorFile)
+                        || access.getTargetOwner().getName().equals(cacheFile)))
+        .because("they are the node's identity and bundle cache on disk");
+  }
+
+  /**
+   * Choosing the node's algorithms and signing belong to the start of the node, off the selector.
+   */
+  static ArchRule ownIdentityIsRunByItsStartupOnly() {
+    return noClasses()
+        .that(areNoneOf(OwnIdentity.class.getName(), "im.redpanda.core.OwnIdentityStartup"))
+        .should()
+        .accessTargetWhere(member(OwnIdentity.class, "forNode", "refresh"))
+        .because("refresh() signs for over a second and must not run on a network thread");
+  }
+
+  /** The policy and root files and the choice of the root belong to the start of the node. */
+  static ArchRule policyFilesAndRootChoiceAreUsedByTheStartupOnly() {
+    String policyFile = "im.redpanda.core.PolicyFile";
+    String rootFile = "im.redpanda.core.PolicyRootFile";
+    return noClasses()
+        .that(areNoneOf(policyFile, rootFile, "im.redpanda.core.PolicyStartup"))
+        .and()
+        .resideOutsideOfPackage("im.redpanda.crypto.policy")
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a policy file, the root file or EmbeddedRoot.choose",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  return owner.equals(policyFile)
+                      || owner.equals(rootFile)
+                      || (access.getTargetOwner().isEquivalentTo(EmbeddedRoot.class)
+                          && access.getName().equals("choose"));
+                }))
+        .because("they decide what this node trusts and replace its policy on disk");
+  }
+
+  /** NodePolicy logs what becomes of a policy, so nothing else hands one in. */
+  static ArchRule policiesAreAcceptedThroughNodePolicyOnly() {
+    return noClasses()
+        .that(areNoneOf("im.redpanda.core.NodePolicy"))
+        .and()
+        .resideOutsideOfPackage("im.redpanda.crypto.policy")
+        .should()
+        .accessTargetWhere(member(PolicyService.class, "accept"))
+        .because("a new policy goes through im.redpanda.core.NodePolicy");
+  }
+
+  /** The injected test root must never verify updates; exceptions are added on purpose. */
+  static ArchRule theUpdaterDoesNotKnowThePolicyRoot() {
+    return noClasses()
+        .that()
+        .resideInAPackage("im.redpanda.updater..")
+        .should()
+        .dependOnClassesThat(
+            DescribedPredicate.describe(
+                "are the policy root or the node policy",
+                (JavaClass javaClass) ->
+                    List.of(
+                            "im.redpanda.crypto.policy.TrustedRoot",
+                            "im.redpanda.crypto.policy.EmbeddedRoot",
+                            "im.redpanda.crypto.policy.RootProfile",
+                            "im.redpanda.crypto.policy.PolicyService",
+                            "im.redpanda.core.PolicyRootFile",
+                            "im.redpanda.core.PolicyStartup",
+                            "im.redpanda.core.NodePolicy")
+                        .contains(javaClass.getName())));
+  }
+
+  /**
+   * A policy built beside the startup would trust a root of its own: the service and the node
+   * policy are built by the startup only, the root and its profile by the root file only. The
+   * signing rules of the operator's tool build a profile from the keys it signs with, never a root.
+   */
+  static ArchRule thePolicyAndItsRootAreBuiltInOnePlaceEach() {
+    return noClasses()
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "builds a policy or a root outside its place",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String origin = access.getOriginOwner().getName();
+                  boolean constructor = access.getName().equals("<init>");
+                  if (constructor
+                      && (owner.equals("im.redpanda.core.NodePolicy")
+                          || owner.equals(PolicyService.class.getName()))) {
+                    return !origin.equals("im.redpanda.core.PolicyStartup");
+                  }
+                  if (owner.equals(RootProfile.class.getName()) && access.getName().equals("of")) {
+                    return !origin.equals("im.redpanda.core.PolicyRootFile")
+                        && !origin.equals(PolicySigning.class.getName());
+                  }
+                  return constructor
+                      && owner.equals(TrustedRoot.class.getName())
+                      && !origin.equals("im.redpanda.core.PolicyRootFile");
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
+  /** The test root setting and the wiring of the policy stay with the start of the node. */
+  static ArchRule thePolicyIsWiredByTheStartupOnly() {
+    String startup = "im.redpanda.core.PolicyStartup";
+    return noClasses()
+        .that(areNoneOf(startup, "im.redpanda.ops.Settings"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is the test root setting, the policy of the context or a start with choices",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String name = access.getName();
+                  return owner.equals("im.redpanda.ops.Settings") && name.equals("TEST_ROOT")
+                      || owner.equals("im.redpanda.core.ServerContext")
+                          && name.equals("setNodePolicy")
+                      || isStartOfThePolicy(access)
+                          && !(access.getOriginOwner().getName().equals("im.redpanda.App")
+                              && parameterCount(access) == 1);
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
+  private static boolean isStartOfThePolicy(JavaAccess<?> access) {
+    return access.getTargetOwner().getName().equals("im.redpanda.core.PolicyStartup")
+        && access.getName().equals("start");
+  }
+
+  private static int parameterCount(JavaAccess<?> access) {
+    return ((AccessTarget.CodeUnitAccessTarget) access.getTarget()).getRawParameterTypes().size();
+  }
+
+  private static List<String> targetsOf(Class<?> type) {
+    return productionClasses().get(type.getName()).getAccessesFromSelf().stream()
+        .map(access -> access.getTargetOwner().getSimpleName() + "." + access.getName())
+        .toList();
+  }
+
+  private static int lineOfTheCall(Class<?> origin, String target) {
+    return productionClasses().get(origin.getName()).getAccessesFromSelf().stream()
+        .filter(a -> (a.getTargetOwner().getSimpleName() + "." + a.getName()).equals(target))
+        .mapToInt(JavaAccess::getLineNumber)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  @Test
+  void theStartOfTheNodeWiresThePolicy() {
+    // no test sees these calls: the switch is off on main and the other tests pass their own
+    assertThat(targetsOf(App.class))
+        .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+    // the start of the policy looks at the switch of the context, so it has to be set before
+    assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
+        .isLessThan(lineOfTheCall(App.class, "PolicyStartup.start"));
+    assertThat(targetsOf(PolicyStartup.class))
+        .contains(
+            "PolicyStartup.chooseByTheSwitch",
+            "EmbeddedRoot.choose",
+            "Settings.TEST_ROOT",
+            "Protocol24Suites.registry");
+  }
+
+  @Test
+  void thePolicyStaysWithItsAdaptersInCore() {
+    policyFilesAndRootChoiceAreUsedByTheStartupOnly().check(productionClasses());
+    policiesAreAcceptedThroughNodePolicyOnly().check(productionClasses());
+    theUpdaterDoesNotKnowThePolicyRoot().check(productionClasses());
+    thePolicyIsWiredByTheStartupOnly().check(productionClasses());
+    thePolicyAndItsRootAreBuiltInOnePlaceEach().check(productionClasses());
+  }
+
+  @Test
+  void thePolicyRulesDetectAnotherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(PolicyAccessFixture.class);
+    JavaClasses updater = new ClassFileImporter().importClasses(PolicyRootReachFixture.class);
+
+    assertThatThrownBy(() -> policyFilesAndRootChoiceAreUsedByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.overwrite")
+        .hasMessageContaining("PolicyAccessFixture.read")
+        .hasMessageContaining("PolicyAccessFixture.choose");
+    assertThatThrownBy(() -> policiesAreAcceptedThroughNodePolicyOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.accept");
+    assertThatThrownBy(() -> theUpdaterDoesNotKnowThePolicyRoot().check(updater))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TrustedRoot")
+        .hasMessageContaining("EmbeddedRoot")
+        .hasMessageContaining("PolicyRootFile")
+        .hasMessageContaining("NodePolicy")
+        .hasMessageContaining("RootProfile")
+        .hasMessageContaining("PolicyService")
+        .hasMessageContaining("PolicyStartup");
+    assertThatThrownBy(() -> thePolicyIsWiredByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.testRoot")
+        .hasMessageContaining("PolicyAccessFixture.replace")
+        .hasMessageContaining("PolicyAccessFixture.startAgain")
+        .hasMessageContaining("PolicyAccessFixture.startWithAChoiceOfItsOwn");
+    assertThatThrownBy(() -> thePolicyAndItsRootAreBuiltInOnePlaceEach().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.wrap")
+        .hasMessageContaining("PolicyAccessFixture.serve")
+        .hasMessageContaining("PolicyAccessFixture.trust")
+        .hasMessageContaining("PolicyAccessFixture.profile");
+  }
+
+  private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
+    List<String> allowed = List.of(topLevelClasses);
+    return DescribedPredicate.describe(
+        "are none of " + allowed,
+        (JavaClass javaClass) -> {
+          JavaClass topLevel = javaClass;
+          while (topLevel.getEnclosingClass().isPresent()) {
+            topLevel = topLevel.getEnclosingClass().get();
+          }
+          return !allowed.contains(topLevel.getName());
+        });
+  }
+
+  @Test
+  void theOwnIdentityStaysWithItsAdaptersInCore() {
+    identityStateIsTouchedByItsStoreOnly().check(productionClasses());
+    identityFilesAreUsedByTheStartupOnly().check(productionClasses());
+    ownIdentityIsRunByItsStartupOnly().check(productionClasses());
+  }
+
+  @Test
+  void theOwnIdentityRulesDetectAnotherClass() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(OwnIdentityAccessFixture.class, OwnIdentity.class, IdentityState.class);
+
+    assertThatThrownBy(() -> identityStateIsTouchedByItsStoreOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.anchorKeys")
+        .hasMessageContaining("OwnIdentityAccessFixture.sigKeys");
+    assertThatThrownBy(() -> identityFilesAreUsedByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.overwrite")
+        .hasMessageContaining("KeyBundleCacheFile");
+    assertThatThrownBy(() -> ownIdentityIsRunByItsStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("OwnIdentityAccessFixture.create")
+        .hasMessageContaining("OwnIdentityAccessFixture.sign");
+  }
+
   /** Codecs that take their suite as a parameter (PLAN §2.9) and so must never be entry points. */
   private static final List<String> SUITE_PARAMETERISED_CODECS =
       List.of(
@@ -1818,6 +2348,10 @@ class BoundedContextArchitectureTest {
    * class.
    */
   static SortedSet<String> classesThatPickTheirSuiteThemselves(JavaClasses classes) {
+    return classesThatName(Protocol23Suites.class, classes);
+  }
+
+  private static SortedSet<String> classesThatName(Class<?> accessor, JavaClasses classes) {
     SortedSet<String> result = new TreeSet<>();
     for (JavaClass javaClass : classes) {
       if (javaClass.getPackageName().equals("im.redpanda.crypto.suite")) {
@@ -1825,8 +2359,7 @@ class BoundedContextArchitectureTest {
       }
       boolean namesTheAccessor =
           javaClass.getDirectDependenciesFromSelf().stream()
-              .anyMatch(
-                  dependency -> dependency.getTargetClass().isEquivalentTo(Protocol23Suites.class));
+              .anyMatch(dependency -> dependency.getTargetClass().isEquivalentTo(accessor));
       if (namesTheAccessor) {
         JavaClass topLevel = javaClass;
         while (topLevel.getEnclosingClass().isPresent()) {
@@ -2041,7 +2574,15 @@ class BoundedContextArchitectureTest {
   private static JavaClasses cryptoClassesWith(Class<?>... offenderAndTargets) {
     List<Class<?>> classes =
         new ArrayList<>(
-            List.of(AlgId.class, LinkSuite.class, CryptoRegistry.class, BcAlgorithmProvider.class));
+            List.of(
+                AlgId.class,
+                LinkSuite.class,
+                CryptoRegistry.class,
+                BcAlgorithmProvider.class,
+                CryptoProtoCodec.class,
+                KeyBundle.class,
+                BundleContent.class,
+                RootProfile.class));
     classes.addAll(List.of(offenderAndTargets));
     return new ClassFileImporter().importClasses(classes);
   }
@@ -2159,6 +2700,50 @@ class BoundedContextArchitectureTest {
                 assertThat(e.getMessage())
                     .as("drawing from a handed-in SecureRandom is fine")
                     .doesNotContain("allowedDraw"));
+  }
+
+  @Test
+  void cryptoRule_rejectsASchemaClassThatReachesIntoAContextOrALibrary() {
+    JavaClasses offender = cryptoClassesWith(ProtoCodecDependencyFixture.class, Peer.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(ProtoCodecDependencyFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName())
+        .hasMessageContaining("org.bouncycastle.crypto.digests.SHA256Digest")
+        .hasMessageContaining("java.io.InputStream")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + CryptoProtoCodec.class.getName()));
+  }
+
+  @Test
+  void cryptoRule_rejectsAnIdentityClassThatReachesIntoAContextAnAdapterOrALibrary() {
+    JavaClasses offender =
+        cryptoClassesWith(IdentityLibraryFixture.class, Peer.class, BcAlgorithmProvider.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(IdentityLibraryFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName())
+        .hasMessageContaining("org.bouncycastle.crypto.digests.SHA256Digest")
+        .hasMessageContaining("com.google.protobuf.CodedInputStream")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + BundleContent.class.getName()));
+  }
+
+  @Test
+  void cryptoRule_rejectsAPolicyClassThatReachesIntoAContextAnAdapterOrALibrary() {
+    JavaClasses offender =
+        cryptoClassesWith(PolicyLibraryFixture.class, Peer.class, BcAlgorithmProvider.class);
+
+    assertThatThrownBy(() -> cryptoPackagesFollowTheirDependencyTable().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(PolicyLibraryFixture.class.getName())
+        .hasMessageContaining(Peer.class.getName())
+        .hasMessageContaining("org.bouncycastle.crypto.digests.SHA256Digest")
+        .hasMessageContaining("com.google.protobuf.CodedInputStream")
+        .satisfies(
+            e -> assertThat(e.getMessage()).doesNotContain("<" + RootProfile.class.getName()));
   }
 
   @Test
@@ -2457,6 +3042,17 @@ class BoundedContextArchitectureTest {
   }
 
   @Test
+  void compositionRule_rejectsARootProfileBuiltInThePolicyPackage() {
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(PolicyRootProfileFixture.class, RootSignatureSet.class);
+
+    assertThatThrownBy(() -> suitesAndRegistriesAreComposedInCryptoSuiteOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootProfileFixture.profileOfItsOwn");
+  }
+
+  @Test
   void protocolCodeDoesNotAskASuiteWhatItIs_norBranchOnTheLayer() {
     CompositeArchRule.of(protocolCodeDoesNotAskASuiteWhatItIs())
         .and(nothingOutsideTheCryptoCoreBranchesOnTheLayer())
@@ -2711,6 +3307,37 @@ class BoundedContextArchitectureTest {
     assertThat(classesThatPickTheirSuiteThemselves(offender))
         .as("the fixture is found; the codec and crypto.suite itself are not")
         .containsExactly(RoutingCryptoFixture.class.getName());
+  }
+
+  @Test
+  void onlyThePinnedClassesPickTheirProtocol24SuiteThemselves() {
+    assertThat(classesThatName(Protocol24Suites.class, productionClasses()))
+        .as(
+            "classes outside crypto.suite that refer to Protocol24Suites: pass the registry or the"
+                + " set down, or add the class to PROTOCOL_24_ENTRY_POINTS on purpose")
+        .containsExactlyElementsOf(PROTOCOL_24_ENTRY_POINTS);
+  }
+
+  @Test
+  void protocol24Rule_seesACryptoClassThatPicksItsRegistry() {
+    assertThat(classesThatName(Protocol24Suites.class, cryptoClassesWith(IdByValueFixture.class)))
+        .containsExactly(IdByValueFixture.class.getName());
+  }
+
+  @Test
+  void idsBecomeNumbersInTheIdCodecsOnlyInProduction() {
+    idsBecomeNumbersInTheIdCodecsOnly().check(productionClasses());
+  }
+
+  @Test
+  void idNumberRule_rejectsACryptoClassThatBranchesOnTheNumberOfAnId() {
+    JavaClasses offender = cryptoClassesWith(IdByValueFixture.class);
+
+    assertThatThrownBy(() -> idsBecomeNumbersInTheIdCodecsOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining(IdByValueFixture.class.getName())
+        .hasMessageContaining("wireValue")
+        .hasMessageContaining("algId");
   }
 
   @Test
@@ -3029,23 +3656,38 @@ class BoundedContextArchitectureTest {
    * The JDK classes the crypto packages use (outside {@code im.redpanda..}), less what the adapters
    * take of their libraries ({@link #ADAPTER_LIBRARY_CLASSES}) and what the registry generator
    * takes for its files ({@link #REGISTRY_GENERATOR_IO_CLASSES}): what {@link #PURE_JDK_CLASSES}
-   * must be. The second and third sets come out of the same pass.
+   * must be. The other sets come out of the same pass; protobuf, the library of the schema package,
+   * is in none of them.
    */
   record CryptoDependencies(
-      SortedSet<String> pure, SortedSet<String> adapterLibrary, SortedSet<String> generatorIo) {}
+      SortedSet<String> pure,
+      SortedSet<String> adapterLibrary,
+      SortedSet<String> generatorIo,
+      SortedSet<String> generatedProto) {}
 
   static CryptoDependencies cryptoDependencies(JavaClasses classes) {
     CryptoDependencies result =
-        new CryptoDependencies(new TreeSet<>(), new TreeSet<>(), new TreeSet<>());
+        new CryptoDependencies(new TreeSet<>(), new TreeSet<>(), new TreeSet<>(), new TreeSet<>());
     for (JavaClass javaClass : classes) {
       if (!resideInAPackage(CRYPTO_CORE).test(javaClass)) {
         continue;
       }
       boolean adapter = resideInAPackage(ADAPTERS).test(javaClass);
       boolean generator = REGISTRY_GENERATOR.test(javaClass);
+      boolean schema = resideInAPackage("im.redpanda.crypto.proto").test(javaClass);
+      boolean protoc = GENERATED_PROTO.test(javaClass);
+      boolean identity =
+          resideInAnyPackage("im.redpanda.crypto.identity", "im.redpanda.crypto.policy")
+              .test(javaClass);
       for (JavaClass target : foreignDependencies(javaClass)) {
         String name = target.getName();
-        if (adapter && !PURE_JDK_CLASSES.contains(name)) {
+        if (schema && target.getPackageName().equals(PROTOBUF)
+            || identity && name.equals(PROTOBUF_BYTE_STRING)) {
+          continue;
+        }
+        if (protoc && !PURE_JDK_CLASSES.contains(name)) {
+          result.generatedProto().add(name);
+        } else if (adapter && !PURE_JDK_CLASSES.contains(name)) {
           result.adapterLibrary().add(name);
         } else if (generator && !PURE_JDK_CLASSES.contains(name)) {
           result.generatorIo().add(name);
@@ -3601,7 +4243,100 @@ class BoundedContextArchitectureTest {
               members(KeyPair.class, "publicKey()", "privateKey()"),
               members(PublicKey.class, "bytes()"),
               members(PrivateKey.class, "bytes()"),
-              members(BcProviderRegistration.class, "ensureRegistered()"))
+              // KademliaId.fromFingerprint cuts the routing id from a fingerprint
+              members(Fingerprint.class, "bytes()"),
+              members(BcProviderRegistration.class, "ensureRegistered()"),
+              // T218: OwnIdentityStartup runs the node's own identity; the two state file adapters
+              // in core map the port types, whose keys are opaque bytes, to JSON and back
+              members(OwnIdentity.class, "forNode(UnixClock, IdentityStore)", "refresh()"),
+              members(
+                  IdentityState.class,
+                  "<init>(List, byte[], long, List, List, byte[])",
+                  "anchorKeys()",
+                  "powNonce()",
+                  "seq()",
+                  "sigKeys()",
+                  "kemKeys()",
+                  "signedBundle()"),
+              members(BundleCacheSnapshot.class, "<init>(List)", "entries()"),
+              members(
+                  BundleCacheSnapshot.Entry.class,
+                  "<init>(byte[], long, byte[], long, byte[])",
+                  "fingerprint()",
+                  "seq()",
+                  "bundleHash()",
+                  "keepUntil()",
+                  "signedBundle()"),
+              members(StoreException.class, "<init>(String)", "<init>(String, Throwable)"),
+              // T219: the start of the node chooses the root, NodePolicy runs the policy service
+              // and logs epochs and layers; the two file adapters map opaque bytes
+              members(Protocol24Suites.class, "registry()"),
+              members(EmbeddedRoot.class, "choose(Supplier, Supplier)"),
+              members(
+                  PolicyService.class,
+                  "<init>(SuiteRegistry, TrustedRoot, PolicyStore)",
+                  "accept(byte[])",
+                  "current()",
+                  "equivocation()",
+                  "provenEquivocation()",
+                  "signedPolicy()",
+                  "storedPolicy()",
+                  "storedRejection()",
+                  "unusableLayers()"),
+              members(AppliedPolicy.class, "epoch()"),
+              members(Equivocation.class, "epoch()", "proven()"),
+              members(PolicyResult.class, "decision()"),
+              members(
+                  PolicyDecision.class,
+                  "APPLIED",
+                  "BELOW_FLOOR",
+                  "MALFORMED",
+                  "NOT_STORED",
+                  "TOO_LARGE",
+                  "WRONG_ROOT"),
+              members(
+                  StoredPolicy.class,
+                  "IN_USE",
+                  "NONE",
+                  "OUTDATED",
+                  "REJECTED",
+                  "UNREADABLE",
+                  "UNSUPPORTED"),
+              members(
+                  PolicyStoreException.class,
+                  "<init>(String)",
+                  "<init>(String, Throwable)",
+                  "getCause()",
+                  "getMessage()"),
+              members(TrustedRoot.class, "<init>(RootProfile, long, byte[])", "profile()"),
+              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"),
+              // T219: the operator's tool hands names and encoded keys to the signing rules and
+              // gets bytes and lines of text back
+              members(PolicyDraft.class, "<init>(long, List, List)"),
+              members(PolicyDraft.Rule.class, "<init>(String, String, long)"),
+              members(
+                  PolicySigning.class,
+                  "sign(SuiteRegistry, RootKeys, Request)",
+                  "requireKeys(SuiteRegistry, RootKeys)",
+                  "verify(SuiteRegistry, int, List, byte[])",
+                  "signedEpoch(SuiteRegistry, PublicRoot, byte[])",
+                  "describe(SuiteRegistry, byte[])"),
+              members(
+                  PolicySigning.RootKeys.class,
+                  "<init>(int, List, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
+              members(
+                  PolicySigning.PublicRoot.class,
+                  "<init>(int, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
+              members(
+                  PolicySigning.Request.class,
+                  "<init>(PolicyDraft, long, Optional, Optional, Optional, boolean, PolicyDraft,"
+                      + " long, boolean, boolean)"),
+              members(
+                  PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 
@@ -3696,7 +4431,8 @@ class BoundedContextArchitectureTest {
                           OnionSuite.class,
                           E2eSuite.class,
                           SignatureScheme.class,
-                          SignatureSet.class),
+                          SignatureSet.class,
+                          RootSignatureSet.class),
                       PORTS.stream())
                   .anyMatch(javaClass::isAssignableTo));
 
@@ -4442,6 +5178,9 @@ class BoundedContextArchitectureTest {
     assertThat(crypto.generatorIo())
         .as("what the registry generator needs beyond the pure JDK")
         .containsExactlyInAnyOrderElementsOf(REGISTRY_GENERATOR_IO_CLASSES);
+    assertThat(crypto.generatedProto())
+        .as("what protoc's output needs beyond the pure JDK")
+        .containsExactlyInAnyOrderElementsOf(GENERATED_PROTO_JDK_CLASSES);
   }
 
   /** The functions behind the exactness checks see a new package or class, and miss a stale one. */

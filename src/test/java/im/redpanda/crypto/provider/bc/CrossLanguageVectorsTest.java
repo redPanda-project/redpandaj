@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -64,11 +65,15 @@ class CrossLanguageVectorsTest {
   static final String SIG_S_H_FILE = "signature-block-S-H.json";
   static final String SIG_S_C_FILE = "signature-block-S-C.json";
 
+  private static final String DART_KEM_FILE = "kem-0x0120-dart.json";
+  private static final String DART_KEM_FILE_SHA256 =
+      "8e770a3d3c3e60a4685b7d883a345791cae42d6588ddc008af9bac45596933a3";
+
   private static final String S1_VECTORS = "/vectors/rp-mlkem1024-x25519/vectors.json";
 
   private static final HexFormat HEX = HexFormat.of();
   private static final Gson GSON =
-      new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+      new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().serializeNulls().create();
   private static final byte[] NO_LABEL = new byte[0];
 
   /**
@@ -179,10 +184,6 @@ class CrossLanguageVectorsTest {
     for (int i = 0; i < vectors.size(); i++) {
       JsonObject v = vectors.get(i).getAsJsonObject();
       String id = "vector " + i;
-      byte[] seed = hex(v, "seed");
-      byte[] ek = hex(v, "ek");
-      byte[] ct = hex(v, "ct");
-      byte[] ss = hex(v, "ss");
 
       if (i < s1.size()) {
         JsonObject original = s1.get(i);
@@ -195,43 +196,78 @@ class CrossLanguageVectorsTest {
       } else {
         int index = i - s1.size();
         assertThat(v.get("source").getAsString()).isEqualTo("generated");
-        assertThat(seed).isEqualTo(derive(KEM_FILE, "seed", index, 32));
+        assertThat(hex(v, "seed")).isEqualTo(derive(KEM_FILE, "seed", index, 32));
         assertThat(hex(v, "m")).isEqualTo(derive(KEM_FILE, "m", index, 32));
         assertThat(hex(v, "sk_e")).isEqualTo(derive(KEM_FILE, "sk_e", index, 32));
       }
 
-      // The intermediates, each stage independently of the adapter (BouncyCastle directly).
-      assertThat(hex(v, "e")).as(id + " e").isEqualTo(shake256(seed, 96));
-      byte[] ekX = Arrays.copyOfRange(ek, ML_KEM_CT_LENGTH, KEM_LENGTH);
-      byte[] ctX = Arrays.copyOfRange(ct, ML_KEM_CT_LENGTH, KEM_LENGTH);
-      assertThat(hex(v, "ek_x")).as(id + " ek_x").isEqualTo(ekX);
-      assertThat(hex(v, "ek_x")).isEqualTo(x25519Base(Arrays.copyOfRange(hex(v, "e"), 64, 96)));
-      assertThat(hex(v, "ss_m")).as(id + " ss_m").isEqualTo(mlKemSecret(ek, hex(v, "m")));
-      assertThat(hex(v, "ss_x")).as(id + " ss_x").isEqualTo(x25519(hex(v, "sk_e"), ekX));
-      assertThat(x25519Base(hex(v, "sk_e"))).as(id + " ct_x").isEqualTo(ctX);
-      assertThat(combine(hex(v, "ss_m"), hex(v, "ss_x"), ct, ek)).as(id + " ss").isEqualTo(ss);
-
-      KeyPair keys = kem.deriveKeyPair(seed, NO_LABEL);
-      assertThat(keys.publicKey().bytes()).as(id + " ek").isEqualTo(ek);
-      FixedDraws draws = new FixedDraws(hex(v, "m"), hex(v, "sk_e"));
-      Encapsulation enc = new BcMlKem1024X25519(draws).encapsulate(kem.publicKey(ek));
-      assertThat(draws.exhausted()).isTrue();
-      assertThat(enc.ciphertext()).as(id + " ct").isEqualTo(ct);
-      assertThat(enc.sharedSecret()).as(id + " ss").isEqualTo(ss);
-      assertThat(kem.decapsulate(keys.privateKey(), ct)).as(id).isEqualTo(ss);
-
-      assertThat(hex(v, "ct_bad")).isEqualTo(flip(ct, CT_BAD_INDEX, CT_BAD_MASK));
-      assertThat(kem.decapsulate(keys.privateKey(), hex(v, "ct_bad")))
-          .as(id + " ct_bad")
-          .isEqualTo(hex(v, "ss_bad"))
-          .isNotEqualTo(ss);
-      assertThat(hex(v, "ct_bad_x")).isEqualTo(flip(ct, CT_BAD_X_INDEX, CT_BAD_X_MASK));
-      assertThat(kem.decapsulate(keys.privateKey(), hex(v, "ct_bad_x")))
-          .as(id + " ct_bad_x")
-          .isEqualTo(hex(v, "ss_bad_x"))
-          .isNotEqualTo(ss)
-          .isNotEqualTo(hex(v, "ss_bad"));
+      checkKemVector(id, v, kem);
     }
+  }
+
+  /** The vectors the Dart adapter generated: encapsulation builds bytes on the sending side. */
+  @Test
+  void dartKemFile_everyVectorVerifiesThroughTheAdapter() throws Exception {
+    assertThat(
+            HEX.formatHex(
+                MessageDigest.getInstance("SHA-256")
+                    .digest(resource(DART_KEM_FILE).getBytes(StandardCharsets.UTF_8))))
+        .isEqualTo(DART_KEM_FILE_SHA256);
+    JsonObject root = parse(DART_KEM_FILE);
+    assertThat(root.get("formatVersion").getAsInt()).isEqualTo(1);
+    assertThat(root.get("algId").getAsString()).isEqualTo("0120");
+    assertThat(root.getAsJsonArray("errors")).isEmpty();
+    BcMlKem1024X25519 kem = new BcMlKem1024X25519();
+    JsonArray vectors = root.getAsJsonArray("vectors");
+    assertThat(vectors).hasSize(8);
+    for (int i = 0; i < vectors.size(); i++) {
+      JsonObject v = vectors.get(i).getAsJsonObject();
+      assertThat(v.get("source").getAsString()).isEqualTo("dart");
+      assertThat(hex(v, "seed")).isEqualTo(derive(DART_KEM_FILE, "seed", i, 32));
+      assertThat(hex(v, "m")).isEqualTo(derive(DART_KEM_FILE, "m", i, 32));
+      assertThat(hex(v, "sk_e")).isEqualTo(derive(DART_KEM_FILE, "sk_e", i, 32));
+      checkKemVector("dart vector " + i, v, kem);
+    }
+  }
+
+  private static void checkKemVector(String id, JsonObject v, BcMlKem1024X25519 kem)
+      throws GeneralSecurityException {
+    byte[] seed = hex(v, "seed");
+    byte[] ek = hex(v, "ek");
+    byte[] ct = hex(v, "ct");
+    byte[] ss = hex(v, "ss");
+
+    // The intermediates, each stage independently of the adapter (BouncyCastle directly).
+    assertThat(hex(v, "e")).as(id + " e").isEqualTo(shake256(seed, 96));
+    byte[] ekX = Arrays.copyOfRange(ek, ML_KEM_CT_LENGTH, KEM_LENGTH);
+    byte[] ctX = Arrays.copyOfRange(ct, ML_KEM_CT_LENGTH, KEM_LENGTH);
+    assertThat(hex(v, "ek_x")).as(id + " ek_x").isEqualTo(ekX);
+    assertThat(hex(v, "ek_x")).isEqualTo(x25519Base(Arrays.copyOfRange(hex(v, "e"), 64, 96)));
+    assertThat(hex(v, "ss_m")).as(id + " ss_m").isEqualTo(mlKemSecret(ek, hex(v, "m")));
+    assertThat(hex(v, "ss_x")).as(id + " ss_x").isEqualTo(x25519(hex(v, "sk_e"), ekX));
+    assertThat(x25519Base(hex(v, "sk_e"))).as(id + " ct_x").isEqualTo(ctX);
+    assertThat(combine(hex(v, "ss_m"), hex(v, "ss_x"), ct, ek)).as(id + " ss").isEqualTo(ss);
+
+    KeyPair keys = kem.deriveKeyPair(seed, NO_LABEL);
+    assertThat(keys.publicKey().bytes()).as(id + " ek").isEqualTo(ek);
+    FixedDraws draws = new FixedDraws(hex(v, "m"), hex(v, "sk_e"));
+    Encapsulation enc = new BcMlKem1024X25519(draws).encapsulate(kem.publicKey(ek));
+    assertThat(draws.exhausted()).isTrue();
+    assertThat(enc.ciphertext()).as(id + " ct").isEqualTo(ct);
+    assertThat(enc.sharedSecret()).as(id + " ss").isEqualTo(ss);
+    assertThat(kem.decapsulate(keys.privateKey(), ct)).as(id).isEqualTo(ss);
+
+    assertThat(hex(v, "ct_bad")).isEqualTo(flip(ct, CT_BAD_INDEX, CT_BAD_MASK));
+    assertThat(kem.decapsulate(keys.privateKey(), hex(v, "ct_bad")))
+        .as(id + " ct_bad")
+        .isEqualTo(hex(v, "ss_bad"))
+        .isNotEqualTo(ss);
+    assertThat(hex(v, "ct_bad_x")).isEqualTo(flip(ct, CT_BAD_X_INDEX, CT_BAD_X_MASK));
+    assertThat(kem.decapsulate(keys.privateKey(), hex(v, "ct_bad_x")))
+        .as(id + " ct_bad_x")
+        .isEqualTo(hex(v, "ss_bad_x"))
+        .isNotEqualTo(ss)
+        .isNotEqualTo(hex(v, "ss_bad"));
   }
 
   @Test
@@ -481,6 +517,8 @@ class CrossLanguageVectorsTest {
     files.put(KEM_FILE, render(kemFile()));
     files.put(SIG_S_H_FILE, render(signatureFile("S-H", SIG_S_H_FILE)));
     files.put(SIG_S_C_FILE, render(signatureFile("S-C", SIG_S_C_FILE)));
+    files.putAll(IdentityVectorsTest.generate());
+    files.putAll(PolicyVectorsTest.generate());
     return files;
   }
 
@@ -1222,15 +1260,15 @@ class CrossLanguageVectorsTest {
     }
   }
 
-  private static String render(JsonObject root) {
+  static String render(JsonObject root) {
     return GSON.toJson(root) + "\n";
   }
 
-  private static JsonObject parse(String file) {
+  static JsonObject parse(String file) {
     return JsonParser.parseString(resource(file)).getAsJsonObject();
   }
 
-  private static String resource(String file) {
+  static String resource(String file) {
     String path = "/" + RESOURCE_DIR + "/" + file;
     try (InputStream in = CrossLanguageVectorsTest.class.getResourceAsStream(path)) {
       if (in == null) {
@@ -1256,7 +1294,7 @@ class CrossLanguageVectorsTest {
     }
   }
 
-  private static byte[] hex(JsonObject object, String field) {
+  static byte[] hex(JsonObject object, String field) {
     return HEX.parseHex(object.get(field).getAsString());
   }
 

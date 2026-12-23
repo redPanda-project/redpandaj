@@ -1,9 +1,11 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.Verifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -11,10 +13,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 /**
- * The registry rows a build ships: suites per layer, the signature scheme, the named signature sets
- * and anchor sets, and the names of the algorithms they use. Immutable and safe for concurrent use.
+ * The registry rows a build ships: suites per layer, the signature scheme, the named signature
+ * sets, anchor sets and root profiles, and the names of the algorithms they use. Immutable and safe
+ * for concurrent use.
  *
  * <p><b>Unknown ids.</b> The lookups return an empty {@link Optional} instead of throwing. A suite
  * id that reaches a lookup comes from the wire — a peer's offer, a suite-tagged object — so "this
@@ -37,6 +41,9 @@ public final class SuiteRegistry {
   private final Map<String, SignatureSet> anchorSets;
   private final Map<AlgId, String> algorithmNames;
   private final Map<String, Digest> fixedPurpose;
+  private final BundleLimits bundleLimits;
+  private final Map<Integer, RootSignatureSet> rootProfiles;
+  private final PolicyLimits policyLimits;
   private final List<Suite> suites;
 
   private SuiteRegistry(Builder builder) {
@@ -48,6 +55,9 @@ public final class SuiteRegistry {
     this.anchorSets = Collections.unmodifiableMap(new LinkedHashMap<>(builder.anchorSets));
     this.algorithmNames = Collections.unmodifiableMap(new LinkedHashMap<>(builder.algorithmNames));
     this.fixedPurpose = Collections.unmodifiableMap(new LinkedHashMap<>(builder.fixedPurpose));
+    this.bundleLimits = builder.bundleLimits;
+    this.rootProfiles = Collections.unmodifiableMap(new LinkedHashMap<>(builder.rootProfiles));
+    this.policyLimits = builder.policyLimits;
     List<Suite> all = new ArrayList<>();
     all.addAll(link.values());
     all.addAll(onion.values());
@@ -102,6 +112,73 @@ public final class SuiteRegistry {
     return Optional.ofNullable(anchorSets.get(Objects.requireNonNull(name, "name")));
   }
 
+  /**
+   * The anchor set whose algorithms are exactly these, given in ascending order, or empty if there
+   * is none (SPEC-crypto-agility §3.1 rule (b)).
+   */
+  public Optional<SignatureSet> anchorSetOf(List<AlgId> ascendingAlgIds) {
+    return anchorSets.values().stream()
+        .filter(set -> set.algIds().equals(ascendingAlgIds))
+        .findFirst();
+  }
+
+  /**
+   * The verifying half of a signature algorithm that a signature or anchor set of this registry
+   * uses, or empty.
+   */
+  public Optional<Verifier> verifier(AlgId algId) {
+    return Stream.concat(signatureSets.values().stream(), anchorSets.values().stream())
+        .flatMap(set -> set.members().stream())
+        .filter(member -> member.algId().equals(algId))
+        .map(SignatureSet.Member::verifier)
+        .findFirst();
+  }
+
+  /** The key agreement of an ONION row with this algorithm (a static hop key), or empty. */
+  public Optional<DiffieHellman> onionKeyAgreement(AlgId algId) {
+    return onion.values().stream()
+        .map(OnionSuite::keyAgreement)
+        .filter(port -> port.algId().equals(algId))
+        .findFirst();
+  }
+
+  /**
+   * The limits and lifetimes of key bundles.
+   *
+   * @throws IllegalStateException if this registry was built without them
+   */
+  public BundleLimits bundleLimits() {
+    if (bundleLimits == null) {
+      throw new IllegalStateException("crypto registry: no bundle limits registered");
+    }
+    return bundleLimits;
+  }
+
+  /**
+   * The algorithms of the root profile with this id, or empty if this registry does not ship it
+   * (the id comes from a policy, so this is an ordinary outcome).
+   */
+  public Optional<RootSignatureSet> rootProfile(int id) {
+    return Optional.ofNullable(rootProfiles.get(id));
+  }
+
+  /**
+   * The limits of signed policies.
+   *
+   * @throws IllegalStateException if this registry was built without them
+   */
+  public PolicyLimits policyLimits() {
+    if (policyLimits == null) {
+      throw new IllegalStateException("crypto registry: no policy limits registered");
+    }
+    return policyLimits;
+  }
+
+  /** Every root profile, in registry order. */
+  Map<Integer, RootSignatureSet> rootProfiles() {
+    return rootProfiles;
+  }
+
   /** Every signature set, in registry order; for the generated registry files. */
   Map<String, SignatureSet> signatureSets() {
     return signatureSets;
@@ -152,13 +229,17 @@ public final class SuiteRegistry {
     private final Map<String, SignatureSet> signatureSets = new LinkedHashMap<>();
     private final Map<String, SignatureSet> anchorSets = new LinkedHashMap<>();
     private SignatureScheme signature;
+    private BundleLimits bundleLimits;
+    private final Map<Integer, RootSignatureSet> rootProfiles = new LinkedHashMap<>();
+    private PolicyLimits policyLimits;
     private boolean testOnlySuitesAllowed;
 
     private Builder() {}
 
     /**
      * Takes over every row, the signature scheme, the signature and anchor sets, the fixed-purpose
-     * digests and the algorithm names of another registry.
+     * digests, the algorithm names, the bundle and policy limits and the root profiles of another
+     * registry.
      */
     public Builder from(SuiteRegistry registry) {
       registry.signatureSets.values().forEach(this::signatureSet);
@@ -168,6 +249,9 @@ public final class SuiteRegistry {
       registry.e2e.values().forEach(this::e2e);
       registry.algorithmNames.forEach(this::algorithm);
       registry.fixedPurpose.forEach(this::fixedPurpose);
+      this.bundleLimits = registry.bundleLimits;
+      registry.rootProfiles.values().forEach(this::rootProfile);
+      this.policyLimits = registry.policyLimits;
       return signature(registry.signature);
     }
 
@@ -196,6 +280,38 @@ public final class SuiteRegistry {
      */
     public Builder e2e(E2eSuite suite) {
       return add(e2e, suite);
+    }
+
+    /** Sets the limits and lifetimes of key bundles. */
+    public Builder bundleLimits(BundleLimits limits) {
+      this.bundleLimits = Objects.requireNonNull(limits, "limits");
+      return this;
+    }
+
+    /** Sets the limits of signed policies. */
+    public Builder policyLimits(PolicyLimits limits) {
+      this.policyLimits = Objects.requireNonNull(limits, "limits");
+      return this;
+    }
+
+    /**
+     * Adds a root profile.
+     *
+     * @throws IllegalArgumentException if a root profile of this id or name already exists
+     */
+    public Builder rootProfile(RootSignatureSet profile) {
+      Objects.requireNonNull(profile, "profile");
+      if (rootProfiles.containsKey(profile.profileId())
+          || rootProfiles.values().stream().anyMatch(p -> p.name().equals(profile.name()))) {
+        throw new IllegalArgumentException(
+            "crypto registry: a root profile with id "
+                + profile.profileId()
+                + " or name "
+                + profile.name()
+                + " already exists");
+      }
+      rootProfiles.put(profile.profileId(), profile);
+      return this;
     }
 
     /** Sets the signature scheme; a registry has exactly one in phase 1. */

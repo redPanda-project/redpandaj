@@ -1,5 +1,6 @@
 package im.redpanda.core;
 
+import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.dht.KadStoreManager;
 import im.redpanda.dht.RecordLookupCoalescer;
 import im.redpanda.identity.KademliaId;
@@ -23,6 +24,16 @@ public class ServerContext {
 
   private int port;
   private LocalSettings localSettings;
+
+  /** Whether this node runs protocol 24, see {@code Settings.PROTOCOL_24}; off unless set. */
+  private boolean protocol24;
+
+  /** This node's identity anchor and key bundle; only set with {@link #protocol24}. */
+  private OwnIdentity ownIdentity;
+
+  /** The crypto policy in effect; only set with {@link #protocol24} and a trusted root. */
+  private NodePolicy nodePolicy;
+
   private final KadStoreManager kadStoreManager = new KadStoreManager(this);
 
   /**
