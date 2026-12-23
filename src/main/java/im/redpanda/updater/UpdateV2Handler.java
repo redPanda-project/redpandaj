@@ -34,8 +34,6 @@ public class UpdateV2Handler {
 
   private static final Logger logger = LogManager.getLogger();
 
-  private static final long UPLOAD_LOCK_NANOS = TimeUnit.SECONDS.toNanos(60);
-
   private final ServerContext serverContext;
 
   public UpdateV2Handler(ServerContext serverContext) {
@@ -48,7 +46,8 @@ public class UpdateV2Handler {
 
   /**
    * Answers command 9 or 13 with the timestamp of the old signature, or -1 if that signature is not
-   * of the file we hold. Behind the answer to 9, a node also gets the marker.
+   * of the file we hold or could not be checked. Behind the answer to 9, a node also gets the
+   * marker, whatever the check said.
    */
   void answerTimestampRequest(Artifact artifact, Peer peer) {
     SocketChannel channel = peer.getSocketChannel();
@@ -58,10 +57,17 @@ public class UpdateV2Handler {
         "update-v2-answer-timestamp",
         () -> {
           LocalSettings settings = serverContext.getLocalSettings();
-          long timestamp =
-              oldSignatureBelongs(artifact)
-                  ? jar ? settings.getUpdateTimestamp() : settings.getUpdateAndroidTimestamp()
-                  : -1;
+          long timestamp = -1;
+          try {
+            if (oldSignatureBelongs(artifact)) {
+              timestamp =
+                  jar ? settings.getUpdateTimestamp() : settings.getUpdateAndroidTimestamp();
+            }
+          } catch (Throwable e) {
+            // an Error too: taking updates in format v2 must not depend on the old signature
+            logger.warn("could not check the old signature of the {}", artifact, e);
+            Log.sentry(e);
+          }
           if (sameConnection(peer, channel)
               && peer.enqueueTimestamp(command, timestamp)
               && jar
@@ -204,6 +210,8 @@ public class UpdateV2Handler {
         new UpdateStatement(
             artifact, offered.getRootProfile(), offered.getTimestamp(), offered.getDigest());
     if (!serverContext.getUpdateVerifier().verify(statement, offered.getSignatureBlock())) {
+      // an honest node sends none, and each costs a verification
+      slot.fail();
       logger.warn("update offer {} from {} rejected: signature invalid", statement, peer);
       return;
     }
@@ -281,6 +289,9 @@ public class UpdateV2Handler {
     Path file = file(artifact);
     UpdateTransfer.updateUploadLock.acquireUninterruptibly();
     try {
+      if (!sameConnection(peer, channel)) {
+        return;
+      }
       long size = Files.size(file);
       if (size < 1 || size > UpdateStatement.MAX_FILE_BYTES) {
         logger.warn(
@@ -296,11 +307,10 @@ public class UpdateV2Handler {
         logger.warn("not uploading {}: it is not the file our v2 signature is of", file);
         return;
       }
-      if (!sameConnection(peer, channel)
-          || !appendToWriteBuffer(
-              peer,
-              UpdateV2Codec.answer(
-                  artifact.code(), record.getRootProfile(), record.getTimestamp(), data))) {
+      ByteBuffer frame =
+          UpdateV2Codec.answer(
+              artifact.code(), record.getRootProfile(), record.getTimestamp(), data);
+      if (!sameConnection(peer, channel) || !appendToWriteBuffer(peer, frame)) {
         return;
       }
       logger.info(
@@ -309,7 +319,7 @@ public class UpdateV2Handler {
           record.getTimestamp(),
           data.length,
           peer.getNodeId());
-      awaitSent(peer, channel, UPLOAD_LOCK_NANOS);
+      awaitSent(peer, channel, TimeUnit.MILLISECONDS.toNanos(UpdateTransfer.uploadHoldMillis));
     } catch (IOException e) {
       logger.warn("could not read {} to upload it", file, e);
       Log.sentry(e);
@@ -433,16 +443,18 @@ public class UpdateV2Handler {
 
   /**
    * The newest timestamp we know of an artifact, from either signature, the file and the build:
-   * only something above it is taken.
+   * only something above it is taken. A stored v2 record from the future does not count: no offer
+   * of such a time is taken.
    */
   private long floor(Artifact artifact) {
     LocalSettings settings = serverContext.getLocalSettings();
     boolean jar = artifact == Artifact.NODE_JAR;
     UpdateRecord record = record(artifact);
+    long newestCredible = System.currentTimeMillis() + MAX_FUTURE_SKEW_MS;
     long recorded =
         Math.max(
             jar ? settings.getUpdateTimestamp() : settings.getUpdateAndroidTimestamp(),
-            record == null ? 0 : record.getTimestamp());
+            record == null || record.getTimestamp() > newestCredible ? 0 : record.getTimestamp());
     return Math.max(
         Math.max(recorded, file(artifact).toFile().lastModified()),
         Updater.MIN_UPDATE_TIMESTAMP_MS);

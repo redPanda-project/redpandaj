@@ -123,6 +123,16 @@ public final class SuiteRegistry {
   }
 
   /**
+   * The signature set whose algorithms are exactly these, given in ascending order, or empty if
+   * there is none: what a key bundle's {@code sig_keys} form.
+   */
+  public Optional<SignatureSet> signatureSetOf(List<AlgId> ascendingAlgIds) {
+    return signatureSets.values().stream()
+        .filter(set -> set.algIds().equals(ascendingAlgIds))
+        .findFirst();
+  }
+
+  /**
    * The verifying half of a signature algorithm that a signature or anchor set of this registry
    * uses, or empty.
    */

@@ -114,9 +114,11 @@ class UpdateV2RejectionTest {
           switch (what) {
             case "artifact" -> UpdateV2Codec.offer(3, PROFILE, TS, digest, block);
             case "profile" -> UpdateV2Codec.offer(1, 1, TS, digest, block);
+            // signed as it should be: only its time speaks against it
             case "future" ->
-                UpdateV2Codec.offer(
-                    1, PROFILE, System.currentTimeMillis() + 25 * 3_600_000L, digest, block);
+                offer(
+                    UpdateV2Rig.record(
+                        Artifact.NODE_JAR, System.currentTimeMillis() + 25 * 3_600_000L, NEW_JAR));
             default -> {
               UpdateRecord other =
                   UpdateV2Rig.record(Artifact.NODE_JAR, TS, NEW_JAR, TestRoots.PRODUCTION);
@@ -124,7 +126,39 @@ class UpdateV2RejectionTest {
             }
           };
 
-      assertThat(take(node, node.connect(), frame)).isEmpty();
+      Peer peer = node.connect();
+      assertThat(take(node, peer, frame)).isEmpty();
+      // ignored before the signature was looked at, so the connection may still offer
+      assertThat(take(node, peer, offer(JAR))).isEqualTo(requestOfJar());
+    }
+  }
+
+  @Test
+  void anOfferNotAboveTheMinimumOfTheBuildIsIgnored() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = rig.receiver("b");
+      long minimum = Updater.MIN_UPDATE_TIMESTAMP_MS;
+      node.write(node.jar, UpdateV2Rig.OLD_JAR, minimum - 100_000);
+      Peer peer = node.connect();
+
+      assertThat(take(node, peer, offer(UpdateV2Rig.record(Artifact.NODE_JAR, minimum, NEW_JAR))))
+          .isEmpty();
+      assertThat(
+              take(node, peer, offer(UpdateV2Rig.record(Artifact.NODE_JAR, minimum + 1, NEW_JAR))))
+          .startsWith(Command.UPDATE_V2_REQUEST);
+    }
+  }
+
+  @Test
+  void aStoredRecordFromTheFutureDoesNotHoldBackUpdates() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = rig.receiver("b");
+      node.context
+          .getLocalSettings()
+          .setUpdateV2(
+              new UpdateRecord(PROFILE, Long.MAX_VALUE, JAR.getDigest(), JAR.getSignatureBlock()));
+
+      assertThat(take(node, node.connect(), offer(JAR))).isEqualTo(requestOfJar());
     }
   }
 
@@ -189,7 +223,13 @@ class UpdateV2RejectionTest {
             }
             // the 64 bytes of commands 12 and 16
             case "old format" -> offer(1, PROFILE, JAR, new byte[64]);
-            case "another artifact" -> offer(2, PROFILE, JAR, JAR.getSignatureBlock());
+            // the signature of an apk on an offer of a jar
+            case "another artifact" ->
+                offer(
+                    1,
+                    PROFILE,
+                    JAR,
+                    UpdateV2Rig.record(Artifact.APK, TS, NEW_JAR).getSignatureBlock());
             case "another digest" -> {
               byte[] digest = JAR.getDigest().clone();
               digest[0] ^= 1;
@@ -201,8 +241,9 @@ class UpdateV2RejectionTest {
 
       Peer peer = node.connect();
       assertThat(take(node, peer, frame)).isEmpty();
-      // the failed offer leaves the connection free for a valid one
-      assertThat(take(node, peer, offer(JAR))).isEqualTo(requestOfJar());
+      // that connection is not heard again, another one is
+      assertThat(take(node, peer, offer(JAR))).isEmpty();
+      assertThat(take(node, node.connect(), offer(JAR))).isEqualTo(requestOfJar());
     }
   }
 

@@ -149,6 +149,78 @@ class BundleVerifierTest {
   }
 
   @Test
+  void anotherRefThanAnnouncedIsRejectedBeforeAnySignatureAndNothingIsKept() throws Exception {
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    byte[] wire = a.bundle(5);
+
+    for (var ref : List.of(Map.entry(b.fingerprint(), 5L), Map.entry(a.fingerprint(), 6L))) {
+      assertThatThrownBy(
+              () -> verifier.verify(wire, ref.getKey(), ref.getValue(), signedBy(ED25519, ML_DSA)))
+          .isInstanceOfSatisfying(
+              BundleException.class, e -> assertThat(e.reason()).isEqualTo(Reason.UNEXPECTED_REF));
+    }
+
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
+    assertThat(verifier.verify(wire, a.fingerprint(), 5, signedBy(ED25519, ML_DSA)).content().seq())
+        .isEqualTo(5);
+  }
+
+  @Test
+  void otherSigningAlgorithmsThanTheSignatureNamesAreRejectedBeforeAnySignature() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    List<SignatureBlock> others =
+        List.of(
+            signedBy(ED25519),
+            signedBy(ML_DSA),
+            signedBy(ED25519, SLH_DSA),
+            signedBy(ED25519, ML_DSA, SLH_DSA));
+
+    for (SignatureBlock other : others) {
+      assertThatThrownBy(() -> verifier.verify(wire, a.fingerprint(), 5, other))
+          .isInstanceOfSatisfying(
+              BundleException.class,
+              e -> assertThat(e.reason()).isEqualTo(Reason.SIGNATURE_ALGORITHMS));
+    }
+
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
+  }
+
+  private static SignatureBlock signedBy(AlgId... algIds) {
+    return new SignatureBlock(
+        Arrays.stream(algIds).map(id -> new SignatureBlock.Entry(id, new byte[1])).toList());
+  }
+
+  @Test
+  void aRefResolvesToTheCachedBundleOfTheHighestSeqOnly() throws Exception {
+    limits(1, 8, 8);
+    Identity a = new Identity(1);
+    assertThat(verifier.resolve(a.fingerprint(), 5).state())
+        .isEqualTo(BundleVerifier.RefState.NEEDS_BUNDLE);
+    VerifiedBundle verified = verifier.verify(a.bundle(5));
+
+    assertThat(verifier.resolve(a.fingerprint(), 5).bundle()).contains(verified);
+    assertThat(verifier.resolve(a.fingerprint(), 4).state())
+        .isEqualTo(BundleVerifier.RefState.OUTDATED);
+    assertThat(verifier.resolve(a.fingerprint(), 6).state())
+        .isEqualTo(BundleVerifier.RefState.NEEDS_BUNDLE);
+    policyAccepts = false;
+    assertThat(verifier.resolve(a.fingerprint(), 5).state())
+        .isEqualTo(BundleVerifier.RefState.REFUSED);
+    policyAccepts = true;
+
+    // evicted: the seq is remembered, the bytes are not
+    verifier.verify(new Identity(2).bundle(5));
+    assertThat(verifier.resolve(a.fingerprint(), 5).state())
+        .isEqualTo(BundleVerifier.RefState.NEEDS_BUNDLE);
+    assertThat(verifier.resolve(a.fingerprint(), 4).state())
+        .isEqualTo(BundleVerifier.RefState.OUTDATED);
+  }
+
+  @Test
   void cheapRejectionsVerifyNoSignature() throws Exception {
     Identity a = new Identity(1);
     byte[] content = a.content(5, NOT_AFTER);

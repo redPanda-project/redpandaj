@@ -97,6 +97,12 @@ public final class UpdateTransfer {
   static long downloadHoldMillis = 60_000L;
 
   /**
+   * How long an upload of format v2 keeps {@link #updateUploadLock} while its frame is still in the
+   * write buffer. Not a constant so tests can shorten it.
+   */
+  static long uploadHoldMillis = 60_000L;
+
+  /**
    * A direct executor — the task runs on the calling thread, and has finished by the time {@code
    * execute} returns. Tests only; see {@link #updateTaskPool}.
    */

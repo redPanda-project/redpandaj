@@ -131,8 +131,8 @@ public final class UpdateV2State {
 
     /**
      * Takes their offer to work on. One at a time, none while a request is unanswered (however long
-     * ago its hold time ran out), and none after the connection delivered something else than it
-     * was asked for.
+     * ago its hold time ran out), and none after the connection sent an invalid signature or
+     * delivered something else than it was asked for.
      */
     synchronized boolean beginOffer() {
       if (offerInWork || failed || pending != null) {

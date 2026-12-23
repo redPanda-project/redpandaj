@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.suite.LinkSuite;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
@@ -79,9 +80,16 @@ final class LinkKeySchedule {
       boolean initiatedByUs)
       throws PeerProtocolException {
     DiffieHellman keyAgreement = suite.keyAgreement();
+    PublicKey theirs;
+    try {
+      theirs = keyAgreement.publicKey(theirEphemeralPublic);
+    } catch (InvalidKeyException e) {
+      throw new PeerProtocolException(
+          "malformed ephemeral X25519 key from peer: " + e.getMessage());
+    }
     byte[] shared;
     try {
-      shared = keyAgreement.agree(ourEphemeral, keyAgreement.publicKey(theirEphemeralPublic));
+      shared = keyAgreement.agree(ourEphemeral, theirs);
     } catch (InvalidKeyException e) {
       throw new PeerProtocolException(
           "degenerate ephemeral X25519 key from peer: " + e.getMessage());
