@@ -1,7 +1,6 @@
 package im.redpanda.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
@@ -22,6 +21,7 @@ import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.outbound.v1.RoutingAck;
 import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.routing.graph.Node;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -53,6 +53,7 @@ class SelfAddressedLayerTest {
   private OhId ackOhId;
   private byte[] ackSessionTag;
   private RecordStoreRateLimiter previousLookupLimiter;
+  private RecordStoreRateLimiter previousReflectionLimiter;
 
   @BeforeEach
   void setUp() {
@@ -74,6 +75,9 @@ class SelfAddressedLayerTest {
     if (previousLookupLimiter != null) {
       GarlicRouter.swapRecordLookupRateLimiterForTest(previousLookupLimiter);
     }
+    if (previousReflectionLimiter != null) {
+      ReverseGarlic.swapReflectionRateLimiterForTest(previousReflectionLimiter);
+    }
   }
 
   @Test
@@ -86,27 +90,75 @@ class SelfAddressedLayerTest {
   }
 
   @Test
-  void asManyConsecutiveLayersAsAPacketHoldsAreDelivered() throws Exception {
+  void fourConsecutiveLayersAreDelivered() throws Exception {
     byte[] payload = {42};
-    byte[] body = deliverBody(node, payload);
-    int layers = 1;
-    while (true) {
-      byte[] wrapped = forwardTo(node, node, body);
-      if (wrapped.length > SUITE.cellSize() - 25) {
-        break;
-      }
-      body = wrapped;
-      layers++;
-    }
 
-    // the packet size is the only bound on the number of layers
-    assertThat(layers).isBetween(20, 25);
-    byte[] tooLong = forwardTo(node, node, body);
-    assertThatThrownBy(() -> packet(tooLong)).isInstanceOf(IllegalArgumentException.class);
-
-    GarlicRouter.handle(node, packet(body));
+    GarlicRouter.handle(node, packet(forwardedToItself(4, deliverBody(node, payload))));
 
     assertThat(payloads(ohId)).containsExactly(payload);
+  }
+
+  @Test
+  void aFifthConsecutiveLayerIsDropped() throws Exception {
+    GarlicRouter.handle(node, packet(forwardedToItself(5, deliverBody(node, new byte[] {42}))));
+
+    assertThat(payloads(ohId)).isEmpty();
+  }
+
+  @Test
+  void aReturnPathOfFourOwnHopsArrives() throws Exception {
+    KademliaId key = storeRecord();
+
+    GarlicRouter.handle(node, packet(body(node, lookup(key, returnPath(node, node, node, node)))));
+
+    assertThat(payloads(ackOhId)).hasSize(1);
+  }
+
+  @Test
+  void theReturnPathCountsItsLayersAfresh() throws Exception {
+    KademliaId key = storeRecord();
+    byte[] request = body(node, lookup(key, returnPath(node, node, node, node)));
+
+    GarlicRouter.handle(node, packet(forwardedToItself(4, request)));
+
+    assertThat(payloads(ackOhId)).hasSize(1);
+  }
+
+  @Test
+  void anOwnLayerStaysLocalAlthoughTheGraphRoutesToThisNodeViaAPeer() throws Exception {
+    Peer toOther = connect(other, 9703);
+    PeerTestSupport.setAuthed(toOther, true);
+    Node self = new Node(node, node.getNodeId());
+    Node neighbour = new Node(node, other.getNodeId());
+    node.setNode(self);
+    toOther.setNode(neighbour);
+    node.getNodeStore().put(node.getOwnNodeId(), self);
+    var graph = node.getNodeStore().getNodeGraph();
+    graph.addVertex(self);
+    graph.addVertex(neighbour);
+    graph.setEdgeWeight(graph.addEdge(self, neighbour), 1.0);
+    graph.setEdgeWeight(graph.addEdge(neighbour, self), 1.0);
+    assertThat(OhForwarder.selectNextPeer(node, node.getOwnNodeId())).isSameAs(toOther);
+    byte[] payload = "stays here".getBytes(StandardCharsets.UTF_8);
+
+    GarlicRouter.handle(node, packet(forwardTo(node, node, deliverBody(node, payload))));
+
+    assertThat(payloads(ohId)).containsExactly(payload);
+    assertThat(PeerTestSupport.writeBuffer(toOther).position()).isZero();
+  }
+
+  @Test
+  void theReflectionLimitAppliesToAnOwnFirstReturnHop() throws Exception {
+    KademliaId key = storeRecord();
+    previousReflectionLimiter =
+        ReverseGarlic.swapReflectionRateLimiterForTest(
+            new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
+
+    for (int i = 0; i < 2; i++) {
+      GarlicRouter.handle(node, packet(body(node, lookup(key, returnPath(node)))));
+    }
+
+    assertThat(payloads(ackOhId)).hasSize(1);
   }
 
   @Test
@@ -268,6 +320,15 @@ class SelfAddressedLayerTest {
             .put(next.getOwnNodeId().getBytes())
             .put(inner)
             .array());
+  }
+
+  /** Wraps {@code innermost} in forward layers until the packet holds {@code layers} of them. */
+  private byte[] forwardedToItself(int layers, byte[] innermost) throws GeneralSecurityException {
+    byte[] body = innermost;
+    for (int i = 1; i < layers; i++) {
+      body = forwardTo(node, node, body);
+    }
+    return body;
   }
 
   private byte[] packet(byte[] body) {
