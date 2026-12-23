@@ -35,9 +35,8 @@ class UpdateV2ExchangeTest {
 
       assertThat(b.install).hasBinaryContent(NEW_JAR);
       assertThat(b.apk).hasBinaryContent(NEW_APK);
-      assertThat(rig.awaitRestart()).isTrue();
-
       LocalSettings saved = LocalSettings.load(b.context.getPort());
+      assertThat(rig.awaitRestart()).isTrue();
       assertThat(saved.getUpdateV2().getDigest())
           .isEqualTo(UpdateV2Rig.record(Artifact.NODE_JAR, TS, NEW_JAR).getDigest());
       assertThat(saved.getUpdateV2().getTimestamp()).isEqualTo(TS);

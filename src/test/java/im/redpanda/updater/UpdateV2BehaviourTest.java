@@ -12,12 +12,14 @@ import im.redpanda.transport.Peer;
 import im.redpanda.updater.UpdateV2Rig.Node;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -110,6 +112,37 @@ class UpdateV2BehaviourTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"exception", "error", "jar too large for an array"})
+  void theMarkerIsSentAlsoIfTheCheckOfTheOldSignatureFails(String what) throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = holder(rig, true);
+      if (what.startsWith("jar")) {
+        // sparse: reading it ends in an OutOfMemoryError before anything is allocated
+        try (RandomAccessFile file = new RandomAccessFile(node.jar, "rw")) {
+          file.setLength(3L << 30);
+        }
+      } else {
+        Updater.setPublicUpdaterKeyForTests(
+            new NodeId() {
+              @Override
+              public boolean verify(byte[] bytes, byte[] signature) {
+                if (what.equals("error")) {
+                  throw new AssertionError("thrown on purpose");
+                }
+                throw new IllegalStateException("thrown on purpose");
+              }
+            });
+      }
+
+      assertThat(ask(node, node.connect(), Command.UPDATE_REQUEST_TIMESTAMP))
+          .isEqualTo(
+              concat(
+                  timestampFrame(Command.UPDATE_ANSWER_TIMESTAMP, -1),
+                  timestampFrame(Command.UPDATE_ANSWER_TIMESTAMP, UpdateV2Codec.V2_MARKER)));
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void command13IsAnsweredWithTheTimestampOfAMatchingSignature(boolean version2) throws Exception {
     try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
@@ -194,6 +227,21 @@ class UpdateV2BehaviourTest {
                   node.connect(),
                   timestampFrame(Command.UPDATE_ANSWER_TIMESTAMP, UpdateV2Codec.V2_MARKER)))
           .isEmpty();
+    }
+  }
+
+  /** The digest of a file is remembered, but not past a change of the file. */
+  @Test
+  void aFileThatChangedSinceItWasOfferedIsNotOfferedAgain() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = holder(rig, true);
+      byte[] marker = timestampFrame(Command.UPDATE_ANSWER_TIMESTAMP, UpdateV2Codec.V2_MARKER);
+      assertThat(ask(node, node.connect(), marker)).isNotEmpty();
+
+      node.write(node.jar, UpdateV2Rig.OLD_JAR, TS - 500);
+      node.write(node.apk, UpdateV2Rig.OLD_JAR, TS - 500);
+
+      assertThat(ask(node, node.connect(), marker)).isEmpty();
     }
   }
 

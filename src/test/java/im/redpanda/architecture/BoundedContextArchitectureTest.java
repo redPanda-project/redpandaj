@@ -2124,6 +2124,7 @@ class BoundedContextArchitectureTest {
     String policyFile = "im.redpanda.core.PolicyFile";
     String rootFile = "im.redpanda.core.PolicyRootFile";
     return noClasses()
+        // UpdateStartup has a rule of its own, theUpdateStartupTrustsTheEmbeddedRootOnly
         .that(
             areNoneOf(
                 policyFile,
@@ -2265,6 +2266,60 @@ class BoundedContextArchitectureTest {
                               && parameterCount(access) == 1);
                 }))
         .because("an update verifier must trust the embedded root and nothing else");
+  }
+
+  /**
+   * The start of the update verifier takes the root from the build and from nowhere else: what it
+   * may use is listed, so a root file, a test root or a property needs a change here.
+   */
+  static ArchRule theUpdateStartupTrustsTheEmbeddedRootOnly() {
+    List<String> used =
+        List.of(
+            "PolicyRootFile.embedded",
+            "EmbeddedRoot.forUpdates",
+            "Protocol24Suites.registry",
+            "UpdateVerifier.of",
+            "UpdateVerifier.rootProfile",
+            "ServerContext.setUpdateVerifier",
+            "ServerContext.getUpdateVerifier",
+            "UpdateStartup.start",
+            "Optional.ifPresent",
+            "Integer.valueOf",
+            // the logger
+            "UpdateStartup.log",
+            "LoggerFactory.getLogger",
+            "Logger.info",
+            "Object.<init>");
+    return noClasses()
+        .that()
+        .haveNameMatching(".*\\.UpdateStartup(AccessFixture)?")
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is none of " + used,
+                (JavaAccess<?> access) ->
+                    !used.contains(access.getTargetOwner().getSimpleName() + "." + access.getName())
+                        && !access.getTargetOwner().getName().endsWith("Fixture")))
+        .because("updates are verified under the embedded root and no other");
+  }
+
+  @Test
+  void theUpdateStartupTakesTheEmbeddedRootAndCatchesNothing() {
+    theUpdateStartupTrustsTheEmbeddedRootOnly().check(productionClasses());
+    // a build with the switch on and without a usable root does not start
+    assertThat(productionClasses().get(UpdateStartup.class.getName()).getCodeUnits())
+        .allSatisfy(unit -> assertThat(unit.getTryCatchBlocks()).isEmpty());
+  }
+
+  @Test
+  void theUpdateStartupRuleDetectsAnotherSourceOfARoot() {
+    JavaClasses offender = new ClassFileImporter().importClasses(UpdateStartupAccessFixture.class);
+
+    assertThatThrownBy(() -> theUpdateStartupTrustsTheEmbeddedRootOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyRootFile.read")
+        .hasMessageContaining("java.lang.System.getProperty")
+        .hasMessageContaining("Settings.TEST_ROOT");
   }
 
   @Test

@@ -53,11 +53,18 @@ final class UpdateV2Rig implements AutoCloseable {
   /** Signing with SLH-DSA takes seconds: once per statement and root for the whole test run. */
   private static final Map<String, UpdateRecord> SIGNED = new ConcurrentHashMap<>();
 
+  /**
+   * The settings file of a node is named by its port and lies in the working directory that test
+   * JVMs share; nothing listens on these.
+   */
+  private static final int PORT_BASE = (int) ProcessHandle.current().pid() * 10;
+
   final List<Node> nodes = new ArrayList<>();
   final CountDownLatch restart = new CountDownLatch(1);
   private final File directory;
   private final Executor poolBefore = UpdateTransfer.updateTaskPool;
   private final long holdBefore = UpdateTransfer.downloadHoldMillis;
+  private final long uploadHoldBefore = UpdateTransfer.uploadHoldMillis;
   private final boolean loadUpdatesBefore = Settings.loadUpdates;
 
   /** Tasks run on the calling thread and a request is not waited for. */
@@ -97,7 +104,7 @@ final class UpdateV2Rig implements AutoCloseable {
   }
 
   Node node(String name, boolean version2) throws IOException {
-    Node node = new Node(new File(directory, name), 49_800 + nodes.size(), version2);
+    Node node = new Node(new File(directory, name), PORT_BASE + nodes.size(), version2);
     nodes.add(node);
     return node;
   }
@@ -136,6 +143,7 @@ final class UpdateV2Rig implements AutoCloseable {
     System.clearProperty(UpdateTransfer.INSTALL_PATH_PROPERTY);
     UpdateTransfer.updateTaskPool = poolBefore;
     UpdateTransfer.downloadHoldMillis = holdBefore;
+    UpdateTransfer.uploadHoldMillis = uploadHoldBefore;
     // never System.exit: a straggling restart must not end the test JVM
     UpdateTransfer.restartAction = () -> {};
     Updater.resetPublicUpdaterKeyForTests();

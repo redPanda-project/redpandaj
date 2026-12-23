@@ -146,7 +146,7 @@ public class LocalSettings {
       // RuntimeException as well: unlike the removed object stream, which reported a broken object
       // graph as a NotSerializableException, the JSON encoder throws unchecked. Losing one save
       // must never take the file that holds the identity with it.
-      log.info("error saving local settings", ex);
+      log.warn("error saving local settings", ex);
     }
   }
 

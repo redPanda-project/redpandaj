@@ -4,6 +4,9 @@ import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.ops.Settings;
+import java.io.File;
+import java.io.IOException;
 import java.util.Optional;
 
 /** Offends on purpose: what only the start of the update verifier may do. Never run. */
@@ -13,6 +16,11 @@ public final class UpdateStartupAccessFixture {
 
   static Optional<TrustedRoot> choose(Optional<TrustedRoot> root) {
     return EmbeddedRoot.forUpdates(root);
+  }
+
+  static TrustedRoot readAnother(SuiteRegistry registry) throws IOException {
+    File file = new File(System.getProperty("root", String.valueOf(Settings.TEST_ROOT)));
+    return PolicyRootFile.read(registry, file);
   }
 
   static UpdateVerifier build(SuiteRegistry registry, TrustedRoot root) {
