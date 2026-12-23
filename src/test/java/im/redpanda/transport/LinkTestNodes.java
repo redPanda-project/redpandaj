@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.identity.crypt.SecureRandoms;
@@ -57,6 +58,11 @@ final class LinkTestNodes implements AutoCloseable {
     Supplier<byte[]> nonces = () -> SecureRandoms.randomBytes(32);
     boolean ready = true;
     int sendBuffer;
+
+    /** Instead of the node's test identity and verifier: those of a measurement. */
+    IdentitySpeaker identity;
+
+    BundleVerifier bundles;
   }
 
   /** One node: its handler, its links and a listening socket that hands over to the handler. */
@@ -81,13 +87,15 @@ final class LinkTestNodes implements AutoCloseable {
               context, false, new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime));
       context.setConnectionHandler(handler);
       if (protocol24) {
-        TestSpeakers.Node identity = speakers.node();
-        speaker = speakers.observed(identity, () -> settings.onSign.run());
+        speaker =
+            settings.identity != null
+                ? settings.identity
+                : speakers.observed(speakers.node(), () -> settings.onSign.run());
         Optional<HandshakeV24.Environment> environment =
             settings.ready
                 ? Optional.of(
                     TestEnvironments.environment(
-                        speakers.verifier(),
+                        settings.bundles != null ? settings.bundles : speakers.verifier(),
                         () -> settings.nonces.get(),
                         () -> settings.onKem.run(),
                         settings.suites))
@@ -309,6 +317,14 @@ final class LinkTestNodes implements AutoCloseable {
     }
 
     RawClient(int port, int receiveBuffer) throws IOException {
+      this(port, receiveBuffer, null);
+    }
+
+    /** From the given loopback address, or from any if it is null. */
+    RawClient(int port, int receiveBuffer, String from) throws IOException {
+      if (from != null) {
+        socket.bind(new InetSocketAddress(from, 0));
+      }
       if (receiveBuffer > 0) {
         socket.setReceiveBufferSize(receiveBuffer);
       }
