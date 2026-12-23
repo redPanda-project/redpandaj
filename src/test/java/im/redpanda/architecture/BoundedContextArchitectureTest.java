@@ -168,6 +168,7 @@ import im.redpanda.transport.TransportSentryIdFixture;
 import im.redpanda.transport.TransportSentryRandomFixture;
 import im.redpanda.transport.TransportSystemPropertyFixture;
 import im.redpanda.transport.v24.Protocol24PurityFixture;
+import im.redpanda.transport.v24.SuiteTagFixture;
 import im.redpanda.updater.PolicyRootReachFixture;
 import java.io.IOException;
 import java.io.InputStream;
@@ -4328,8 +4329,8 @@ class BoundedContextArchitectureTest {
                   "preferred()",
                   "acceptance()",
                   "select(List)",
+                  "names(NegotiatedSuite, int)",
                   "stillAcceptable(NegotiatedSuite, PolicyView)"),
-              members(NegotiatedSuite.class, "number()"),
               members(PolicyView.class, "epoch()"),
               members(
                   Kem.class,
@@ -5093,7 +5094,49 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("java.lang.Thread")
         .hasMessageContaining("java.lang.System.nanoTime")
         .hasMessageContaining("java.security.SecureRandom")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("java.util.stream.Stream.parallel")
         .hasMessageContaining("im.redpanda.core.Command");
+  }
+
+  /** The classes that put the two wire bytes of a negotiated suite into messages and keys. */
+  private static final Set<String> SUITE_TAG_READERS =
+      Set.of(
+          PROTOCOL_24 + ".HandshakeCodecV24",
+          PROTOCOL_24 + ".KeyScheduleV24",
+          PROTOCOL_24 + ".RecordKeyV24");
+
+  /**
+   * The wire bytes of a {@code NegotiatedSuite} name its suite, so only {@link #SUITE_TAG_READERS}
+   * read them; no other class can tell suites apart through it. This does not see a comparison of
+   * the plain suite numbers of a hello with literals.
+   */
+  static ArchRule onlyNamedClassesReadTheSuiteTag() {
+    return noClasses()
+        .that(not(classesNamed("SUITE_TAG_READERS", SUITE_TAG_READERS)))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "NegotiatedSuite.tag()",
+                access ->
+                    access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget
+                        && access.getTargetOwner().isEquivalentTo(NegotiatedSuite.class)
+                        && access.getName().equals("tag")))
+        .because("protocol code hands a negotiated suite on and does not ask which one it is");
+  }
+
+  @Test
+  void theSuiteTagIsReadByNamedClassesOnly() {
+    onlyNamedClassesReadTheSuiteTag().check(productionClasses());
+  }
+
+  @Test
+  void suiteTagRule_rejectsAnyOtherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(SuiteTagFixture.class);
+
+    assertThatThrownBy(() -> onlyNamedClassesReadTheSuiteTag().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteTagFixture");
   }
 
   @Test

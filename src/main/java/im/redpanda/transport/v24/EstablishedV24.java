@@ -34,7 +34,6 @@ public final class EstablishedV24 {
   /** The kind of a received frame and the frames to send in answer, mostly none. */
   public record Received(Kind kind, List<byte[]> reply) {}
 
-  private final int suite;
   private final int tagLength;
   private final boolean dialingNode;
   private final boolean lightClient;
@@ -60,7 +59,6 @@ public final class EstablishedV24 {
       RecordKeyV24 handshakeSend,
       RecordKeyV24 handshakeReceive,
       byte[] ownBundle) {
-    this.suite = negotiated.number();
     this.tagLength = negotiated.suite().aead().tagLength();
     this.dialingNode = dialer && !lightClient;
     this.lightClient = lightClient;
@@ -78,11 +76,6 @@ public final class EstablishedV24 {
    */
   public Optional<Fingerprint> peer() {
     return Optional.ofNullable(peer);
-  }
-
-  /** The number of the selected suite. */
-  public int suite() {
-    return suite;
   }
 
   /** Whether this side may send traffic now. */

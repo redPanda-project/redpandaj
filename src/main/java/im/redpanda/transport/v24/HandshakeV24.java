@@ -81,7 +81,8 @@ public final class HandshakeV24 {
 
     /**
      * @param registry the LINK suites of this build
-     * @param policy the policy in force at the moment of the call
+     * @param policy the policy in force at the moment of the call, each time as one fixed state
+     *     such as {@code PolicyService.current()}
      * @param bundles the bundles of other identities; its signature set rule must follow the policy
      * @param nonces {@value HandshakeCodecV24#NONCE_LENGTH} fresh random bytes per call
      */
@@ -341,7 +342,7 @@ public final class HandshakeV24 {
   private void clientHello(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
     HandshakeCodecV24.Offer received = HandshakeCodecV24.decodeClientHello(body);
     suite = select(received.suites());
-    require(suite.number() == received.shareSuite(), HandshakeFailureV24.RETRY_NEEDED);
+    require(negotiator.names(suite, received.shareSuite()), HandshakeFailureV24.RETRY_NEEDED);
     Kem kem = suite.suite().kem();
     byte[] encoded = received.kemPublic();
     require(encoded.length == kem.publicKeyLength(), HandshakeFailureV24.KEM_WRONG_LENGTH);
@@ -362,7 +363,7 @@ public final class HandshakeV24 {
     }
     HandshakeCodecV24.Answer answer =
         new HandshakeCodecV24.Answer(
-            suite.number(),
+            received.shareSuite(),
             negotiator.acceptance(),
             policy.epoch(),
             nonce(),

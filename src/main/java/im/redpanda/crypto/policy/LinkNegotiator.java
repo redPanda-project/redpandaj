@@ -22,6 +22,11 @@ public final class LinkNegotiator {
   private final SuiteRegistry registry;
   private final PolicyView policy;
 
+  /**
+   * @param policy one fixed state of the policy for the whole handshake, such as {@code
+   *     PolicyService.current()}. Not the live service: its answers change when a policy is
+   *     applied, so that {@link #offer} and {@link #preferred} could disagree.
+   */
   public LinkNegotiator(SuiteRegistry registry, PolicyView policy) {
     this.registry = registry;
     this.policy = policy;
@@ -63,6 +68,11 @@ public final class LinkNegotiator {
     return SuiteSelector.select(usable, policy, Layer.LINK)
         .flatMap(this::overKem)
         .map(NegotiatedSuite::new);
+  }
+
+  /** Whether {@code number} of a hello field names the negotiated suite. */
+  public boolean names(NegotiatedSuite selected, int number) {
+    return CryptoProtoCodec.wireValue(selected.suite().id()) == number;
   }
 
   /** The check both sides repeat after authentication, against the policy in force by then. */
