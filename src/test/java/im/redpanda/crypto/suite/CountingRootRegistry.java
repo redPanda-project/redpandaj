@@ -36,6 +36,15 @@ public final class CountingRootRegistry {
   /** Run once, inside the next verification. */
   public Runnable duringNextVerify;
 
+  /** Run once, inside the next signing. */
+  public Runnable duringNextSign;
+
+  /** Makes every signer return a signature that does not verify. */
+  public boolean wrongSignatures;
+
+  /** Thrown by every signer if set. */
+  public RuntimeException signFailure;
+
   public final SuiteRegistry registry;
 
   public CountingRootRegistry(boolean fakeSlhDsa) {
@@ -106,6 +115,17 @@ public final class CountingRootRegistry {
           @Override
           public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
             signed.add(message.clone());
+            Runnable hook = duringNextSign;
+            duringNextSign = null;
+            if (hook != null) {
+              hook.run();
+            }
+            if (signFailure != null) {
+              throw signFailure;
+            }
+            if (wrongSignatures) {
+              return new byte[signatureLength()];
+            }
             if (!fake) {
               return real.sign(privateKey, message);
             }

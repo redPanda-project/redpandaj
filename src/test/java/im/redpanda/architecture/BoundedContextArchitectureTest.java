@@ -77,6 +77,7 @@ import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.Equivocation;
 import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
 import im.redpanda.crypto.policy.PolicyResult;
@@ -84,6 +85,7 @@ import im.redpanda.crypto.policy.PolicyRootChoiceFixture;
 import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
+import im.redpanda.crypto.policy.PolicySigning;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
@@ -2024,7 +2026,8 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.core.PolicyStartup", // chooses the registry of the node's crypto policy
           // forNode: chooses the registry and sets of the node's own identity and passes them down
-          "im.redpanda.crypto.identity.OwnIdentity");
+          "im.redpanda.crypto.identity.OwnIdentity",
+          "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
 
   /**
    * The classes that translate between ids and the numbers of protobuf fields: the codec itself and
@@ -2157,7 +2160,8 @@ class BoundedContextArchitectureTest {
 
   /**
    * A policy built beside the startup would trust a root of its own: the service and the node
-   * policy are built by the startup only, the root and its profile by the root file only.
+   * policy are built by the startup only, the root and its profile by the root file only. The
+   * signing rules of the operator's tool build a profile from the keys it signs with, never a root.
    */
   static ArchRule thePolicyAndItsRootAreBuiltInOnePlaceEach() {
     return noClasses()
@@ -2174,9 +2178,12 @@ class BoundedContextArchitectureTest {
                           || owner.equals(PolicyService.class.getName()))) {
                     return !origin.equals("im.redpanda.core.PolicyStartup");
                   }
-                  return (constructor && owner.equals(TrustedRoot.class.getName())
-                          || owner.equals(RootProfile.class.getName())
-                              && access.getName().equals("of"))
+                  if (owner.equals(RootProfile.class.getName()) && access.getName().equals("of")) {
+                    return !origin.equals("im.redpanda.core.PolicyRootFile")
+                        && !origin.equals(PolicySigning.class.getName());
+                  }
+                  return constructor
+                      && owner.equals(TrustedRoot.class.getName())
                       && !origin.equals("im.redpanda.core.PolicyRootFile");
                 }))
         .because("only the start of the node decides what this node trusts");
@@ -4302,7 +4309,34 @@ class BoundedContextArchitectureTest {
                   "getCause()",
                   "getMessage()"),
               members(TrustedRoot.class, "<init>(RootProfile, long, byte[])", "profile()"),
-              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"))
+              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"),
+              // T219: the operator's tool hands names and encoded keys to the signing rules and
+              // gets bytes and lines of text back
+              members(PolicyDraft.class, "<init>(long, List, List)"),
+              members(PolicyDraft.Rule.class, "<init>(String, String, long)"),
+              members(
+                  PolicySigning.class,
+                  "sign(SuiteRegistry, RootKeys, Request)",
+                  "requireKeys(SuiteRegistry, RootKeys)",
+                  "verify(SuiteRegistry, int, List, byte[])",
+                  "signedEpoch(SuiteRegistry, PublicRoot, byte[])",
+                  "describe(SuiteRegistry, byte[])"),
+              members(
+                  PolicySigning.RootKeys.class,
+                  "<init>(int, List, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
+              members(
+                  PolicySigning.PublicRoot.class,
+                  "<init>(int, List)",
+                  "publicKeys()",
+                  "rootProfile()"),
+              members(
+                  PolicySigning.Request.class,
+                  "<init>(PolicyDraft, long, Optional, Optional, Optional, boolean, PolicyDraft,"
+                      + " long, boolean, boolean)"),
+              members(
+                  PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

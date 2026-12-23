@@ -1,0 +1,13 @@
+{
+  "format": "redpanda-policy-draft",
+  "version": 1,
+  "epoch": 1,
+  "rules": [
+    {"suite": "L-H1", "state": "PREFERRED"},
+    {"suite": "L-H2", "state": "ACTIVE"},
+    {"suite": "O-C1", "state": "PREFERRED"},
+    {"suite": "O-C2", "state": "ACTIVE"},
+    {"suite": "E-C1", "state": "PREFERRED"}
+  ],
+  "nodeSignatureSets": ["S-H"]
+}
