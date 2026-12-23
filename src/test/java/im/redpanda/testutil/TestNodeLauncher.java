@@ -61,6 +61,8 @@ public final class TestNodeLauncher {
     serverContext.setConnectionHandler(connectionHandler);
     int port = connectionHandler.bind();
     serverContext.setPort(port);
+    // property redpanda.protocol24 / REDPANDA_PROTOCOL24; off unless the test run sets it
+    serverContext.setProtocol24(Settings.PROTOCOL_24);
     serverContext.setLocalSettings(LocalSettings.load(port));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));

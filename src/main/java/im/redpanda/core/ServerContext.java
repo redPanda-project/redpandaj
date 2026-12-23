@@ -23,6 +23,10 @@ public class ServerContext {
 
   private int port;
   private LocalSettings localSettings;
+
+  /** Whether this node runs protocol 24, see {@code Settings.PROTOCOL_24}; off unless set. */
+  private boolean protocol24;
+
   private final KadStoreManager kadStoreManager = new KadStoreManager(this);
 
   /**

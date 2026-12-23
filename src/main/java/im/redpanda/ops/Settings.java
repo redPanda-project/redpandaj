@@ -66,6 +66,41 @@ public class Settings {
   public static int MAX_CONNECTIONS = 50;
 
   /**
+   * Runtime switch for protocol 24 (T218). On: the node speaks protocol 24 only. Off (the default):
+   * protocol 23 only. There is no per-connection choice between the two.
+   *
+   * <p>The switch has no effect yet. Later steps first use it to create the node's own identity
+   * anchor and key bundle; the wire protocol follows after that. Do not turn it on in operation.
+   *
+   * <p>Set via the system property {@code redpanda.protocol24} or the environment variable {@code
+   * REDPANDA_PROTOCOL24} ({@code true} or {@code false}), with the same precedence as {@link
+   * #knownNodes}. Read it from {@code ServerContext}, not from here: the composition root hands it
+   * over.
+   */
+  public static final boolean PROTOCOL_24 =
+      parseProtocol24(
+          System.getProperty("redpanda.protocol24", System.getenv("REDPANDA_PROTOCOL24")));
+
+  /** A blank value counts as "not configured"; anything but true or false is reported and off. */
+  static boolean parseProtocol24(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return false;
+    }
+    String value = configured.trim();
+    if (value.equalsIgnoreCase("true")) {
+      return true;
+    }
+    if (!value.equalsIgnoreCase("false")) {
+      System.err.println(
+          "ignoring invalid protocol 24 switch '"
+              + configured
+              + "' (-Dredpanda.protocol24 / REDPANDA_PROTOCOL24, expected true or false),"
+              + " leaving it off");
+    }
+    return false;
+  }
+
+  /**
    * Hard ceiling for accepting inbound connections (T66), enforced in {@code
    * ConnectionHandler.setupAcceptedChannel} against the number of keys registered with the
    * selector, i.e. every socket the networking layer owns. Deliberately far above {@link
