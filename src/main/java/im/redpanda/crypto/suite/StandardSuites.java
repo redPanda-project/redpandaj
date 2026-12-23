@@ -128,6 +128,26 @@ final class StandardSuites {
   /** Size of one garlic packet on the wire under O-C2, in bytes (SPEC-crypto-agility §2.3). */
   private static final int O_C2_CELL_SIZE = 2048;
 
+  private static final long DAY_SECONDS = 24 * 60 * 60;
+
+  /** Key bundle limits and lifetimes (SPEC-crypto-agility §3.2). */
+  private static final BundleLimits BUNDLE_LIMITS =
+      new BundleLimits(
+          57344,
+          30 * DAY_SECONDS,
+          DAY_SECONDS,
+          15 * DAY_SECONDS,
+          8,
+          8,
+          8,
+          8,
+          8,
+          16,
+          256,
+          65536,
+          4096,
+          600);
+
   private StandardSuites() {}
 
   /**
@@ -261,6 +281,7 @@ final class StandardSuites {
         .signatureSet(new SignatureSet(SIGNATURE_SET_S_C, List.of(ed25519)))
         .signatureSet(new SignatureSet(SIGNATURE_SET_S_H, List.of(ed25519, mlDsa87)))
         .anchorSet(new SignatureSet(ANCHOR_SET_NODE_V1, List.of(ed25519, mlDsa87, slhDsa)))
+        .bundleLimits(BUNDLE_LIMITS)
         .build();
   }
 

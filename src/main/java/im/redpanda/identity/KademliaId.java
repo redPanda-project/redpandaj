@@ -5,6 +5,7 @@
  */
 package im.redpanda.identity;
 
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.crypt.Base58;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Utils;
@@ -66,6 +67,11 @@ public class KademliaId {
     wrap.get(bytesToUse);
 
     return new KademliaId(bytesToUse);
+  }
+
+  /** The routing id of an identity: the first 20 bytes of its fingerprint. */
+  public static KademliaId fromFingerprint(Fingerprint fingerprint) {
+    return new KademliaId(Arrays.copyOf(fingerprint.bytes(), ID_LENGTH_BYTES));
   }
 
   public byte[] getBytes() {
