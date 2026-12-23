@@ -987,7 +987,7 @@ class IdentityVectorsTest {
   }
 
   /** {@code depth} groups of the unknown field 15, one inside the other. */
-  private static byte[] nestedGroups(int depth) {
+  static byte[] nestedGroups(int depth) {
     return HEX.parseHex("7b".repeat(depth) + "7c".repeat(depth));
   }
 
@@ -1091,7 +1091,7 @@ class IdentityVectorsTest {
   // ================================================================ protobuf and edits
 
   /** One protobuf field: tag at {@code at}, payload from {@code start} to {@code end}. */
-  private record Field(int at, int start, int end, int value) {
+  record Field(int at, int start, int end, int value) {
 
     static Field at(byte[] bytes, int at) {
       int[] position = {at};
@@ -1120,7 +1120,7 @@ class IdentityVectorsTest {
     return change(block.at() + 1, block.start() - block.at() - 1, varint(length));
   }
 
-  private static byte[] varint(long value) {
+  static byte[] varint(long value) {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     long rest = value;
     while ((rest & ~0x7f) != 0) {
@@ -1131,7 +1131,7 @@ class IdentityVectorsTest {
     return out.toByteArray();
   }
 
-  private static JsonObject change(int offset, int delete, byte[] insert) {
+  static JsonObject change(int offset, int delete, byte[] insert) {
     JsonObject edit = new JsonObject();
     edit.addProperty("offset", offset);
     edit.addProperty("delete", delete);
@@ -1140,7 +1140,7 @@ class IdentityVectorsTest {
   }
 
   /** Applies edits whose offsets refer to {@code base}, ascending and not overlapping. */
-  private static byte[] edit(byte[] base, JsonArray edits) {
+  static byte[] edit(byte[] base, JsonArray edits) {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     int copied = 0;
     for (JsonElement element : edits) {
@@ -1157,7 +1157,7 @@ class IdentityVectorsTest {
 
   // ================================================================ helpers
 
-  private static JsonObject header(String file) {
+  static JsonObject header(String file) {
     JsonObject root = new JsonObject();
     root.addProperty("formatVersion", 1);
     root.addProperty("file", file);
@@ -1166,7 +1166,7 @@ class IdentityVectorsTest {
     return root;
   }
 
-  private static JsonArray array(JsonObject[] objects) {
+  static JsonArray array(JsonObject[] objects) {
     JsonArray array = new JsonArray();
     for (JsonObject object : objects) {
       array.add(object);
@@ -1201,7 +1201,7 @@ class IdentityVectorsTest {
     return new byte[] {(byte) (value >> 8), (byte) value};
   }
 
-  private static byte[] concat(byte[]... parts) {
+  static byte[] concat(byte[]... parts) {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     for (byte[] part : parts) {
       out.writeBytes(part);
@@ -1209,7 +1209,7 @@ class IdentityVectorsTest {
     return out.toByteArray();
   }
 
-  private static byte[] sha256(byte[] input) {
+  static byte[] sha256(byte[] input) {
     try {
       return MessageDigest.getInstance("SHA-256").digest(input);
     } catch (NoSuchAlgorithmException e) {

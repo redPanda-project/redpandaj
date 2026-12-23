@@ -73,7 +73,7 @@ class CrossLanguageVectorsTest {
 
   private static final HexFormat HEX = HexFormat.of();
   private static final Gson GSON =
-      new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+      new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().serializeNulls().create();
   private static final byte[] NO_LABEL = new byte[0];
 
   /**
@@ -518,6 +518,7 @@ class CrossLanguageVectorsTest {
     files.put(SIG_S_H_FILE, render(signatureFile("S-H", SIG_S_H_FILE)));
     files.put(SIG_S_C_FILE, render(signatureFile("S-C", SIG_S_C_FILE)));
     files.putAll(IdentityVectorsTest.generate());
+    files.putAll(PolicyVectorsTest.generate());
     return files;
   }
 
