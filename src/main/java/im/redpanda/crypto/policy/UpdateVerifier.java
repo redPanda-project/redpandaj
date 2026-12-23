@@ -11,7 +11,10 @@ import java.util.Arrays;
 /** Judges signed update statements against one trusted root. Immutable. */
 public final class UpdateVerifier {
 
-  /** The largest encoded signature block that is looked at. */
+  /**
+   * The largest encoded signature block that is looked at. It bounds the cost only: a block of this
+   * size does not have the shape of a root profile.
+   */
   public static final int MAX_SIGNATURE_BLOCK_BYTES = 64 * 1024;
 
   private final RootProfile root;
@@ -24,7 +27,8 @@ public final class UpdateVerifier {
 
   /**
    * @param registry names the digest of update files
-   * @param root the root that signs updates; only its profile is used
+   * @param root the root that signs updates; only its profile is used. A node passes the one of
+   *     {@link EmbeddedRoot#forUpdates}, never one that a test or a setting chose
    * @throws IllegalArgumentException if the registry names no such digest of the length a statement
    *     holds
    */

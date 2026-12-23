@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
+import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.crypto.proto.Signature;
 import im.redpanda.crypto.proto.SignatureBlock;
@@ -253,5 +254,34 @@ class UpdateVerifierTest {
     assertThatThrownBy(() -> sign(TestRoots.TESTNET))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("do not verify");
+  }
+
+  @Test
+  void theSignerChecksEverySignatureItMade() {
+    counting.wrongSignaturesOf = AlgId.of(0x0210);
+
+    assertThatThrownBy(() -> sign(TestRoots.TESTNET))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("do not verify");
+  }
+
+  @Test
+  void aFailureWhileSigningKeepsTheMessageAndCauseOfTheLibraryToItself() {
+    counting.signFailure = new IllegalStateException("quotes a private key");
+
+    assertThatThrownBy(() -> sign(TestRoots.TESTNET))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("a private key was refused while signing")
+        .hasNoCause();
+  }
+
+  @Test
+  void theSignedBlockCannotBeChangedFromOutside() {
+    byte[] block = {1, 2};
+    UpdateSigning.Signed signed = new UpdateSigning.Signed(statement(TESTNET), block);
+    block[0] = 9;
+    signed.signatureBlock()[1] = 9;
+
+    assertThat(signed.signatureBlock()).containsExactly(1, 2);
   }
 }
