@@ -56,8 +56,8 @@ public final class GarlicRouter {
   /**
    * Most layers of one packet this node peels in a row, the one that arrived included. Every layer
    * costs a key agreement and a layer-dedup entry, so this bounds the compute time and dedup memory
-   * one packet can use here. Four is what a return path of {@link ReturnPath#MAX_HOPS} hops needs
-   * when all of them are this node.
+   * that one arriving packet, plus its return path, can use here. Four is what a return path of
+   * {@link ReturnPath#MAX_HOPS} hops needs when all of them are this node.
    */
   static final int MAX_LOCAL_LAYERS = 4;
 

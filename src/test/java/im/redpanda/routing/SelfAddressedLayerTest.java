@@ -106,6 +106,16 @@ class SelfAddressedLayerTest {
   }
 
   @Test
+  void aForeignNextHopAfterFourOwnLayersIsSentOn() throws Exception {
+    Peer toOther = connect(other, 9704);
+    byte[] last = forwardTo(node, other, deliverBody(other, new byte[] {42}));
+
+    GarlicRouter.handle(node, packet(forwardedToItself(4, last)));
+
+    assertSentTo(toOther, other);
+  }
+
+  @Test
   void aReturnPathOfFourOwnHopsArrives() throws Exception {
     KademliaId key = storeRecord();
 
@@ -179,13 +189,7 @@ class SelfAddressedLayerTest {
 
     GarlicRouter.handle(node, packet(body(node, lookup(key, returnPath(node, other)))));
 
-    ByteBuffer out = PeerTestSupport.writeBuffer(toOther);
-    out.flip();
-    assertThat(out.hasRemaining()).isTrue();
-    assertThat(out.get()).isEqualTo(Command.FLASCHENPOST_V2);
-    byte[] forwarded = new byte[out.getInt()];
-    out.get(forwarded);
-    assertThat(FlaschenpostV2.parse(SUITE, forwarded).getNextHop()).isEqualTo(other.getOwnNodeId());
+    assertSentTo(toOther, other);
   }
 
   @Test
@@ -257,6 +261,17 @@ class SelfAddressedLayerTest {
     GarlicRouter.handle(node, packet(forwardTo(node, node, inner)));
 
     assertThat(payloads(ohId)).isEmpty();
+  }
+
+  private static void assertSentTo(Peer peer, ServerContext nextHop) {
+    ByteBuffer out = PeerTestSupport.writeBuffer(peer);
+    out.flip();
+    assertThat(out.hasRemaining()).isTrue();
+    assertThat(out.get()).isEqualTo(Command.FLASCHENPOST_V2);
+    byte[] forwarded = new byte[out.getInt()];
+    out.get(forwarded);
+    assertThat(FlaschenpostV2.parse(SUITE, forwarded).getNextHop())
+        .isEqualTo(nextHop.getOwnNodeId());
   }
 
   private void assertStoredAck() throws Exception {
