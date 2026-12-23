@@ -43,6 +43,9 @@ import lombok.extern.slf4j.Slf4j;
  *       (new random packet_id, new random padding) and routes it to the inner next hop; {@code
  *       CMD_DELIVER} deposits the payload into the local OH mailbox (falling back to the MS02b
  *       {@link OhForwarder} if the OH is hosted on another node).
+ *   <li>A packet this node builds for itself (the inner next hop of a {@code CMD_FORWARD} layer or
+ *       the first hop of a return path is us) is delivered to {@link #handle} like one that arrived
+ *       from a peer.
  *   <li>Any malformed or unauthenticated packet is dropped silently (best-effort layer, no error
  *       responses).
  * </ul>
@@ -432,8 +435,17 @@ public final class GarlicRouter {
    * Routes a (raw, still 2048-byte) packet toward {@code nextHop} using the shared next-peer
    * selection: direct connection, weighted graph route or greedy Kademlia step. Best-effort —
    * without a route the packet is dropped silently.
+   *
+   * <p>If {@code nextHop} is this node, the packet goes through {@link #handle} with the same
+   * checks and limits as one from a peer. The recursion is bounded: every {@code CMD_FORWARD} layer
+   * consumes 85 bytes of the fixed-size packet, and a return-path onion carries only forward and
+   * tagged deliver layers, so it starts no further onion.
    */
   static void routeToNextHop(ServerContext serverContext, KademliaId nextHop, byte[] packet) {
+    if (nextHop.equals(serverContext.getOwnNodeId())) {
+      handle(serverContext, packet);
+      return;
+    }
     Peer peer = OhForwarder.selectNextPeer(serverContext, nextHop);
     if (peer == null) {
       log.debug("no route toward flaschenpost v2 next hop {}, dropping", nextHop);
