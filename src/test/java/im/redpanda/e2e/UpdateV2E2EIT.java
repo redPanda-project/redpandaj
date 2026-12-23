@@ -136,11 +136,13 @@ public class UpdateV2E2EIT {
   private static byte[] jar(String content) throws IOException {
     Manifest manifest = new Manifest();
     manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
-    manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, "a.Main");
+    manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, "im.redpanda.App");
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (JarOutputStream out = new JarOutputStream(bytes, manifest)) {
       out.putNextEntry(new JarEntry("content"));
       out.write(content.getBytes(StandardCharsets.UTF_8));
+      // the tool signs a jar only with its dependencies
+      out.putNextEntry(new JarEntry("org/apache/logging/log4j/LogManager.class"));
     }
     return bytes.toByteArray();
   }

@@ -17,8 +17,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * A build from main behaves as before with the protocol 24 switch on and no test root: no policy,
- * no file, and updates are verified against the same key as ever. A build whose root switch is on
- * starts the policy under its embedded root instead; {@link UpdateStartupTest} has its updates.
+ * no verifier of update format v2, no file, and updates are verified against the same key as ever.
+ * A build whose root switch is on starts the policy and the verifier under its embedded root
+ * instead.
  */
 class MainBuildBehavesAsBeforeTest {
 
@@ -48,16 +49,19 @@ class MainBuildBehavesAsBeforeTest {
   }
 
   @Test
-  void theProtocolSwitchAloneCreatesAServiceOnlyWithAnEmbeddedRootAndNeverAFile() {
+  void theProtocolSwitchAloneCreatesServicesOnlyWithAnEmbeddedRootAndNeverAFile() {
     assumeThat(Settings.TEST_ROOT).isNull();
     ServerContext context = context();
 
     PolicyStartup.start(context);
+    UpdateStartup.start(context);
 
     if (EmbeddedRoot.ACTIVE) {
       assertThat(context.getNodePolicy()).isNotNull();
+      assertThat(context.getUpdateVerifier()).isNotNull();
     } else {
       assertThat(context.getNodePolicy()).isNull();
+      assertThat(context.getUpdateVerifier()).isNull();
     }
     assertThat(new PolicyFile(new File(Settings.SAVE_DIR), PORT).file()).doesNotExist();
   }
