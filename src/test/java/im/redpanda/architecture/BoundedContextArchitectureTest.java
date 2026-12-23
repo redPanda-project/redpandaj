@@ -4937,17 +4937,14 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("im.redpanda.core.Command");
   }
 
-  /** The classes that put the two wire bytes of a negotiated suite into messages and keys. */
-  private static final Set<String> SUITE_TAG_READERS =
-      Set.of(
-          PROTOCOL_24 + ".HandshakeCodecV24",
-          PROTOCOL_24 + ".KeyScheduleV24",
-          PROTOCOL_24 + ".RecordKeyV24");
+  /** The class that puts the two wire bytes of a negotiated suite into the key derivation. */
+  private static final Set<String> SUITE_TAG_READERS = Set.of(PROTOCOL_24 + ".KeyScheduleV24");
 
   /**
    * The wire bytes of a {@code NegotiatedSuite} name its suite, so only {@link #SUITE_TAG_READERS}
-   * read them; no other class can tell suites apart through it. This does not see a comparison of
-   * the plain suite numbers of a hello with literals.
+   * read them; no other class can tell suites apart through it. This does not see a comparison with
+   * literals of the plain suite numbers of a hello, or of lengths of a suite's algorithms, such as
+   * a KEM public key's, once such a member is pinned.
    */
   static ArchRule onlyNamedClassesReadTheSuiteTag() {
     return noClasses()
