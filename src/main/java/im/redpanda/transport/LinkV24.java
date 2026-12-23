@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
@@ -85,8 +86,8 @@ final class LinkV24 implements HalfOpenConnection {
   private volatile Fingerprint peerFingerprint;
   private volatile long lastPongNanos;
   private volatile long lastPingNanos;
-  private volatile long pingsReceived;
-  private volatile long pongsReceived;
+  private final AtomicLong pingsReceived = new AtomicLong();
+  private final AtomicLong pongsReceived = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
 
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
@@ -375,10 +376,10 @@ final class LinkV24 implements HalfOpenConnection {
   private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
     EstablishedV24.Received result = established.receive(frame);
     if (result.kind() == EstablishedV24.Kind.PING) {
-      pingsReceived++;
+      pingsReceived.incrementAndGet();
       write(established.seal(FrameTypeV24.PONG, new byte[0]));
     } else if (result.kind() == EstablishedV24.Kind.PONG) {
-      pongsReceived++;
+      pongsReceived.incrementAndGet();
       lastPongNanos = links.nanoTime();
     }
     result.reply().forEach(this::write);
@@ -555,11 +556,11 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   long pingsReceived() {
-    return pingsReceived;
+    return pingsReceived.get();
   }
 
   long pongsReceived() {
-    return pongsReceived;
+    return pongsReceived.get();
   }
 
   int queuedBytes() {
