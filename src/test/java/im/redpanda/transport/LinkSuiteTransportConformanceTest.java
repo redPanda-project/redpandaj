@@ -34,7 +34,7 @@ import org.junit.jupiter.api.TestFactory;
  * <p>The protocol-23 handshake exchanges Diffie-Hellman public keys, so it is defined for DH rows
  * only. The KEM rows of protocol 24 (L-H1, L-H2) are selected out explicitly ({@link
  * LinkSuite#usesKem()}); their suite-level KEM round trip runs in {@code SuiteConformanceTest}, and
- * their protocol-level checks arrive with the protocol-24 handshake.
+ * their protocol-level checks with the protocol-24 handshake are in {@code HandshakeV24Test}.
  */
 class LinkSuiteTransportConformanceTest {
 
