@@ -35,6 +35,18 @@ public final class Command {
   @WireCommand public static final byte ANDROID_UPDATE_REQUEST_CONTENT = (byte) 15; //
   @WireCommand public static final byte ANDROID_UPDATE_ANSWER_CONTENT = (byte) 16; //
 
+  // Update distribution v2 (T220), big-endian, layout after the command byte. A build without an
+  // embedded root neither sends nor answers these.
+
+  /** {@code u8 artifact, u16 profile, u64 ts, 64 digest, u32 blockLen, block}. */
+  @WireCommand public static final byte UPDATE_V2_OFFER = (byte) 17;
+
+  /** {@code u8 artifact, u16 profile, u64 ts}. */
+  @WireCommand public static final byte UPDATE_V2_REQUEST = (byte) 18;
+
+  /** {@code u8 artifact, u16 profile, u64 ts, u32 fileLen, file}. */
+  @WireCommand public static final byte UPDATE_V2_ANSWER = (byte) 19;
+
   // kademlia cmds
   @WireCommand public static final byte KADEMLIA_STORE = (byte) 120;
   @WireCommand public static final byte KADEMLIA_GET = (byte) 121;

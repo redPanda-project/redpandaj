@@ -44,6 +44,16 @@ public final class PeerTestSupport {
     return peer.writeBufferCrypted;
   }
 
+  /** The peer's plaintext read buffer, as {@code decryptInputData} fills it. */
+  public static ByteBuffer readBuffer(Peer peer) {
+    return peer.readBuffer;
+  }
+
+  /** Gives the peer its plaintext read buffer, as the reader thread does before decrypting. */
+  public static void setReadBuffer(Peer peer, ByteBuffer buffer) {
+    peer.readBuffer = buffer;
+  }
+
   /** Marks the peer as authenticated, which outside of tests only the handshake does. */
   public static void setAuthed(Peer peer, boolean authed) {
     peer.setAuthed(authed);
