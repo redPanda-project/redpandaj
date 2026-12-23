@@ -1,6 +1,7 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
@@ -49,8 +50,14 @@ public final class CountingRootRegistry {
 
   public CountingRootRegistry(boolean fakeSlhDsa) {
     SuiteRegistry real = Protocol24Suites.registry();
+    Digest updateDigest = real.fixedPurposeDigest("updateDigest").orElseThrow();
     var builder =
-        SuiteRegistry.builder().signature(real.signature()).policyLimits(real.policyLimits());
+        SuiteRegistry.builder()
+            .signature(real.signature())
+            .policyLimits(real.policyLimits())
+            .fixedPurpose("updateDigest", updateDigest)
+            .algorithm(
+                updateDigest.algId(), real.algorithmName(updateDigest.algId()).orElseThrow());
     for (RootSignatureSet profile : real.rootProfiles().values()) {
       builder.rootProfile(
           new RootSignatureSet(
