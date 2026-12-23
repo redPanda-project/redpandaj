@@ -1,0 +1,482 @@
+package im.redpanda.transport;
+
+import im.redpanda.core.NodePolicy;
+import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.routing.graph.Node;
+import im.redpanda.transport.v24.HandshakeV24;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
+import java.nio.channels.SocketChannel;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+/**
+ * All protocol-24 links of one node, with the worker threads that compute for them and the timer
+ * that keeps them alive. Belongs to the {@link ConnectionHandler} and ends with it; exists only
+ * with the protocol 24 switch on.
+ *
+ * <p>The node is ready once it has a crypto policy and a key bundle of its own. Until then it does
+ * not dial and closes what it accepts.
+ */
+final class LinksV24 {
+
+  private static final Logger logger = LogManager.getLogger();
+
+  /** Length of the nonce of a hello. */
+  private static final int NONCE_LENGTH = 32;
+
+  /**
+   * @param workers threads that parse and compute
+   * @param workerQueue links that may wait for a worker before a link is closed instead
+   * @param writeQueueBytes bytes one link may have waiting for the socket
+   * @param tickMillis period of the timer; 0 for no timer
+   * @param pingAfterMillis silence after which a PING is sent
+   * @param pongTimeoutMillis a link without a PONG for this long is closed
+   */
+  record Config(
+      int workers,
+      int workerQueue,
+      int writeQueueBytes,
+      long tickMillis,
+      long pingAfterMillis,
+      long pongTimeoutMillis) {
+
+    static Config standard() {
+      return new Config(
+          Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
+          256,
+          256 * 1024,
+          250,
+          1_000,
+          65_000);
+    }
+  }
+
+  private final ServerContext serverContext;
+  private final ConnectionHandler connectionHandler;
+  private final Supplier<Optional<HandshakeV24.Environment>> environment;
+  private final Supplier<Optional<IdentitySpeaker>> speaker;
+  private final Config config;
+  private final LongSupplier nanoClock;
+
+  private final Set<LinkV24> links = ConcurrentHashMap.newKeySet();
+  private final ThreadPoolExecutor workers;
+  private final ScheduledExecutorService timer;
+  private volatile boolean stopped;
+
+  /** Links closed for a new connection since the last summary line; selector thread only. */
+  private long closedForRoomSinceLastLog;
+
+  /** Reading of the clock at the last summary line; selector thread only. */
+  private long lastRoomLogNanos;
+
+  /** Whether a summary line was logged yet; selector thread only. */
+  private boolean roomLogged;
+
+  LinksV24(
+      ServerContext serverContext,
+      ConnectionHandler connectionHandler,
+      Supplier<Optional<HandshakeV24.Environment>> environment,
+      Supplier<Optional<IdentitySpeaker>> speaker,
+      Config config,
+      LongSupplier nanoClock) {
+    this.serverContext = serverContext;
+    this.connectionHandler = connectionHandler;
+    this.environment = environment;
+    this.speaker = speaker;
+    this.config = config;
+    this.nanoClock = nanoClock;
+    this.workers =
+        new ThreadPoolExecutor(
+            config.workers(),
+            config.workers(),
+            0,
+            TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(),
+            daemons("link24-worker-"));
+    // all at once: no thread has to be started while a task of a link is handed over
+    workers.prestartAllCoreThreads();
+    if (config.tickMillis() > 0) {
+      this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
+      timer.scheduleWithFixedDelay(
+          this::tick, config.tickMillis(), config.tickMillis(), TimeUnit.MILLISECONDS);
+    } else {
+      this.timer = null;
+    }
+  }
+
+  /** The links of a node, with its policy, bundles and identity. */
+  static LinksV24 of(ServerContext serverContext, ConnectionHandler connectionHandler) {
+    if (serverContext.getNodePolicy() == null) {
+      logger.error(
+          "protocol 24 is on without a crypto policy: the node neither dials nor accepts links");
+    }
+    Supplier<Optional<HandshakeV24.Environment>> environment =
+        environmentOf(serverContext, () -> SecureRandoms.randomBytes(NONCE_LENGTH));
+    return new LinksV24(
+        serverContext,
+        connectionHandler,
+        environment,
+        () ->
+            Optional.ofNullable(serverContext.getOwnIdentity())
+                .flatMap(identity -> identity.speaker()),
+        Config.standard(),
+        System::nanoTime);
+  }
+
+  private static Supplier<Optional<HandshakeV24.Environment>> environmentOf(
+      ServerContext serverContext, Supplier<byte[]> nonces) {
+    if (serverContext.getNodePolicy() == null) {
+      return Optional::empty;
+    }
+    NodePolicy policy = serverContext.getNodePolicy();
+    // the one verifier of this node: it follows the policy in effect and stays in memory
+    BundleVerifier bundles =
+        new BundleVerifier(
+            serverContext.getSuiteRegistry(),
+            () -> System.currentTimeMillis() / 1000,
+            policy.view());
+    Optional<HandshakeV24.Environment> shared =
+        Optional.of(
+            new HandshakeV24.Environment(
+                serverContext.getSuiteRegistry(), policy::current, bundles, nonces));
+    return () -> shared;
+  }
+
+  private static ThreadFactory daemons(String prefix) {
+    AtomicInteger number = new AtomicInteger();
+    return task -> {
+      Thread thread = new Thread(task, prefix + number.incrementAndGet());
+      thread.setDaemon(true);
+      return thread;
+    };
+  }
+
+  boolean ready() {
+    return !stopped && environment.get().isPresent() && speaker.get().isPresent();
+  }
+
+  /**
+   * Takes over an accepted connection, which counts against the cap on half-open handshakes until
+   * it is authenticated.
+   *
+   * @return false if it is not taken: the caller closes the channel
+   */
+  boolean accept(SocketChannel channel, InetAddress source, boolean budgetFull) throws IOException {
+    if (!ready()) {
+      return false;
+    }
+    // no half-open handshake can give way: an established link does
+    if (budgetFull && connectionHandler.halfOpenCount() == 0) {
+      makeRoom();
+    }
+    int port = channel.socket().getPort();
+    configure(channel);
+    LinkV24 link = new LinkV24(this, channel, source, port);
+    links.add(link);
+    boolean registered = false;
+    try {
+      connectionHandler.admitHalfOpen(source, link, budgetFull);
+      if (stopped) {
+        return false;
+      }
+      link.register(false);
+      registered = true;
+    } finally {
+      if (!registered) {
+        link.close("could not register");
+      }
+      // a link closed before its admission would keep the slot for ever
+      if (link.state() == LinkV24.State.CLOSED) {
+        connectionHandler.releaseHalfOpen(link);
+      }
+    }
+    return true;
+  }
+
+  /** Whether there is an established inbound link that can give way to a new connection. */
+  boolean hasEstablishedInbound() {
+    return links.stream().anyMatch(LinksV24::canGiveWay);
+  }
+
+  private static boolean canGiveWay(LinkV24 link) {
+    return !link.isDialer() && link.isEstablished();
+  }
+
+  private void makeRoom() {
+    linkToCloseForRoom()
+        .ifPresent(
+            link -> {
+              link.close("made room for a new connection");
+              noteClosedForRoom();
+            });
+  }
+
+  /**
+   * The established inbound link to close for a new connection. First the links of the /48s that
+   * have the most of them count (an IPv4 address is its own group, {@link
+   * SourceRateLimiter#aggregateOf}), among those the links of the sources with the most (address or
+   * /64, {@link SourceRateLimiter#sourceOf}), then a light client goes before a node, then the
+   * oldest.
+   */
+  private Optional<LinkV24> linkToCloseForRoom() {
+    List<LinkV24> inbound = links.stream().filter(LinksV24::canGiveWay).toList();
+    Map<String, Integer> perAggregate = new HashMap<>();
+    Map<SourceRateLimiter.Source, Integer> perSource = new HashMap<>();
+    for (LinkV24 link : inbound) {
+      perAggregate.merge(link.aggregate(), 1, Integer::sum);
+      perSource.merge(link.source(), 1, Integer::sum);
+    }
+    long now = nanoClock.getAsLong();
+    return inbound.stream()
+        .max(
+            Comparator.<LinkV24>comparingInt(link -> perAggregate.get(link.aggregate()))
+                .thenComparingInt(link -> perSource.get(link.source()))
+                .thenComparing(LinkV24::isLightClient)
+                .thenComparingLong(link -> now - link.createdNanos()));
+  }
+
+  /**
+   * Counts a link closed for a new connection and logs a summary at most once per {@link
+   * ConnectionHandler#INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS}: the first one right away, later
+   * ones with the next one after the interval has passed.
+   */
+  private void noteClosedForRoom() {
+    closedForRoomSinceLastLog++;
+    long now = nanoClock.getAsLong();
+    if (roomLogged
+        && now - lastRoomLogNanos
+            < TimeUnit.MILLISECONDS.toNanos(
+                ConnectionHandler.INBOUND_HANDSHAKE_REJECT_LOG_INTERVAL_MS)) {
+      return;
+    }
+    logger.warn(
+        "inbound socket budget full: closed {} established inbound link(s) for new connections"
+            + " since the last report",
+        closedForRoomSinceLastLog);
+    closedForRoomSinceLastLog = 0;
+    lastRoomLogNanos = now;
+    roomLogged = true;
+  }
+
+  /**
+   * Dials a peer that {@link OutboundHandler#claimForDial} has marked. The peer holds the link from
+   * here until the link closes; it stays "connecting" until the link is established.
+   *
+   * @return false if no connection could be started; the peer is not connecting any more then
+   */
+  boolean dial(Peer peer) {
+    SocketChannel channel = null;
+    LinkV24 link = null;
+    boolean started = false;
+    try {
+      channel = SocketChannel.open();
+      configure(channel);
+      boolean connected = channel.connect(new InetSocketAddress(peer.ip, peer.port));
+      link = new LinkV24(this, channel, peer, peer.ip, peer.port);
+      links.add(link);
+      // after the add: stop() closes what it sees, this sees that it has stopped
+      if (stopped) {
+        return false;
+      }
+      peer.writeBufferLock.lock();
+      try {
+        // a disconnect since the claim ends the attempt
+        // so does a link that has closed meanwhile: it would not release the peer any more
+        if (!peer.isConnecting || peer.linkV24 != null || link.state() == LinkV24.State.CLOSED) {
+          return false;
+        }
+        peer.linkV24 = link;
+      } finally {
+        peer.writeBufferLock.unlock();
+      }
+      link.register(!connected);
+      started = true;
+      return true;
+    } catch (IOException | RuntimeException e) {
+      logger.debug("could not dial {}:{}: {}", peer.ip, peer.port, e.toString());
+      return false;
+    } finally {
+      if (!started) {
+        giveUpDial(peer, link, channel);
+      }
+    }
+  }
+
+  /**
+   * A handshake step is several frames, each written for itself; without {@code TCP_NODELAY} the
+   * later ones wait for the acknowledgement of the first, which the other side delays.
+   */
+  private static void configure(SocketChannel channel) throws IOException {
+    channel.configureBlocking(false);
+    channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+  }
+
+  private void giveUpDial(Peer peer, LinkV24 link, SocketChannel channel) {
+    if (link != null) {
+      link.close("dial failed");
+    } else if (channel != null) {
+      try {
+        channel.close();
+      } catch (IOException e) {
+        logger.debug("could not close a failed dial", e);
+      }
+    }
+    peer.writeBufferLock.lock();
+    try {
+      if (peer.linkV24 == null) {
+        peer.isConnecting = false;
+      }
+    } finally {
+      peer.writeBufferLock.unlock();
+    }
+  }
+
+  /** Ends every handshake that is older than {@code timeoutMillis}. */
+  void expireStale(long timeoutMillis) {
+    long now = nanoClock.getAsLong();
+    for (LinkV24 link : links) {
+      expireIfOlder(link, now, timeoutMillis);
+    }
+  }
+
+  private static void expireIfOlder(LinkV24 link, long now, long timeoutMillis) {
+    if (now - link.createdNanos() > TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
+      link.expire();
+    }
+  }
+
+  /** One round of the timer: the handshake deadline and the liveness of every link. */
+  void tick() {
+    long now = nanoClock.getAsLong();
+    for (LinkV24 link : links) {
+      try {
+        // here too, so that the deadline does not depend on the pace of PeerJobs
+        expireIfOlder(link, now, PeerJobs.HANDSHAKE_TIMEOUT_MS);
+        link.tick(now);
+      } catch (Throwable e) {
+        // the timer must go on for the other links; a task that throws is never run again
+        logger.warn("protocol 24 timer failed for a link", e);
+      }
+    }
+  }
+
+  /** Closes every link and ends the threads. */
+  void stop() {
+    stopped = true;
+    if (timer != null) {
+      timer.shutdownNow();
+    }
+    links.forEach(link -> link.close("node stops"));
+    workers.shutdown();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // for the links
+
+  boolean execute(Runnable task, boolean force) {
+    if (!force && workers.getQueue().size() >= config.workerQueue()) {
+      return false;
+    }
+    try {
+      workers.execute(task);
+      return true;
+    } catch (RejectedExecutionException e) {
+      logger.debug("task dropped: the link workers are stopped");
+      return false;
+    }
+  }
+
+  void authenticated(LinkV24 link) {
+    connectionHandler.releaseHalfOpen(link);
+  }
+
+  void removed(LinkV24 link) {
+    links.remove(link);
+    connectionHandler.releaseHalfOpen(link);
+  }
+
+  /** The address answered: forget the failed attempts counted for it. */
+  void dialSucceeded(Peer peer, String ip, int port) {
+    if (serverContext.getNodeStore() == null || peer.getKademliaId() == null) {
+      return;
+    }
+    Node node = Node.getByKademliaId(serverContext, peer.getKademliaId());
+    if (node != null) {
+      node.resetRetry(ip, port);
+    }
+  }
+
+  /** A peer whose address led back to this node. */
+  void forget(Peer peer) {
+    serverContext.getPeerList().removeExact(peer);
+  }
+
+  Optional<HandshakeV24.Environment> environment() {
+    return environment.get();
+  }
+
+  Optional<IdentitySpeaker> speaker() {
+    return speaker.get();
+  }
+
+  int listenPort() {
+    return Math.max(0, serverContext.getPort());
+  }
+
+  long nanoTime() {
+    return nanoClock.getAsLong();
+  }
+
+  int writeQueueLimit() {
+    return config.writeQueueBytes();
+  }
+
+  long pingAfterNanos() {
+    return TimeUnit.MILLISECONDS.toNanos(config.pingAfterMillis());
+  }
+
+  long pongTimeoutNanos() {
+    return TimeUnit.MILLISECONDS.toNanos(config.pongTimeoutMillis());
+  }
+
+  List<LinkV24> links() {
+    return List.copyOf(links);
+  }
+
+  int workerThreads() {
+    return workers.getPoolSize();
+  }
+
+  /** Links waiting for a worker. */
+  int waitingLinks() {
+    return workers.getQueue().size();
+  }
+
+  boolean isTerminated() {
+    return workers.isTerminated() && (timer == null || timer.isTerminated());
+  }
+}

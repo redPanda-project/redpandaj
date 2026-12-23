@@ -76,6 +76,14 @@ public class Peer implements Comparable<Peer> {
   // rather than on the memory model.
   private volatile boolean connected = false;
   boolean isConnecting;
+
+  /**
+   * The protocol-24 link this peer was dialled with, from the dial until it closes; written under
+   * {@link #writeBufferLock}. It blocks another dial of this address and says nothing about {@link
+   * #nodeId}: a peer with such a link is not {@link #isConnected() connected}.
+   */
+  volatile LinkV24 linkV24;
+
   long lastPinged = 0;
   double ping = 0;
   private boolean authed = false;
@@ -265,6 +273,11 @@ public class Peer implements Comparable<Peer> {
     this.socketChannel = socketChannel;
   }
 
+  boolean hasEstablishedLinkV24() {
+    LinkV24 link = linkV24;
+    return link != null && link.isEstablished();
+  }
+
   public void disconnect(String reason) {
 
     clearNode();
@@ -284,6 +297,12 @@ public class Peer implements Comparable<Peer> {
       Log.put("DISCONNECT: " + reason, 100);
 
       setConnected(false);
+
+      LinkV24 link = linkV24;
+      if (link != null) {
+        linkV24 = null;
+        link.close(reason);
+      }
 
       if (isConnecting && connectingThread != null) {
         connectingThread.interrupt();

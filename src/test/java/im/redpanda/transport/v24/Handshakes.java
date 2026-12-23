@@ -162,6 +162,10 @@ final class Handshakes {
     final FrameReaderV24 reader = new FrameReaderV24();
     final List<byte[]> outbox = new ArrayList<>();
     final List<byte[]> received = new ArrayList<>();
+
+    /** What was still to be sent when this side failed. */
+    final List<byte[]> unsent = new ArrayList<>();
+
     final List<EstablishedV24.Kind> traffic = new ArrayList<>();
     EstablishedV24 link;
     HandshakeFailureV24 failure;
@@ -197,6 +201,7 @@ final class Handshakes {
         }
       } catch (HandshakeRejectedV24 e) {
         failure = e.failure();
+        unsent.addAll(outbox);
         outbox.clear();
         handshake.abort();
       }
