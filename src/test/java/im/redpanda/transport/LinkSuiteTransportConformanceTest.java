@@ -289,7 +289,10 @@ class LinkSuiteTransportConformanceTest {
                 .as("peer key of %d zero bytes", theirs.length)
                 .isInstanceOf(PeerProtocolException.class);
         if (!fake) {
-          refusal.hasMessageStartingWith("degenerate ephemeral X25519 key from peer: ");
+          // of the suite's length it is a key, though a useless one; otherwise it is none
+          refusal.hasMessageStartingWith(
+              (theirs.length == dh.publicKeyLength() ? "degenerate" : "malformed")
+                  + " ephemeral X25519 key from peer: ");
         }
       }
     }
