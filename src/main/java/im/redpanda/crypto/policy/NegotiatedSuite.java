@@ -28,9 +28,4 @@ public final class NegotiatedSuite {
   public byte[] tag() {
     return tag.clone();
   }
-
-  /** The suite id as the number of the hello fields. */
-  public int number() {
-    return ByteBuffer.wrap(tag).getShort() & 0xFFFF;
-  }
 }

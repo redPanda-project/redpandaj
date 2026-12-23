@@ -117,6 +117,24 @@ class FrameReaderV24Test {
   }
 
   @Test
+  void theCapacityIsReleasedWhenALargeFrameIsHandedOut() throws HandshakeRejectedV24 {
+    byte[] frame = HandshakeCodecV24.frame(FrameTypeV24.IDENTITY, new byte[65_536]);
+    byte[] stream = java.util.Arrays.copyOf(frame, frame.length + 1);
+    stream[frame.length] = FrameTypeV24.VERIFY;
+    for (int from = 0; from < stream.length; from += 8192) {
+      reader.feed(java.util.Arrays.copyOfRange(stream, from, Math.min(from + 8192, stream.length)));
+    }
+
+    assertThat(reader.next(ANY, 0)).isPresent();
+
+    assertThat(reader.buffered()).isOne();
+    assertThat(reader.capacity()).isOne();
+    reader.feed(new byte[] {0, 0, 0, 1, 9});
+    assertThat(reader.next(ANY, 0).orElseThrow().body()).containsExactly(9);
+    assertThat(reader.capacity()).isZero();
+  }
+
+  @Test
   void theFrameOfTheCodecIsReadBack() throws HandshakeRejectedV24 {
     List<Integer> lengths = new ArrayList<>();
     for (int length : new int[] {0, 1, 300, 4000}) {

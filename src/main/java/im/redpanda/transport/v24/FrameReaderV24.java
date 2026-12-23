@@ -7,8 +7,9 @@ import java.util.Optional;
  * Cuts a byte stream into protocol-24 frames, one per call of {@link #next}. Type and length are
  * judged as soon as the header is there, before the body is waited for; the next header is judged
  * only by the next call, after the caller has processed the frame before it. Holds no more than the
- * bytes it was fed and has not handed out yet, in a buffer at most about twice their size. Not
- * thread-safe.
+ * bytes it was fed and has not handed out yet, in a buffer at most twice their size. {@link #feed}
+ * has no limit of its own: the caller calls {@link #next} until it returns empty before it feeds
+ * again. Not thread-safe.
  */
 public final class FrameReaderV24 {
 
@@ -38,7 +39,10 @@ public final class FrameReaderV24 {
   private int start;
   private HandshakeFailureV24 failure;
 
-  /** Adds received bytes. After a rejection they are dropped. */
+  /**
+   * Adds received bytes. After a rejection they are dropped. The caller bounds the buffer by taking
+   * out every complete frame with {@link #next} before the next call.
+   */
   public void feed(byte[] bytes) {
     if (failure != null) {
       return;
@@ -84,9 +88,7 @@ public final class FrameReaderV24 {
     byte[] body = new byte[(int) length];
     buffer.get(start + HEADER_LENGTH, body);
     start += HEADER_LENGTH + body.length;
-    if (buffered() == 0) {
-      drop();
-    }
+    release();
     return Optional.of(new Frame(type, body));
   }
 
@@ -97,6 +99,17 @@ public final class FrameReaderV24 {
 
   int capacity() {
     return buffer.capacity();
+  }
+
+  /** Gives back the capacity that a handed out frame has left mostly unused. */
+  private void release() {
+    int pending = buffered();
+    if (buffer.capacity() > 2 * pending) {
+      ByteBuffer smaller = ByteBuffer.allocate(pending);
+      smaller.put(buffer.array(), start, pending);
+      buffer = smaller;
+      start = 0;
+    }
   }
 
   private void drop() {

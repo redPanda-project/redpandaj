@@ -3,6 +3,7 @@ package im.redpanda.transport.v24;
 import im.redpanda.core.Command;
 import java.net.Socket;
 import java.security.SecureRandom;
+import java.util.stream.Stream;
 
 /**
  * What the protocol package must not do, one method each, for the negative test of the architecture
@@ -26,6 +27,16 @@ public final class Protocol24PurityFixture {
     byte[] bytes = new byte[32];
     new SecureRandom().nextBytes(bytes);
     return bytes;
+  }
+
+  /** A member that is not allowed of a class that is. */
+  double mathRandom() {
+    return Math.random();
+  }
+
+  /** A member that is not allowed of a class that is. */
+  Stream<String> parallel(Stream<String> stream) {
+    return stream.parallel();
   }
 
   Class<?> core() {

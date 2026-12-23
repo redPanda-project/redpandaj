@@ -101,6 +101,17 @@ message SignedPolicy {
 // u8(type) || u32(length) || body; the type bytes are in the wire registry. Suite ids are unsigned
 // 16-bit values. A receiver ignores unknown fields; the transcript covers the bytes as received.
 // A value that breaks one of the rules below closes the connection.
+//
+// The rules apply to the values after protobuf parsing:
+//   - a uint32 field keeps the low 32 bits of a longer varint;
+//   - an empty bytes field counts as not set;
+//   - of a scalar (number, bool, bytes) field that occurs more than once, the last occurrence wins;
+//     a message field that occurs more than once is merged, so its repeated entries add up;
+//   - repeated numbers are read packed, unpacked or mixed, in the order of occurrence;
+//   - a known field number with another wire type is an unknown field.
+// Senders write canonical encodings: each field at most once, repeated numbers packed, shortest
+// varints. retry is written as 0 or 1; what another value does is not defined between
+// implementations.
 
 message ClientHello {
   uint32 client_type = 1;  // 0 = node, 1 = light client

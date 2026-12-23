@@ -150,9 +150,12 @@ class HandshakeCodecV24Test {
     rejectsServer(server().setNonce(bytes(31)), HandshakeFailureV24.BAD_NONCE);
     rejectsServer(server().setPolicyEpoch(0), HandshakeFailureV24.BAD_POLICY_EPOCH);
     // offered, but not the suite of the key share
-    rejectsServer(server().setSelectedSuite(H2), HandshakeFailureV24.BAD_SELECTED_SUITE);
+    rejectsServer(
+        server().addSuites(H2).setSelectedSuite(H2), HandshakeFailureV24.BAD_SELECTED_SUITE);
     // never offered
-    rejectsServer(server().setSelectedSuite(0x0113), HandshakeFailureV24.BAD_SELECTED_SUITE);
+    rejectsServer(
+        server().addSuites(0x0113).setSelectedSuite(0x0113),
+        HandshakeFailureV24.BAD_SELECTED_SUITE);
     rejectsServer(server().clearSuites().addSuites(H2), HandshakeFailureV24.BAD_SELECTED_SUITE);
     rejectsServer(server().clearSuites(), HandshakeFailureV24.BAD_SUITE_LIST);
     rejectsServer(server().addSuites(H1), HandshakeFailureV24.DUPLICATE_SUITE);
@@ -280,7 +283,96 @@ class HandshakeCodecV24Test {
     assertThat(HandshakeCodecV24.decodeClientHello(extended).suites()).containsExactly(H1, H2);
   }
 
+  @Test
+  void anOfferWithoutASuiteCannotBeBuilt() {
+    assertThatThrownBy(
+            () -> new HandshakeCodecV24.Offer(false, List.of(), 1, NONCE, new byte[1], 0))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("no suite to offer");
+  }
+
+  // ----- what protobuf parsing does before the rules ------------------------------------------
+
+  @Test
+  void aUint32KeepsTheLow32Bits() throws HandshakeRejectedV24 {
+    // client_type 2^32+1, one more suite 2^32+0x0113, listen_port 2^32+80
+    byte[] body =
+        with(
+            client().build().toByteArray(),
+            "08" + "8180808010" + "10" + "9382808010" + "38" + "d080808010");
+
+    HandshakeCodecV24.Offer offer = HandshakeCodecV24.decodeClientHello(body);
+
+    assertThat(offer.lightClient()).isTrue();
+    assertThat(offer.suites()).containsExactly(H1, H2, 0x0113);
+    assertThat(offer.listenPort()).isEqualTo(80);
+  }
+
+  @Test
+  void repeatedNumbersAreReadPackedUnpackedAndMixed() throws HandshakeRejectedV24 {
+    // the two suites of client() are packed; then 0x0113 unpacked and 0x0114 packed
+    byte[] body = with(client().build().toByteArray(), "10" + "9302" + "1202" + "9402");
+
+    assertThat(HandshakeCodecV24.decodeClientHello(body).suites())
+        .containsExactly(H1, H2, 0x0113, 0x0114);
+  }
+
+  @Test
+  void theLastOccurrenceOfAScalarFieldWins() throws HandshakeRejectedV24 {
+    byte[] hello = client().build().toByteArray();
+
+    // policy_epoch 0, then 9
+    HandshakeCodecV24.Offer offer =
+        HandshakeCodecV24.decodeClientHello(with(hello, "1800" + "1809"));
+
+    assertThat(offer.policyEpoch()).isEqualTo(9);
+    rejects(
+        () -> HandshakeCodecV24.decodeClientHello(with(hello, "1800")),
+        HandshakeFailureV24.BAD_POLICY_EPOCH);
+  }
+
+  @Test
+  void retryIsZeroOrOne() throws HandshakeRejectedV24 {
+    byte[] hello = server().build().toByteArray();
+
+    decodeServerHello(with(hello, "3000"));
+    rejects(() -> decodeServerHello(with(hello, "3001")), HandshakeFailureV24.RETRY_NEEDED);
+    // 2^32: not defined between implementations; this one reads all 64 bits
+    rejects(
+        () -> decodeServerHello(with(hello, "30" + "8080808010")),
+        HandshakeFailureV24.RETRY_NEEDED);
+  }
+
+  @Test
+  void anEmptyBytesFieldCountsAsNotSet() throws HandshakeRejectedV24 {
+    byte[] body = with(ref(32, 1), "0a00");
+
+    assertThat(HandshakeCodecV24.decodeBundleRef(body).seq()).isEqualTo(1);
+    rejects(
+        () -> HandshakeCodecV24.decodeBundleRef(with(ref(32, 1), "0a0101")),
+        HandshakeFailureV24.BAD_IDENTITY);
+  }
+
+  @Test
+  void aKnownFieldNumberWithAnotherWireTypeIsAnUnknownField() throws HandshakeRejectedV24 {
+    // signed_key_bundle (1) as a varint
+    byte[] body = with(ref(32, 1), "0801");
+
+    assertThat(HandshakeCodecV24.decodeBundleRef(body).seq()).isEqualTo(1);
+  }
+
+  @Test
+  void aMessageFieldThatOccursTwiceIsMerged() throws HandshakeRejectedV24 {
+    byte[] body = with(verify(0x0201), HexFormat.of().formatHex(verify(0x0203)));
+
+    assertThat(HandshakeCodecV24.decodeVerify(body).size()).isEqualTo(2);
+  }
+
   // ----- helpers ------------------------------------------------------------------------------
+
+  private static byte[] with(byte[] body, String appendedHex) {
+    return HexFormat.of().parseHex(hex(body) + appendedHex);
+  }
 
   private static ClientHello.Builder client() {
     return ClientHello.newBuilder()
