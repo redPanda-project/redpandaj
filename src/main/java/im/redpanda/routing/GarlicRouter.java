@@ -43,12 +43,23 @@ import lombok.extern.slf4j.Slf4j;
  *       (new random packet_id, new random padding) and routes it to the inner next hop; {@code
  *       CMD_DELIVER} deposits the payload into the local OH mailbox (falling back to the MS02b
  *       {@link OhForwarder} if the OH is hosted on another node).
+ *   <li>A packet this node builds for itself (the inner next hop of a {@code CMD_FORWARD} layer or
+ *       the first hop of a return path is us) is delivered locally like one that arrived from a
+ *       peer, up to {@link #MAX_LOCAL_LAYERS} layers in a row.
  *   <li>Any malformed or unauthenticated packet is dropped silently (best-effort layer, no error
  *       responses).
  * </ul>
  */
 @Slf4j
 public final class GarlicRouter {
+
+  /**
+   * Most layers of one packet this node peels in a row, the one that arrived included. Every layer
+   * costs a key agreement and a layer-dedup entry, so this bounds the compute time and dedup memory
+   * that one arriving packet, plus its return path, can use here. Four is what a return path of
+   * {@link ReturnPath#MAX_HOPS} hops needs when all of them are this node.
+   */
+  static final int MAX_LOCAL_LAYERS = 4;
 
   /**
    * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
@@ -100,6 +111,13 @@ public final class GarlicRouter {
 
   /** Entry point for a received FLASCHENPOST_V2 payload (the raw 2048-byte packet). */
   public static void handle(ServerContext serverContext, byte[] packet) {
+    handle(serverContext, packet, 0);
+  }
+
+  /**
+   * @param peeledHere the number of layers this node has already peeled from this packet in a row
+   */
+  private static void handle(ServerContext serverContext, byte[] packet, int peeledHere) {
     OnionSuite suite = Protocol23Suites.onion();
     FlaschenpostV2 fp = FlaschenpostV2.parse(suite, packet);
     if (fp == null) {
@@ -111,7 +129,7 @@ public final class GarlicRouter {
       return;
     }
     if (!fp.getNextHop().equals(serverContext.getOwnNodeId())) {
-      routeToNextHop(serverContext, fp.getNextHop(), packet);
+      routeToNextHop(serverContext, fp.getNextHop(), packet, peeledHere);
       return;
     }
 
@@ -130,7 +148,8 @@ public final class GarlicRouter {
 
     byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
-      case FlaschenpostV2.CMD_FORWARD -> handleForward(suite, serverContext, plaintext);
+      case FlaschenpostV2.CMD_FORWARD ->
+          handleForward(suite, serverContext, plaintext, peeledHere + 1);
       case FlaschenpostV2.CMD_DELIVER -> handleDeliver(serverContext, plaintext, false);
       case FlaschenpostV2.CMD_DELIVER_TAGGED -> handleDeliver(serverContext, plaintext, true);
       case FlaschenpostV2.CMD_DELIVER_ACKED -> handleDeliverAcked(serverContext, plaintext);
@@ -142,7 +161,7 @@ public final class GarlicRouter {
 
   /** CMD_FORWARD: [1 cmd][20 next_hop][body = nonce|ephemeral_pub|ct_len|ct]. */
   private static void handleForward(
-      OnionSuite suite, ServerContext serverContext, byte[] plaintext) {
+      OnionSuite suite, ServerContext serverContext, byte[] plaintext, int peeledHere) {
     int minLen =
         1
             + KademliaId.ID_LENGTH_BYTES
@@ -168,7 +187,7 @@ public final class GarlicRouter {
       log.debug("rebuilt flaschenpost v2 packet invalid, dropping");
       return;
     }
-    routeToNextHop(serverContext, innerNextHop, rebuilt);
+    routeToNextHop(serverContext, innerNextHop, rebuilt, peeledHere);
   }
 
   /**
@@ -432,8 +451,25 @@ public final class GarlicRouter {
    * Routes a (raw, still 2048-byte) packet toward {@code nextHop} using the shared next-peer
    * selection: direct connection, weighted graph route or greedy Kademlia step. Best-effort —
    * without a route the packet is dropped silently.
+   *
+   * <p>If {@code nextHop} is this node, the packet goes through the same checks and limits as one
+   * from a peer, unless {@link #MAX_LOCAL_LAYERS} layers were already peeled in a row; then it is
+   * dropped. A return-path onion starts counting at zero and carries only forward and tagged
+   * deliver layers, so it starts no further onion.
+   *
+   * @param peeledHere the number of layers this node has already peeled from this packet in a row,
+   *     0 for a packet it builds itself
    */
-  static void routeToNextHop(ServerContext serverContext, KademliaId nextHop, byte[] packet) {
+  static void routeToNextHop(
+      ServerContext serverContext, KademliaId nextHop, byte[] packet, int peeledHere) {
+    if (nextHop.equals(serverContext.getOwnNodeId())) {
+      if (peeledHere >= MAX_LOCAL_LAYERS) {
+        log.debug("flaschenpost v2 local layer limit reached, dropping");
+        return;
+      }
+      handle(serverContext, packet, peeledHere);
+      return;
+    }
     Peer peer = OhForwarder.selectNextPeer(serverContext, nextHop);
     if (peer == null) {
       log.debug("no route toward flaschenpost v2 next hop {}, dropping", nextHop);
