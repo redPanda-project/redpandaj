@@ -155,14 +155,43 @@ class BundleVerifierTest {
     byte[] wire = a.bundle(5);
 
     for (var ref : List.of(Map.entry(b.fingerprint(), 5L), Map.entry(a.fingerprint(), 6L))) {
-      assertThatThrownBy(() -> verifier.verify(wire, ref.getKey(), ref.getValue()))
+      assertThatThrownBy(
+              () -> verifier.verify(wire, ref.getKey(), ref.getValue(), signedBy(ED25519, ML_DSA)))
           .isInstanceOfSatisfying(
               BundleException.class, e -> assertThat(e.reason()).isEqualTo(Reason.UNEXPECTED_REF));
     }
 
     assertThat(counting.verified).isEmpty();
     assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
-    assertThat(verifier.verify(wire, a.fingerprint(), 5).content().seq()).isEqualTo(5);
+    assertThat(verifier.verify(wire, a.fingerprint(), 5, signedBy(ED25519, ML_DSA)).content().seq())
+        .isEqualTo(5);
+  }
+
+  @Test
+  void otherSigningAlgorithmsThanTheSignatureNamesAreRejectedBeforeAnySignature() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    List<SignatureBlock> others =
+        List.of(
+            signedBy(ED25519),
+            signedBy(ML_DSA),
+            signedBy(ED25519, SLH_DSA),
+            signedBy(ED25519, ML_DSA, SLH_DSA));
+
+    for (SignatureBlock other : others) {
+      assertThatThrownBy(() -> verifier.verify(wire, a.fingerprint(), 5, other))
+          .isInstanceOfSatisfying(
+              BundleException.class,
+              e -> assertThat(e.reason()).isEqualTo(Reason.SIGNATURE_ALGORITHMS));
+    }
+
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.sizes()).isEqualTo(new BundleVerifier.Sizes(0, 0, 0, 0));
+  }
+
+  private static SignatureBlock signedBy(AlgId... algIds) {
+    return new SignatureBlock(
+        Arrays.stream(algIds).map(id -> new SignatureBlock.Entry(id, new byte[1])).toList());
   }
 
   @Test

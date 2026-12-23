@@ -136,7 +136,8 @@ public final class EstablishedV24 {
    *
    * @return the whole frame
    * @throws IllegalStateException if this side may not send now
-   * @throws GeneralSecurityException if the key can seal nothing more; close the connection
+   * @throws GeneralSecurityException if the key can seal nothing more; this side is dead then,
+   *     close the connection
    */
   public byte[] seal(byte type, byte[] body) throws GeneralSecurityException {
     if (FrameTypeV24.isHandshake(type)) {
@@ -145,7 +146,16 @@ public final class EstablishedV24 {
     if (!maySend()) {
       throw new IllegalStateException("this side may not send traffic now");
     }
-    return send.seal(type, body);
+    boolean sealed = false;
+    try {
+      byte[] frame = send.seal(type, body);
+      sealed = true;
+      return frame;
+    } finally {
+      if (!sealed) {
+        close();
+      }
+    }
   }
 
   /** Erases all keys; nothing is sealed or opened afterwards. */

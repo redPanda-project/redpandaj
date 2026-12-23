@@ -5,11 +5,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.AeadAuthenticationException;
+import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.TestSuites;
 import java.security.GeneralSecurityException;
+import java.security.ProviderException;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -176,6 +178,80 @@ class RecordKeyV24Test {
     assertThat(recordKey.iv()).containsOnly(0);
     assertDead(recordKey, wire);
     assertThat(key).containsOnly(0x11);
+  }
+
+  @Test
+  void aFailedSealKillsTheKey() throws Exception {
+    byte[] wire = recordKey(0).seal(FrameTypeV24.PING, TEXT);
+    for (Exception failure :
+        List.of(new GeneralSecurityException("checked"), new ProviderException("unchecked"))) {
+      RecordKeyV24 recordKey = new RecordKeyV24(new FailsOnce(aead, failure), key, iv, TAG);
+
+      assertThatThrownBy(() -> recordKey.seal(FrameTypeV24.PING, TEXT)).isSameAs(failure);
+
+      assertDead(recordKey, wire);
+      assertThat(recordKey.key()).containsOnly(0);
+      assertThat(recordKey.iv()).containsOnly(0);
+    }
+  }
+
+  @Test
+  void aCounterOutsideItsRangeIsRefused() {
+    for (long counter : new long[] {Long.MIN_VALUE, -1, LAST + 2, Long.MAX_VALUE}) {
+      assertThatThrownBy(() -> recordKey(counter)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  /** An AEAD whose first {@code seal} throws the given exception. */
+  private static final class FailsOnce implements Aead {
+
+    private final Aead delegate;
+    private Exception failure;
+
+    FailsOnce(Aead delegate, Exception failure) {
+      this.delegate = delegate;
+      this.failure = failure;
+    }
+
+    @Override
+    public AlgId algId() {
+      return delegate.algId();
+    }
+
+    @Override
+    public int keyLength() {
+      return delegate.keyLength();
+    }
+
+    @Override
+    public int nonceLength() {
+      return delegate.nonceLength();
+    }
+
+    @Override
+    public int tagLength() {
+      return delegate.tagLength();
+    }
+
+    @Override
+    public byte[] seal(byte[] key, byte[] nonce, byte[] plaintext, byte[] aad)
+        throws GeneralSecurityException {
+      Exception first = failure;
+      failure = null;
+      if (first instanceof GeneralSecurityException checked) {
+        throw checked;
+      }
+      if (first instanceof RuntimeException unchecked) {
+        throw unchecked;
+      }
+      return delegate.seal(key, nonce, plaintext, aad);
+    }
+
+    @Override
+    public byte[] open(byte[] key, byte[] nonce, byte[] ciphertextAndTag, byte[] aad)
+        throws GeneralSecurityException {
+      return delegate.open(key, nonce, ciphertextAndTag, aad);
+    }
   }
 
   private static void assertDead(RecordKeyV24 recordKey, byte[] wire) {

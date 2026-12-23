@@ -8,14 +8,14 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Test-only KDF for the fake suite {@code 0xFF01}: HKDF over SHA-512 (RFC 5869) under a test AlgId.
- * Its hash is 64 bytes long, unlike the 32 bytes of the one KDF the standard registry ships.
+ * Test-only KDF for the fake suite {@code 0xFF01}: HKDF over SHA-384 (RFC 5869) under a test AlgId.
+ * Its hash is 48 bytes long, unlike the 32 and 64 bytes of the KDFs the standard registry ships.
  */
 final class FakeKdf implements Kdf {
 
   static final AlgId ALG_ID = AlgId.of(0xFF41);
 
-  private static final int HASH_LENGTH = 64;
+  private static final int HASH_LENGTH = 48;
   private static final int MAX_EXPAND_LENGTH = 255 * HASH_LENGTH;
 
   @Override
@@ -57,7 +57,7 @@ final class FakeKdf implements Kdf {
   @Override
   public byte[] hash(byte[] data) {
     try {
-      return MessageDigest.getInstance("SHA-512").digest(data);
+      return MessageDigest.getInstance("SHA-384").digest(data);
     } catch (GeneralSecurityException e) {
       throw new IllegalStateException(e);
     }
@@ -65,8 +65,8 @@ final class FakeKdf implements Kdf {
 
   private static byte[] hmac(byte[] key, byte[]... parts) {
     try {
-      Mac mac = Mac.getInstance("HmacSHA512");
-      mac.init(new SecretKeySpec(key, "HmacSHA512"));
+      Mac mac = Mac.getInstance("HmacSHA384");
+      mac.init(new SecretKeySpec(key, "HmacSHA384"));
       for (byte[] part : parts) {
         mac.update(part);
       }

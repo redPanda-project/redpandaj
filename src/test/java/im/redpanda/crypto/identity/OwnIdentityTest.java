@@ -470,6 +470,37 @@ class OwnIdentityTest {
     }
   }
 
+  /** The state holds the bundle of other operational keys than its own. */
+  @Test
+  void aStoredBundleOfOtherKeysIsNeverHandedOut() throws Exception {
+    identity().refresh();
+    IdentityState own = store.state;
+    MemoryStore elsewhere = new MemoryStore();
+    identity(elsewhere).refresh();
+    store.state =
+        new IdentityState(
+            own.anchorKeys(),
+            own.powNonce(),
+            own.seq(),
+            elsewhere.state.sigKeys(),
+            own.kemKeys(),
+            own.signedBundle());
+    OwnIdentity restarted = identity();
+
+    // the renewal fails: nothing may be spoken with meanwhile
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(restarted::refresh).isInstanceOf(StoreException.class);
+    assertThat(restarted.speaker()).isEmpty();
+
+    List<Boolean> handedOutWhileRenewing = new ArrayList<>();
+    store.duringNextSave = () -> handedOutWhileRenewing.add(restarted.speaker().isPresent());
+    assertThat(restarted.refresh()).isPresent();
+
+    assertThat(handedOutWhileRenewing).containsExactly(false);
+    assertThat(restarted.speaker().orElseThrow().bundle().signedBundle())
+        .isNotEqualTo(own.signedBundle());
+  }
+
   private SignedBundle storedBundle() throws BundleException {
     return SignedBundle.decode(counting.registry, store.state.signedBundle());
   }

@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 class KeyScheduleV24Test {
@@ -52,19 +53,24 @@ class KeyScheduleV24Test {
 
   @Test
   void theScheduleOfLH1MatchesARecomputationWithTheJdk() throws Exception {
-    recompute(H1);
+    recompute(H1, "SHA-512", "HmacSHA512");
   }
 
   @Test
   void theScheduleOfLH2MatchesARecomputationWithTheJdk() throws Exception {
-    recompute(H2);
+    recompute(H2, "SHA-512", "HmacSHA512");
+  }
+
+  @Test
+  void theScheduleFollowsTheHashLengthOfTheSuite() throws Exception {
+    assertThat(FAKE.suite().kdf().hashLength()).isEqualTo(48);
+    recompute(FAKE, "SHA-384", "HmacSHA384");
   }
 
   /** HKDF and the whole schedule written out again, without the production KDF. */
-  private static void recompute(NegotiatedSuite suite) throws Exception {
-    // both rows run HKDF-SHA-512
-    MessageDigest digest = MessageDigest.getInstance("SHA-512");
-    Jdk jdk = new Jdk("HmacSHA512", suite.tag());
+  private static void recompute(NegotiatedSuite suite, String hash, String hmac) throws Exception {
+    MessageDigest digest = MessageDigest.getInstance(hash);
+    Jdk jdk = new Jdk(hmac, suite.tag());
     int length = digest.getDigestLength();
     int keyLength = suite.suite().aead().keyLength();
     int ivLength = suite.suite().aead().nonceLength();
@@ -150,7 +156,7 @@ class KeyScheduleV24Test {
   void theSuiteIsPartOfEveryKey() {
     // the same secret and transcript bytes under two suites
     byte[] secret = secret(H1);
-    byte[] transcript = new byte[32];
+    byte[] transcript = new byte[64];
     KeyScheduleV24 first = new KeyScheduleV24(H1, secret, transcript);
     KeyScheduleV24 second = new KeyScheduleV24(H2, secret, transcript);
 
@@ -169,7 +175,7 @@ class KeyScheduleV24Test {
 
     assertThat(sender.serverHandshake().key()).hasSize(40);
     assertThat(sender.serverHandshake().iv()).hasSize(8);
-    assertThat(sender.serverFinished(hashOf(FAKE, "x"))).hasSize(64);
+    assertThat(sender.serverFinished(hashOf(FAKE, "x"))).hasSize(48);
     byte[] wire = sender.clientHandshake().seal(FrameTypeV24.VERIFY, new byte[] {1});
     assertThat(wire).hasSize(FrameReaderV24.HEADER_LENGTH + 1 + 20);
     assertThat(
@@ -190,19 +196,19 @@ class KeyScheduleV24Test {
     assertThat(schedule.verifyClientFinished(hash, schedule.clientFinished(hash))).isTrue();
     assertThat(schedule.verifyServerFinished(hashOf(H1, "other"), mac)).isFalse();
     assertThat(schedule.verifyServerFinished(hash, Arrays.copyOf(mac, mac.length - 1))).isFalse();
-    for (int i : new int[] {0, mac.length - 1}) {
+    for (int i = 0; i < mac.length; i++) {
       byte[] changed = mac.clone();
       changed[i] ^= 1;
-      assertThat(schedule.verifyServerFinished(hash, changed)).isFalse();
+      assertThat(schedule.verifyServerFinished(hash, changed)).as("byte %d", i).isFalse();
     }
   }
 
   @Test
   void theTrafficKeysAreDerivedOnce() {
     KeyScheduleV24 schedule = schedule(H1);
-    schedule.traffic(new byte[32]);
+    schedule.traffic(new byte[64]);
 
-    assertThatThrownBy(() -> schedule.traffic(new byte[32]))
+    assertThatThrownBy(() -> schedule.traffic(new byte[64]))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -213,21 +219,61 @@ class KeyScheduleV24Test {
 
     schedule.erase();
 
+    assertThat(schedule.early).containsOnly(0);
+    assertThat(schedule.derivedEarly).containsOnly(0);
     assertThat(schedule.handshakeSecret).containsOnly(0);
+    assertThat(schedule.derivedHandshake).containsOnly(0);
     assertThat(schedule.master).containsOnly(0);
     assertThat(schedule.serverFinishedKey).containsOnly(0);
-    assertThatThrownBy(() -> schedule.serverFinished(new byte[32]))
+    assertThat(schedule.clientFinishedKey).containsOnly(0);
+    assertThatThrownBy(() -> schedule.serverFinished(new byte[64]))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> schedule.verifyClientFinished(new byte[32], new byte[32]))
+    assertThatThrownBy(() -> schedule.verifyClientFinished(new byte[64], new byte[64]))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> schedule.traffic(new byte[32]))
+    assertThatThrownBy(() -> schedule.traffic(new byte[64]))
         .isInstanceOf(IllegalStateException.class);
     assertThat(handedOut.seal(FrameTypeV24.PING, new byte[0])).isNotEmpty();
   }
 
   @Test
   void aSecretOfAnotherLengthIsRefused() {
-    assertThatThrownBy(() -> new KeyScheduleV24(H1, new byte[31], new byte[32]))
+    assertThatThrownBy(() -> new KeyScheduleV24(H1, new byte[31], new byte[64]))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void aTranscriptHashOfAnotherLengthIsRefused() {
+    KeyScheduleV24 schedule = schedule(H1);
+    byte[] mac = schedule.serverFinished(new byte[64]);
+
+    for (int length : new int[] {0, 32, 63, 65, 300}) {
+      byte[] hash = new byte[length];
+      assertRefused(() -> new KeyScheduleV24(H1, secret(H1), hash));
+      assertRefused(() -> schedule.traffic(hash));
+      assertRefused(() -> schedule.serverFinished(hash));
+      assertRefused(() -> schedule.clientFinished(hash));
+      assertRefused(() -> schedule.verifyServerFinished(hash, mac));
+      assertRefused(() -> schedule.verifyClientFinished(hash, mac));
+    }
+    // a refused hash does not use up the one derivation of the traffic keys
+    assertThat(schedule.traffic(new byte[64])).isNotNull();
+  }
+
+  private static void assertRefused(ThrowingCallable call) {
+    assertThatThrownBy(call)
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("transcript hash");
+  }
+
+  @Test
+  void labelAndContextHaveToFitTheirLengthByte() {
+    byte[] longest = new byte[255];
+    byte[] tooLong = new byte[256];
+
+    assertThat(KeyScheduleV24.info(H1.tag(), "l".repeat(255), longest, 32)).hasSize(2 + 2 + 512);
+    assertThatThrownBy(() -> KeyScheduleV24.info(H1.tag(), "l".repeat(256), longest, 32))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> KeyScheduleV24.info(H1.tag(), "rp24 s hs", tooLong, 32))
         .isInstanceOf(IllegalArgumentException.class);
   }
 }
