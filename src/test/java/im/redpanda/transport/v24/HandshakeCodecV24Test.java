@@ -226,7 +226,7 @@ class HandshakeCodecV24Test {
                 new SignatureBlock.Entry(AlgId.of(0x0203), new byte[] {2})));
     byte[] body = HandshakeCodecV24.encodeVerify(block);
 
-    assertThat(HandshakeCodecV24.decodeVerify(body)).isEqualTo(block);
+    assertThat(HandshakeCodecV24.decodeVerify(body, 8)).isEqualTo(block);
     for (byte[] bad :
         List.of(
             new byte[0],
@@ -234,7 +234,8 @@ class HandshakeCodecV24Test {
             verify(0x0203, 0x0201),
             verify(0x0201, 0x0201),
             verify(0x1_0000))) {
-      rejects(() -> HandshakeCodecV24.decodeVerify(bad), HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
+      rejects(
+          () -> HandshakeCodecV24.decodeVerify(bad, 8), HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
     }
   }
 
@@ -265,7 +266,7 @@ class HandshakeCodecV24Test {
             () -> decodeServerHello(broken),
             () -> HandshakeCodecV24.decodeBundleRef(broken),
             () -> HandshakeCodecV24.decodeBundle(broken),
-            () -> HandshakeCodecV24.decodeVerify(broken),
+            () -> HandshakeCodecV24.decodeVerify(broken, 8),
             () -> HandshakeCodecV24.decodeFinished(broken, 32))) {
       rejects(decode, HandshakeFailureV24.MALFORMED_MESSAGE);
     }
@@ -373,7 +374,7 @@ class HandshakeCodecV24Test {
   void aMessageFieldThatOccursTwiceIsMerged() throws HandshakeRejectedV24 {
     byte[] body = with(verify(0x0201), HexFormat.of().formatHex(verify(0x0203)));
 
-    assertThat(HandshakeCodecV24.decodeVerify(body).size()).isEqualTo(2);
+    assertThat(HandshakeCodecV24.decodeVerify(body, 8).size()).isEqualTo(2);
   }
 
   // ----- helpers ------------------------------------------------------------------------------
