@@ -246,11 +246,29 @@ overlapping), `valid`, `verified` and `description`. The receiver trusts `root`.
 A verifier accepts a statement only if all of this holds, checked in this order:
 
 1. `artifact` is 1 or 2, and `rootProfile` equals the profile id of the receiver's own root.
-2. The block is at most 65536 bytes and parses as `SignatureBlock`. Unknown protobuf fields are
-   skipped (case `unknown-field`), as in a signed policy (see "Reading the protobuf" below).
+2. The block is at most 65536 bytes and is a canonical `SignatureBlock` (below).
 3. The entries are exactly one per member of the profile, in ascending AlgId order (no sorting, no
    deduplication), each of its algorithm's signature length (64 and 29792 bytes).
 4. Every signature verifies over `signedBytes`, Ed25519 first, stopping at the first failure.
+
+Canonical means that the block is, byte for byte, the concatenation of its entries in this form and
+holds nothing else:
+
+```
+entry = 0x0A ‖ varint(len(body)) ‖ body
+body  = 0x08 ‖ varint(alg_id) ‖ 0x12 ‖ varint(len(sig)) ‖ sig
+```
+
+`varint` is the unsigned LEB128 of protobuf in its shortest form. So each entry has both fields
+once, `alg_id` before `sig`; an unknown field (case `unknown-field`), a longer varint
+(`long-varint`) or another field order (`swapped-fields`) rejects the block, unlike in a signed
+policy. A verifier can parse, encode the entries anew and compare. With steps 2 and 3 a block for
+`root` is therefore 29874 bytes, with fixed bytes around the two signatures:
+
+```
+0A 45 08 81 04 12 40 ‖ sig(0x0201, 64 bytes)
+0A E7 E8 01 08 90 04 12 E0 E8 01 ‖ sig(0x0210, 29792 bytes)
+```
 
 `valid` is binding. `verified` lists the AlgIds whose signature check the Java verifier runs, in
 order: none where steps 1 to 3 reject. The empty list is binding in the sense that such a case must

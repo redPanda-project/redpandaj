@@ -12,6 +12,9 @@ public final class UpdateStatement {
 
   public static final int DIGEST_LENGTH = 64;
 
+  /** The largest update file that is signed, sent or taken. */
+  public static final int MAX_FILE_BYTES = 39 * 1024 * 1024;
+
   /** What an update replaces. */
   public enum Artifact {
     NODE_JAR(1),
@@ -43,6 +46,17 @@ public final class UpdateStatement {
   private final int rootProfile;
   private final long timestamp;
   private final byte[] digest;
+
+  /**
+   * @throws IllegalArgumentException if a file of this length is no update: empty, or above {@link
+   *     #MAX_FILE_BYTES}
+   */
+  public static void checkFileLength(long length) {
+    if (length <= 0 || length > MAX_FILE_BYTES) {
+      throw new IllegalArgumentException(
+          "update file of " + length + " bytes, it has to be 1 to " + MAX_FILE_BYTES + " bytes");
+    }
+  }
 
   /**
    * @param rootProfile 1..0xFFFF

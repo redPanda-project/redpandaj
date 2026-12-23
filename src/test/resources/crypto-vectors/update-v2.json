@@ -89,12 +89,55 @@
           "insert": "7a01aa"
         }
       ],
-      "valid": true,
-      "verified": [
-        "0201",
-        "0210"
+      "valid": false,
+      "verified": [],
+      "description": "an unknown protobuf field after the signatures: not canonical"
+    },
+    {
+      "name": "long-varint",
+      "artifact": 1,
+      "rootProfile": 32769,
+      "timestamp": 1800000000000,
+      "digest": "93aac7b55f6886bbe7f0869a03595e9a8caf76209aabde3584972fe8a5bb5c7eeec4492c4e435460c9c43c834016609ae69266156d1f2c64cbd454ed7eef68a1",
+      "block": "jar",
+      "edits": [
+        {
+          "offset": 1,
+          "delete": 1,
+          "insert": "46"
+        },
+        {
+          "offset": 3,
+          "delete": 2,
+          "insert": "818400"
+        }
       ],
-      "description": "an unknown protobuf field after the signatures is skipped"
+      "valid": false,
+      "verified": [],
+      "description": "the alg_id of the Ed25519 entry as a varint of three bytes: not canonical"
+    },
+    {
+      "name": "swapped-fields",
+      "artifact": 1,
+      "rootProfile": 32769,
+      "timestamp": 1800000000000,
+      "digest": "93aac7b55f6886bbe7f0869a03595e9a8caf76209aabde3584972fe8a5bb5c7eeec4492c4e435460c9c43c834016609ae69266156d1f2c64cbd454ed7eef68a1",
+      "block": "jar",
+      "edits": [
+        {
+          "offset": 2,
+          "delete": 3,
+          "insert": ""
+        },
+        {
+          "offset": 71,
+          "delete": 0,
+          "insert": "088104"
+        }
+      ],
+      "valid": false,
+      "verified": [],
+      "description": "the Ed25519 entry with sig before alg_id: not canonical"
     },
     {
       "name": "other-artifact",

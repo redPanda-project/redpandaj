@@ -114,7 +114,7 @@ class UpdateVectorsTest {
               c.getAsJsonArray("verified").asList().stream().map(e -> e.getAsString()).toList());
       accepted += valid ? 1 : 0;
     }
-    assertThat(accepted).isEqualTo(3);
+    assertThat(accepted).isEqualTo(2);
   }
 
   private static JsonArray edits(JsonObject c) {
@@ -253,10 +253,24 @@ class UpdateVectorsTest {
     c.of(apk).add("apk", true, both, "the APK");
     c.add(
         "unknown-field",
-        true,
-        both,
-        "an unknown protobuf field after the signatures is skipped",
+        false,
+        none,
+        "an unknown protobuf field after the signatures: not canonical",
         change(block.length, 0, HEX.parseHex("7a01aa")));
+    c.add(
+        "long-varint",
+        false,
+        none,
+        "the alg_id of the Ed25519 entry as a varint of three bytes: not canonical",
+        change(1, 1, HEX.parseHex("46")),
+        change(3, 2, HEX.parseHex("818400")));
+    c.add(
+        "swapped-fields",
+        false,
+        none,
+        "the Ed25519 entry with sig before alg_id: not canonical",
+        change(2, 3, new byte[0]),
+        change(ED25519_ENTRY, 0, HEX.parseHex("088104")));
 
     c.with("artifact", 2).add("other-artifact", false, cheap, "the JAR signature for the APK");
     c.with("artifact", 3).add("unknown-artifact", false, none, "3 names no artifact");

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.crypto.proto.Signature;
 import im.redpanda.crypto.proto.SignatureBlock;
@@ -136,23 +137,90 @@ class UpdateVerifierTest {
   }
 
   @Test
-  void aBlockAboveTheLimitIsNotLookedAt() throws Exception {
+  void onlyTheCanonicalEncodingOfABlockIsAccepted() throws Exception {
     UpdateVerifier verifier = verifier(TestRoots.TESTNET);
     byte[] block = sign(TestRoots.TESTNET);
-    // an unknown field 15 of the length that reaches the limit, and one byte more
-    int padding = UpdateVerifier.MAX_SIGNATURE_BLOCK_BYTES - block.length - 4;
+    SignatureBlock parsed = SignatureBlock.parseFrom(block);
+    UnknownFieldSet unknown =
+        UnknownFieldSet.newBuilder()
+            .addField(15, UnknownFieldSet.Field.newBuilder().addVarint(1).build())
+            .build();
+    byte[] outside = parsed.toBuilder().setUnknownFields(unknown).build().toByteArray();
+    byte[] inside =
+        parsed.toBuilder()
+            .setSigs(0, parsed.getSigs(0).toBuilder().setUnknownFields(unknown))
+            .build()
+            .toByteArray();
+    counting.verified.clear();
 
-    assertThat(verifier.verify(statement(TESTNET), padded(block, padding))).isTrue();
-    assertThat(verifier.verify(statement(TESTNET), padded(block, padding + 1))).isFalse();
+    assertThat(verifier.verify(statement(TESTNET), outside)).isFalse();
+    assertThat(verifier.verify(statement(TESTNET), inside)).isFalse();
+    assertThat(counting.verified).isEmpty();
+    assertThat(verifier.verify(statement(TESTNET), block)).isTrue();
   }
 
-  private static byte[] padded(byte[] block, int length) {
-    byte[] result = Arrays.copyOf(block, block.length + 4 + length);
-    result[block.length] = 0x7a;
-    result[block.length + 1] = (byte) (length & 0x7F | 0x80);
-    result[block.length + 2] = (byte) (length >> 7 & 0x7F | 0x80);
-    result[block.length + 3] = (byte) (length >> 14);
-    return result;
+  @Test
+  void aFileIsSignedAsTheStatementOfItsDigestUnderTheProfileOfTheKeys() throws Exception {
+    byte[] file = {1, 2, 3};
+
+    UpdateSigning.Signed signed =
+        UpdateSigning.sign(counting.registry, Artifact.APK, 42, file, keys(TestRoots.TESTNET));
+
+    UpdateVerifier verifier = verifier(TestRoots.TESTNET);
+    assertThat(signed.statement().artifact()).isEqualTo(Artifact.APK);
+    assertThat(signed.statement().rootProfile()).isEqualTo(TESTNET);
+    assertThat(signed.statement().timestamp()).isEqualTo(42);
+    assertThat(signed.statement().digest()).isEqualTo(verifier.digest(file));
+    assertThat(verifier.verify(signed.statement(), signed.signatureBlock())).isTrue();
+  }
+
+  @Test
+  void theSameFileSignedUnderAnotherProfileIsRejectedEvenWithTheSameKeys() throws Exception {
+    byte[] file = {1, 2, 3};
+    int other = TestRoots.PRODUCTION.profileId();
+    PolicySigning.RootKeys sameKeys =
+        new PolicySigning.RootKeys(
+            other, keys(TestRoots.TESTNET).privateKeys(), TestRoots.TESTNET.encodedPublicKeys());
+    UpdateSigning.Signed signed =
+        UpdateSigning.sign(counting.registry, Artifact.NODE_JAR, 42, file, sameKeys);
+    RootProfile underOther =
+        RootProfile.of(counting.registry, other, TestRoots.TESTNET.encodedPublicKeys());
+    UpdateVerifier otherVerifier =
+        UpdateVerifier.of(counting.registry, new TrustedRoot(underOther, 1, new byte[1]));
+    UpdateVerifier verifier = verifier(TestRoots.TESTNET);
+    UpdateStatement relabeled =
+        new UpdateStatement(Artifact.NODE_JAR, TESTNET, 42, signed.statement().digest());
+
+    assertThat(otherVerifier.verify(signed.statement(), signed.signatureBlock())).isTrue();
+    assertThat(verifier.verify(signed.statement(), signed.signatureBlock())).isFalse();
+    assertThat(verifier.verify(relabeled, signed.signatureBlock())).isFalse();
+  }
+
+  @Test
+  void anEmptyOrTooLargeFileIsRefusedBeforeTheKeysAreUsed() {
+    PolicySigning.RootKeys unusable = new PolicySigning.RootKeys(TESTNET, List.of(), List.of());
+    int max = UpdateStatement.MAX_FILE_BYTES;
+
+    assertThat(max).isEqualTo(39 * 1024 * 1024);
+    for (int length : new int[] {0, max + 1}) {
+      assertThatThrownBy(
+              () ->
+                  UpdateSigning.sign(
+                      counting.registry, Artifact.NODE_JAR, 42, new byte[length], unusable))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("of " + length + " bytes")
+          .hasMessageContaining("1 to " + max + " bytes");
+    }
+  }
+
+  @Test
+  void theFileLengthLimitsAreInclusive() {
+    UpdateStatement.checkFileLength(1);
+    UpdateStatement.checkFileLength(UpdateStatement.MAX_FILE_BYTES);
+    for (long length : new long[] {-1, 0, UpdateStatement.MAX_FILE_BYTES + 1L, 1L << 32}) {
+      assertThatThrownBy(() -> UpdateStatement.checkFileLength(length))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
   }
 
   @Test
