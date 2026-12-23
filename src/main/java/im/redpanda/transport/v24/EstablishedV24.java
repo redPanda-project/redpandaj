@@ -1,0 +1,202 @@
+package im.redpanda.transport.v24;
+
+import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.policy.NegotiatedSuite;
+import java.security.GeneralSecurityException;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * One side of a link after its handshake: the traffic keys and who the other side is. In protocol
+ * 24 after the handshake only {@code PING} and {@code PONG} are known; every other type that is not
+ * a handshake message is opened, counted and discarded.
+ *
+ * <p>Order of sending: the accepting side sends first. A dialing node sends traffic only after it
+ * has opened a traffic frame of the other side, which has then authenticated it; a light client may
+ * send at once. {@link #maySend} says which of it applies.
+ *
+ * <p>A dialing node keeps its handshake keys until that first traffic frame, to answer one {@code
+ * NeedBundle} with the bundle its ref named. After any failure the instance is dead and has erased
+ * its keys. Not thread-safe: the link seals and queues in one step.
+ */
+public final class EstablishedV24 {
+
+  /** What a received frame was. */
+  public enum Kind {
+    PING,
+    PONG,
+    /** The other side asked for the bundle of the own ref; the reply carries it. */
+    NEED_BUNDLE,
+    /** A type this build does not know. */
+    SKIPPED
+  }
+
+  /** The kind of a received frame and the frames to send in answer, mostly none. */
+  public record Received(Kind kind, List<byte[]> reply) {}
+
+  private final int suite;
+  private final int tagLength;
+  private final boolean dialingNode;
+  private final boolean lightClient;
+  private final Fingerprint peer;
+  private final RecordKeyV24 send;
+  private final RecordKeyV24 receive;
+
+  private RecordKeyV24 handshakeSend;
+  private RecordKeyV24 handshakeReceive;
+  private byte[] ownBundle;
+  private boolean bundleSent;
+  private boolean trafficReceived;
+  private boolean closed;
+  private long skipped;
+
+  EstablishedV24(
+      NegotiatedSuite negotiated,
+      boolean dialer,
+      boolean lightClient,
+      Fingerprint peer,
+      RecordKeyV24 send,
+      RecordKeyV24 receive,
+      RecordKeyV24 handshakeSend,
+      RecordKeyV24 handshakeReceive,
+      byte[] ownBundle) {
+    this.suite = negotiated.number();
+    this.tagLength = negotiated.suite().aead().tagLength();
+    this.dialingNode = dialer && !lightClient;
+    this.lightClient = lightClient;
+    this.peer = peer;
+    this.send = send;
+    this.receive = receive;
+    this.handshakeSend = handshakeSend;
+    this.handshakeReceive = handshakeReceive;
+    this.ownBundle = ownBundle;
+  }
+
+  /**
+   * The authenticated fingerprint of the other side; empty if it is a light client. That it is the
+   * node the dialer wanted is the dialer's question.
+   */
+  public Optional<Fingerprint> peer() {
+    return Optional.ofNullable(peer);
+  }
+
+  /** The number of the selected suite. */
+  public int suite() {
+    return suite;
+  }
+
+  /** Whether this side may send traffic now. */
+  public boolean maySend() {
+    return !closed && (lightClient || !dialingNode || trafficReceived);
+  }
+
+  /** The frames opened and discarded because their type is unknown. */
+  public long skipped() {
+    return skipped;
+  }
+
+  /** Whether a frame of this type may come now: the predicate of the frame reader. */
+  public boolean accepts(byte type) {
+    if (closed) {
+      return false;
+    }
+    if (type == FrameTypeV24.NEED_BUNDLE) {
+      return handshakeReceive != null && !bundleSent;
+    }
+    return !FrameTypeV24.isHandshake(type);
+  }
+
+  /** The smallest {@code length} of a frame: the tag. */
+  public int minimumLength() {
+    return tagLength;
+  }
+
+  /**
+   * Opens the next frame.
+   *
+   * @throws HandshakeRejectedV24 if the connection has to be closed; this side is dead then
+   */
+  public Received receive(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
+    boolean processed = false;
+    try {
+      if (!accepts(frame.type())) {
+        throw new HandshakeRejectedV24(HandshakeFailureV24.UNEXPECTED_TYPE);
+      }
+      Received received =
+          frame.type() == FrameTypeV24.NEED_BUNDLE ? needBundle(frame) : traffic(frame);
+      processed = true;
+      return received;
+    } finally {
+      if (!processed) {
+        close();
+      }
+    }
+  }
+
+  /**
+   * Seals one traffic frame.
+   *
+   * @return the whole frame
+   * @throws IllegalStateException if this side may not send now
+   * @throws GeneralSecurityException if the key can seal nothing more; close the connection
+   */
+  public byte[] seal(byte type, byte[] body) throws GeneralSecurityException {
+    if (FrameTypeV24.isHandshake(type)) {
+      throw new IllegalArgumentException("a handshake type is no traffic");
+    }
+    if (!maySend()) {
+      throw new IllegalStateException("this side may not send traffic now");
+    }
+    return send.seal(type, body);
+  }
+
+  /** Erases all keys; nothing is sealed or opened afterwards. */
+  public void close() {
+    closed = true;
+    send.erase();
+    receive.erase();
+    eraseHandshakeKeys();
+  }
+
+  private Received needBundle(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
+    HandshakeCodecV24.requireEmpty(open(handshakeReceive, frame));
+    bundleSent = true;
+    try {
+      return new Received(
+          Kind.NEED_BUNDLE, List.of(handshakeSend.seal(FrameTypeV24.IDENTITY, ownBundle)));
+    } catch (GeneralSecurityException e) {
+      throw new HandshakeRejectedV24(HandshakeFailureV24.RECORD_FAILED);
+    }
+  }
+
+  private Received traffic(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
+    byte[] body = open(receive, frame);
+    trafficReceived = true;
+    eraseHandshakeKeys();
+    if (frame.type() == FrameTypeV24.PING || frame.type() == FrameTypeV24.PONG) {
+      HandshakeCodecV24.requireEmpty(body);
+      return new Received(frame.type() == FrameTypeV24.PING ? Kind.PING : Kind.PONG, List.of());
+    }
+    skipped++;
+    return new Received(Kind.SKIPPED, List.of());
+  }
+
+  private static byte[] open(RecordKeyV24 key, FrameReaderV24.Frame frame)
+      throws HandshakeRejectedV24 {
+    try {
+      return key.open(frame);
+    } catch (GeneralSecurityException e) {
+      throw new HandshakeRejectedV24(HandshakeFailureV24.RECORD_FAILED);
+    }
+  }
+
+  private void eraseHandshakeKeys() {
+    if (handshakeSend != null) {
+      handshakeSend.erase();
+      handshakeReceive.erase();
+      handshakeSend = null;
+      handshakeReceive = null;
+      ownBundle = null;
+    }
+  }
+}

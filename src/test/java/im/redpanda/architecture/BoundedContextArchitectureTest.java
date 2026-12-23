@@ -32,6 +32,7 @@ import com.tngtech.archunit.core.domain.JavaMember;
 import com.tngtech.archunit.core.domain.JavaMethod;
 import com.tngtech.archunit.core.domain.JavaModifier;
 import com.tngtech.archunit.core.domain.JavaParameterizedType;
+import com.tngtech.archunit.core.domain.JavaStaticInitializer;
 import com.tngtech.archunit.core.domain.JavaType;
 import com.tngtech.archunit.core.domain.JavaTypeVariable;
 import com.tngtech.archunit.core.domain.JavaWildcardType;
@@ -41,6 +42,7 @@ import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.App;
 import im.redpanda.App$DollarFixture;
 import im.redpanda.CompositionRootCryptoFixture;
+import im.redpanda.core.EntryPointSignatureFixture;
 import im.redpanda.core.PolicyAccessFixture;
 import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.ReflectionHomeFixture;
@@ -51,6 +53,7 @@ import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.AlgorithmProvider;
 import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Digest;
+import im.redpanda.crypto.Encapsulation;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Kem;
 import im.redpanda.crypto.KeyPair;
@@ -67,15 +70,21 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
 import im.redpanda.crypto.identity.BundleContent;
+import im.redpanda.crypto.identity.BundleException;
+import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdByValueFixture;
 import im.redpanda.crypto.identity.IdentityLibraryFixture;
+import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.identity.StoreException;
+import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.Equivocation;
+import im.redpanda.crypto.policy.LinkNegotiator;
+import im.redpanda.crypto.policy.NegotiatedSuite;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
@@ -87,6 +96,7 @@ import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicySigning;
 import im.redpanda.crypto.policy.PolicyStoreException;
+import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
 import im.redpanda.crypto.policy.TrustedRoot;
@@ -2041,6 +2051,115 @@ class BoundedContextArchitectureTest {
    * the two formats whose entries are ordered by that number. Anywhere else the number would let
    * code branch on an algorithm or a suite by value (§8.2).
    */
+  /**
+   * Every declaration of the {@link #PROTOCOL_24_ENTRY_POINTS} that another class can reach, with
+   * its full signature. An entry point holds the registry and the sets of protocol 24, and can hand
+   * them on through a type that names neither (a record, {@code Object}, a callback, a field), so
+   * the list is exact in both directions: a new or changed declaration is added here on purpose.
+   */
+  private static final SortedSet<String> PROTOCOL_24_ENTRY_POINT_DECLARATIONS =
+      new TreeSet<>(
+          List.of(
+              "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
+              "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
+              "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
+              "im.redpanda.crypto.identity.OwnIdentity.refresh(): java.util.Optional<java.lang.String> throws java.security.GeneralSecurityException",
+              "im.redpanda.crypto.identity.OwnIdentity.speaker(): java.util.Optional<im.redpanda.crypto.identity.IdentitySpeaker>",
+              "static im.redpanda.core.PolicyStartup.chooseByTheSwitch(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
+              "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext): void",
+              "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext, java.io.File, java.util.function.Supplier<im.redpanda.crypto.suite.SuiteRegistry>, java.util.function.Supplier<java.lang.String>, im.redpanda.core.PolicyStartup$RootChoice): void",
+              "static im.redpanda.crypto.identity.OwnIdentity.forNode(im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): im.redpanda.crypto.identity.OwnIdentity",
+              "static im.redpanda.crypto.identity.OwnIdentity.nextSeq(long, long): long",
+              "static im.redpanda.updater.PolicyTool.BASELINE: java.lang.String",
+              "static im.redpanda.updater.PolicyTool.BASELINE_RESOURCE: java.lang.String",
+              "static im.redpanda.updater.PolicyTool.draft(java.lang.String): im.redpanda.crypto.policy.PolicyDraft throws im.redpanda.updater.PolicyToolFiles$Failure",
+              "static im.redpanda.updater.PolicyTool.main([Ljava.lang.String;): void",
+              "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int"));
+
+  /**
+   * The declarations of the entry points and their nested classes that are not private and not
+   * synthetic, outside private classes: {@code owner.name(parameter types): type}, generic types in
+   * full, with {@code static} and thrown types.
+   */
+  static SortedSet<String> entryPointDeclarations(JavaClasses classes, List<String> entryPoints) {
+    DescribedPredicate<JavaClass> names = classOrNestedIn(entryPoints.toArray(String[]::new));
+    SortedSet<String> result = new TreeSet<>();
+    for (JavaClass javaClass : classes) {
+      if (!names.test(javaClass) || isHidden(javaClass)) {
+        continue;
+      }
+      Stream.concat(javaClass.getFields().stream(), javaClass.getCodeUnits().stream())
+          .filter(
+              member ->
+                  !member.getModifiers().contains(JavaModifier.PRIVATE)
+                      && !member.getModifiers().contains(JavaModifier.SYNTHETIC)
+                      && !(member instanceof JavaStaticInitializer))
+          .map(BoundedContextArchitectureTest::fullSignature)
+          .forEach(result::add);
+    }
+    return result;
+  }
+
+  /** Private, anonymous or local, itself or by an enclosing class. */
+  private static boolean isHidden(JavaClass javaClass) {
+    for (JavaClass c = javaClass; c != null; c = c.getEnclosingClass().orElse(null)) {
+      if (c.getModifiers().contains(JavaModifier.PRIVATE)
+          || c.isAnonymousClass()
+          || c.isLocalClass()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String fullSignature(JavaMember member) {
+    StringBuilder signature = new StringBuilder();
+    if (member.getModifiers().contains(JavaModifier.STATIC)) {
+      signature.append("static ");
+    }
+    signature.append(member.getOwner().getName()).append('.').append(member.getName());
+    if (member instanceof JavaField field) {
+      return signature.append(": ").append(field.getType().getName()).toString();
+    }
+    JavaCodeUnit codeUnit = (JavaCodeUnit) member;
+    signature.append(
+        codeUnit.getParameterTypes().stream()
+            .map(JavaType::getName)
+            .collect(Collectors.joining(", ", "(", ")")));
+    signature.append(": ").append(codeUnit.getReturnType().getName());
+    codeUnit
+        .getExceptionTypes()
+        .forEach(thrown -> signature.append(" throws ").append(thrown.getName()));
+    return signature.toString();
+  }
+
+  @Test
+  void theProtocol24EntryPointsDeclareExactlyThePinnedSignatures() {
+    assertThat(entryPointDeclarations(productionClasses(), PROTOCOL_24_ENTRY_POINTS))
+        .as(
+            "reachable declarations of the protocol-24 entry points: a new or changed one goes on"
+                + " PROTOCOL_24_ENTRY_POINT_DECLARATIONS on purpose, a missing one means it is"
+                + " stale")
+        .containsExactlyElementsOf(PROTOCOL_24_ENTRY_POINT_DECLARATIONS);
+  }
+
+  @Test
+  void entryPointSignaturePin_seesDeclarationsThatNameNoSuite() {
+    String fixture = "im.redpanda.core.EntryPointSignatureFixture";
+    JavaClasses offender =
+        new ClassFileImporter()
+            .importClasses(
+                EntryPointSignatureFixture.class, EntryPointSignatureFixture.Holder.class);
+
+    assertThat(entryPointDeclarations(offender, List.of(fixture)))
+        .contains(
+            fixture + ".anything: java.lang.Object",
+            fixture + ".callback(java.util.function.Consumer<java.util.List<?>>): void",
+            "static " + fixture + ".holder(): " + fixture + "$Holder",
+            fixture + "$Holder.held(): java.lang.Object")
+        .noneMatch(declaration -> declaration.contains("ownValue"));
+  }
+
   private static final List<String> ID_CODECS =
       List.of(
           "im.redpanda.crypto.identity.BundleContent",
@@ -4200,6 +4319,44 @@ class BoundedContextArchitectureTest {
    */
   private static final SortedSet<String> CRYPTO_MEMBERS_USED_OUTSIDE =
       Stream.of(
+              // T221: the protocol-24 handshake negotiates the suite, runs its KEM, resolves and
+              // verifies bundles and signs with the node's speaker
+              members(
+                  LinkNegotiator.class,
+                  "<init>(SuiteRegistry, PolicyView)",
+                  "offer()",
+                  "preferred()",
+                  "acceptance()",
+                  "select(List)",
+                  "stillAcceptable(NegotiatedSuite, PolicyView)"),
+              members(NegotiatedSuite.class, "number()"),
+              members(PolicyView.class, "epoch()"),
+              members(
+                  Kem.class,
+                  "generateKeyPair()",
+                  "publicKey(byte[])",
+                  "publicKeyLength()",
+                  "ciphertextLength()",
+                  "encapsulate(PublicKey)",
+                  "decapsulate(PrivateKey, byte[])"),
+              members(Encapsulation.class, "ciphertext()", "sharedSecret()"),
+              members(
+                  BundleVerifier.class,
+                  "resolve(Fingerprint, long)",
+                  "verify(byte[], Fingerprint, long)",
+                  "verifySignature(VerifiedBundle, byte[], byte[], SignatureBlock)",
+                  "isAcceptable(VerifiedBundle)"),
+              members(BundleVerifier.Resolution.class, "state()", "bundle()"),
+              members(BundleVerifier.RefState.class, "OUTDATED", "REFUSED"),
+              members(BundleException.class, "reason()"),
+              members(BundleException.Reason.class, "UNEXPECTED_REF"),
+              members(
+                  IdentitySpeaker.class,
+                  "bundle()",
+                  "fingerprint()",
+                  "seq()",
+                  "sign(byte[], byte[])"),
+              members(VerifiedBundle.class, "fingerprint()", "signedBundle()"),
               // e2e(), E2eSuite and Kdf.hash: the start self test im.redpanda.CryptoSelfTest
               // (review 06-1) runs a known-answer vector through every port of every suite
               // nodeSeedExpansion() and Digest.hash: NodeId.fromSeed expands its seed through the
@@ -4691,6 +4848,9 @@ class BoundedContextArchitectureTest {
   private static final SortedSet<String> SUITE_OR_PORT_DECLARATIONS_OUTSIDE =
       new TreeSet<>(
           List.of(
+              "im.redpanda.transport.v24.HandshakeV24$KemOps.decapsulate(Kem, PrivateKey, byte[])",
+              "im.redpanda.transport.v24.HandshakeV24$KemOps.encapsulate(Kem, PublicKey)",
+              "im.redpanda.transport.v24.HandshakeV24$KemOps.generate(Kem)",
               "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[])",
               "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[], long)",
               "im.redpanda.transport.v24.TranscriptV24.hash(Kdf)",
@@ -4857,10 +5017,13 @@ class BoundedContextArchitectureTest {
           "java.nio.ByteBuffer",
           "java.nio.charset.StandardCharsets",
           "java.security.GeneralSecurityException",
+          "java.security.InvalidKeyException", // a KEM key that is malformed or degenerate
+          "java.util.ArrayList",
           "java.util.Arrays",
           "java.util.Iterator",
           "java.util.List",
           "java.util.Optional",
+          "java.util.function.Supplier", // the policy in force, and the nonces of the caller
           "java.util.stream.Stream");
 
   /**
