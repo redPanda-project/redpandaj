@@ -3,6 +3,7 @@ package im.redpanda.crypto.policy;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.identity.SigSetPolicy;
 import java.util.List;
 
 /**
@@ -10,7 +11,7 @@ import java.util.List;
  * the build ships: any other suite is {@link SuiteState#FORBIDDEN}, and so are a shipped suite
  * without a rule and, under every policy, a LINK row without a KEM (the protocol-23 link).
  */
-public interface PolicyView {
+public interface PolicyView extends SigSetPolicy {
 
   SuiteState stateOf(SuiteId suite);
 
@@ -33,6 +34,7 @@ public interface PolicyView {
    * Whether an identity may sign with these algorithms: all members of at least one accepted set,
    * and none that is in no accepted set.
    */
+  @Override
   boolean acceptsSigSet(List<AlgId> algIds);
 
   /**

@@ -1205,6 +1205,10 @@ class BoundedContextArchitectureTest {
                         "im.redpanda.crypto.proto",
                         "im.redpanda.crypto.suite")
                     .or(PURE_JDK)
+                    // T221: the policy is what answers rule (c) of the bundle verification
+                    .or(
+                        classesNamed(
+                            "SigSetPolicy", Set.of("im.redpanda.crypto.identity.SigSetPolicy")))
                     .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
             .because(
                 "the policy is a format and rules over the ports and the registry (MS-CA §8.1):"
@@ -4354,6 +4358,12 @@ class BoundedContextArchitectureTest {
                   "names(NegotiatedSuite, int)",
                   "stillAcceptable(NegotiatedSuite, PolicyView)"),
               members(PolicyView.class, "epoch()"),
+              // T221: the links of a node build its one bundle verifier from the policy in
+              // effect, speak with its own identity and recognise a connection to themselves
+              members(BundleVerifier.class, "<init>(SuiteRegistry, UnixClock, SigSetPolicy)"),
+              members(PolicyService.class, "current()"),
+              members(OwnIdentity.class, "speaker()"),
+              members(Fingerprint.class, "equals(Object)"),
               members(
                   Kem.class,
                   "generateKeyPair()",
@@ -5124,17 +5134,14 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("im.redpanda.core.Command");
   }
 
-  /** The classes that put the two wire bytes of a negotiated suite into messages and keys. */
-  private static final Set<String> SUITE_TAG_READERS =
-      Set.of(
-          PROTOCOL_24 + ".HandshakeCodecV24",
-          PROTOCOL_24 + ".KeyScheduleV24",
-          PROTOCOL_24 + ".RecordKeyV24");
+  /** The class that puts the two wire bytes of a negotiated suite into the key derivation. */
+  private static final Set<String> SUITE_TAG_READERS = Set.of(PROTOCOL_24 + ".KeyScheduleV24");
 
   /**
    * The wire bytes of a {@code NegotiatedSuite} name its suite, so only {@link #SUITE_TAG_READERS}
-   * read them; no other class can tell suites apart through it. This does not see a comparison of
-   * the plain suite numbers of a hello with literals.
+   * read them; no other class can tell suites apart through it. This does not see a comparison with
+   * literals of the plain suite numbers of a hello, or of lengths of a suite's algorithms, such as
+   * a KEM public key's, once such a member is pinned.
    */
   static ArchRule onlyNamedClassesReadTheSuiteTag() {
     return noClasses()
@@ -5153,6 +5160,22 @@ class BoundedContextArchitectureTest {
   @Test
   void theSuiteTagIsReadByNamedClassesOnly() {
     onlyNamedClassesReadTheSuiteTag().check(productionClasses());
+  }
+
+  @Test
+  void theListOfSuiteTagReadersIsExact() {
+    SortedSet<String> readers = new TreeSet<>();
+    for (JavaClass javaClass : productionClasses()) {
+      javaClass.getAccessesFromSelf().stream()
+          .filter(
+              access ->
+                  access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget
+                      && access.getTargetOwner().isEquivalentTo(NegotiatedSuite.class)
+                      && access.getName().equals("tag"))
+          .forEach(access -> readers.add(javaClass.getName()));
+    }
+
+    assertThat(readers).containsExactlyInAnyOrderElementsOf(SUITE_TAG_READERS);
   }
 
   @Test
