@@ -2065,8 +2065,10 @@ class BoundedContextArchitectureTest {
           List.of(
               "class im.redpanda.core.PolicyStartup extends java.lang.Object implements []",
               "class im.redpanda.core.PolicyStartup$RootChoice extends - implements []",
+              "class im.redpanda.core.UpdateStartup extends java.lang.Object implements []",
               "class im.redpanda.crypto.identity.OwnIdentity extends java.lang.Object implements []",
               "class im.redpanda.updater.PolicyTool extends java.lang.Object implements []",
+              "class im.redpanda.updater.UpdateTool extends java.lang.Object implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
@@ -2081,7 +2083,11 @@ class BoundedContextArchitectureTest {
               "static im.redpanda.updater.PolicyTool.BASELINE_RESOURCE: java.lang.String",
               "static im.redpanda.updater.PolicyTool.draft(java.lang.String): im.redpanda.crypto.policy.PolicyDraft throws im.redpanda.updater.PolicyToolFiles$Failure",
               "static im.redpanda.updater.PolicyTool.main([Ljava.lang.String;): void",
-              "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int"));
+              "static im.redpanda.updater.PolicyTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int",
+              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext): void",
+              "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext, java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>): void",
+              "static im.redpanda.updater.UpdateTool.main([Ljava.lang.String;): void",
+              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int"));
 
   /**
    * The declarations of the entry points and their nested classes that are not private and not
@@ -2492,6 +2498,35 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("UpdateStartupAccessFixture.set")
         .hasMessageContaining("UpdateStartupAccessFixture.startWithARootOfItsOwn")
         .hasMessageContaining("UpdateStartupAccessFixture.startAgain");
+  }
+
+  /**
+   * Reading the settings file as it is and writing into it are for the tool that runs while the
+   * node is stopped: in a running node the next save would undo such a write.
+   */
+  static ArchRule theSettingsFileIsEditedByTheUpdateToolOnly() {
+    return noClasses()
+        .that(areNoneOf("im.redpanda.updater.UpdateTool"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "reads or writes the settings file past the node",
+                (JavaAccess<?> access) ->
+                    access.getTargetOwner().getName().equals("im.redpanda.core.LocalSettings")
+                        && (access.getName().equals("read")
+                            || access.getName().equals("writeUpdateRecord"))))
+        .because("a running node holds its settings in memory");
+  }
+
+  @Test
+  void onlyTheUpdateToolEditsTheSettingsFile() {
+    theSettingsFileIsEditedByTheUpdateToolOnly().check(productionClasses());
+    JavaClasses offender = new ClassFileImporter().importClasses(UpdateStartupAccessFixture.class);
+
+    assertThatThrownBy(() -> theSettingsFileIsEditedByTheUpdateToolOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("UpdateStartupAccessFixture.readSettings")
+        .hasMessageContaining("UpdateStartupAccessFixture.writeSettings");
   }
 
   private static List<String> targetsOf(Class<?> type) {
@@ -3764,9 +3799,11 @@ class BoundedContextArchitectureTest {
     "java.util.concurrent.atomic",
     "java.util.concurrent.locks",
     "java.util.function",
+    "java.util.jar", // updater.UpdateTool looks at the manifest of the jar it signs
     "java.util.logging", // transport.ConnectionHandler
     "java.util.regex",
     "java.util.stream",
+    "java.util.zip", // updater.UpdateTool opens the jar or apk it signs
   };
 
   /**

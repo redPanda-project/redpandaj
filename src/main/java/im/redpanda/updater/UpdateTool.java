@@ -8,9 +8,13 @@ import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.ops.Settings;
 import im.redpanda.updater.PolicyToolFiles.Failure;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
+import java.net.InetSocketAddress;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -19,6 +23,9 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.jar.Manifest;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Command line tool of the operator: signs a jar or apk in update format v2 with root keys from a
@@ -27,7 +34,9 @@ import java.util.Set;
  *
  * <p>The key file and the root file are those of {@link PolicyTool}. The settings are {@code
  * data/localSettings<port>.json} below the working directory; only the v2 member of the artifact
- * changes. The node must not run meanwhile. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
+ * changes. The file has to be a jar or apk with the bytes the node hands out, and the port of the
+ * node has to be free, as the node must not run meanwhile. Exit codes: 0 done, 1 refused or failed,
+ * 2 wrong call.
  */
 public final class UpdateTool {
 
@@ -42,8 +51,8 @@ public final class UpdateTool {
       usage: UpdateTool sign --artifact jar|apk --file <file> --keys <file>
                  [--root <root file>] [--port <port>] [--timestamp <Unix milliseconds>]
       Run it in the directory of the node that hands the file out, while that node is stopped. The
-      signature goes into data/localSettings<port>.json (port 59558 unless --port is given). An apk
-      has to lie where the node serves it from.
+      signature goes into data/localSettings<port>.json (port 59558 unless --port is given). The
+      file has to be the one the node hands out, or a copy of it.
         --root       the keys must be those of this root
         --timestamp  else that of the signature of commands 9-16 if it is of this file, else the
                      modification time of the file
@@ -130,14 +139,18 @@ public final class UpdateTool {
 
   private void sign(Call call) throws Failure {
     Path file = sizedFile(call.file());
+    Stamp before = stamp(file);
     PolicySigning.RootKeys keys = OperatorInput.keys(call.keys(), err);
     if (call.root().isPresent()) {
       OperatorInput.requireKeysOfRoot(keys, OperatorInput.root("--root", call.root().get()).keys());
     }
     LocalSettings settings = settings(call.port());
+    requireStopped(call.port());
     byte[] data = PolicyToolFiles.read("--file", call.file());
 
     boolean jar = call.artifact() == Artifact.NODE_JAR;
+    requireContent(file, jar);
+    requireHandedOut(jar, call.port(), data);
     long oldTimestamp = jar ? settings.getUpdateTimestamp() : settings.getUpdateAndroidTimestamp();
     byte[] oldSignature =
         jar ? settings.getUpdateSignature() : settings.getUpdateAndroidSignature();
@@ -153,7 +166,7 @@ public final class UpdateTool {
       timestamp = oldTimestamp;
       source = "that of the signature of commands 9-16";
     } else {
-      timestamp = modified(file);
+      timestamp = before.modified();
       source = "the modification time of the file";
     }
     requireInRange(timestamp);
@@ -162,18 +175,28 @@ public final class UpdateTool {
         UpdateSigning.sign(registry, call.artifact(), timestamp, data, keys);
     byte[] digest = signed.statement().digest();
     UpdateRecord recorded = jar ? settings.getUpdateV2() : settings.getUpdateAndroidV2();
+    boolean sameAsRecorded = recorded != null && Arrays.equals(digest, recorded.getDigest());
+    long ofThisFile =
+        Math.max(oldBelongs ? oldTimestamp : 0, sameAsRecorded ? recorded.getTimestamp() : 0);
+    if (timestamp < ofThisFile) {
+      throw new Failure(
+          "this file is already signed with the later timestamp "
+              + ofThisFile
+              + "; it needs a timestamp not below that one (see --timestamp)");
+    }
     long newest = Math.max(oldTimestamp, recorded == null ? oldTimestamp : recorded.getTimestamp());
     // the same file may be signed again with the same timestamp, anything else only above it
     if (timestamp < newest
         || (timestamp == oldTimestamp && !oldBelongs)
-        || (recorded != null
-            && timestamp == recorded.getTimestamp()
-            && !Arrays.equals(digest, recorded.getDigest()))) {
+        || (recorded != null && timestamp == recorded.getTimestamp() && !sameAsRecorded)) {
       throw new Failure(
           "the settings hold a signature of another file with this timestamp or a later one;"
               + " an update needs a newer timestamp (see --timestamp)");
     }
 
+    if (!stamp(file).equals(before)) {
+      throw new Failure("the file given with --file changed during this run; nothing was changed");
+    }
     record(
         call.port(),
         call.artifact(),
@@ -187,8 +210,76 @@ public final class UpdateTool {
             + keys.rootProfile());
     out.println("timestamp " + timestamp + ", " + source);
     out.println("recorded in the settings of the node");
-    out.println(
-        "The node must have been stopped during this run: a running one overwrites its settings.");
+    if (oldSignature != null && !(oldBelongs && timestamp == oldTimestamp)) {
+      out.println(
+          "warning: the signature of commands 9-16 "
+              + (oldBelongs ? "has another timestamp, " + oldTimestamp : "is not of this file"));
+    }
+    out.println("Keep the node stopped until this run has ended.");
+  }
+
+  /** Size and modification time: what tells that a file was written to. */
+  private record Stamp(long size, long modified) {}
+
+  private static Stamp stamp(Path file) throws Failure {
+    try {
+      return new Stamp(Files.size(file), Files.getLastModifiedTime(file).toMillis());
+    } catch (IOException e) {
+      throw new Failure("cannot read the file given with --file");
+    }
+  }
+
+  /** Binds the port as the node does: a running one would overwrite the settings. */
+  private static void requireStopped(int port) throws Failure {
+    try (ServerSocketChannel probe = ServerSocketChannel.open()) {
+      probe.socket().bind(new InetSocketAddress(port));
+    } catch (IOException e) {
+      throw new Failure("port " + port + " is in use: stop the node first; nothing was changed");
+    }
+  }
+
+  /** A truncated or mistaken file must not be handed out to other nodes. */
+  private static void requireContent(Path file, boolean jar) throws Failure {
+    try (ZipFile zip = new ZipFile(file.toFile())) {
+      if (jar) {
+        ZipEntry manifest = zip.getEntry("META-INF/MANIFEST.MF");
+        if (manifest != null) {
+          try (InputStream in = zip.getInputStream(manifest)) {
+            if (new Manifest(in).getMainAttributes().getValue("Main-Class") != null) {
+              return;
+            }
+          }
+        }
+      } else if (zip.getEntry("AndroidManifest.xml") != null) {
+        return;
+      }
+    } catch (IOException e) {
+      // not a zip file at all, or a truncated one
+    }
+    throw new Failure(
+        jar
+            ? "the file given with --file is not a jar with a Main-Class; nothing was changed"
+            : "the file given with --file is not an apk; nothing was changed");
+  }
+
+  /** The record is only offered if it is of the very file the node hands out. */
+  private static void requireHandedOut(boolean jar, int port, byte[] data) throws Failure {
+    Path served =
+        jar
+            ? UpdateTransfer.updateJarPath(Settings.isSeedSetup(port))
+            : UpdateTransfer.updateApkPath();
+    boolean same;
+    try {
+      same = Files.size(served) == data.length && Arrays.equals(Files.readAllBytes(served), data);
+    } catch (IOException e) {
+      same = false;
+    }
+    if (!same) {
+      throw new Failure(
+          "the file given with --file is not the one the node hands out, "
+              + served
+              + "; put it there first; nothing was changed");
+    }
   }
 
   /** The file, refused for its size before any of it is read. */
@@ -202,14 +293,6 @@ public final class UpdateTool {
       UpdateStatement.checkFileLength(Files.size(file));
       return file;
     } catch (InvalidPathException | IOException e) {
-      throw new Failure("cannot read the file given with --file");
-    }
-  }
-
-  private static long modified(Path file) throws Failure {
-    try {
-      return Files.getLastModifiedTime(file).toMillis();
-    } catch (IOException e) {
       throw new Failure("cannot read the file given with --file");
     }
   }
@@ -241,13 +324,26 @@ public final class UpdateTool {
     boolean jar = artifact == Artifact.NODE_JAR;
     try {
       LocalSettings.writeUpdateRecord(port, artifact == Artifact.APK, record);
-      LocalSettings saved = LocalSettings.read(port);
-      UpdateRecord found = jar ? saved.getUpdateV2() : saved.getUpdateAndroidV2();
-      if (found == null || !Arrays.equals(found.getSignatureBlock(), record.getSignatureBlock())) {
-        throw new Failure("the settings do not hold the new signature after writing them");
-      }
-    } catch (IOException | RuntimeException e) {
-      throw new Failure("cannot write the settings of the node; the signature is not recorded");
+    } catch (IOException e) {
+      throw new Failure(
+          "cannot write the settings of the node ("
+              + reason(e)
+              + "); the signature is not recorded");
     }
+    UpdateRecord found;
+    try {
+      LocalSettings saved = LocalSettings.read(port);
+      found = jar ? saved.getUpdateV2() : saved.getUpdateAndroidV2();
+    } catch (IOException | RuntimeException e) {
+      throw new Failure("the settings were written but cannot be read back; check them");
+    }
+    if (found == null || !Arrays.equals(found.getSignatureBlock(), record.getSignatureBlock())) {
+      throw new Failure("the settings do not hold the new signature after writing them");
+    }
+  }
+
+  /** Why the write failed, without repeating a path or a content. */
+  private static String reason(IOException e) {
+    return e.getClass() == IOException.class ? e.getMessage() : e.getClass().getSimpleName();
   }
 }

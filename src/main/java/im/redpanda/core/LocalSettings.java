@@ -11,6 +11,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import lombok.extern.slf4j.Slf4j;
@@ -258,17 +260,35 @@ public class LocalSettings {
 
   /**
    * Sets the v2 signature of one artifact in the settings file of a node that is not running. Every
-   * other member of the file stays as it is.
+   * other member of the file stays as it is, and so do its permissions. A symbolic link and a file
+   * of another user are not replaced. The temporary file is not the one of {@link #save}.
    *
    * @throws IOException if the file cannot be read or written
    */
   public static void writeUpdateRecord(int port, boolean android, UpdateRecord record)
       throws IOException {
     File file = settingsFile(port);
-    JsonObject json = StateFormat.parse(Files.readAllBytes(file.toPath()), FORMAT, VERSION);
+    Path path = file.toPath();
+    if (Files.isSymbolicLink(path)) {
+      throw new IOException("the settings file is a symbolic link");
+    }
+    JsonObject json = StateFormat.parse(Files.readAllBytes(path), FORMAT, VERSION);
     json.addProperty(android ? "updateAndroidV2" : "updateV2", StateFormat.base64(record.encode()));
+    File tmp = new File(file.getPath() + ".tool.tmp");
+    if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      // the file holds the private identity: who may read it must not change
+      Files.deleteIfExists(tmp.toPath());
+      Files.createFile(
+          tmp.toPath(),
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+      if (!Files.getOwner(tmp.toPath()).equals(Files.getOwner(path))) {
+        Files.delete(tmp.toPath());
+        throw new IOException("the settings file belongs to another user");
+      }
+      Files.setPosixFilePermissions(tmp.toPath(), Files.getPosixFilePermissions(path));
+    }
     StateFormat.writeAtomically(
-        file, tmpSettingsFile(port), new Gson().toJson(json).getBytes(StandardCharsets.UTF_8));
+        file, tmp, new Gson().toJson(json).getBytes(StandardCharsets.UTF_8));
   }
 
   private static LocalSettings fromJson(JsonObject json) throws IOException {

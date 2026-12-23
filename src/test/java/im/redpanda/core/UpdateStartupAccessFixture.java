@@ -38,4 +38,12 @@ public final class UpdateStartupAccessFixture {
   static void startAgain(ServerContext context) {
     UpdateStartup.start(context);
   }
+
+  static LocalSettings readSettings(int port) throws IOException {
+    return LocalSettings.read(port);
+  }
+
+  static void writeSettings(int port, UpdateRecord record) throws IOException {
+    LocalSettings.writeUpdateRecord(port, false, record);
+  }
 }

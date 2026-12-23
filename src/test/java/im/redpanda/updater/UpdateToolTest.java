@@ -24,14 +24,19 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,7 +44,10 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -53,7 +61,13 @@ class UpdateToolTest {
   /** The modification time of the files: recent. */
   private static final long MTIME = NOW - 10_000;
 
-  private static final byte[] FILE = "a release".getBytes(StandardCharsets.UTF_8);
+  /** What the node runs and what it serves, as small as such files can be. */
+  private static final byte[] FILE = jarWith("a release");
+
+  private static final byte[] APP = zip("AndroidManifest.xml", "an app");
+
+  private static final String JAR_PATH = UpdateTransfer.JAR_PATH_PROPERTY;
+  private static final String APK_PATH = UpdateTransfer.APK_PATH_PROPERTY;
 
   @TempDir Path directory;
 
@@ -65,19 +79,26 @@ class UpdateToolTest {
   private Path jar;
   private Path apk;
   private Path keys;
+  private String jarPathBefore;
+  private String apkPathBefore;
 
   @BeforeEach
   void setUp() throws IOException {
     Updater.setPublicUpdaterKeyForTests(updaterKey);
     new File(Settings.SAVE_DIR).mkdirs();
     jar = file("redpanda.jar", FILE, MTIME);
-    apk = file("android.apk", FILE, MTIME);
+    apk = file("android.apk", APP, MTIME);
+    jarPathBefore = System.getProperty(JAR_PATH);
+    apkPathBefore = System.getProperty(APK_PATH);
+    handOut(jar, apk);
     keys = keyFile(TestRoots.TESTNET, TestRoots.TESTNET);
   }
 
   @AfterEach
   void tearDown() throws IOException {
     Updater.resetPublicUpdaterKeyForTests();
+    restore(JAR_PATH, jarPathBefore);
+    restore(APK_PATH, apkPathBefore);
     Files.deleteIfExists(LocalSettings.tmpSettingsFile(PORT).toPath());
     Files.deleteIfExists(settingsPath());
     assertNoKeyIn(printed.toString());
@@ -149,7 +170,7 @@ class UpdateToolTest {
 
     keys = jar;
     assertThat(run(call("jar", jar))).isEqualTo(1);
-    assertThat(errors()).contains("not a redpanda-root-keys file").doesNotContain("a release");
+    assertThat(errors()).contains("not a redpanda-root-keys file").doesNotContain("MANIFEST");
 
     assertThat(settingsPath()).hasBinaryContent(before);
   }
@@ -225,14 +246,22 @@ class UpdateToolTest {
 
     assertThat(run(call("jar", jar))).isZero();
     assertThat(printed()).contains("that of the signature of commands 9-16");
+    assertThat(printed()).doesNotContain("warning");
     assertThat(run(call("apk", apk))).isZero();
-    assertThat(printed()).contains("the modification time of the file");
+    assertThat(printed())
+        .contains("the modification time of the file")
+        .contains("warning: the signature of commands 9-16 is not of this file");
 
     assertThat(saved().getUpdateV2().getTimestamp()).isEqualTo(MTIME - 5_000);
     assertThat(saved().getUpdateAndroidV2().getTimestamp()).isEqualTo(MTIME);
 
     assertThat(run(call("jar", jar, "--timestamp", Long.toString(NOW)))).isZero();
     assertThat(saved().getUpdateV2().getTimestamp()).isEqualTo(NOW);
+    assertThat(printed()).contains("warning").contains("another timestamp, " + (MTIME - 5_000));
+
+    // without the option the old timestamp would take the file back
+    assertThat(run(call("jar", jar))).isEqualTo(1);
+    assertThat(errors()).contains("already signed with the later timestamp " + NOW);
   }
 
   @Test
@@ -243,7 +272,7 @@ class UpdateToolTest {
 
     UpdateRecord record = saved().getUpdateAndroidV2();
     assertThat(record.getRootProfile()).isEqualTo(TestRoots.TESTNET.profileId());
-    assertThat(record.getDigest()).isEqualTo(MessageDigest.getInstance("SHA-512").digest(FILE));
+    assertThat(record.getDigest()).isEqualTo(MessageDigest.getInstance("SHA-512").digest(APP));
     assertThat(verifies(registry, Artifact.APK, record)).isTrue();
     assertThat(verifies(registry, Artifact.NODE_JAR, record)).isFalse();
     assertThat(saved().getUpdateV2()).isNull();
@@ -254,17 +283,21 @@ class UpdateToolTest {
     settings();
     assertThat(run(call("jar", jar))).isZero();
     byte[] before = Files.readAllBytes(settingsPath());
-    Path other = file("other.jar", new byte[] {7}, MTIME);
+    // nor does the same file go back
+    assertThat(run(call("jar", jar, "--timestamp", Long.toString(MTIME - 1)))).isEqualTo(1);
+    assertThat(errors()).contains("already signed with the later timestamp " + MTIME);
 
+    Path other = file("other.jar", jarWith("another release"), MTIME);
+    handOut(other, apk);
     for (long timestamp : new long[] {MTIME - 1, MTIME}) {
       assertThat(run(call("jar", other, "--timestamp", Long.toString(timestamp)))).isEqualTo(1);
       assertThat(errors()).contains("needs a newer timestamp");
     }
-    // nor does the same file go back
-    assertThat(run(call("jar", jar, "--timestamp", Long.toString(MTIME - 1)))).isEqualTo(1);
     assertThat(settingsPath()).hasBinaryContent(before);
+    handOut(jar, apk);
 
     assertThat(run(call("jar", jar))).as("the same file again").isZero();
+    handOut(other, apk);
     assertThat(run(call("jar", other, "--timestamp", Long.toString(MTIME + 1)))).isZero();
     assertThat(saved().getUpdateV2().getTimestamp()).isEqualTo(MTIME + 1);
   }
@@ -285,13 +318,14 @@ class UpdateToolTest {
       settings.save(PORT);
       byte[] before = Files.readAllBytes(settingsPath());
       String name = isJar ? "jar" : "apk";
+      Path file = isJar ? jar : apk;
 
       for (long timestamp : new long[] {MTIME - 1, MTIME}) {
-        assertThat(run(call(name, jar, "--timestamp", Long.toString(timestamp)))).isEqualTo(1);
+        assertThat(run(call(name, file, "--timestamp", Long.toString(timestamp)))).isEqualTo(1);
         assertThat(errors()).contains("needs a newer timestamp");
       }
       assertThat(settingsPath()).hasBinaryContent(before);
-      assertThat(run(call(name, jar, "--timestamp", Long.toString(MTIME + 1)))).isZero();
+      assertThat(run(call(name, file, "--timestamp", Long.toString(MTIME + 1)))).isZero();
     }
   }
 
@@ -314,7 +348,7 @@ class UpdateToolTest {
   void aWriteThatFailsIsReported() throws Exception {
     byte[] before = settings();
     // the temporary file cannot be created
-    Path tmp = LocalSettings.tmpSettingsFile(PORT).toPath();
+    Path tmp = toolTmpPath();
     Files.createDirectory(tmp);
     Files.createFile(tmp.resolve("x"));
     try {
@@ -329,6 +363,157 @@ class UpdateToolTest {
     assertThat(settingsPath()).hasBinaryContent(before);
   }
 
+  @Test
+  void onlyTheBytesTheNodeHandsOutAreSigned() throws Exception {
+    byte[] before = settings();
+    for (String artifact : List.of("jar", "apk")) {
+      boolean isJar = artifact.equals("jar");
+      byte[] bytes = isJar ? jarWith("not the one") : zip("AndroidManifest.xml", "not it");
+      Path other = file("other-" + artifact, bytes, MTIME);
+
+      assertThat(run(call(artifact, other))).isEqualTo(1);
+      assertThat(errors())
+          .contains("not the one the node hands out, " + (isJar ? jar : apk))
+          .contains("nothing was changed");
+    }
+    handOut(directory.resolve("missing"), apk);
+    assertThat(run(call("jar", jar))).isEqualTo(1);
+    assertThat(errors()).contains("not the one the node hands out");
+    assertThat(settingsPath()).hasBinaryContent(before);
+
+    handOut(jar, apk);
+    assertThat(run(call("jar", file("copy.jar", FILE, MTIME)))).as("a copy").isZero();
+  }
+
+  @Test
+  void aFileThatIsNoJarOrApkIsNotSigned() throws Exception {
+    byte[] before = settings();
+    byte[] text = "a release".getBytes(StandardCharsets.UTF_8);
+    byte[] truncated = Arrays.copyOf(FILE, FILE.length - 10);
+    byte[] noMain = zip("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n\r\n");
+    for (byte[] content : List.of(text, truncated, noMain, APP)) {
+      Files.write(jar, content);
+      assertThat(run(call("jar", jar))).isEqualTo(1);
+      assertThat(errors()).contains("not a jar with a Main-Class");
+    }
+    for (byte[] content : List.of(text, FILE)) {
+      Files.write(apk, content);
+      assertThat(run(call("apk", apk))).isEqualTo(1);
+      assertThat(errors()).contains("is not an apk");
+    }
+    assertThat(settingsPath()).hasBinaryContent(before);
+  }
+
+  @Test
+  void theNodeHasToBeStopped() throws Exception {
+    byte[] before = settings();
+    try (ServerSocketChannel node = ServerSocketChannel.open()) {
+      node.socket().bind(new InetSocketAddress(PORT));
+
+      assertThat(run(call("jar", jar))).isEqualTo(1);
+
+      assertThat(errors()).contains("port " + PORT + " is in use");
+      assertThat(settingsPath()).hasBinaryContent(before);
+    }
+    assertThat(run(call("jar", jar))).isZero();
+    assertThat(printed()).contains("Keep the node stopped");
+    try (ServerSocketChannel node = ServerSocketChannel.open()) {
+      node.socket().bind(new InetSocketAddress(PORT)); // the tool has let it go
+    }
+  }
+
+  @Test
+  void aFileWrittenToDuringTheRunIsNotSigned() throws Exception {
+    byte[] before = settings();
+    Clock writes =
+        clock(
+            () -> {
+              try {
+                Files.setLastModifiedTime(jar, FileTime.fromMillis(MTIME + 1));
+              } catch (IOException e) {
+                throw new UncheckedIOException(e);
+              }
+            });
+
+    assertThat(run(writes, call("jar", jar))).isEqualTo(1);
+
+    assertThat(errors()).contains("changed during this run");
+    assertThat(settingsPath()).hasBinaryContent(before);
+  }
+
+  @Test
+  void anUnexpectedFailureIsNamedByItsClassOnly() throws Exception {
+    settings();
+    Clock fails =
+        clock(
+            () -> {
+              throw new IllegalStateException("words of a file");
+            });
+
+    assertThat(run(fails, call("jar", jar))).isEqualTo(1);
+
+    assertThat(errors()).contains("error: IllegalStateException").doesNotContain("words of");
+  }
+
+  @Test
+  void theSettingsKeepTheirPermissionsAndTheTemporaryFileOfTheNode() throws Exception {
+    settings();
+    Path nodeTmp = LocalSettings.tmpSettingsFile(PORT).toPath();
+    Files.writeString(nodeTmp, "of the node");
+    for (String permissions : List.of("rw-------", "rw-r-----")) {
+      Files.setPosixFilePermissions(settingsPath(), PosixFilePermissions.fromString(permissions));
+
+      assertThat(run(call("jar", jar))).isZero();
+
+      assertThat(Files.getPosixFilePermissions(settingsPath()))
+          .isEqualTo(PosixFilePermissions.fromString(permissions));
+    }
+    assertThat(nodeTmp).hasContent("of the node");
+    assertThat(toolTmpPath()).doesNotExist();
+  }
+
+  @Test
+  void aSymbolicLinkIsNotReplaced() throws Exception {
+    Path target = Files.write(directory.resolve("settings.json"), settings());
+    Files.delete(settingsPath());
+    Files.createSymbolicLink(settingsPath(), target);
+    byte[] before = Files.readAllBytes(target);
+
+    assertThat(run(call("jar", jar))).isEqualTo(1);
+
+    assertThat(errors()).contains("symbolic link").contains("not recorded");
+    assertThat(settingsPath()).isSymbolicLink();
+    assertThat(target).hasBinaryContent(before);
+  }
+
+  /** Without options: the default port, and the jar a seed node in this directory hands out. */
+  @Test
+  void theDefaultsAreThoseOfTheNode() throws Exception {
+    try (ServerSocketChannel free = ServerSocketChannel.open()) {
+      free.socket().bind(new InetSocketAddress(Settings.DEFAULT_PORT));
+    } catch (IOException e) {
+      Assumptions.abort("the default port is in use on this machine");
+    }
+    Path node = Files.createDirectory(directory.resolve("node"));
+    Path data = Files.createDirectory(node.resolve("data"));
+    settings();
+    Path settings = Files.copy(settingsPath(), data.resolve("localSettings59558.json"));
+    Path built = Files.createDirectory(node.resolve("target")).resolve("redpanda.jar");
+    write(built, FILE, MTIME);
+    String[] call = {
+      "sign", "--artifact", "jar", "--file", "target/redpanda.jar", "--keys", keys.toString()
+    };
+
+    assertThat(runProcess(node, UpdateTool.class, List.of(), call)).isZero();
+    assertThat(Files.readString(settings)).contains("updateV2");
+
+    write(node.resolve("redpanda.jar"), jarWith("the one that runs"), MTIME);
+    assertThat(runProcess(node, UpdateTool.class, List.of(), call)).isEqualTo(1);
+    assertThat(node.resolve("process.log"))
+        .content()
+        .contains("not the one the node hands out, redpanda.jar");
+  }
+
   /**
    * The order of a release: {@code Updater} signs both files for commands 9-16, the tool adds
    * format v2 with the same timestamp, and a node that takes format v2 installs them.
@@ -337,9 +522,11 @@ class UpdateToolTest {
   void whatUpdaterAndTheToolSignIsTakenByANodeOfFormatVersion2() throws Exception {
     Path signer = Files.createDirectory(directory.resolve("signer"));
     Path release = Files.createDirectory(signer.resolve("target")).resolve("redpanda.jar");
-    write(release, UpdateV2Rig.NEW_JAR, UpdateV2Rig.TS - 1_000);
+    byte[] newJar = jarWith("the new jar");
+    byte[] newApk = zip("AndroidManifest.xml", "the new apk");
+    write(release, newJar, UpdateV2Rig.TS - 1_000);
     Path built = signer.resolve("app-release.apk");
-    write(built, UpdateV2Rig.NEW_APK, UpdateV2Rig.TS - 1_000);
+    write(built, newApk, UpdateV2Rig.TS - 1_000);
     runUpdater(signer);
     Path published = signer.resolve("android.apk");
     // Updater has written the apk anew; a later copy must not matter
@@ -351,6 +538,7 @@ class UpdateToolTest {
       Files.copy(signer.resolve("data/localSettings59558.json"), settingsPath());
       SuiteRegistry real = Protocol24Suites.registry();
 
+      handOut(release, published);
       for (String[] call : List.of(call("jar", release), call("apk", published))) {
         assertThat(run(real, Clock.systemUTC(), call)).isZero();
       }
@@ -362,19 +550,18 @@ class UpdateToolTest {
       assertThat(signed.getUpdateTimestamp()).isEqualTo(timestamp);
       assertThat(signed.getUpdateAndroidTimestamp()).isEqualTo(timestamp);
       assertThat(
-              UpdateTransfer.verifiesOldSignature(
-                  timestamp, UpdateV2Rig.NEW_JAR, signed.getUpdateSignature()))
+              UpdateTransfer.verifiesOldSignature(timestamp, newJar, signed.getUpdateSignature()))
           .isTrue();
       assertThat(
               UpdateTransfer.verifiesOldSignature(
-                  timestamp, UpdateV2Rig.NEW_APK, signed.getUpdateAndroidSignature()))
+                  timestamp, newApk, signed.getUpdateAndroidSignature()))
           .isTrue();
       assertThat(verifies(real, Artifact.NODE_JAR, signed.getUpdateV2())).isTrue();
       assertThat(verifies(real, Artifact.APK, signed.getUpdateAndroidV2())).isTrue();
 
       a.context.setLocalSettings(signed);
-      a.write(a.jar, UpdateV2Rig.NEW_JAR, timestamp);
-      a.write(a.apk, UpdateV2Rig.NEW_APK, timestamp);
+      a.write(a.jar, newJar, timestamp);
+      a.write(a.apk, newApk, timestamp);
       UpdateV2Rig.Node b = rig.receiver("b");
       UpdateV2Rig.Wire wire = UpdateV2Rig.Wire.between(a, b);
       b.receive(wire.atRight(), new byte[] {Command.UPDATE_REQUEST_TIMESTAMP});
@@ -383,8 +570,8 @@ class UpdateToolTest {
       wire.toLeft();
       wire.toRight();
 
-      assertThat(b.install).hasBinaryContent(UpdateV2Rig.NEW_JAR);
-      assertThat(b.apk).hasBinaryContent(UpdateV2Rig.NEW_APK);
+      assertThat(b.install).hasBinaryContent(newJar);
+      assertThat(b.apk).hasBinaryContent(newApk);
       assertThat(rig.awaitRestart()).isTrue();
     }
   }
@@ -393,27 +580,42 @@ class UpdateToolTest {
   private void runUpdater(Path workingDirectory) throws Exception {
     Path key = workingDirectory.resolve("privateSigningKey.txt");
     Files.writeString(key, Base58.encode(updaterKey.exportWithPrivate()));
-    Path log = workingDirectory.resolve("updater.log");
-    Process process =
-        new ProcessBuilder(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-cp",
-                System.getProperty("java.class.path"),
+    int exit =
+        runProcess(
+            workingDirectory,
+            Updater.class,
+            List.of(
                 "-Dredpanda.android.apk.source=app-release.apk",
-                "-Dredpanda.update.apk.path=android.apk",
-                Updater.class.getName())
-            .directory(workingDirectory.toFile())
+                "-Dredpanda.update.apk.path=android.apk"));
+    Path log = workingDirectory.resolve("process.log");
+    assertThat(exit).isZero();
+    assertThat(workingDirectory.resolve("data/localSettings59558.json"))
+        .as(Files.readString(log))
+        .exists();
+  }
+
+  /** A main class in a process of its own; its output goes to {@code process.log}. */
+  private static int runProcess(Path directory, Class<?> main, List<String> vm, String... args)
+      throws Exception {
+    List<String> command = new ArrayList<>();
+    command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+    command.add("-cp");
+    command.add(System.getProperty("java.class.path"));
+    command.addAll(vm);
+    command.add(main.getName());
+    command.addAll(Arrays.asList(args));
+    Path log = directory.resolve("process.log");
+    Process process =
+        new ProcessBuilder(command)
+            .directory(directory.toFile())
             .redirectErrorStream(true)
             .redirectOutput(log.toFile())
             .start();
     if (!process.waitFor(60, TimeUnit.SECONDS)) {
       process.destroyForcibly().waitFor();
-      throw new AssertionError("Updater did not stop: " + Files.readString(log));
+      throw new AssertionError("the process did not stop: " + Files.readString(log));
     }
-    assertThat(process.exitValue()).isZero();
-    assertThat(workingDirectory.resolve("data/localSettings59558.json"))
-        .as(Files.readString(log))
-        .exists();
+    return process.exitValue();
   }
 
   private static boolean verifies(SuiteRegistry registry, Artifact artifact, UpdateRecord record)
@@ -435,6 +637,63 @@ class UpdateToolTest {
   private byte[] oldSignature(long timestamp, byte[] file) {
     return updaterKey.sign(
         ByteBuffer.allocate(8 + file.length).putLong(timestamp).put(file).array());
+  }
+
+  private static byte[] jarWith(String content) {
+    return zip(
+        "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: a.Main\r\n\r\n" + content);
+  }
+
+  /** A zip file of one entry, the same bytes for the same arguments. */
+  private static byte[] zip(String name, String content) {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+      ZipEntry entry = new ZipEntry(name);
+      entry.setTime(0);
+      zip.putNextEntry(entry);
+      zip.write(content.getBytes(StandardCharsets.UTF_8));
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return bytes.toByteArray();
+  }
+
+  private static void handOut(Path jar, Path apk) {
+    System.setProperty(JAR_PATH, jar.toString());
+    System.setProperty(APK_PATH, apk.toString());
+  }
+
+  private static void restore(String property, String value) {
+    if (value == null) {
+      System.clearProperty(property);
+    } else {
+      System.setProperty(property, value);
+    }
+  }
+
+  /** The system clock, running {@code first} whenever it is asked. */
+  private static Clock clock(Runnable first) {
+    return new Clock() {
+      @Override
+      public ZoneId getZone() {
+        return ZoneOffset.UTC;
+      }
+
+      @Override
+      public Clock withZone(ZoneId zone) {
+        return this;
+      }
+
+      @Override
+      public Instant instant() {
+        first.run();
+        return Instant.now();
+      }
+    };
+  }
+
+  private static Path toolTmpPath() {
+    return Path.of(settingsPath() + ".tool.tmp");
   }
 
   private static Path settingsPath() {
