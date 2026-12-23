@@ -183,6 +183,38 @@ class LinksV24NodeTest {
   }
 
   @Test
+  void theSlash48CountsBeforeTheSource() throws Exception {
+    Node a = nodes.node();
+    RawClient first = lightClientFrom(a, "192.0.2.1", false);
+    RawClient second = lightClientFrom(a, "192.0.2.1", false);
+    List<RawClient> many = new ArrayList<>();
+    for (int i = 1; i <= 4; i++) {
+      many.add(lightClientFrom(a, "2001:db8:7:" + i + "::1", false));
+    }
+
+    lightClientFrom(a, "198.51.100.9", true);
+
+    assertThat(many.get(0).closedByNode()).isTrue();
+    assertThat(isOpen(first)).isTrue();
+    assertThat(isOpen(second)).isTrue();
+  }
+
+  @Test
+  void theSourceCountsBeforeTheLightClient() throws Exception {
+    Node a = nodes.node();
+    IdentitySpeaker own = nodes.speakers.node().speaker();
+    RawClient light = lightClientFrom(a, "2001:db8:7:1::1", false);
+    RawClient node1 = nodeFrom(a, "2001:db8:7:2::1", own, false);
+    RawClient node2 = nodeFrom(a, "2001:db8:7:2::2", own, false);
+
+    lightClientFrom(a, "198.51.100.9", true);
+
+    assertThat(node1.closedByNode()).isTrue();
+    assertThat(isOpen(light)).isTrue();
+    assertThat(isOpen(node2)).isTrue();
+  }
+
+  @Test
   void aDialledLinkIsNotClosedForANewConnection() throws Exception {
     Node a = nodes.node();
     Node b = nodes.node();
