@@ -43,6 +43,9 @@ public final class CountingRootRegistry {
   /** Makes every signer return a signature that does not verify. */
   public boolean wrongSignatures;
 
+  /** Like {@link #wrongSignatures}, for the signer of this algorithm only. */
+  public AlgId wrongSignaturesOf;
+
   /** Thrown by every signer if set. */
   public RuntimeException signFailure;
 
@@ -130,7 +133,7 @@ public final class CountingRootRegistry {
             if (signFailure != null) {
               throw signFailure;
             }
-            if (wrongSignatures) {
+            if (wrongSignatures || algId().equals(wrongSignaturesOf)) {
               return new byte[signatureLength()];
             }
             if (!fake) {

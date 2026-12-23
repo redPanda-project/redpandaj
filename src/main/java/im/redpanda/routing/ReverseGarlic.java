@@ -88,7 +88,7 @@ public final class ReverseGarlic {
       log.debug("failed to build reverse-garlic onion, dropping: {}", e.getMessage());
       return;
     }
-    GarlicRouter.routeToNextHop(serverContext, hops.get(0).kademliaId(), packet);
+    GarlicRouter.routeToNextHop(serverContext, hops.get(0).kademliaId(), packet, 0);
   }
 
   /** Deposits the payload on this node (hop_count = 0), MS02b-forwarding if the OH is remote. */
