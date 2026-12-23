@@ -317,6 +317,8 @@ of `key-bundle.json` verifies a signature whose key or `R` has a component of sm
 
 #### Limits
 
+The same values are in `crypto-registry.json` under `values.limits` and `values.lifetimes`.
+
 | Limit | Value |
 | --- | --- |
 | `SignedKeyBundle` | at most 57344 bytes |
