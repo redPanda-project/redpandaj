@@ -196,12 +196,23 @@ public final class StateFormat {
    * away.
    */
   public static void writeAtomically(File file, File tmpFile, byte[] bytes) throws IOException {
+    writeAtomically(file, tmpFile, bytes, () -> {});
+  }
+
+  /** What is left to do with the written temporary file before it takes the place of the file. */
+  interface BeforeRename {
+    void run() throws IOException;
+  }
+
+  static void writeAtomically(File file, File tmpFile, byte[] bytes, BeforeRename beforeRename)
+      throws IOException {
     try {
       try (FileOutputStream out = new FileOutputStream(tmpFile)) {
         out.write(bytes);
         out.flush();
         out.getFD().sync();
       }
+      beforeRename.run();
       Files.move(
           tmpFile.toPath(),
           file.toPath(),

@@ -2073,11 +2073,13 @@ class BoundedContextArchitectureTest {
               "class im.redpanda.crypto.identity.OwnIdentity extends java.lang.Object implements []",
               "class im.redpanda.updater.PolicyTool extends java.lang.Object implements []",
               "class im.redpanda.updater.UpdateTool extends java.lang.Object implements []",
+              "class im.redpanda.updater.UpdateTool$RecordWriter extends - implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
               "im.redpanda.crypto.identity.OwnIdentity.refresh(): java.util.Optional<java.lang.String> throws java.security.GeneralSecurityException",
               "im.redpanda.crypto.identity.OwnIdentity.speaker(): java.util.Optional<im.redpanda.crypto.identity.IdentitySpeaker>",
+              "im.redpanda.updater.UpdateTool$RecordWriter.write(int, boolean, im.redpanda.core.UpdateRecord): void throws java.io.IOException",
               "static im.redpanda.core.PolicyStartup.chooseByTheSwitch(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext): void",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext, java.io.File, java.util.function.Supplier<im.redpanda.crypto.suite.SuiteRegistry>, java.util.function.Supplier<java.lang.String>, im.redpanda.core.PolicyStartup$RootChoice): void",
@@ -2091,7 +2093,8 @@ class BoundedContextArchitectureTest {
               "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext): void",
               "static im.redpanda.core.UpdateStartup.start(im.redpanda.core.ServerContext, java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>): void",
               "static im.redpanda.updater.UpdateTool.main([Ljava.lang.String;): void",
-              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int"));
+              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock): int",
+              "static im.redpanda.updater.UpdateTool.run([Ljava.lang.String;, im.redpanda.crypto.suite.SuiteRegistry, java.io.PrintStream, java.io.PrintStream, java.time.Clock, im.redpanda.updater.UpdateTool$RecordWriter): int"));
 
   /**
    * The declarations of the entry points and their nested classes that are not private and not

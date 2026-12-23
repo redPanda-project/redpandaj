@@ -20,11 +20,14 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.jar.Manifest;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 
 /**
@@ -34,13 +37,16 @@ import java.util.zip.ZipFile;
  *
  * <p>The key file and the root file are those of {@link PolicyTool}. The settings are {@code
  * data/localSettings<port>.json} below the working directory; only the v2 member of the artifact
- * changes. The file has to be a jar or apk with the bytes the node hands out, and the port of the
- * node has to be free, as the node must not run meanwhile. Exit codes: 0 done, 1 refused or failed,
- * 2 wrong call.
+ * changes. The file has to be an intact jar or apk with the bytes the node hands out. The port of
+ * the node has to be free, and the tool holds it until the record is read back, as the node must
+ * not run meanwhile. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
  */
 public final class UpdateTool {
 
   private static final int DEFAULT_PORT = 59558;
+
+  /** A class of a dependency: a jar without its dependencies does not start. */
+  private static final String DEPENDENCY_CLASS = "org/apache/logging/log4j/LogManager.class";
 
   private static final int DONE = 0;
   private static final int FAILED = 1;
@@ -62,12 +68,20 @@ public final class UpdateTool {
   private final PrintStream out;
   private final PrintStream err;
   private final Clock clock;
+  private final RecordWriter writer;
 
-  private UpdateTool(SuiteRegistry registry, PrintStream out, PrintStream err, Clock clock) {
+  private UpdateTool(
+      SuiteRegistry registry, PrintStream out, PrintStream err, Clock clock, RecordWriter writer) {
     this.registry = registry;
     this.out = out;
     this.err = err;
     this.clock = clock;
+    this.writer = writer;
+  }
+
+  /** Writes a record into the settings file; a test stands in for a write that goes wrong. */
+  interface RecordWriter {
+    void write(int port, boolean android, UpdateRecord record) throws IOException;
   }
 
   public static void main(String[] args) {
@@ -85,13 +99,23 @@ public final class UpdateTool {
 
   static int run(
       String[] args, SuiteRegistry registry, PrintStream out, PrintStream err, Clock clock) {
+    return run(args, registry, out, err, clock, LocalSettings::writeUpdateRecord);
+  }
+
+  static int run(
+      String[] args,
+      SuiteRegistry registry,
+      PrintStream out,
+      PrintStream err,
+      Clock clock,
+      RecordWriter writer) {
     Optional<Call> call = call(args);
     if (call.isEmpty()) {
       err.println(USAGE);
       return WRONG_CALL;
     }
     try {
-      new UpdateTool(registry, out, err, clock).sign(call.get());
+      new UpdateTool(registry, out, err, clock, writer).sign(call.get());
       return DONE;
     } catch (Failure | IllegalArgumentException e) {
       err.println("error: " + e.getMessage());
@@ -144,8 +168,19 @@ public final class UpdateTool {
     if (call.root().isPresent()) {
       OperatorInput.requireKeysOfRoot(keys, OperatorInput.root("--root", call.root().get()).keys());
     }
+    // held until the record is read back: meanwhile no node can run on this port
+    try (ServerSocketChannel held = ServerSocketChannel.open()) {
+      bind(held, call.port());
+      out.println("Keep the node stopped until this run has ended.");
+      signAndRecord(call, file, before, keys);
+    } catch (IOException e) {
+      throw new Failure("cannot use port " + call.port());
+    }
+  }
+
+  private void signAndRecord(Call call, Path file, Stamp before, PolicySigning.RootKeys keys)
+      throws Failure {
     LocalSettings settings = settings(call.port());
-    requireStopped(call.port());
     byte[] data = PolicyToolFiles.read("--file", call.file());
 
     boolean jar = call.artifact() == Artifact.NODE_JAR;
@@ -215,7 +250,6 @@ public final class UpdateTool {
           "warning: the signature of commands 9-16 "
               + (oldBelongs ? "has another timestamp, " + oldTimestamp : "is not of this file"));
     }
-    out.println("Keep the node stopped until this run has ended.");
   }
 
   /** Size and modification time: what tells that a file was written to. */
@@ -230,36 +264,54 @@ public final class UpdateTool {
   }
 
   /** Binds the port as the node does: a running one would overwrite the settings. */
-  private static void requireStopped(int port) throws Failure {
-    try (ServerSocketChannel probe = ServerSocketChannel.open()) {
-      probe.socket().bind(new InetSocketAddress(port));
+  private static void bind(ServerSocketChannel channel, int port) throws Failure {
+    try {
+      channel.socket().bind(new InetSocketAddress(port));
     } catch (IOException e) {
       throw new Failure("port " + port + " is in use: stop the node first; nothing was changed");
     }
   }
 
-  /** A truncated or mistaken file must not be handed out to other nodes. */
+  /** A damaged, incomplete or mistaken file must not be handed out to other nodes. */
   private static void requireContent(Path file, boolean jar) throws Failure {
     try (ZipFile zip = new ZipFile(file.toFile())) {
-      if (jar) {
-        ZipEntry manifest = zip.getEntry("META-INF/MANIFEST.MF");
-        if (manifest != null) {
-          try (InputStream in = zip.getInputStream(manifest)) {
-            if (new Manifest(in).getMainAttributes().getValue("Main-Class") != null) {
-              return;
-            }
-          }
-        }
-      } else if (zip.getEntry("AndroidManifest.xml") != null) {
+      requireIntact(zip);
+      if (jar ? isNodeJar(zip) : zip.getEntry("AndroidManifest.xml") != null) {
         return;
       }
     } catch (IOException e) {
-      // not a zip file at all, or a truncated one
+      // not a zip file at all, a truncated one or a damaged one
     }
     throw new Failure(
-        jar
-            ? "the file given with --file is not a jar with a Main-Class; nothing was changed"
-            : "the file given with --file is not an apk; nothing was changed");
+        "the file given with --file is not "
+            + (jar ? "an intact jar of a node with its dependencies" : "an intact apk")
+            + "; nothing was changed");
+  }
+
+  /** Reads every entry to its end and compares it with its checksum. */
+  private static void requireIntact(ZipFile zip) throws IOException {
+    byte[] buffer = new byte[64 * 1024];
+    for (ZipEntry entry : Collections.list(zip.entries())) {
+      CRC32 crc = new CRC32();
+      try (InputStream in = zip.getInputStream(entry)) {
+        for (int read = in.read(buffer); read >= 0; read = in.read(buffer)) {
+          crc.update(buffer, 0, read);
+        }
+      }
+      if (crc.getValue() != entry.getCrc()) {
+        throw new ZipException("an entry does not match its checksum");
+      }
+    }
+  }
+
+  private static boolean isNodeJar(ZipFile zip) throws IOException {
+    ZipEntry manifest = zip.getEntry("META-INF/MANIFEST.MF");
+    if (manifest == null || zip.getEntry(DEPENDENCY_CLASS) == null) {
+      return false;
+    }
+    try (InputStream in = zip.getInputStream(manifest)) {
+      return "im.redpanda.App".equals(new Manifest(in).getMainAttributes().getValue("Main-Class"));
+    }
   }
 
   /** The record is only offered if it is of the very file the node hands out. */
@@ -320,10 +372,10 @@ public final class UpdateTool {
   }
 
   /** Writes the record and reads it back: success is only what a node will find. */
-  private static void record(int port, Artifact artifact, UpdateRecord record) throws Failure {
+  private void record(int port, Artifact artifact, UpdateRecord record) throws Failure {
     boolean jar = artifact == Artifact.NODE_JAR;
     try {
-      LocalSettings.writeUpdateRecord(port, artifact == Artifact.APK, record);
+      writer.write(port, artifact == Artifact.APK, record);
     } catch (IOException e) {
       throw new Failure(
           "cannot write the settings of the node ("

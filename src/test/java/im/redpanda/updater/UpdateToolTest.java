@@ -19,6 +19,7 @@ import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Base58;
 import im.redpanda.ops.Settings;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -43,8 +44,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -55,7 +59,9 @@ import org.junit.jupiter.api.io.TempDir;
 /** The signing tool for updates in format v2. TEST ROOTS AND TEST KEYS ONLY. */
 class UpdateToolTest {
 
-  private static final int PORT = 48_711;
+  /** A free port below the ephemeral range; also names the settings file of this class. */
+  private static final int PORT = freePort();
+
   private static final long NOW = System.currentTimeMillis();
 
   /** The modification time of the files: recent. */
@@ -65,6 +71,8 @@ class UpdateToolTest {
   private static final byte[] FILE = jarWith("a release");
 
   private static final byte[] APP = zip("AndroidManifest.xml", "an app");
+
+  private static final String LOG4J = "org/apache/logging/log4j/LogManager.class";
 
   private static final String JAR_PATH = UpdateTransfer.JAR_PATH_PROPERTY;
   private static final String APK_PATH = UpdateTransfer.APK_PATH_PROPERTY;
@@ -394,14 +402,111 @@ class UpdateToolTest {
     for (byte[] content : List.of(text, truncated, noMain, APP)) {
       Files.write(jar, content);
       assertThat(run(call("jar", jar))).isEqualTo(1);
-      assertThat(errors()).contains("not a jar with a Main-Class");
+      assertThat(errors()).contains("not an intact jar of a node");
     }
     for (byte[] content : List.of(text, FILE)) {
       Files.write(apk, content);
       assertThat(run(call("apk", apk))).isEqualTo(1);
-      assertThat(errors()).contains("is not an apk");
+      assertThat(errors()).contains("not an intact apk");
     }
     assertThat(settingsPath()).hasBinaryContent(before);
+  }
+
+  @Test
+  void aJarThatIsNotThatOfANodeIsNotSigned() throws Exception {
+    byte[] before = settings();
+    byte[] otherMain = zip(manifest("a.Main"), LOG4J, "a class");
+    byte[] withoutDependencies = zip(manifest("im.redpanda.App"), "im/redpanda/App.class", "it");
+    for (byte[] content : List.of(otherMain, withoutDependencies)) {
+      Files.write(jar, content);
+
+      assertThat(run(call("jar", jar))).isEqualTo(1);
+
+      assertThat(errors()).contains("not an intact jar of a node with its dependencies");
+    }
+    assertThat(settingsPath()).hasBinaryContent(before);
+  }
+
+  /** Same length, sound directory and end: only reading the entries tells. */
+  @Test
+  void aDamagedJarOrApkIsNotSigned() throws Exception {
+    byte[] before = settings();
+    String content = "some content of an entry ".repeat(40_000);
+    for (String artifact : List.of("jar", "apk")) {
+      boolean isJar = artifact.equals("jar");
+      Path file = isJar ? jar : apk;
+      byte[] intact =
+          isJar
+              ? zip(manifest("im.redpanda.App"), LOG4J, "a class", "data", content)
+              : zip("AndroidManifest.xml", "an app", "data", content);
+      // one bit of an entry that is stored as it is: only its checksum differs
+      byte[] flipped = stored(intact);
+      flipped[indexOf(flipped, "some content")] ^= 1;
+      // a stretch of compressed data overwritten
+      byte[] zeroed = intact.clone();
+      int data = indexOf(zeroed, "data") + "data".length();
+      Arrays.fill(zeroed, data, data + 200, (byte) 0);
+      for (byte[] damaged : List.of(flipped, zeroed)) {
+        Files.write(file, damaged);
+
+        assertThat(run(call(artifact, file))).isEqualTo(1);
+
+        assertThat(errors()).contains("not an intact " + artifact);
+      }
+      Files.write(file, stored(intact));
+      assertThat(run(call(artifact, file, "--timestamp", Long.toString(NOW)))).isZero();
+      Files.write(settingsPath(), before);
+    }
+  }
+
+  @Test
+  void thePortIsHeldFromBeforeSigningUntilTheRecordIsWritten() throws Exception {
+    settings();
+    List<String> seen = new ArrayList<>();
+    Clock signing = clock(() -> seen.add("signing: " + portState() + " " + printed().trim()));
+
+    int exit =
+        run(
+            signing,
+            (port, android, record) -> {
+              seen.add("writing: " + portState());
+              LocalSettings.writeUpdateRecord(port, android, record);
+            },
+            call("jar", jar));
+
+    assertThat(exit).isZero();
+    assertThat(seen)
+        .containsExactly(
+            "signing: held Keep the node stopped until this run has ended.", "writing: held");
+    assertThat(portState()).isEqualTo("free");
+  }
+
+  /** The settings are read once the port is held, so a busy port is told first. */
+  @Test
+  void theSettingsAreReadAfterThePortIsTaken() throws Exception {
+    try (ServerSocketChannel node = ServerSocketChannel.open()) {
+      node.socket().bind(new InetSocketAddress(PORT));
+
+      assertThat(run(call("jar", jar))).isEqualTo(1);
+
+      assertThat(errors()).contains("port " + PORT + " is in use");
+    }
+  }
+
+  @Test
+  void successIsOnlyWhatIsReadBack() throws Exception {
+    settings();
+
+    assertThat(run(Clock.systemUTC(), (port, android, record) -> {}, call("jar", jar)))
+        .isEqualTo(1);
+    assertThat(errors()).contains("do not hold the new signature");
+    assertThat(printed()).doesNotContain("recorded in the settings");
+
+    UpdateTool.RecordWriter breaks =
+        (port, android, record) -> Files.writeString(settingsPath(), "not json");
+    assertThat(run(Clock.systemUTC(), breaks, call("jar", jar))).isEqualTo(1);
+    assertThat(errors()).contains("cannot be read back");
+    assertThat(printed()).doesNotContain("recorded in the settings");
   }
 
   @Test
@@ -417,9 +522,7 @@ class UpdateToolTest {
     }
     assertThat(run(call("jar", jar))).isZero();
     assertThat(printed()).contains("Keep the node stopped");
-    try (ServerSocketChannel node = ServerSocketChannel.open()) {
-      node.socket().bind(new InetSocketAddress(PORT)); // the tool has let it go
-    }
+    assertThat(portState()).isEqualTo("free"); // the tool has let it go
   }
 
   @Test
@@ -460,7 +563,7 @@ class UpdateToolTest {
     settings();
     Path nodeTmp = LocalSettings.tmpSettingsFile(PORT).toPath();
     Files.writeString(nodeTmp, "of the node");
-    for (String permissions : List.of("rw-------", "rw-r-----")) {
+    for (String permissions : List.of("rw-------", "rw-r-----", "r--------")) {
       Files.setPosixFilePermissions(settingsPath(), PosixFilePermissions.fromString(permissions));
 
       assertThat(run(call("jar", jar))).isZero();
@@ -640,22 +743,84 @@ class UpdateToolTest {
   }
 
   private static byte[] jarWith(String content) {
-    return zip(
-        "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: a.Main\r\n\r\n" + content);
+    return zip(manifest("im.redpanda.App"), LOG4J, "a class", "data", content);
   }
 
-  /** A zip file of one entry, the same bytes for the same arguments. */
-  private static byte[] zip(String name, String content) {
+  private static String[] manifest(String mainClass) {
+    return new String[] {
+      "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: " + mainClass + "\r\n\r\n"
+    };
+  }
+
+  private static byte[] zip(String[] first, String... more) {
+    List<String> all = new ArrayList<>(Arrays.asList(first));
+    all.addAll(Arrays.asList(more));
+    return zip(all.toArray(String[]::new));
+  }
+
+  /** A zip file of names and contents in turn, the same bytes for the same arguments. */
+  private static byte[] zip(String... namesAndContents) {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
-      ZipEntry entry = new ZipEntry(name);
-      entry.setTime(0);
-      zip.putNextEntry(entry);
-      zip.write(content.getBytes(StandardCharsets.UTF_8));
+      for (int i = 0; i < namesAndContents.length; i += 2) {
+        ZipEntry entry = new ZipEntry(namesAndContents[i]);
+        entry.setTime(0);
+        zip.putNextEntry(entry);
+        zip.write(namesAndContents[i + 1].getBytes(StandardCharsets.UTF_8));
+      }
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
     return bytes.toByteArray();
+  }
+
+  /** The same entries, stored without compression. */
+  private static byte[] stored(byte[] zipped) throws IOException {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zipped));
+        ZipOutputStream zip = new ZipOutputStream(bytes)) {
+      for (ZipEntry read = in.getNextEntry(); read != null; read = in.getNextEntry()) {
+        byte[] content = in.readAllBytes();
+        CRC32 crc = new CRC32();
+        crc.update(content);
+        ZipEntry entry = new ZipEntry(read.getName());
+        entry.setTime(0);
+        entry.setMethod(ZipEntry.STORED);
+        entry.setSize(content.length);
+        entry.setCrc(crc.getValue());
+        zip.putNextEntry(entry);
+        zip.write(content);
+      }
+    }
+    return bytes.toByteArray();
+  }
+
+  private static int indexOf(byte[] bytes, String ascii) {
+    int index = new String(bytes, StandardCharsets.ISO_8859_1).indexOf(ascii);
+    assertThat(index).isNotNegative();
+    return index;
+  }
+
+  private static int freePort() {
+    for (int attempt = 0; attempt < 100; attempt++) {
+      int port = ThreadLocalRandom.current().nextInt(30_000, 32_768);
+      try (ServerSocketChannel free = ServerSocketChannel.open()) {
+        free.socket().bind(new InetSocketAddress(port));
+        return port;
+      } catch (IOException e) {
+        // in use, the next one
+      }
+    }
+    throw new IllegalStateException("no free port");
+  }
+
+  private static String portState() {
+    try (ServerSocketChannel other = ServerSocketChannel.open()) {
+      other.socket().bind(new InetSocketAddress(PORT));
+      return "free";
+    } catch (IOException e) {
+      return "held";
+    }
   }
 
   private static void handOut(Path jar, Path apk) {
@@ -741,6 +906,15 @@ class UpdateToolTest {
   }
 
   private int run(SuiteRegistry suites, Clock clock, String... args) {
+    return run(suites, clock, LocalSettings::writeUpdateRecord, args);
+  }
+
+  private int run(Clock clock, UpdateTool.RecordWriter writer, String... args) {
+    return run(registry, clock, writer, args);
+  }
+
+  private int run(
+      SuiteRegistry suites, Clock clock, UpdateTool.RecordWriter writer, String... args) {
     out.reset();
     err.reset();
     int exit =
@@ -749,7 +923,8 @@ class UpdateToolTest {
             suites,
             new PrintStream(out, true, StandardCharsets.UTF_8),
             new PrintStream(err, true, StandardCharsets.UTF_8),
-            clock);
+            clock,
+            writer);
     printed.append(printed()).append(errors());
     return exit;
   }
