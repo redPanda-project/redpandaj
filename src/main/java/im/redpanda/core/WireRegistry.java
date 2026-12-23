@@ -1,6 +1,7 @@
 package im.redpanda.core;
 
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.transport.v24.FrameTypeV24;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -20,10 +21,11 @@ import java.util.stream.Stream;
  * Renders the machine-generated part of the wire registry (see {@code wire-registry.md}).
  *
  * <p>The protocol contract used to live only in the constants themselves: top-level command bytes
- * in {@link Command}, garlic layer commands in {@link FlaschenpostV2}, and the protobuf definitions
- * in {@code src/main/proto}. This class derives a deterministic Markdown table from exactly those
- * three sources so that a human-readable registry can be checked against the code instead of being
- * maintained by hand (DDD review 2026-08-31, §6 P0).
+ * in {@link Command}, garlic layer commands in {@link FlaschenpostV2}, the protocol-24 handshake
+ * types in {@link FrameTypeV24}, and the protobuf definitions in {@code src/main/proto}. This class
+ * derives a deterministic Markdown table from exactly those four sources so that a human-readable
+ * registry can be checked against the code instead of being maintained by hand (DDD review
+ * 2026-08-31, §6 P0).
  *
  * <p>The rendered text is stored as {@code src/main/resources/wire-registry.md} and verified by
  * {@code WireRegistryTest}; the same block is mirrored into the {@code docs} repository ({@code
@@ -78,7 +80,9 @@ public final class WireRegistry {
     StringBuilder sb = new StringBuilder();
     sb.append("<!-- Redpanda wire registry - GENERATED FILE, do not edit by hand.\n");
     sb.append("     Sources: im.redpanda.core.Command, im.redpanda.routing.FlaschenpostV2,\n");
-    sb.append("     ").append(PROTO_DIR).append("/*.proto\n");
+    sb.append("     im.redpanda.transport.v24.FrameTypeV24, ")
+        .append(PROTO_DIR)
+        .append("/*.proto\n");
     sb.append("     Regenerate: mvn -q compile && java -cp target/classes ")
         .append(WireRegistry.class.getName())
         .append("\n");
@@ -94,6 +98,16 @@ public final class WireRegistry {
         "First byte of a decrypted garlic layer, inside a `FLASCHENPOST_V2` (142) packet.\n\n");
     appendCommandTable(
         sb, byteConstants(FlaschenpostV2.class, f -> f.getName().startsWith("CMD_")));
+
+    sb.append("\n## Protocol 24 handshake types (`im.redpanda.transport.v24.FrameTypeV24`)\n\n");
+    sb.append(
+        "Type byte of a protocol-24 frame `u8(type) || u32(length) || body`; the types share\n");
+    sb.append(
+        "the u8 space of the top-level commands. `PING` and `PONG` keep their command bytes.\n\n");
+    appendCommandTable(
+        sb,
+        byteConstants(
+            FrameTypeV24.class, f -> !f.getName().equals("PING") && !f.getName().equals("PONG")));
 
     sb.append("\n## Protobuf definitions (`").append(PROTO_DIR).append("`)\n\n");
     appendProtoTable(sb, protoDir);

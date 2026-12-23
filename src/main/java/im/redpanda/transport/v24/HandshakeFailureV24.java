@@ -1,0 +1,42 @@
+package im.redpanda.transport.v24;
+
+/** Why a protocol-24 connection is given up. Every one of them closes the connection. */
+public enum HandshakeFailureV24 {
+  /** A frame of a type the current state does not expect. */
+  UNEXPECTED_TYPE,
+  /** A frame longer than the limit of its type. */
+  FRAME_TOO_LONG,
+  /** An encrypted frame shorter than its tag. */
+  FRAME_TOO_SHORT,
+  /** Not protobuf. */
+  MALFORMED_MESSAGE,
+  /** A body where the message has none. */
+  BODY_NOT_EMPTY,
+  BAD_NONCE,
+  /** No suite, or more than a hello may list. */
+  BAD_SUITE_LIST,
+  /** A suite id that is no unsigned 16-bit value. */
+  BAD_SUITE_ID,
+  DUPLICATE_SUITE,
+  /** {@code share_suite} is not the first offered suite. */
+  BAD_SHARE_SUITE,
+  /** The selected suite was not offered, has no key share or is not listed by the node. */
+  BAD_SELECTED_SUITE,
+  BAD_POLICY_EPOCH,
+  BAD_LISTEN_PORT,
+  BAD_CLIENT_TYPE,
+  /** The handshake would need a retry. */
+  RETRY_NEEDED,
+  /** A KEM public key or ciphertext of the wrong length. */
+  KEM_WRONG_LENGTH,
+  KEM_INVALID_KEY,
+  KEM_DEGENERATE_KEY,
+  KEM_DECAPSULATION_REJECTED,
+  /** Neither or both fields, the wrong one of the two, or a ref of the wrong form. */
+  BAD_IDENTITY,
+  /** A ref to an older bundle than the stored one. */
+  REF_OUTDATED,
+  /** No signature, or signatures out of order. */
+  BAD_SIGNATURE_BLOCK,
+  MAC_MISMATCH
+}
