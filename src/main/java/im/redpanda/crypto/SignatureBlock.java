@@ -16,7 +16,8 @@ import java.util.Objects;
  * property of the block: the required set comes from the signer's identity, and {@code
  * im.redpanda.crypto.suite.SignatureSet#verify} checks it.
  *
- * <p>There is no wire encoding yet (T216, a later step brings the proto).
+ * <p>The wire encoding is the {@code SignatureBlock} message of {@code crypto.proto}, translated by
+ * {@code im.redpanda.crypto.proto.CryptoProtoCodec}.
  */
 public final class SignatureBlock {
 
