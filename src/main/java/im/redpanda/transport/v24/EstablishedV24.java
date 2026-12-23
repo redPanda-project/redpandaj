@@ -32,7 +32,12 @@ public final class EstablishedV24 {
   }
 
   /** The kind of a received frame and the frames to send in answer, mostly none. */
-  public record Received(Kind kind, List<byte[]> reply) {}
+  public record Received(Kind kind, List<byte[]> reply) {
+
+    public Received {
+      reply = List.copyOf(reply);
+    }
+  }
 
   private final int tagLength;
   private final boolean dialingNode;
