@@ -4348,6 +4348,12 @@ class BoundedContextArchitectureTest {
               // T221: the codec of the protocol-24 handshake builds and reads its messages; suite
               // fields are numbers there, and only LinkNegotiator says what they stand for
               members(Fingerprint.class, "<init>(byte[])"),
+              // T221: the key schedule of protocol 24 takes its lengths and algorithms from the
+              // negotiated row
+              members(im.redpanda.crypto.policy.NegotiatedSuite.class, "suite()", "tag()"),
+              members(LinkSuite.class, "kem()"),
+              members(im.redpanda.crypto.Kdf.class, "hashLength()"),
+              members(im.redpanda.crypto.Kem.class, "sharedSecretLength()"),
               members(im.redpanda.crypto.SignatureBlock.class, "size()"),
               members(
                   CryptoProtoCodec.class, "fromProto(SignatureBlock)", "toProto(SignatureBlock)"),
@@ -4685,6 +4691,9 @@ class BoundedContextArchitectureTest {
   private static final SortedSet<String> SUITE_OR_PORT_DECLARATIONS_OUTSIDE =
       new TreeSet<>(
           List.of(
+              "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[])",
+              "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[], long)",
+              "im.redpanda.transport.v24.TranscriptV24.hash(Kdf)",
               "im.redpanda.mailbox.OutboundAuth.<init>(Verifier)",
               "im.redpanda.routing.FlaschenpostV2.bodyHeaderLength(OnionSuite)",
               "im.redpanda.routing.FlaschenpostV2.buildPacket(OnionSuite, int, KademliaId, byte[])",
@@ -4835,15 +4844,20 @@ class BoundedContextArchitectureTest {
       Set.of(
           "com.google.protobuf.ByteString",
           "com.google.protobuf.InvalidProtocolBufferException",
+          "java.io.ByteArrayOutputStream", // the handshake transcript
           "java.lang.Enum",
           "java.lang.FunctionalInterface",
+          "java.lang.IllegalArgumentException",
+          "java.lang.IllegalStateException",
           "java.lang.Integer",
           "java.lang.Math",
           "java.lang.Object",
           "java.lang.Record",
           "java.lang.String",
           "java.nio.ByteBuffer",
+          "java.nio.charset.StandardCharsets",
           "java.security.GeneralSecurityException",
+          "java.util.Arrays",
           "java.util.Iterator",
           "java.util.List",
           "java.util.Optional",

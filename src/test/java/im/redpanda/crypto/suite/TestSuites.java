@@ -50,7 +50,36 @@ public final class TestSuites {
           .e2e(fakeE2e())
           .build();
 
+  private static final SuiteRegistry KEM_REGISTRY =
+      SuiteRegistry.builder()
+          .from(Protocol23Suites.registry())
+          .allowTestOnlySuites()
+          .algorithm(FakeKem.ALG_ID, "Fake KEM (test-only)")
+          .algorithm(FakeDiffieHellman.ALG_ID, "Fake DH (test-only)")
+          .algorithm(FakeAead.ALG_ID, "Fake AEAD (test-only)")
+          .algorithm(FakeKdf.ALG_ID, "Fake KDF (test-only)")
+          .link(fakeKemLink())
+          .onion(fakeOnion())
+          .e2e(fakeE2e())
+          .build();
+
   private TestSuites() {}
+
+  /**
+   * {@link #registry()} with the fake LINK row over a KEM in place of the one over a
+   * Diffie-Hellman: what protocol-24 conformance runs take their rows from.
+   */
+  public static SuiteRegistry kemRegistry() {
+    return KEM_REGISTRY;
+  }
+
+  /**
+   * The fake LINK row {@code 0xFF01} of protocol 24, equal to {@code
+   * kemRegistry().link(FAKE_SUITE_ID)}.
+   */
+  public static LinkSuite fakeKemLink() {
+    return LinkSuite.overKem(FAKE_SUITE_ID, "L-FAKE", new FakeKem(), FAKE_AEAD, FAKE_KDF, PURPOSE);
+  }
 
   /** The standard rows plus the fake suite {@code 0xFF01} in every layer. */
   public static SuiteRegistry registry() {
