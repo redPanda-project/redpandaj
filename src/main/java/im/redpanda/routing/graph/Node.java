@@ -40,10 +40,11 @@ public class Node {
   public Node(ServerContext serverContext, NodeId nodeId) {
     this.nodeId = nodeId;
     lastSeen = System.currentTimeMillis();
+    // before the put: a save running at the same time sees a complete node
+    connectionPoints = new ArrayList<>();
     serverContext.getNodeStore().put(nodeId.getKademliaId(), this);
     // run the get command afterwards to trigger the eviction timer
     serverContext.getNodeStore().get(nodeId.getKademliaId());
-    connectionPoints = new ArrayList<>();
   }
 
   /**
