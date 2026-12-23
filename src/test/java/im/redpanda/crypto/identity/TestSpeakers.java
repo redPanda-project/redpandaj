@@ -169,6 +169,12 @@ public final class TestSpeakers {
     return new IdentitySpeaker(mixed, operationalSet(), keysOf(speaker));
   }
 
+  /** A speaker over a bundle and keys that were made elsewhere, such as those of the vectors. */
+  public static IdentitySpeaker speaker(
+      VerifiedBundle bundle, SignatureSet operationalSet, Map<AlgId, PrivateKey> operationalKeys) {
+    return new IdentitySpeaker(bundle, operationalSet, operationalKeys);
+  }
+
   private SignatureSet operationalSet() {
     return counting.registry.signatureSet(operationalSetName()).orElseThrow();
   }
