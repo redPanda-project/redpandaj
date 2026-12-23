@@ -92,8 +92,8 @@ public class PeerJobs extends Thread {
 
     for (Peer peer : peers) {
 
-      // the liveness of an established protocol-24 link belongs to LinksV24
-      if (peer.hasEstablishedLinkV24()) {
+      // a protocol-24 link, dialing or established, has its deadline and liveness in LinksV24
+      if (peer.linkV24 != null) {
         continue;
       }
 

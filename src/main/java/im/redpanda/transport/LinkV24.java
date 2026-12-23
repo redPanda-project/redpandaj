@@ -34,10 +34,13 @@ import org.apache.logging.log4j.Logger;
  * frame reader. While a read is being processed the link does not read on, which bounds what it
  * buffers and slows the sender down.
  *
- * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}.
- * Finishing the handshake and {@link #expire()} compete on the same value, so exactly one wins.
- * {@link #close} works once and from any thread; it takes no lock of another object while holding
- * one of its own. The keys are erased by the worker that uses them.
+ * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}. A
+ * link is established once the other side has authenticated this one too: the accepting side when
+ * the handshake is done, the dialing side only with the first traffic frame it opens, because until
+ * then the other side may still refuse it. Becoming established and {@link #expire()} compete on
+ * the same value, so exactly one wins. {@link #close} works once and from any thread; it takes no
+ * lock of another object while holding one of its own. The keys are erased by the worker that uses
+ * them.
  */
 final class LinkV24 implements HalfOpenConnection {
 
@@ -84,6 +87,10 @@ final class LinkV24 implements HalfOpenConnection {
   private IdentitySpeaker speaker;
 
   private volatile Fingerprint peerFingerprint;
+
+  /** Whether the other side showed an identity; false for a light client. */
+  private volatile boolean nodePeer;
+
   private volatile long lastPongNanos;
   private volatile long lastPingNanos;
   private final AtomicLong pingsReceived = new AtomicLong();
@@ -168,7 +175,8 @@ final class LinkV24 implements HalfOpenConnection {
     selected.interestOpsAnd(~SelectionKey.OP_READ);
     byte[] bytes = new byte[read];
     buffer.flip().get(bytes);
-    submit(() -> received(bytes), false);
+    // the bound of the worker queue is for handshakes; an established link has one read at a time
+    submit(() -> received(bytes), isEstablished());
   }
 
   private void flush(SelectionKey selected) throws IOException {
@@ -224,8 +232,8 @@ final class LinkV24 implements HalfOpenConnection {
       }
     } catch (Throwable e) {
       // whatever it is, it ends this link and no other
-      logger.warn("protocol 24 link with {}:{} failed", ip, port, e);
       close("internal error");
+      logger.warn("protocol 24 link with {}:{} failed", ip, port, e);
     } finally {
       if (state.get() == State.CLOSED) {
         eraseKeys();
@@ -317,29 +325,40 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void finish(EstablishedV24 result, List<byte[]> send) throws GeneralSecurityException {
-    Fingerprint fingerprint = result.peer().orElse(null);
-    if (speaker.fingerprint().equals(fingerprint)) {
+    if (speaker.fingerprint().equals(result.peer().orElse(null))) {
       result.close();
       connectedToOurselves();
       return;
     }
-    if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
-      // expired or closed meanwhile: the result is dropped
-      result.close();
-      return;
-    }
     established = result;
     handshake = null;
-    peerFingerprint = fingerprint;
-    long now = links.nanoTime();
-    lastPongNanos = now;
-    lastPingNanos = now;
-    links.authenticated(this);
-    send.forEach(this::write);
-    if (!dialer) {
+    if (dialer) {
+      // the other side has not judged this one yet: traffic() establishes the link
+      send.forEach(this::write);
+    } else if (establish()) {
+      send.forEach(this::write);
       // the accepting side sends first
       ping();
     }
+  }
+
+  /**
+   * The one step from HANDSHAKING to ESTABLISHED.
+   *
+   * @return false if the link expired or was closed first; the worker erases the keys then
+   */
+  private boolean establish() {
+    Fingerprint fingerprint = established.peer().orElse(null);
+    nodePeer = fingerprint != null;
+    // before the state: a tick that sees ESTABLISHED must not see a silent link
+    long now = links.nanoTime();
+    lastPongNanos = now;
+    lastPingNanos = now;
+    if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
+      return false;
+    }
+    peerFingerprint = fingerprint;
+    links.authenticated(this);
     if (peer != null) {
       handOver();
     }
@@ -348,6 +367,7 @@ final class LinkV24 implements HalfOpenConnection {
         ip,
         port,
         fingerprint == null ? "none (light client)" : fingerprint);
+    return true;
   }
 
   private void handOver() {
@@ -356,8 +376,8 @@ final class LinkV24 implements HalfOpenConnection {
       if (peer.linkV24 != this) {
         return;
       }
-      peer.isConnecting = false;
       peer.retries = 0;
+      peer.isConnecting = false;
       peer.setLastPongReceived(System.currentTimeMillis());
     } finally {
       peer.writeBufferLock.unlock();
@@ -375,6 +395,10 @@ final class LinkV24 implements HalfOpenConnection {
 
   private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
     EstablishedV24.Received result = established.receive(frame);
+    // on a dialing node maySend turns true with the first traffic frame of the other side
+    if (state.get() == State.HANDSHAKING && established.maySend() && !establish()) {
+      return;
+    }
     if (result.kind() == EstablishedV24.Kind.PING) {
       pingsReceived.incrementAndGet();
       write(established.seal(FrameTypeV24.PONG, new byte[0]));
@@ -387,7 +411,7 @@ final class LinkV24 implements HalfOpenConnection {
 
   private void ping() {
     pingQueued.set(false);
-    if (state.get() != State.ESTABLISHED || !established.maySend()) {
+    if (state.get() != State.ESTABLISHED) {
       return;
     }
     lastPingNanos = links.nanoTime();
@@ -477,10 +501,9 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   /**
-   * Ends a connection that is not authenticated yet, for the deadline and the cap on half-open
-   * handshakes.
+   * Ends a link that is not established yet, for the deadline and the cap on half-open handshakes.
    *
-   * @return false if the handshake was finished or the link closed already
+   * @return false if it was established or closed already
    */
   boolean expire() {
     if (!state.compareAndSet(State.HANDSHAKING, State.CLOSED)) {
@@ -514,7 +537,6 @@ final class LinkV24 implements HalfOpenConnection {
     } finally {
       writeLock.unlock();
     }
-    links.removed(this);
     if (peer != null) {
       peer.writeBufferLock.lock();
       try {
@@ -526,6 +548,8 @@ final class LinkV24 implements HalfOpenConnection {
         peer.writeBufferLock.unlock();
       }
     }
+    // after the peer is released: a link that has left the set holds nothing any more
+    links.removed(this);
     // a task, so that a worker erases the keys, not this thread
     submit(() -> {}, true);
     // a cancelled key is deregistered, and its socket released, by the next select
@@ -548,6 +572,11 @@ final class LinkV24 implements HalfOpenConnection {
 
   boolean isDialer() {
     return dialer;
+  }
+
+  /** Whether the other side of an established link is a light client. */
+  boolean isLightClient() {
+    return !nodePeer;
   }
 
   /** The authenticated fingerprint of the other side, once established. */

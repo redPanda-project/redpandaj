@@ -408,6 +408,19 @@ public class ConnectionHandler extends Thread {
 
     linksV24();
 
+    try {
+      serveSelector();
+    } finally {
+      LinksV24 links = startedLinksV24();
+      if (links != null) {
+        links.stop();
+      }
+    }
+
+    Log.putStd("ConnectionHandler thread died...");
+  }
+
+  private void serveSelector() {
     while (!Server.isShuttingDown()) {
 
       readPeersBackToSelector();
@@ -441,13 +454,6 @@ public class ConnectionHandler extends Thread {
         handleSelectionKey(keyIterator);
       }
     }
-
-    LinksV24 links = startedLinksV24();
-    if (links != null) {
-      links.stop();
-    }
-
-    Log.putStd("ConnectionHandler thread died...");
   }
 
   private void readPeersBackToSelector() {
@@ -469,11 +475,12 @@ public class ConnectionHandler extends Thread {
 
     try {
 
-      if (key.isAcceptable()) {
-        keyAccept(key);
-        return;
-      } else if (key.attachment() instanceof LinkV24 link) {
+      // first: another thread may cancel a link's key at any time, and only the link expects that
+      if (key.attachment() instanceof LinkV24 link) {
         link.onSelected(key);
+        return;
+      } else if (key.isAcceptable()) {
+        keyAccept(key);
         return;
       } else if (key.attachment() instanceof PeerInHandshake) {
         handlePeerInHandshake(key);
@@ -696,12 +703,17 @@ public class ConnectionHandler extends Thread {
       // away legitimate mobile clients on a busy node (the reason redpandaj#278 added no such
       // check). Instead we stop accepting only at a generous global socket budget: the selector
       // key count covers every socket this layer owns, which is exactly the resource an accept
-      // flood exhausts. The node recovers below the ceiling on its own — PeerJobs reaps stale
-      // handshakes after HANDSHAKE_TIMEOUT_MS and the outbound loop trims connected peers toward
-      // MAX_CONNECTIONS. Soft-eviction was rejected: picking and disconnecting a victim on the
-      // selector thread touches peer write locks (the T87 lock-order hazard) for a state that only
-      // an attack reaches. Returning with success == false lets the finally close the channel.
-      // (That concerns established peers; a half-open handshake has no Peer and no write lock.)
+      // flood exhausts. With the protocol 24 switch off the node recovers below the ceiling on its
+      // own — PeerJobs reaps stale handshakes after HANDSHAKE_TIMEOUT_MS and the outbound loop
+      // trims connected peers toward MAX_CONNECTIONS. Soft-eviction was rejected: picking and
+      // disconnecting a victim on the selector thread touches peer write locks (the T87 lock-order
+      // hazard) for a state that only an attack reaches. Returning with success == false lets the
+      // finally close the channel. (That concerns established peers; a half-open handshake has no
+      // Peer and no write lock.)
+      //
+      // With the switch on an inbound link has no Peer, so the outbound loop never trims it, and
+      // closing it takes no peer lock. With the budget full and nothing half-open, LinksV24 closes
+      // the oldest established inbound link, light clients first, and takes the new connection.
       //
       // T211: a full budget only refuses while no inbound handshake is half-open. Otherwise the new
       // connection, once the per-source limit grants it, takes the place of the oldest half-open
@@ -711,7 +723,9 @@ public class ConnectionHandler extends Thread {
       // nothing.
       int registeredSockets = selector.keys().size();
       boolean budgetFull = registeredSockets >= Settings.MAX_INBOUND_CONNECTIONS;
-      if (budgetFull && halfOpenHandshakes.openHandles() == 0) {
+      if (budgetFull
+          && halfOpenHandshakes.openHandles() == 0
+          && !(serverContext.isProtocol24() && linksV24().hasEstablishedInbound())) {
         Log.put(
             "inbound connection rejected: socket budget exhausted ("
                 + registeredSockets
@@ -803,6 +817,11 @@ public class ConnectionHandler extends Thread {
                         new SourceConcurrencyCap.Eviction<>(
                             evicted, SourceConcurrencyCap.EvictionReason.KEY_CAP));
     eviction.ifPresent(evicted -> evictHalfOpenHandshake(evicted, remoteAddress));
+  }
+
+  /** The inbound handshakes that are half-open now. */
+  int halfOpenCount() {
+    return halfOpenHandshakes.openHandles();
   }
 
   /** Gives the slot of a protocol-24 link back; a link that holds none is ignored. */

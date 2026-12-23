@@ -10,9 +10,11 @@ import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -26,10 +28,19 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 
 /**
  * Protocol-24 nodes in one JVM for the tests of the links: real sockets on the loopback, one
@@ -55,6 +66,13 @@ final class LinkTestNodes implements AutoCloseable {
     long tickMillis = 0;
     Runnable onKem = () -> {};
     Runnable onSign = () -> {};
+
+    /** Runs on the thread of every reading of the node's clock. */
+    Runnable onClock = () -> {};
+
+    /** Instead of the test environment and identity: the links as the node builds them. */
+    Consumer<ServerContext> production;
+
     Supplier<byte[]> nonces = () -> SecureRandoms.randomBytes(32);
     boolean ready = true;
     int sendBuffer;
@@ -86,7 +104,12 @@ final class LinkTestNodes implements AutoCloseable {
           new ConnectionHandler(
               context, false, new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime));
       context.setConnectionHandler(handler);
-      if (protocol24) {
+      if (protocol24 && settings.production != null) {
+        settings.production.accept(context);
+        speaker = context.getOwnIdentity().speaker().orElseThrow();
+        links = LinksV24.of(context, handler);
+        handler.setLinksV24(links);
+      } else if (protocol24) {
         speaker =
             settings.identity != null
                 ? settings.identity
@@ -113,7 +136,10 @@ final class LinkTestNodes implements AutoCloseable {
                     settings.tickMillis,
                     1_000,
                     65_000),
-                () -> System.nanoTime() + offset.get());
+                () -> {
+                  settings.onClock.run();
+                  return System.nanoTime() + offset.get();
+                });
         handler.setLinksV24(links);
       } else {
         speaker = null;
@@ -307,9 +333,72 @@ final class LinkTestNodes implements AutoCloseable {
     }
   }
 
+  /** The selector key of a link. */
+  static SelectionKey keyOf(LinkV24 link) {
+    return ConnectionHandler.selector.keys().stream()
+        .filter(key -> key.attachment() == link)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  /** Whether the current thread is inside this method of {@link LinkV24}. */
+  static boolean inLinkMethod(String method) {
+    return StackWalker.getInstance()
+        .walk(
+            frames ->
+                frames.anyMatch(
+                    frame ->
+                        frame.getClassName().equals(LinkV24.class.getName())
+                            && frame.getMethodName().equals(method)));
+  }
+
+  EstablishedV24 lightClient(RawClient client, List<Byte> traffic)
+      throws IOException, GeneralSecurityException {
+    return lightClient(client, traffic, false);
+  }
+
+  /**
+   * A light client handshake by hand. Its last frame and the given traffic go out in one write.
+   *
+   * @param inPieces whether the hello goes out byte by byte
+   */
+  EstablishedV24 lightClient(RawClient client, List<Byte> traffic, boolean inPieces)
+      throws IOException, GeneralSecurityException {
+    HandshakeV24 handshake =
+        HandshakeV24.lightClient(
+            TestEnvironments.environment(speakers.verifier(), () -> new byte[32], () -> {}, L_H1));
+    for (byte[] frame : handshake.start()) {
+      if (inPieces) {
+        for (byte one : frame) {
+          client.send(new byte[] {one});
+        }
+      } else {
+        client.send(frame);
+      }
+    }
+    ByteArrayOutputStream last = new ByteArrayOutputStream();
+    while (handshake.established().isEmpty()) {
+      List<byte[]> send =
+          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()));
+      if (handshake.established().isPresent()) {
+        send.forEach(last::writeBytes);
+      } else {
+        for (byte[] frame : send) {
+          client.send(frame);
+        }
+      }
+    }
+    EstablishedV24 session = handshake.established().orElseThrow();
+    for (byte type : traffic) {
+      last.writeBytes(session.seal(type, new byte[0]));
+    }
+    client.send(last.toByteArray());
+    return session;
+  }
+
   /** A blocking client of one node that speaks the protocol by hand. */
   static final class RawClient implements AutoCloseable {
-    final Socket socket = new Socket();
+    final Socket socket;
     final FrameReaderV24 reader = new FrameReaderV24();
 
     RawClient(int port) throws IOException {
@@ -322,6 +411,7 @@ final class LinkTestNodes implements AutoCloseable {
 
     /** From the given loopback address, or from any if it is null. */
     RawClient(int port, int receiveBuffer, String from) throws IOException {
+      socket = new Socket();
       if (from != null) {
         socket.bind(new InetSocketAddress(from, 0));
       }
@@ -329,6 +419,13 @@ final class LinkTestNodes implements AutoCloseable {
         socket.setReceiveBufferSize(receiveBuffer);
       }
       socket.connect(new InetSocketAddress("127.0.0.1", port));
+      socket.setSoTimeout(20_000);
+      socket.setTcpNoDelay(true);
+    }
+
+    /** The other direction: a connection that a node has dialled. */
+    RawClient(Socket accepted) throws IOException {
+      socket = accepted;
       socket.setSoTimeout(20_000);
       socket.setTcpNoDelay(true);
     }
@@ -374,6 +471,37 @@ final class LinkTestNodes implements AutoCloseable {
     @Override
     public void close() throws IOException {
       socket.close();
+    }
+  }
+
+  /** What some classes log at a level or above while it is open. */
+  static final class Logged extends AbstractAppender implements AutoCloseable {
+    final List<String> messages = new CopyOnWriteArrayList<>();
+    private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
+    private final List<String> loggers = new ArrayList<>();
+
+    Logged(Level level, Class<?>... classes) {
+      super("LinkTestAppender", null, null, true, Property.EMPTY_ARRAY);
+      start();
+      for (Class<?> type : classes) {
+        LoggerConfig config = new LoggerConfig(type.getName(), level, false);
+        config.addAppender(this, level, null);
+        context.getConfiguration().addLogger(type.getName(), config);
+        loggers.add(type.getName());
+      }
+      context.updateLoggers();
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      messages.add(event.getMessage().getFormattedMessage());
+    }
+
+    @Override
+    public void close() {
+      loggers.forEach(context.getConfiguration()::removeLogger);
+      context.updateLoggers();
+      stop();
     }
   }
 }

@@ -12,6 +12,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.nio.channels.SocketChannel;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -174,6 +175,10 @@ final class LinksV24 {
     if (!ready()) {
       return false;
     }
+    // no half-open handshake can give way: the oldest established link does
+    if (budgetFull && connectionHandler.halfOpenCount() == 0) {
+      oldestInbound().ifPresent(oldest -> oldest.close("made room for a new connection"));
+    }
     int port = channel.socket().getPort();
     configure(channel);
     LinkV24 link = new LinkV24(this, channel, null, source.getHostAddress(), port);
@@ -181,19 +186,41 @@ final class LinksV24 {
     boolean registered = false;
     try {
       connectionHandler.admitHalfOpen(source, link, budgetFull);
+      if (stopped) {
+        return false;
+      }
       link.register(false);
       registered = true;
     } finally {
       if (!registered) {
         link.close("could not register");
       }
+      // a link closed before its admission would keep the slot for ever
+      if (link.state() == LinkV24.State.CLOSED) {
+        connectionHandler.releaseHalfOpen(link);
+      }
     }
     return true;
   }
 
+  /** Whether there is an established inbound link that can give way to a new connection. */
+  boolean hasEstablishedInbound() {
+    return oldestInbound().isPresent();
+  }
+
+  /** The established inbound link to close first: the oldest, light clients before nodes. */
+  private Optional<LinkV24> oldestInbound() {
+    long now = nanoClock.getAsLong();
+    return links.stream()
+        .filter(link -> !link.isDialer() && link.isEstablished())
+        .max(
+            Comparator.comparing(LinkV24::isLightClient)
+                .thenComparingLong(link -> now - link.createdNanos()));
+  }
+
   /**
    * Dials a peer that {@link OutboundHandler#claimForDial} has marked. The peer holds the link from
-   * here until the link closes; it stays "connecting" until the handshake is done.
+   * here until the link closes; it stays "connecting" until the link is established.
    *
    * @return false if no connection could be started; the peer is not connecting any more then
    */
@@ -207,6 +234,10 @@ final class LinksV24 {
       boolean connected = channel.connect(new InetSocketAddress(peer.ip, peer.port));
       link = new LinkV24(this, channel, peer, peer.ip, peer.port);
       links.add(link);
+      // after the add: stop() closes what it sees, this sees that it has stopped
+      if (stopped) {
+        return false;
+      }
       peer.writeBufferLock.lock();
       try {
         // a disconnect since the claim ends the attempt
@@ -263,20 +294,26 @@ final class LinksV24 {
   void expireStale(long timeoutMillis) {
     long now = nanoClock.getAsLong();
     for (LinkV24 link : links) {
-      if (now - link.createdNanos() > TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
-        link.expire();
-      }
+      expireIfOlder(link, now, timeoutMillis);
     }
   }
 
-  /** One round of the timer. */
+  private static void expireIfOlder(LinkV24 link, long now, long timeoutMillis) {
+    if (now - link.createdNanos() > TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
+      link.expire();
+    }
+  }
+
+  /** One round of the timer: the handshake deadline and the liveness of every link. */
   void tick() {
     long now = nanoClock.getAsLong();
     for (LinkV24 link : links) {
       try {
+        // here too, so that the deadline does not depend on the pace of PeerJobs
+        expireIfOlder(link, now, PeerJobs.HANDSHAKE_TIMEOUT_MS);
         link.tick(now);
-      } catch (RuntimeException e) {
-        // the timer must go on for the other links
+      } catch (Throwable e) {
+        // the timer must go on for the other links; a task that throws is never run again
         logger.warn("protocol 24 timer failed for a link", e);
       }
     }

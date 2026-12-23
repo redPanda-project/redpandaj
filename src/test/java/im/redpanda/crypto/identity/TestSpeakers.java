@@ -2,8 +2,11 @@ package im.redpanda.crypto.identity;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureSet;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.List;
@@ -46,6 +49,10 @@ public final class TestSpeakers {
       }
     }
 
+    public OwnIdentity identity() {
+      return identity;
+    }
+
     public IdentitySpeaker speaker() {
       return identity.speaker().orElseThrow();
     }
@@ -62,6 +69,26 @@ public final class TestSpeakers {
 
   public BundleVerifier verifier() {
     return verifier(algIds -> true);
+  }
+
+  /**
+   * The registry of these identities with the link suites of the build added, for a node that is
+   * one of them.
+   */
+  public SuiteRegistry linkRegistry() {
+    SuiteRegistry build = Protocol24Suites.registry();
+    SuiteRegistry.Builder registry = SuiteRegistry.builder().from(counting.registry);
+    for (int id : new int[] {0x0111, 0x0112}) {
+      LinkSuite suite = build.link(SuiteId.of(id)).orElseThrow();
+      for (AlgId algId :
+          new AlgId[] {
+            suite.kem().algId(), suite.aead().algId(), suite.kdf().algId(),
+          }) {
+        registry.algorithm(algId, build.algorithmName(algId).orElseThrow());
+      }
+      registry.link(suite);
+    }
+    return registry.build();
   }
 
   private static String operationalSetName() {

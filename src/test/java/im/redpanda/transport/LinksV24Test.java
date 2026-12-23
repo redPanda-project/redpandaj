@@ -5,13 +5,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.ops.Log;
+import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameTypeV24;
-import im.redpanda.transport.v24.HandshakeV24;
-import im.redpanda.transport.v24.TestEnvironments;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,7 +18,6 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,12 +29,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.LoggerConfig;
-import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -229,7 +221,16 @@ class LinksV24Test {
     Peer peer = new Peer("127.0.0.1", on.port);
     off.context.getPeerList().add(peer);
 
-    assertThat(OutboundHandler.connectTo(off.context, peer)).isTrue();
+    // protocol 23 attaches to its key only after registering it, and the selector drops a key
+    // without attachment: keep the selector thread out until the dial is done
+    ConnectionHandler.selectorLock.lock();
+    try {
+      ConnectionHandler.selector.wakeup();
+      await(() -> ConnectionHandler.selectorLock.hasQueuedThread(nodes.selectorThread()));
+      assertThat(OutboundHandler.connectTo(off.context, peer)).isTrue();
+    } finally {
+      ConnectionHandler.selectorLock.unlock();
+    }
 
     await(() -> on.accepted.get() == 1 && on.links.links().isEmpty());
     await(() -> ConnectionHandler.peerInHandshakes.isEmpty());
@@ -341,7 +342,18 @@ class LinksV24Test {
           awaitLatch(release);
         };
     Node b = nodes.node(narrow);
-    Node a = node(LinkTestNodes.L_H1);
+    // the dialer must not answer while links still wait at b, or b would close it as well
+    CountDownLatch answer = new CountDownLatch(1);
+    AtomicInteger dialerOperations = new AtomicInteger();
+    Settings24 held = new Settings24();
+    held.onKem =
+        () -> {
+          // the decapsulation, after the key pair of the hello
+          if (dialerOperations.incrementAndGet() == 2) {
+            awaitLatch(answer);
+          }
+        };
+    Node a = nodes.node(held);
     try {
       a.dial(b);
       awaitLatch(inWorker);
@@ -357,6 +369,10 @@ class LinksV24Test {
     } finally {
       release.countDown();
     }
+    // the two clients are gone and their last tasks done
+    await(() -> b.links.links().size() == 1);
+    await(() -> b.links.waitingLinks() == 0);
+    answer.countDown();
     b.awaitLink();
   }
 
@@ -369,7 +385,7 @@ class LinksV24Test {
     Node a = nodes.node(small);
 
     try (RawClient client = new RawClient(a.port, 4096)) {
-      EstablishedV24 session = lightClient(client, List.of());
+      EstablishedV24 session = nodes.lightClient(client, List.of());
       LinkV24 link = a.awaitLink();
       ByteArrayOutputStream pings = new ByteArrayOutputStream();
       for (int i = 0; i < 1000; i++) {
@@ -399,7 +415,8 @@ class LinksV24Test {
     Node a = node(LinkTestNodes.L_H1);
 
     try (RawClient client = new RawClient(a.port)) {
-      lightClient(client, List.of(FrameTypeV24.PING, FrameTypeV24.PING, FrameTypeV24.PING), true);
+      nodes.lightClient(
+          client, List.of(FrameTypeV24.PING, FrameTypeV24.PING, FrameTypeV24.PING), true);
       LinkV24 link = a.awaitLink();
       await(() -> link.pingsReceived() == 3);
       assertThat(link.peerFingerprint()).isEmpty();
@@ -485,7 +502,7 @@ class LinksV24Test {
   void aConnectionThatEndsAtAnyPointLeavesNothingBehind() throws Exception {
     Node a = node(LinkTestNodes.L_H1);
     Node b = node(LinkTestNodes.L_H1);
-    try (Warnings warnings = new Warnings(Log.class, LinkV24.class, LinksV24.class)) {
+    try (Logged warnings = new Logged(Level.WARN, Log.class, LinkV24.class, LinksV24.class)) {
       // in each direction: nothing, within a header, and on through both flights and the bundles
       for (long limit : new long[] {0, 3, 100, 1700, 1800, 3000, 9000, 20_000, 45_000}) {
         for (boolean toAcceptor : new boolean[] {true, false}) {
@@ -513,51 +530,6 @@ class LinksV24Test {
     } catch (InterruptedException e) {
       throw new IllegalStateException(e);
     }
-  }
-
-  private EstablishedV24 lightClient(RawClient client, List<Byte> traffic)
-      throws IOException, GeneralSecurityException {
-    return lightClient(client, traffic, false);
-  }
-
-  /**
-   * A light client handshake by hand. Its last frame and the given traffic go out in one write.
-   *
-   * @param inPieces whether the hello goes out byte by byte
-   */
-  private EstablishedV24 lightClient(RawClient client, List<Byte> traffic, boolean inPieces)
-      throws IOException, GeneralSecurityException {
-    HandshakeV24 handshake =
-        HandshakeV24.lightClient(
-            TestEnvironments.environment(
-                nodes.speakers.verifier(), () -> new byte[32], () -> {}, LinkTestNodes.L_H1));
-    for (byte[] frame : handshake.start()) {
-      if (inPieces) {
-        for (byte one : frame) {
-          client.send(new byte[] {one});
-        }
-      } else {
-        client.send(frame);
-      }
-    }
-    ByteArrayOutputStream last = new ByteArrayOutputStream();
-    while (handshake.established().isEmpty()) {
-      List<byte[]> send =
-          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()));
-      if (handshake.established().isPresent()) {
-        send.forEach(last::writeBytes);
-      } else {
-        for (byte[] frame : send) {
-          client.send(frame);
-        }
-      }
-    }
-    EstablishedV24 session = handshake.established().orElseThrow();
-    for (byte type : traffic) {
-      last.writeBytes(session.seal(type, new byte[0]));
-    }
-    client.send(last.toByteArray());
-    return session;
   }
 
   /** A relay that ends both connections after a number of bytes in one direction. */
@@ -635,37 +607,6 @@ class LinksV24Test {
     public void close() throws IOException {
       cut();
       server.close();
-    }
-  }
-
-  /** The warnings and errors of some classes while it is open. */
-  private static final class Warnings extends AbstractAppender implements AutoCloseable {
-    final List<String> messages = new CopyOnWriteArrayList<>();
-    private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
-    private final List<String> loggers = new ArrayList<>();
-
-    Warnings(Class<?>... classes) {
-      super("LinksV24TestAppender", null, null, true, Property.EMPTY_ARRAY);
-      start();
-      for (Class<?> type : classes) {
-        LoggerConfig config = new LoggerConfig(type.getName(), Level.WARN, false);
-        config.addAppender(this, Level.WARN, null);
-        context.getConfiguration().addLogger(type.getName(), config);
-        loggers.add(type.getName());
-      }
-      context.updateLoggers();
-    }
-
-    @Override
-    public void append(LogEvent event) {
-      messages.add(event.getMessage().getFormattedMessage());
-    }
-
-    @Override
-    public void close() {
-      loggers.forEach(context.getConfiguration()::removeLogger);
-      context.updateLoggers();
-      stop();
     }
   }
 }
