@@ -221,7 +221,7 @@ public final class HandshakeV24 {
       throw e;
     } finally {
       if (!started) {
-        die();
+        fail();
       }
     }
   }
@@ -260,8 +260,7 @@ public final class HandshakeV24 {
    */
   public List<byte[]> receive(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
     if (state == State.FAILED) {
-      throw new HandshakeRejectedV24(
-          failure == null ? HandshakeFailureV24.UNEXPECTED_TYPE : failure);
+      throw rejected(failure == null ? HandshakeFailureV24.ABORTED : failure);
     }
     if (state == State.DONE) {
       throw new IllegalStateException("the handshake is done");
@@ -278,7 +277,7 @@ public final class HandshakeV24 {
       throw e;
     } finally {
       if (!processed) {
-        die();
+        fail();
       }
     }
   }
@@ -288,7 +287,11 @@ public final class HandshakeV24 {
     return Optional.ofNullable(established);
   }
 
-  /** Why the handshake failed; empty if it has not, or was given up by {@link #abort}. */
+  /**
+   * Why the handshake failed; empty if it has not, or was given up by {@link #abort}. {@link
+   * HandshakeFailureV24#INTERNAL_ERROR} stands for an unchecked exception that came out of {@link
+   * #start} or {@link #receive}.
+   */
   public Optional<HandshakeFailureV24> failure() {
     return Optional.ofNullable(failure);
   }
@@ -326,7 +329,7 @@ public final class HandshakeV24 {
     } else if (type == FrameTypeV24.IDENTITY) {
       ref(body);
     } else if (type == FrameTypeV24.VERIFY) {
-      peerSignature = HandshakeCodecV24.decodeVerify(body);
+      peerSignature = HandshakeCodecV24.decodeVerify(body, environment.bundles.maxSigKeys());
       transcript.append(type, body);
       state = State.WAIT_FINISHED;
     } else {
@@ -356,15 +359,19 @@ public final class HandshakeV24 {
     } catch (InvalidKeyException e) {
       throw rejected(HandshakeFailureV24.KEM_DEGENERATE_KEY);
     }
-    HandshakeCodecV24.Answer answer =
-        new HandshakeCodecV24.Answer(
-            received.shareSuite(),
-            negotiator.acceptance(),
-            policy.epoch(),
-            nonce(),
-            encapsulation.ciphertext());
-    send.add(plaintext(FrameTypeV24.SERVER_HELLO, HandshakeCodecV24.encodeServerHello(answer)));
-    deriveHandshakeKeys(encapsulation.sharedSecret());
+    try {
+      HandshakeCodecV24.Answer answer =
+          new HandshakeCodecV24.Answer(
+              received.shareSuite(),
+              negotiator.acceptance(),
+              policy.epoch(),
+              nonce(),
+              encapsulation.ciphertext());
+      send.add(plaintext(FrameTypeV24.SERVER_HELLO, HandshakeCodecV24.encodeServerHello(answer)));
+      deriveHandshakeKeys(encapsulation.sharedSecret());
+    } finally {
+      encapsulation.destroy();
+    }
     ownFlight(SERVER_CONTEXT, send);
     state = State.WAIT_CLIENT;
   }
@@ -433,14 +440,21 @@ public final class HandshakeV24 {
   private void deliveredBundle(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
     byte[] bytes = HandshakeCodecV24.decodeBundle(body);
     try {
-      peerBundle = environment.bundles.verify(bytes, peerRef.fingerprint(), peerRef.seq());
+      peerBundle =
+          environment.bundles.verify(bytes, peerRef.fingerprint(), peerRef.seq(), peerSignature);
     } catch (BundleException e) {
-      throw rejected(
-          e.reason() == BundleException.Reason.UNEXPECTED_REF
-              ? HandshakeFailureV24.BUNDLE_MISMATCH
-              : HandshakeFailureV24.BUNDLE_REFUSED);
+      throw rejected(failureOf(e.reason()));
     }
     authenticate(send);
+  }
+
+  private static HandshakeFailureV24 failureOf(BundleException.Reason reason) {
+    if (reason == BundleException.Reason.UNEXPECTED_REF) {
+      return HandshakeFailureV24.BUNDLE_MISMATCH;
+    }
+    return reason == BundleException.Reason.SIGNATURE_ALGORITHMS
+        ? HandshakeFailureV24.SIGNATURE_INVALID
+        : HandshakeFailureV24.BUNDLE_REFUSED;
   }
 
   private void authenticate(List<byte[]> send) throws HandshakeRejectedV24 {
@@ -459,6 +473,12 @@ public final class HandshakeV24 {
     require(
         peerBundle == null || environment.bundles.isAcceptable(peerBundle),
         HandshakeFailureV24.BUNDLE_REFUSED);
+    // another connection may have brought a newer bundle of the peer meanwhile
+    require(
+        peerRef == null
+            || environment.bundles.resolve(peerRef.fingerprint(), peerRef.seq()).state()
+                != BundleVerifier.RefState.OUTDATED,
+        HandshakeFailureV24.REF_OUTDATED);
     if (dialer) {
       if (speaker == null) {
         ownFinished(send);
@@ -510,9 +530,13 @@ public final class HandshakeV24 {
     send.add(sealAndRecord(FrameTypeV24.FINISHED, HandshakeCodecV24.encodeFinished(mac)));
   }
 
+  /** Overwrites {@code kemSecret}, whether the keys come out or not. */
   private void deriveHandshakeKeys(byte[] kemSecret) {
-    schedule = new KeyScheduleV24(suite, kemSecret, transcriptHash());
-    Arrays.fill(kemSecret, (byte) 0);
+    try {
+      schedule = new KeyScheduleV24(suite, kemSecret, transcriptHash());
+    } finally {
+      Arrays.fill(kemSecret, (byte) 0);
+    }
   }
 
   private byte[] transcriptHash() {
@@ -556,6 +580,14 @@ public final class HandshakeV24 {
   private void eraseHandshakeKeys() {
     schedule.clientHandshake().erase();
     schedule.serverHandshake().erase();
+  }
+
+  /** Ends this side after a failed call; without a reason so far, the error is an unchecked one. */
+  private void fail() {
+    if (failure == null) {
+      failure = HandshakeFailureV24.INTERNAL_ERROR;
+    }
+    die();
   }
 
   private void die() {

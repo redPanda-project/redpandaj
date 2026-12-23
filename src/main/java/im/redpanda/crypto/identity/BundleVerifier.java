@@ -94,21 +94,29 @@ public final class BundleVerifier {
    * @throws BundleException with the reason of the rejection
    */
   public VerifiedBundle verify(byte[] signedBundle) throws BundleException {
-    return verifyAnnounced(signedBundle, null, 0);
+    return verifyAnnounced(signedBundle, null, 0, null);
   }
 
   /**
-   * {@link #verify(byte[])} for a bundle that a ref announced. Another fingerprint or {@code seq}
-   * is rejected right after decoding, before any signature is verified and before anything is
-   * cached.
+   * {@link #verify(byte[])} for a bundle that a ref announced, together with the signature its
+   * sender has to prove itself with. Another fingerprint or {@code seq}, or {@code sig_keys} of
+   * other algorithms than the entries of {@code signature}, are rejected right after decoding,
+   * before any signature is verified and before anything is cached. The signature itself is for
+   * {@link #verifySignature}.
    */
-  public VerifiedBundle verify(byte[] signedBundle, Fingerprint expectedFingerprint, long seq)
+  public VerifiedBundle verify(
+      byte[] signedBundle, Fingerprint expectedFingerprint, long seq, SignatureBlock signature)
       throws BundleException {
-    return verifyAnnounced(signedBundle, Objects.requireNonNull(expectedFingerprint), seq);
+    return verifyAnnounced(
+        signedBundle,
+        Objects.requireNonNull(expectedFingerprint),
+        seq,
+        Objects.requireNonNull(signature));
   }
 
-  /** Without a ref, {@code expected} is null. */
-  private VerifiedBundle verifyAnnounced(byte[] signedBundle, Fingerprint expected, long seq)
+  /** Without a ref, {@code expected} and {@code signature} are null. */
+  private VerifiedBundle verifyAnnounced(
+      byte[] signedBundle, Fingerprint expected, long seq, SignatureBlock signature)
       throws BundleException {
     if (signedBundle.length > limits.maxSignedBundleBytes()) {
       throw new BundleException(Reason.TOO_LARGE);
@@ -122,6 +130,10 @@ public final class BundleVerifier {
     Fingerprint fingerprint = content.anchor().fingerprint();
     if (expected != null && (!expected.equals(fingerprint) || content.seq() != seq)) {
       throw new BundleException(Reason.UNEXPECTED_REF);
+    }
+    if (signature != null
+        && !signature.algIds().equals(content.sigKeys().stream().map(PublicKey::algId).toList())) {
+      throw new BundleException(Reason.SIGNATURE_ALGORITHMS);
     }
     ByteBuffer bundleHash = hash(bundle);
 
@@ -185,6 +197,11 @@ public final class BundleVerifier {
       return new Resolution(RefState.REFUSED, Optional.empty());
     }
     return new Resolution(RefState.FOUND, Optional.of(cached));
+  }
+
+  /** Most {@code sig_keys} of a bundle, and so most entries of a signature of its identity. */
+  public int maxSigKeys() {
+    return limits.maxSigKeys();
   }
 
   /** Whether {@code not_after} and the policy accept the bundle at this moment. */

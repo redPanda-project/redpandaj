@@ -66,17 +66,19 @@ public final class CountingRegistry {
     this.fakeSlhDsa = fakeSlhDsa;
     List<SignatureSet.Member> anchor =
         Protocol24Suites.nodeAnchorSet().members().stream().map(this::counting).toList();
+    List<SignatureSet.Member> operational =
+        Protocol24Suites.nodeOperationalSet().members().stream()
+            .map(this::countingSignatures)
+            .map(this::counting)
+            .toList();
     var builder =
         SuiteRegistry.builder()
             .signature(REAL.signature())
             .onion(Protocol23Suites.onion())
+            // as in the build, a set of the first algorithm alone is registered as well
+            .signatureSet(new SignatureSet("S-C", List.of(operational.get(0))))
             .signatureSet(
-                new SignatureSet(
-                    Protocol24Suites.nodeOperationalSet().name(),
-                    Protocol24Suites.nodeOperationalSet().members().stream()
-                        .map(this::countingSignatures)
-                        .map(this::counting)
-                        .toList()))
+                new SignatureSet(Protocol24Suites.nodeOperationalSet().name(), operational))
             .anchorSet(new SignatureSet("anchor-node-v1", anchor))
             .bundleLimits(limits);
     var onion = Protocol23Suites.onion();
