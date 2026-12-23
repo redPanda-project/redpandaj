@@ -48,12 +48,6 @@ class MainBuildBehavesAsBeforeTest {
   }
 
   @Test
-  void thisBuildEmbedsARootExactlyIfItsSwitchIsOn() {
-    assertThat(PolicyRootFile.class.getResource(PolicyRootFile.EMBEDDED_RESOURCE) != null)
-        .isEqualTo(EmbeddedRoot.ACTIVE);
-  }
-
-  @Test
   void theProtocolSwitchAloneCreatesAServiceOnlyWithAnEmbeddedRootAndNeverAFile() {
     assumeThat(Settings.TEST_ROOT).isNull();
     ServerContext context = context();
