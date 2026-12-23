@@ -1,6 +1,7 @@
 package im.redpanda.crypto.suite;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
@@ -42,6 +43,9 @@ public final class CountingRootRegistry {
   /** Makes every signer return a signature that does not verify. */
   public boolean wrongSignatures;
 
+  /** Like {@link #wrongSignatures}, for the signer of this algorithm only. */
+  public AlgId wrongSignaturesOf;
+
   /** Thrown by every signer if set. */
   public RuntimeException signFailure;
 
@@ -49,8 +53,14 @@ public final class CountingRootRegistry {
 
   public CountingRootRegistry(boolean fakeSlhDsa) {
     SuiteRegistry real = Protocol24Suites.registry();
+    Digest updateDigest = real.fixedPurposeDigest("updateDigest").orElseThrow();
     var builder =
-        SuiteRegistry.builder().signature(real.signature()).policyLimits(real.policyLimits());
+        SuiteRegistry.builder()
+            .signature(real.signature())
+            .policyLimits(real.policyLimits())
+            .fixedPurpose("updateDigest", updateDigest)
+            .algorithm(
+                updateDigest.algId(), real.algorithmName(updateDigest.algId()).orElseThrow());
     for (RootSignatureSet profile : real.rootProfiles().values()) {
       builder.rootProfile(
           new RootSignatureSet(
@@ -123,7 +133,7 @@ public final class CountingRootRegistry {
             if (signFailure != null) {
               throw signFailure;
             }
-            if (wrongSignatures) {
+            if (wrongSignatures || algId().equals(wrongSignaturesOf)) {
               return new byte[signatureLength()];
             }
             if (!fake) {
