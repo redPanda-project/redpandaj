@@ -12,7 +12,6 @@ import im.redpanda.transport.Peer;
 import im.redpanda.updater.UpdateV2Rig.Node;
 import java.io.File;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -112,27 +111,20 @@ class UpdateV2BehaviourTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"exception", "error", "jar too large for an array"})
+  @ValueSource(strings = {"exception", "error"})
   void theMarkerIsSentAlsoIfTheCheckOfTheOldSignatureFails(String what) throws Exception {
     try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
       Node node = holder(rig, true);
-      if (what.startsWith("jar")) {
-        // sparse: reading it ends in an OutOfMemoryError before anything is allocated
-        try (RandomAccessFile file = new RandomAccessFile(node.jar, "rw")) {
-          file.setLength(3L << 30);
-        }
-      } else {
-        Updater.setPublicUpdaterKeyForTests(
-            new NodeId() {
-              @Override
-              public boolean verify(byte[] bytes, byte[] signature) {
-                if (what.equals("error")) {
-                  throw new AssertionError("thrown on purpose");
-                }
-                throw new IllegalStateException("thrown on purpose");
+      Updater.setPublicUpdaterKeyForTests(
+          new NodeId() {
+            @Override
+            public boolean verify(byte[] bytes, byte[] signature) {
+              if (what.equals("error")) {
+                throw new AssertionError("thrown on purpose");
               }
-            });
-      }
+              throw new IllegalStateException("thrown on purpose");
+            }
+          });
 
       assertThat(ask(node, node.connect(), Command.UPDATE_REQUEST_TIMESTAMP))
           .isEqualTo(

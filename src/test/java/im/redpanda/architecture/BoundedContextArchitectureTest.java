@@ -2485,6 +2485,13 @@ class BoundedContextArchitectureTest {
             "UpdateVerifier.of",
             "ServerContext.setUpdateVerifier");
     theUpdateVerifierIsSetByItsStartupOnly().check(productionClasses());
+    // nor does App go on without it: nothing there catches around the start
+    assertThat(productionClasses().get(App.class.getName()).getCodeUnits())
+        .flatExtracting(unit -> unit.getTryCatchBlocks())
+        .flatExtracting(block -> block.getAccessesContainedInTryBlock())
+        .extracting(access -> access.getTargetOwner().getSimpleName() + "." + access.getName())
+        .isNotEmpty()
+        .doesNotContain("UpdateStartup.start", "App.startServer");
   }
 
   @Test
