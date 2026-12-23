@@ -116,6 +116,34 @@ public final class UpdateTransfer {
    */
   static java.util.function.Consumer<Thread> installThreadHookForTests = t -> {};
 
+  /** At most one install of format v2 at a time: the floor is read and moved under it. */
+  static final ReentrantLock updateInstallLock = new ReentrantLock();
+
+  /** Restarts the node in two seconds, time for the caller to return and for its log line. */
+  static void restartSoon() {
+    Thread.ofVirtual()
+        .start(
+            () -> {
+              try {
+                Thread.sleep(2000);
+              } catch (InterruptedException e) {
+                // Preserve the interrupt status and skip the restart instead of silently
+                // continuing as if the delay had completed normally (e.g. on shutdown).
+                Thread.currentThread().interrupt();
+                return;
+              }
+              restartAction.run();
+            });
+  }
+
+  /** Whether the Ed25519 signature of the commands 12 and 16 is over this timestamp and file. */
+  static boolean verifiesOldSignature(long timestamp, byte[] file, byte[] signature) {
+    NodeId publicUpdaterKey = Updater.getPublicUpdaterKey();
+    return publicUpdaterKey != null
+        && publicUpdaterKey.verify(
+            ByteBuffer.allocate(8 + file.length).putLong(timestamp).put(file).array(), signature);
+  }
+
   /**
    * Wraps an update-distribution task so unchecked failures are reported instead of vanishing.
    *

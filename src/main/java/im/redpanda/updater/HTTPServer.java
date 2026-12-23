@@ -117,6 +117,14 @@ public class HTTPServer extends Thread {
 
       byte[] data = Files.readAllBytes(path);
       long timestamp = serverContext.getLocalSettings().getUpdateAndroidTimestamp();
+      if (serverContext.getUpdateVerifier() != null
+          && !UpdateTransfer.verifiesOldSignature(timestamp, data, signature)) {
+        // after an update in format v2 the signature kept here is that of an older apk
+        logger.debug("the signature we hold is not of the android.apk at {}", path);
+        t.sendResponseHeaders(404, -1);
+        t.close();
+        return;
+      }
 
       ByteBuffer buffer = ByteBuffer.allocate(8 + 4 + signature.length + data.length);
       buffer.putLong(timestamp);

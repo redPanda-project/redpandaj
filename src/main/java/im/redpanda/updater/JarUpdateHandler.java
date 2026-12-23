@@ -10,6 +10,7 @@ import static im.redpanda.updater.UpdateTransfer.updateJarPath;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
@@ -38,12 +39,19 @@ public class JarUpdateHandler {
 
   private final ServerContext serverContext;
 
+  private final UpdateV2Handler updateV2;
+
   public JarUpdateHandler(ServerContext serverContext) {
     this.serverContext = serverContext;
+    this.updateV2 = new UpdateV2Handler(serverContext);
   }
 
   /** Command 9: a peer asks which jar version we have. */
   public int handleRequestTimestamp(Peer peer) {
+    if (serverContext.getUpdateVerifier() != null) {
+      updateV2.answerTimestampRequest(Artifact.NODE_JAR, peer);
+      return 1;
+    }
     long timestamp = serverContext.getLocalSettings().getUpdateTimestamp();
     if (!peer.enqueueTimestamp(Command.UPDATE_ANSWER_TIMESTAMP, timestamp)) {
       // The peer disconnected between sending the request and us answering it. Nothing to repair
@@ -61,6 +69,12 @@ public class JarUpdateHandler {
       return 0;
     }
     long othersTimestamp = readBuffer.getLong();
+    if (serverContext.getUpdateVerifier() != null) {
+      if (othersTimestamp == UpdateV2Codec.V2_MARKER) {
+        updateV2.sendOffers(peer);
+      }
+      return 1 + 8;
+    }
     if (othersTimestamp > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS) {
       logger.warn("rejecting update timestamp too far in the future: {}", othersTimestamp);
       return 1 + 8;
@@ -149,6 +163,14 @@ public class JarUpdateHandler {
             Path path = updateJarPath();
             try {
               byte[] data = Files.readAllBytes(path);
+              if (serverContext.getUpdateVerifier() != null
+                  && !UpdateTransfer.verifiesOldSignature(
+                      serverContext.getLocalSettings().getUpdateTimestamp(),
+                      data,
+                      serverContext.getLocalSettings().getUpdateSignature())) {
+                logger.debug("the signature of command 12 is not of the jar at {}", path);
+                return;
+              }
               ByteBuffer a =
                   ByteBuffer.allocate(
                       1
@@ -214,6 +236,9 @@ public class JarUpdateHandler {
     byte[] data = new byte[toReadBytes];
     readBuffer.get(data);
     int consumedBytes = 1 + 8 + 4 + lenOfSignature + data.length;
+    if (serverContext.getUpdateVerifier() != null) {
+      return consumedBytes;
+    }
     if (othersTimestamp > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS) {
       logger.warn("rejecting update: timestamp too far in the future: {}", othersTimestamp);
       return consumedBytes;
@@ -285,20 +310,7 @@ public class JarUpdateHandler {
           installPath,
           othersTimestamp);
 
-      // Exit asynchronously to allow current method to return and log to be written
-      Thread.ofVirtual()
-          .start(
-              () -> {
-                try {
-                  Thread.sleep(2000);
-                } catch (InterruptedException e) {
-                  // Preserve the interrupt status and skip the restart instead of silently
-                  // continuing as if the delay had completed normally (e.g. on shutdown).
-                  Thread.currentThread().interrupt();
-                  return;
-                }
-                UpdateTransfer.restartAction.run();
-              });
+      UpdateTransfer.restartSoon();
 
     } catch (IOException e) {
       Log.sentry(e);

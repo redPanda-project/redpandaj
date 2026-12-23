@@ -44,6 +44,8 @@ import im.redpanda.CompositionRootCryptoFixture;
 import im.redpanda.core.PolicyAccessFixture;
 import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.ReflectionHomeFixture;
+import im.redpanda.core.UpdateStartup;
+import im.redpanda.core.UpdateStartupAccessFixture;
 import im.redpanda.core.WireRegistry;
 import im.redpanda.core.WireRegistry$DollarFixture;
 import im.redpanda.crypto.Aead;
@@ -91,6 +93,8 @@ import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.policy.UpdateStatement;
+import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.proto.ClientHello;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
@@ -2034,6 +2038,7 @@ class BoundedContextArchitectureTest {
   private static final List<String> PROTOCOL_24_ENTRY_POINTS =
       List.of(
           "im.redpanda.core.PolicyStartup", // chooses the registry of the node's crypto policy
+          "im.redpanda.core.UpdateStartup", // chooses the registry of the update verifier
           // forNode: chooses the registry and sets of the node's own identity and passes them down
           "im.redpanda.crypto.identity.OwnIdentity",
           "im.redpanda.updater.PolicyTool"); // chooses the registry the operator signs over
@@ -2119,7 +2124,12 @@ class BoundedContextArchitectureTest {
     String policyFile = "im.redpanda.core.PolicyFile";
     String rootFile = "im.redpanda.core.PolicyRootFile";
     return noClasses()
-        .that(areNoneOf(policyFile, rootFile, "im.redpanda.core.PolicyStartup"))
+        .that(
+            areNoneOf(
+                policyFile,
+                rootFile,
+                "im.redpanda.core.PolicyStartup",
+                "im.redpanda.core.UpdateStartup"))
         .and()
         .resideOutsideOfPackage("im.redpanda.crypto.policy")
         .should()
@@ -2228,6 +2238,63 @@ class BoundedContextArchitectureTest {
 
   private static int parameterCount(JavaAccess<?> access) {
     return ((AccessTarget.CodeUnitAccessTarget) access.getTarget()).getRawParameterTypes().size();
+  }
+
+  /**
+   * Only the start of the node gives it an update verifier, and so decides that it takes updates in
+   * format v2: from the embedded root, never from one of its own. The start with a given root is
+   * for tests.
+   */
+  static ArchRule theUpdateVerifierIsSetByItsStartupOnly() {
+    String startup = "im.redpanda.core.UpdateStartup";
+    return noClasses()
+        .that(areNoneOf(startup, EmbeddedRoot.class.getName()))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "builds or sets an update verifier, or starts it with a root of its own",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String name = access.getName();
+                  return owner.equals(EmbeddedRoot.class.getName()) && name.equals("forUpdates")
+                      || owner.equals(UpdateVerifier.class.getName()) && name.equals("of")
+                      || owner.equals("im.redpanda.core.ServerContext")
+                          && name.equals("setUpdateVerifier")
+                      || owner.equals(startup)
+                          && !(access.getOriginOwner().getName().equals("im.redpanda.App")
+                              && parameterCount(access) == 1);
+                }))
+        .because("an update verifier must trust the embedded root and nothing else");
+  }
+
+  @Test
+  void theStartOfTheNodeWiresTheUpdateVerifier() {
+    // no test sees these calls: the switch is off on main
+    assertThat(targetsOf(App.class)).contains("UpdateStartup.start");
+    assertThat(lineOfTheCall(App.class, "UpdateStartup.start"))
+        .as("before the settings are loaded and any thread of the node starts")
+        .isLessThan(lineOfTheCall(App.class, "LocalSettings.load"));
+    assertThat(targetsOf(UpdateStartup.class))
+        .contains(
+            "EmbeddedRoot.forUpdates",
+            "PolicyRootFile.embedded",
+            "Protocol24Suites.registry",
+            "UpdateVerifier.of",
+            "ServerContext.setUpdateVerifier");
+    theUpdateVerifierIsSetByItsStartupOnly().check(productionClasses());
+  }
+
+  @Test
+  void theUpdateVerifierRuleDetectsAnotherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(UpdateStartupAccessFixture.class);
+
+    assertThatThrownBy(() -> theUpdateVerifierIsSetByItsStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("UpdateStartupAccessFixture.choose")
+        .hasMessageContaining("UpdateStartupAccessFixture.build")
+        .hasMessageContaining("UpdateStartupAccessFixture.set")
+        .hasMessageContaining("UpdateStartupAccessFixture.startWithARootOfItsOwn")
+        .hasMessageContaining("UpdateStartupAccessFixture.startAgain");
   }
 
   private static List<String> targetsOf(Class<?> type) {
@@ -4421,7 +4488,24 @@ class BoundedContextArchitectureTest {
               members(Verify.Builder.class, "setTranscriptSig(SignatureBlock)", "build()"),
               members(
                   Finished.class, "parseFrom(byte[])", "newBuilder()", "toByteArray()", "getMac()"),
-              members(Finished.Builder.class, "setMac(ByteString)", "build()"))
+              members(Finished.Builder.class, "setMac(ByteString)", "build()"),
+              // T220: the start of the node builds the update verifier; the updater hands it
+              // statements and files and names the two artifacts
+              members(EmbeddedRoot.class, "forUpdates(Optional)"),
+              members(
+                  UpdateVerifier.class,
+                  "of(SuiteRegistry, TrustedRoot)",
+                  "rootProfile()",
+                  "digest(byte[])",
+                  "verify(UpdateStatement, byte[])"),
+              members(UpdateStatement.class, "<init>(Artifact, int, long, byte[])"),
+              members(
+                  UpdateStatement.Artifact.class,
+                  "NODE_JAR",
+                  "APK",
+                  "of(int)",
+                  "code()",
+                  "values()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

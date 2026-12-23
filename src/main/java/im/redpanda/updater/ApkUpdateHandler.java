@@ -8,6 +8,7 @@ import static im.redpanda.updater.UpdateTransfer.updateApkPath;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.transport.Peer;
@@ -39,14 +40,21 @@ public class ApkUpdateHandler {
 
   private final ServerContext serverContext;
 
+  private final UpdateV2Handler updateV2;
+
   public ApkUpdateHandler(ServerContext serverContext) {
     this.serverContext = serverContext;
+    this.updateV2 = new UpdateV2Handler(serverContext);
   }
 
   /** Command 13: a peer asks which apk version we have — answered only if we actually have one. */
   public int handleRequestTimestamp(Peer peer) {
     File file = updateApkPath().toFile();
     if (!file.exists()) {
+      return 1;
+    }
+    if (serverContext.getUpdateVerifier() != null) {
+      updateV2.answerTimestampRequest(Artifact.APK, peer);
       return 1;
     }
     long timestamp = serverContext.getLocalSettings().getUpdateAndroidTimestamp();
@@ -66,6 +74,9 @@ public class ApkUpdateHandler {
       return 0;
     }
     long othersTimestamp = readBuffer.getLong();
+    if (serverContext.getUpdateVerifier() != null) {
+      return 1 + 8;
+    }
     if (othersTimestamp > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS) {
       logger.warn("rejecting android update timestamp too far in the future: {}", othersTimestamp);
       return 1 + 8;
@@ -231,6 +242,9 @@ public class ApkUpdateHandler {
     byte[] data = new byte[toReadBytes];
     readBuffer.get(data);
     int consumedBytes = 1 + 8 + 4 + signatureLen + data.length;
+    if (serverContext.getUpdateVerifier() != null) {
+      return consumedBytes;
+    }
     if (othersTimestamp > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS) {
       logger.warn("rejecting android update: timestamp too far in the future: {}", othersTimestamp);
       return consumedBytes;

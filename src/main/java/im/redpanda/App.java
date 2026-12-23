@@ -5,6 +5,7 @@ import im.redpanda.core.OwnIdentityStartup;
 import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.core.UpdateStartup;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.dht.KademliaSearchJobHousekeeper;
@@ -176,6 +177,7 @@ public class App {
     serverContext.setProtocol24(Settings.PROTOCOL_24);
     // before any thread starts, so that an unusable test root stops the node as a whole
     PolicyStartup.start(serverContext);
+    UpdateStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));
