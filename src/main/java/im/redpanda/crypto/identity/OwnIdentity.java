@@ -54,7 +54,8 @@ public final class OwnIdentity {
    */
   private Keys keys;
 
-  private volatile VerifiedBundle current;
+  /** The published bundle with the keys that sign for it, replaced as a whole. */
+  private volatile IdentitySpeaker published;
 
   /** The identity of a node with the algorithms of this build. */
   public static OwnIdentity forNode(UnixClock clock, IdentityStore store) {
@@ -84,11 +85,23 @@ public final class OwnIdentity {
    * the present time: expired, or too far ahead because the clock was set back. Never blocks.
    */
   public Optional<VerifiedBundle> current() {
-    VerifiedBundle bundle = current;
-    if (bundle == null || !isAcceptedAt(bundle.content(), clock.unixSeconds())) {
+    return speaker().map(IdentitySpeaker::bundle);
+  }
+
+  /**
+   * The {@link #current()} bundle together with the operational keys that belong to it. Never
+   * blocks, also not while {@link #refresh()} runs; empty while there is no such bundle.
+   */
+  public Optional<IdentitySpeaker> speaker() {
+    IdentitySpeaker speaker = published;
+    if (speaker == null || !isAcceptedAt(speaker.bundle().content(), clock.unixSeconds())) {
       return Optional.empty();
     }
-    return Optional.of(bundle);
+    return Optional.of(speaker);
+  }
+
+  private void publish(VerifiedBundle bundle) {
+    published = new IdentitySpeaker(bundle, operationalSet, keys.sigPrivateKeys());
   }
 
   private boolean isAcceptedAt(BundleContent content, long now) {
@@ -117,10 +130,13 @@ public final class OwnIdentity {
       load();
     }
 
-    VerifiedBundle stored = current;
+    IdentitySpeaker speaking = published;
+    VerifiedBundle stored = speaking == null ? null : speaking.bundle();
     if (stored == null) {
       stored = verified(state.signedBundle()).filter(b -> matches(b.content(), keys)).orElse(null);
-      current = stored;
+      if (stored != null) {
+        publish(stored);
+      }
     }
     long now = clock.unixSeconds();
     if (stored != null && !isDue(stored.content(), keys, now)) {
@@ -138,10 +154,10 @@ public final class OwnIdentity {
 
     byte[] signed = sign(keys, seq, now + registry.bundleLimits().maxLifetimeSeconds());
     VerifiedBundle next = verifier().verify(signed);
-    IdentityState published = state.withSignedBundle(signed);
-    store.save(published);
-    state = published;
-    current = next;
+    IdentityState complete = state.withSignedBundle(signed);
+    store.save(complete);
+    state = complete;
+    publish(next);
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
   }
 
@@ -178,6 +194,7 @@ public final class OwnIdentity {
       Map<AlgId, PrivateKey> anchorKeys,
       byte[] powNonce,
       List<PublicKey> sigKeys,
+      Map<AlgId, PrivateKey> sigPrivateKeys,
       List<PublicKey> kemKeys,
       List<SuiteId> suites) {}
 
@@ -236,10 +253,12 @@ public final class OwnIdentity {
       throw new StoreException("the stored identity has no valid seq or proof of work");
     }
     List<PublicKey> sigKeys = new ArrayList<>();
+    Map<AlgId, PrivateKey> sigPrivateKeys = new LinkedHashMap<>();
     for (SignatureSet.Member member : operationalSet.members()) {
       byte[] key = find(from.sigKeys(), member.algId());
       sigKeys.add(
           publicKey(key, member.signer().seedLength(), member.signer()::keyPairFromPrivate));
+      sigPrivateKeys.put(member.algId(), privateKey(key));
     }
     List<PublicKey> kemKeys = new ArrayList<>();
     for (DiffieHellman port : kemPorts()) {
@@ -247,7 +266,13 @@ public final class OwnIdentity {
       kemKeys.add(publicKey(key, port.seedLength(), port::keyPairFromPrivate));
     }
     return new Keys(
-        anchor, anchorKeys, from.powNonce(), sigKeys, kemKeys, registry.shipped(Layer.ONION));
+        anchor,
+        anchorKeys,
+        from.powNonce(),
+        sigKeys,
+        sigPrivateKeys,
+        kemKeys,
+        registry.shipped(Layer.ONION));
   }
 
   private IdentityAnchor anchorOf(List<byte[]> anchorKeys) throws StoreException {

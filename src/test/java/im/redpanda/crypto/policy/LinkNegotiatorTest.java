@@ -42,6 +42,8 @@ class LinkNegotiatorTest {
     assertThat(negotiator.offer()).containsExactly(H2);
     assertThat(negotiator.acceptance()).containsExactly(H2, H1);
     assertThat(negotiator.preferred().orElseThrow().tag()).containsExactly(0x01, 0x12);
+    assertThat(negotiator.names(negotiator.preferred().orElseThrow(), 0x0112)).isTrue();
+    assertThat(negotiator.names(negotiator.preferred().orElseThrow(), 0x0111)).isFalse();
   }
 
   @Test
