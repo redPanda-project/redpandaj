@@ -19,6 +19,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -85,6 +86,16 @@ class NodeStoreCloseDeadlockTest {
 
   @Test
   void close_whileAnEvictionTaskWaitsForATierLock_doesNotDeadlock() throws Exception {
+    assertDoesNotDeadlock(NodeStore::close);
+  }
+
+  /** T237: the shutdown variant takes the same tier locks, after a flush. */
+  @Test
+  void saveAndClose_whileAnEvictionTaskWaitsForATierLock_doesNotDeadlock() throws Exception {
+    assertDoesNotDeadlock(NodeStore::saveAndClose);
+  }
+
+  private void assertDoesNotDeadlock(Consumer<NodeStore> close) throws Exception {
     ServerContext serverContext = new ServerContext();
     serverContext.setPort(PORT);
     serverContext.setLocalSettings(new LocalSettings());
@@ -102,7 +113,7 @@ class NodeStoreCloseDeadlockTest {
         new Thread(
             () -> {
               try {
-                nodeStore.close();
+                close.accept(nodeStore);
               } catch (Throwable t) {
                 closeFailure.set(t);
               }
