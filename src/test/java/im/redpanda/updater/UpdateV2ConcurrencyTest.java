@@ -15,6 +15,7 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import im.redpanda.updater.UpdateV2Rig.Node;
 import java.io.File;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -362,6 +363,93 @@ class UpdateV2ConcurrencyTest {
         slow.disconnect("done");
         finish(threads);
       }
+    }
+  }
+
+  /** A peer that keeps nothing of what is queued for it and never drains. */
+  private static final class StuckPeer extends Peer {
+    final CountDownLatch waiting = new CountDownLatch(1);
+
+    StuckPeer() {
+      super("127.0.0.1", 1234, new NodeId());
+    }
+
+    @Override
+    public boolean enqueueGrowingFrame(ByteBuffer frame) {
+      return true;
+    }
+
+    @Override
+    public boolean hasQueuedOutboundBytes() {
+      waiting.countDown();
+      return true;
+    }
+  }
+
+  private static long usedHeap() {
+    System.gc();
+    Runtime runtime = Runtime.getRuntime();
+    return runtime.totalMemory() - runtime.freeMemory();
+  }
+
+  /** A large signed jar; its bytes are unreachable once this has returned. */
+  private static void writeLargeJar(Node node, int size) throws IOException {
+    byte[] content = new byte[size];
+    node.write(node.jar, content, TS - 1_000);
+    node.context.getLocalSettings().setUpdateV2(UpdateV2Rig.record(Artifact.NODE_JAR, TS, content));
+  }
+
+  /** While the upload lock is held (first value) and after it was released (second). */
+  @ParameterizedTest
+  @ValueSource(longs = {60_000, 0})
+  void aWaitingUploadHoldsNeitherTheFileNorTheFrame(long holdMillis) throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      int size = 32 * 1024 * 1024;
+      Node node = rig.publisher("a");
+      writeLargeJar(node, size);
+      StuckPeer peer = new StuckPeer();
+      node.reconnect(peer);
+      List<Thread> threads = new ArrayList<>();
+      realThreads(threads);
+      UpdateTransfer.uploadHoldMillis = holdMillis;
+      long before = usedHeap();
+
+      try {
+        node.receive(peer, UpdateV2Codec.request(1, PROFILE, TS));
+        assertThat(peer.waiting.await(10, TimeUnit.SECONDS)).isTrue();
+        if (holdMillis == 0) {
+          await(() -> UpdateTransfer.updateUploadLock.availablePermits() == 1);
+        }
+
+        assertThat(usedHeap() - before).isLessThan(size / 2);
+      } finally {
+        peer.disconnect("done");
+        finish(threads);
+      }
+    }
+  }
+
+  @Test
+  void aRequestIsServedAfterAnUploadFailed() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = rig.publisher("a");
+      ScriptedPeer peer = new ScriptedPeer();
+      node.reconnect(peer);
+      List<Runnable> tasks = new ArrayList<>();
+      UpdateTransfer.updateTaskPool = tasks::add;
+      node.receive(peer, UpdateV2Codec.request(1, PROFILE, TS));
+      peer.answers.add(
+          () -> {
+            throw new IllegalStateException("thrown on purpose");
+          });
+      tasks.forEach(Runnable::run);
+      assertThat(node.sent(peer)).isEmpty();
+      assertThat(UpdateTransfer.updateUploadLock.availablePermits()).isEqualTo(1);
+
+      UpdateTransfer.updateTaskPool = UpdateTransfer.SAME_THREAD_TASK_POOL;
+      node.receive(peer, UpdateV2Codec.request(1, PROFILE, TS));
+
+      assertThat(node.sent(peer)).isNotEmpty();
     }
   }
 

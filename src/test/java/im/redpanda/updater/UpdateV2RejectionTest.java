@@ -162,6 +162,20 @@ class UpdateV2RejectionTest {
     }
   }
 
+  /** A record ahead of the clock counts as long as an offer of its time would be taken. */
+  @Test
+  void aStoredRecordSlightlyAheadOfTheClockHoldsBackOlderOffers() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node node = rig.receiver("b");
+      long ahead = System.currentTimeMillis() + 23 * 3_600_000L;
+      node.context
+          .getLocalSettings()
+          .setUpdateV2(new UpdateRecord(PROFILE, ahead, JAR.getDigest(), JAR.getSignatureBlock()));
+
+      assertThat(take(node, node.connect(), offer(JAR))).isEmpty();
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"old timestamp", "v2 timestamp", "file time"})
   void anOfferNotAboveTheFloorIsIgnored(String what) throws Exception {
