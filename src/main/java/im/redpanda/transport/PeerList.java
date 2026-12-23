@@ -560,6 +560,20 @@ public class PeerList {
   }
 
   /**
+   * Set while the peers of the last run are still to be restored; the list is not persisted then,
+   * see {@link Saver#savePeers(PeerList)}.
+   */
+  private volatile boolean restorePending;
+
+  public void setRestorePending(boolean restorePending) {
+    this.restorePending = restorePending;
+  }
+
+  public boolean isRestorePending() {
+    return restorePending;
+  }
+
+  /**
    * A copy of the peer list, taken under the read lock.
    *
    * <p>This is the only way out of this class for the whole list, and it replaces {@code
