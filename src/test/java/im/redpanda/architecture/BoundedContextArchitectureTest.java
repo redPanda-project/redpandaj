@@ -76,6 +76,7 @@ import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.EmbeddedRoot;
 import im.redpanda.crypto.policy.Equivocation;
+import im.redpanda.crypto.policy.NegotiatedSuite;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyDraft;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
@@ -90,10 +91,15 @@ import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.StoredPolicy;
 import im.redpanda.crypto.policy.TrustedRoot;
+import im.redpanda.crypto.proto.ClientHello;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.Finished;
+import im.redpanda.crypto.proto.Identity;
 import im.redpanda.crypto.proto.KeyBundle;
 import im.redpanda.crypto.proto.ProtoCodecDependencyFixture;
+import im.redpanda.crypto.proto.ServerHello;
+import im.redpanda.crypto.proto.Verify;
 import im.redpanda.crypto.provider.bc.AdapterContextFixture;
 import im.redpanda.crypto.provider.bc.AdapterDependencyFixture;
 import im.redpanda.crypto.provider.bc.AdapterJdkFixture;
@@ -152,6 +158,8 @@ import im.redpanda.transport.TransportOpaqueIdFixture;
 import im.redpanda.transport.TransportSentryIdFixture;
 import im.redpanda.transport.TransportSentryRandomFixture;
 import im.redpanda.transport.TransportSystemPropertyFixture;
+import im.redpanda.transport.v24.Protocol24PurityFixture;
+import im.redpanda.transport.v24.SuiteTagFixture;
 import im.redpanda.updater.PolicyRootReachFixture;
 import java.io.IOException;
 import java.io.InputStream;
@@ -199,6 +207,7 @@ class BoundedContextArchitectureTest {
     "im.redpanda", // App, composition root
     "im.redpanda.core", // published language SK1 + composition-root state
     "im.redpanda.transport", // N-TRANSPORT
+    "im.redpanda.transport.v24", // N-TRANSPORT: the protocol of a protocol-24 link, no I/O
     "im.redpanda.routing", // N-ROUTING
     "im.redpanda.routing.graph", // N-ROUTING internal module (node graph, scores)
     "im.redpanda.mailbox", // N-MAILBOX
@@ -2038,6 +2047,7 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.crypto.identity.BundleContent",
           "im.redpanda.crypto.identity.IdentityAnchor",
+          "im.redpanda.crypto.policy.LinkNegotiator", // hello fields list suites by number
           "im.redpanda.crypto.policy.PolicyContent",
           "im.redpanda.crypto.proto.CryptoProtoCodec");
 
@@ -4336,7 +4346,76 @@ class BoundedContextArchitectureTest {
                   "<init>(PolicyDraft, long, Optional, Optional, Optional, boolean, PolicyDraft,"
                       + " long, boolean, boolean)"),
               members(
-                  PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"))
+                  PolicySigning.Signed.class, "signedPolicy()", "warnings()", "alreadySigned()"),
+              // T221: the codec of the protocol-24 handshake builds and reads its messages; suite
+              // fields are numbers there, and only LinkNegotiator says what they stand for
+              members(Fingerprint.class, "<init>(byte[])"),
+              members(im.redpanda.crypto.SignatureBlock.class, "size()"),
+              members(
+                  CryptoProtoCodec.class, "fromProto(SignatureBlock)", "toProto(SignatureBlock)"),
+              members(
+                  ClientHello.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getClientType()",
+                  "getSuitesList()",
+                  "getPolicyEpoch()",
+                  "getNonce()",
+                  "getShareSuite()",
+                  "getKemPublic()",
+                  "getListenPort()"),
+              members(
+                  ClientHello.Builder.class,
+                  "setClientType(int)",
+                  "addAllSuites(Iterable)",
+                  "setPolicyEpoch(long)",
+                  "setNonce(ByteString)",
+                  "setShareSuite(int)",
+                  "setKemPublic(ByteString)",
+                  "setListenPort(int)",
+                  "build()"),
+              members(
+                  ServerHello.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getSelectedSuite()",
+                  "getSuitesList()",
+                  "getPolicyEpoch()",
+                  "getNonce()",
+                  "getKemCiphertext()",
+                  "getRetry()"),
+              members(
+                  ServerHello.Builder.class,
+                  "setSelectedSuite(int)",
+                  "addAllSuites(Iterable)",
+                  "setPolicyEpoch(long)",
+                  "setNonce(ByteString)",
+                  "setKemCiphertext(ByteString)",
+                  "build()"),
+              members(
+                  Identity.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getSignedKeyBundle()",
+                  "getKeyBundleRef()"),
+              members(
+                  Identity.Builder.class,
+                  "setSignedKeyBundle(ByteString)",
+                  "setKeyBundleRef(ByteString)",
+                  "build()"),
+              members(
+                  Verify.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getTranscriptSig()"),
+              members(Verify.Builder.class, "setTranscriptSig(SignatureBlock)", "build()"),
+              members(
+                  Finished.class, "parseFrom(byte[])", "newBuilder()", "toByteArray()", "getMac()"),
+              members(Finished.Builder.class, "setMac(ByteString)", "build()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 
@@ -4749,6 +4828,137 @@ class BoundedContextArchitectureTest {
                                 || !involveASuiteOrAPort(field.getType()))))
             .because(why);
     return CompositeArchRule.of(fieldsPinned).and(codeUnitsPinned).and(noGlobalSuite);
+  }
+
+  private static final String PROTOCOL_24 = "im.redpanda.transport.v24";
+
+  /** The JDK and library classes {@link #PROTOCOL_24} uses, each exactly. */
+  private static final Set<String> PROTOCOL_24_CLASSES =
+      Set.of(
+          "com.google.protobuf.ByteString",
+          "com.google.protobuf.InvalidProtocolBufferException",
+          "java.lang.Enum",
+          "java.lang.FunctionalInterface",
+          "java.lang.IllegalArgumentException",
+          "java.lang.Integer",
+          "java.lang.Math",
+          "java.lang.Object",
+          "java.lang.Record",
+          "java.lang.String",
+          "java.nio.ByteBuffer",
+          "java.security.GeneralSecurityException",
+          "java.util.Iterator",
+          "java.util.List",
+          "java.util.Optional",
+          "java.util.stream.Stream");
+
+  /**
+   * The protocol-24 package is a function of what it is handed: bytes and values in, bytes and
+   * values out. It sees the crypto core and the classes of {@link #PROTOCOL_24_CLASSES}, so no
+   * context, socket, channel, thread, clock or random source, and it calls none of {@link
+   * #IMPURE_JDK_MEMBERS}.
+   */
+  static ArchRule protocol24IsPureProtocol() {
+    String why =
+        "the protocol of a protocol-24 link has no I/O, thread, clock or randomness of its own and"
+            + " knows no other context; the link around it does that";
+    ArchRule dependencies =
+        classes()
+            .that()
+            .resideInAPackage(PROTOCOL_24)
+            .should()
+            .onlyDependOnClassesThat(
+                resideInAnyPackage(
+                        PROTOCOL_24,
+                        "im.redpanda.crypto",
+                        "im.redpanda.crypto.identity",
+                        "im.redpanda.crypto.policy",
+                        "im.redpanda.crypto.proto",
+                        "im.redpanda.crypto.suite")
+                    .or(classesNamed("PROTOCOL_24_CLASSES", PROTOCOL_24_CLASSES)))
+            .because(why);
+    ArchRule members =
+        noClasses()
+            .that()
+            .resideInAPackage(PROTOCOL_24)
+            .should()
+            .accessTargetWhere(IMPURE_JDK_MEMBERS)
+            .because(why);
+    return CompositeArchRule.of(dependencies).and(members);
+  }
+
+  @Test
+  void theProtocol24PackageIsPureProtocol() {
+    protocol24IsPureProtocol().check(productionClasses());
+  }
+
+  @Test
+  void protocol24ClassListIsExact() {
+    SortedSet<String> used = new TreeSet<>();
+    for (JavaClass javaClass : productionClasses()) {
+      if (javaClass.getPackageName().equals(PROTOCOL_24)) {
+        javaClass.getDirectDependenciesFromSelf().stream()
+            .map(dependency -> dependency.getTargetClass().getBaseComponentType())
+            .filter(target -> !target.isPrimitive())
+            .filter(target -> !target.getName().startsWith("im.redpanda."))
+            .forEach(target -> used.add(target.getName()));
+      }
+    }
+
+    assertThat(used).containsExactlyInAnyOrderElementsOf(PROTOCOL_24_CLASSES);
+  }
+
+  @Test
+  void protocol24Rule_rejectsSocketsThreadsClocksRandomnessAndContexts() {
+    JavaClasses offender =
+        new ClassFileImporter().importClasses(Protocol24PurityFixture.class, WireRegistry.class);
+
+    assertThatThrownBy(() -> protocol24IsPureProtocol().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("java.net.Socket")
+        .hasMessageContaining("java.lang.Thread")
+        .hasMessageContaining("java.lang.System.nanoTime")
+        .hasMessageContaining("java.security.SecureRandom")
+        .hasMessageContaining("java.lang.Math.random")
+        .hasMessageContaining("java.util.stream.Stream.parallel")
+        .hasMessageContaining("im.redpanda.core.Command");
+  }
+
+  /** The class that puts the two wire bytes of a negotiated suite into the key derivation. */
+  private static final Set<String> SUITE_TAG_READERS = Set.of(PROTOCOL_24 + ".KeyScheduleV24");
+
+  /**
+   * The wire bytes of a {@code NegotiatedSuite} name its suite, so only {@link #SUITE_TAG_READERS}
+   * read them; no other class can tell suites apart through it. This does not see a comparison with
+   * literals of the plain suite numbers of a hello, or of lengths of a suite's algorithms, such as
+   * a KEM public key's, once such a member is pinned.
+   */
+  static ArchRule onlyNamedClassesReadTheSuiteTag() {
+    return noClasses()
+        .that(not(classesNamed("SUITE_TAG_READERS", SUITE_TAG_READERS)))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "NegotiatedSuite.tag()",
+                access ->
+                    access.getTarget() instanceof AccessTarget.CodeUnitAccessTarget
+                        && access.getTargetOwner().isEquivalentTo(NegotiatedSuite.class)
+                        && access.getName().equals("tag")))
+        .because("protocol code hands a negotiated suite on and does not ask which one it is");
+  }
+
+  @Test
+  void theSuiteTagIsReadByNamedClassesOnly() {
+    onlyNamedClassesReadTheSuiteTag().check(productionClasses());
+  }
+
+  @Test
+  void suiteTagRule_rejectsAnyOtherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(SuiteTagFixture.class);
+
+    assertThatThrownBy(() -> onlyNamedClassesReadTheSuiteTag().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteTagFixture");
   }
 
   @Test
