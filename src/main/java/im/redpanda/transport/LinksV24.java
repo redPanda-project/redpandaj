@@ -10,6 +10,7 @@ import im.redpanda.transport.v24.HandshakeV24;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.StandardSocketOptions;
 import java.nio.channels.SocketChannel;
 import java.util.List;
 import java.util.Optional;
@@ -174,7 +175,7 @@ final class LinksV24 {
       return false;
     }
     int port = channel.socket().getPort();
-    channel.configureBlocking(false);
+    configure(channel);
     LinkV24 link = new LinkV24(this, channel, null, source.getHostAddress(), port);
     links.add(link);
     boolean registered = false;
@@ -202,7 +203,7 @@ final class LinksV24 {
     boolean started = false;
     try {
       channel = SocketChannel.open();
-      channel.configureBlocking(false);
+      configure(channel);
       boolean connected = channel.connect(new InetSocketAddress(peer.ip, peer.port));
       link = new LinkV24(this, channel, peer, peer.ip, peer.port);
       links.add(link);
@@ -227,6 +228,15 @@ final class LinksV24 {
         giveUpDial(peer, link, channel);
       }
     }
+  }
+
+  /**
+   * A handshake step is several frames, each written for itself; without {@code TCP_NODELAY} the
+   * later ones wait for the acknowledgement of the first, which the other side delays.
+   */
+  private static void configure(SocketChannel channel) throws IOException {
+    channel.configureBlocking(false);
+    channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
   }
 
   private void giveUpDial(Peer peer, LinkV24 link, SocketChannel channel) {
