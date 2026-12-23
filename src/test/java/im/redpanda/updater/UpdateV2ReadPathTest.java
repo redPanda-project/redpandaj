@@ -3,6 +3,7 @@ package im.redpanda.updater;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
+import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import im.redpanda.transport.ByteBufferPool;
@@ -24,7 +25,7 @@ class UpdateV2ReadPathTest {
 
   @Test
   void anAnswerWithTheLargestFileArrivesCompletelyInTheReadBuffer() throws Exception {
-    byte[] file = new byte[UpdateV2Codec.MAX_FILE_BYTES];
+    byte[] file = new byte[UpdateStatement.MAX_FILE_BYTES];
     new Random(1).nextBytes(file);
     ByteBuffer frame = UpdateV2Codec.answer(1, 0x8001, 42, file);
     Peer peer = new Peer("127.0.0.1", 59558, new NodeId());
@@ -46,8 +47,9 @@ class UpdateV2ReadPathTest {
       assertThat(received.get()).isEqualTo(Command.UPDATE_V2_ANSWER);
       UpdateV2Codec.Answer answer = (UpdateV2Codec.Answer) UpdateV2Codec.readAnswer(received);
       assertThat(answer)
-          .isEqualTo(new UpdateV2Codec.Answer(1, 0x8001, 42, UpdateV2Codec.MAX_FILE_BYTES));
-      assertThat(received.remaining()).isEqualTo(answer.frameLength());
+          .isEqualTo(new UpdateV2Codec.Answer(1, 0x8001, 42, UpdateStatement.MAX_FILE_BYTES));
+      assertThat(answer.isComplete(received)).isTrue();
+      assertThat(received.remaining()).isEqualTo(answer.consumed() - 1);
       assertThat(
               received.slice(
                   received.position() + UpdateV2Codec.ANSWER_HEAD_BYTES, answer.fileLength()))

@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
+import im.redpanda.crypto.policy.UpdateStatement;
+import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.updater.UpdateV2Codec.Answer;
+import im.redpanda.updater.UpdateV2Codec.Head;
 import im.redpanda.updater.UpdateV2Codec.Incomplete;
 import im.redpanda.updater.UpdateV2Codec.Invalid;
 import im.redpanda.updater.UpdateV2Codec.Offer;
@@ -43,7 +46,7 @@ class UpdateV2CodecTest {
     assertThat(offer.timestamp()).isEqualTo(TS);
     assertThat(offer.digest()).isEqualTo(DIGEST);
     assertThat(offer.blockLength()).isEqualTo(3);
-    assertThat(offer.frameLength()).isEqualTo(frame.remaining() - 1);
+    assertThat(offer.consumed()).isEqualTo(frame.remaining());
   }
 
   @Test
@@ -53,7 +56,7 @@ class UpdateV2CodecTest {
     assertThat(hex(frame)).isEqualTo(REQUEST_HEX);
     Request request = (Request) UpdateV2Codec.readRequest(body(REQUEST_HEX));
     assertThat(request).isEqualTo(new Request(2, 0xFFFF, TS));
-    assertThat(request.frameLength()).isEqualTo(frame.remaining() - 1);
+    assertThat(request.consumed()).isEqualTo(frame.remaining());
   }
 
   @Test
@@ -63,7 +66,7 @@ class UpdateV2CodecTest {
     assertThat(hex(frame)).isEqualTo(ANSWER_HEX);
     Answer answer = (Answer) UpdateV2Codec.readAnswer(body(ANSWER_HEX));
     assertThat(answer).isEqualTo(new Answer(1, 1, TS, 4));
-    assertThat(answer.frameLength()).isEqualTo(frame.remaining() - 1);
+    assertThat(answer.consumed()).isEqualTo(frame.remaining());
   }
 
   @Test
@@ -79,7 +82,7 @@ class UpdateV2CodecTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {1, UpdateV2Codec.MAX_BLOCK_BYTES})
+  @ValueSource(ints = {1, UpdateVerifier.MAX_SIGNATURE_BLOCK_BYTES})
   void offerAcceptsTheLimits(int length) {
     ByteBuffer frame = UpdateV2Codec.offer(1, 1, TS, DIGEST, new byte[length]);
     frame.get();
@@ -88,7 +91,7 @@ class UpdateV2CodecTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {1, UpdateV2Codec.MAX_FILE_BYTES})
+  @ValueSource(ints = {1, UpdateStatement.MAX_FILE_BYTES})
   void answerAcceptsTheLimits(int length) {
     ByteBuffer frame = UpdateV2Codec.answer(1, 1, TS, new byte[length]);
     frame.get();
@@ -98,14 +101,20 @@ class UpdateV2CodecTest {
 
   @Test
   void theLimitsAreFixed() {
-    assertThat(UpdateV2Codec.MAX_BLOCK_BYTES).isEqualTo(65_536);
-    assertThat(UpdateV2Codec.MAX_FILE_BYTES).isEqualTo(40_894_464);
+    assertThat(UpdateVerifier.MAX_SIGNATURE_BLOCK_BYTES).isEqualTo(65_536);
+    assertThat(UpdateStatement.MAX_FILE_BYTES).isEqualTo(40_894_464);
   }
 
   /** The head alone decides: nothing of the announced block has arrived here. */
   @ParameterizedTest
   @ValueSource(
-      ints = {0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, UpdateV2Codec.MAX_BLOCK_BYTES + 1})
+      ints = {
+        0,
+        -1,
+        Integer.MIN_VALUE,
+        Integer.MAX_VALUE,
+        UpdateVerifier.MAX_SIGNATURE_BLOCK_BYTES + 1
+      })
   void offerRejectsALengthFromTheHeadAlone(int length) {
     ByteBuffer head = withLength(OFFER_HEX, UpdateV2Codec.OFFER_HEAD_BYTES, length);
 
@@ -115,7 +124,7 @@ class UpdateV2CodecTest {
 
   @ParameterizedTest
   @ValueSource(
-      ints = {0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, UpdateV2Codec.MAX_FILE_BYTES + 1})
+      ints = {0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, UpdateStatement.MAX_FILE_BYTES + 1})
   void answerRejectsALengthFromTheHeadAlone(int length) {
     ByteBuffer head = withLength(ANSWER_HEX, UpdateV2Codec.ANSWER_HEAD_BYTES, length);
 
@@ -124,7 +133,7 @@ class UpdateV2CodecTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {0, UpdateV2Codec.MAX_BLOCK_BYTES + 1})
+  @ValueSource(ints = {0, UpdateVerifier.MAX_SIGNATURE_BLOCK_BYTES + 1})
   void offerRefusesToBuildOutsideTheLimits(int length) {
     byte[] block = new byte[length];
 
@@ -133,7 +142,7 @@ class UpdateV2CodecTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {0, UpdateV2Codec.MAX_FILE_BYTES + 1})
+  @ValueSource(ints = {0, UpdateStatement.MAX_FILE_BYTES + 1})
   void answerRefusesToBuildOutsideTheLimits(int length) {
     byte[] file = new byte[length];
 
@@ -168,6 +177,32 @@ class UpdateV2CodecTest {
     frame.get();
 
     assertThat(UpdateV2Codec.readRequest(frame)).isEqualTo(new Request(255, 0x8001, -1));
+
+    ByteBuffer offer = UpdateV2Codec.offer(0x80, 1, TS, DIGEST, new byte[1]);
+    offer.get();
+    assertThat(((Offer) UpdateV2Codec.readOffer(offer)).artifact()).isEqualTo(0x80);
+
+    ByteBuffer answer = UpdateV2Codec.answer(0xFF, 1, TS, new byte[1]);
+    answer.get();
+    assertThat(((Answer) UpdateV2Codec.readAnswer(answer)).artifact()).isEqualTo(0xFF);
+  }
+
+  /** A head says nothing about its body: every frame is complete with its last byte only. */
+  @Test
+  void aFrameIsCompleteWithItsLastByteOnly() {
+    assertCompleteWithTheLastByte(OFFER_HEX, UpdateV2Codec::readOffer);
+    assertCompleteWithTheLastByte(REQUEST_HEX, UpdateV2Codec::readRequest);
+    assertCompleteWithTheLastByte(ANSWER_HEX, UpdateV2Codec::readAnswer);
+  }
+
+  private static void assertCompleteWithTheLastByte(
+      String frameHex, Function<ByteBuffer, Read> read) {
+    byte[] frame = bytes(frameHex);
+    Head head = (Head) read.apply(body(frameHex));
+
+    assertThat(head.consumed()).isEqualTo(frame.length);
+    assertThat(head.isComplete(ByteBuffer.wrap(frame, 1, frame.length - 2))).isFalse();
+    assertThat(head.isComplete(body(frameHex))).isTrue();
   }
 
   @Test
