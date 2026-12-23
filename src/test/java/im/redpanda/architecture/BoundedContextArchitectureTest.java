@@ -41,6 +41,8 @@ import com.tngtech.archunit.lang.CompositeArchRule;
 import im.redpanda.App;
 import im.redpanda.App$DollarFixture;
 import im.redpanda.CompositionRootCryptoFixture;
+import im.redpanda.core.PolicyAccessFixture;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.ReflectionHomeFixture;
 import im.redpanda.core.WireRegistry;
 import im.redpanda.core.WireRegistry$DollarFixture;
@@ -71,13 +73,21 @@ import im.redpanda.crypto.identity.IdentityLibraryFixture;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.identity.StoreException;
+import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.EmbeddedRoot;
+import im.redpanda.crypto.policy.Equivocation;
+import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyIdByNumberFixture;
 import im.redpanda.crypto.policy.PolicyLibraryFixture;
+import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyRootChoiceFixture;
 import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
+import im.redpanda.crypto.policy.PolicyService;
+import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.RootProfile;
+import im.redpanda.crypto.policy.StoredPolicy;
+import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.KeyBundle;
@@ -140,6 +150,7 @@ import im.redpanda.transport.TransportOpaqueIdFixture;
 import im.redpanda.transport.TransportSentryIdFixture;
 import im.redpanda.transport.TransportSentryRandomFixture;
 import im.redpanda.transport.TransportSystemPropertyFixture;
+import im.redpanda.updater.PolicyRootReachFixture;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
@@ -770,6 +781,7 @@ class BoundedContextArchitectureTest {
           "java.util.StringJoiner",
           "java.util.TreeMap",
           "java.util.function.Function",
+          "java.util.function.Supplier", // T219: the root choice reads only the root it takes
           "java.util.stream.IntStream",
           "java.util.stream.Stream");
 
@@ -2010,6 +2022,7 @@ class BoundedContextArchitectureTest {
    */
   private static final List<String> PROTOCOL_24_ENTRY_POINTS =
       List.of(
+          "im.redpanda.core.PolicyStartup", // chooses the registry of the node's crypto policy
           // forNode: chooses the registry and sets of the node's own identity and passes them down
           "im.redpanda.crypto.identity.OwnIdentity");
 
@@ -2086,6 +2099,193 @@ class BoundedContextArchitectureTest {
         .should()
         .accessTargetWhere(member(OwnIdentity.class, "forNode", "refresh"))
         .because("refresh() signs for over a second and must not run on a network thread");
+  }
+
+  /** The policy and root files and the choice of the root belong to the start of the node. */
+  static ArchRule policyFilesAndRootChoiceAreUsedByTheStartupOnly() {
+    String policyFile = "im.redpanda.core.PolicyFile";
+    String rootFile = "im.redpanda.core.PolicyRootFile";
+    return noClasses()
+        .that(areNoneOf(policyFile, rootFile, "im.redpanda.core.PolicyStartup"))
+        .and()
+        .resideOutsideOfPackage("im.redpanda.crypto.policy")
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is a policy file, the root file or EmbeddedRoot.choose",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  return owner.equals(policyFile)
+                      || owner.equals(rootFile)
+                      || (access.getTargetOwner().isEquivalentTo(EmbeddedRoot.class)
+                          && access.getName().equals("choose"));
+                }))
+        .because("they decide what this node trusts and replace its policy on disk");
+  }
+
+  /** NodePolicy logs what becomes of a policy, so nothing else hands one in. */
+  static ArchRule policiesAreAcceptedThroughNodePolicyOnly() {
+    return noClasses()
+        .that(areNoneOf("im.redpanda.core.NodePolicy"))
+        .and()
+        .resideOutsideOfPackage("im.redpanda.crypto.policy")
+        .should()
+        .accessTargetWhere(member(PolicyService.class, "accept"))
+        .because("a new policy goes through im.redpanda.core.NodePolicy");
+  }
+
+  /** The injected test root must never verify updates; exceptions are added on purpose. */
+  static ArchRule theUpdaterDoesNotKnowThePolicyRoot() {
+    return noClasses()
+        .that()
+        .resideInAPackage("im.redpanda.updater..")
+        .should()
+        .dependOnClassesThat(
+            DescribedPredicate.describe(
+                "are the policy root or the node policy",
+                (JavaClass javaClass) ->
+                    List.of(
+                            "im.redpanda.crypto.policy.TrustedRoot",
+                            "im.redpanda.crypto.policy.EmbeddedRoot",
+                            "im.redpanda.crypto.policy.RootProfile",
+                            "im.redpanda.crypto.policy.PolicyService",
+                            "im.redpanda.core.PolicyRootFile",
+                            "im.redpanda.core.PolicyStartup",
+                            "im.redpanda.core.NodePolicy")
+                        .contains(javaClass.getName())));
+  }
+
+  /**
+   * A policy built beside the startup would trust a root of its own: the service and the node
+   * policy are built by the startup only, the root and its profile by the root file only.
+   */
+  static ArchRule thePolicyAndItsRootAreBuiltInOnePlaceEach() {
+    return noClasses()
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "builds a policy or a root outside its place",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String origin = access.getOriginOwner().getName();
+                  boolean constructor = access.getName().equals("<init>");
+                  if (constructor
+                      && (owner.equals("im.redpanda.core.NodePolicy")
+                          || owner.equals(PolicyService.class.getName()))) {
+                    return !origin.equals("im.redpanda.core.PolicyStartup");
+                  }
+                  return (constructor && owner.equals(TrustedRoot.class.getName())
+                          || owner.equals(RootProfile.class.getName())
+                              && access.getName().equals("of"))
+                      && !origin.equals("im.redpanda.core.PolicyRootFile");
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
+  /** The test root setting and the wiring of the policy stay with the start of the node. */
+  static ArchRule thePolicyIsWiredByTheStartupOnly() {
+    String startup = "im.redpanda.core.PolicyStartup";
+    return noClasses()
+        .that(areNoneOf(startup, "im.redpanda.ops.Settings"))
+        .should()
+        .accessTargetWhere(
+            DescribedPredicate.describe(
+                "is the test root setting, the policy of the context or a start with choices",
+                (JavaAccess<?> access) -> {
+                  String owner = access.getTargetOwner().getName();
+                  String name = access.getName();
+                  return owner.equals("im.redpanda.ops.Settings") && name.equals("TEST_ROOT")
+                      || owner.equals("im.redpanda.core.ServerContext")
+                          && name.equals("setNodePolicy")
+                      || isStartOfThePolicy(access)
+                          && !(access.getOriginOwner().getName().equals("im.redpanda.App")
+                              && parameterCount(access) == 1);
+                }))
+        .because("only the start of the node decides what this node trusts");
+  }
+
+  private static boolean isStartOfThePolicy(JavaAccess<?> access) {
+    return access.getTargetOwner().getName().equals("im.redpanda.core.PolicyStartup")
+        && access.getName().equals("start");
+  }
+
+  private static int parameterCount(JavaAccess<?> access) {
+    return ((AccessTarget.CodeUnitAccessTarget) access.getTarget()).getRawParameterTypes().size();
+  }
+
+  private static List<String> targetsOf(Class<?> type) {
+    return productionClasses().get(type.getName()).getAccessesFromSelf().stream()
+        .map(access -> access.getTargetOwner().getSimpleName() + "." + access.getName())
+        .toList();
+  }
+
+  private static int lineOfTheCall(Class<?> origin, String target) {
+    return productionClasses().get(origin.getName()).getAccessesFromSelf().stream()
+        .filter(a -> (a.getTargetOwner().getSimpleName() + "." + a.getName()).equals(target))
+        .mapToInt(JavaAccess::getLineNumber)
+        .findFirst()
+        .orElseThrow();
+  }
+
+  @Test
+  void theStartOfTheNodeWiresThePolicy() {
+    // no test sees these calls: the switch is off on main and the other tests pass their own
+    assertThat(targetsOf(App.class))
+        .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+    // the start of the policy looks at the switch of the context, so it has to be set before
+    assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
+        .isLessThan(lineOfTheCall(App.class, "PolicyStartup.start"));
+    assertThat(targetsOf(PolicyStartup.class))
+        .contains(
+            "PolicyStartup.chooseByTheSwitch",
+            "EmbeddedRoot.choose",
+            "Settings.TEST_ROOT",
+            "Protocol24Suites.registry");
+  }
+
+  @Test
+  void thePolicyStaysWithItsAdaptersInCore() {
+    policyFilesAndRootChoiceAreUsedByTheStartupOnly().check(productionClasses());
+    policiesAreAcceptedThroughNodePolicyOnly().check(productionClasses());
+    theUpdaterDoesNotKnowThePolicyRoot().check(productionClasses());
+    thePolicyIsWiredByTheStartupOnly().check(productionClasses());
+    thePolicyAndItsRootAreBuiltInOnePlaceEach().check(productionClasses());
+  }
+
+  @Test
+  void thePolicyRulesDetectAnotherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(PolicyAccessFixture.class);
+    JavaClasses updater = new ClassFileImporter().importClasses(PolicyRootReachFixture.class);
+
+    assertThatThrownBy(() -> policyFilesAndRootChoiceAreUsedByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.overwrite")
+        .hasMessageContaining("PolicyAccessFixture.read")
+        .hasMessageContaining("PolicyAccessFixture.choose");
+    assertThatThrownBy(() -> policiesAreAcceptedThroughNodePolicyOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.accept");
+    assertThatThrownBy(() -> theUpdaterDoesNotKnowThePolicyRoot().check(updater))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("TrustedRoot")
+        .hasMessageContaining("EmbeddedRoot")
+        .hasMessageContaining("PolicyRootFile")
+        .hasMessageContaining("NodePolicy")
+        .hasMessageContaining("RootProfile")
+        .hasMessageContaining("PolicyService")
+        .hasMessageContaining("PolicyStartup");
+    assertThatThrownBy(() -> thePolicyIsWiredByTheStartupOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.testRoot")
+        .hasMessageContaining("PolicyAccessFixture.replace")
+        .hasMessageContaining("PolicyAccessFixture.startAgain")
+        .hasMessageContaining("PolicyAccessFixture.startWithAChoiceOfItsOwn");
+    assertThatThrownBy(() -> thePolicyAndItsRootAreBuiltInOnePlaceEach().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("PolicyAccessFixture.wrap")
+        .hasMessageContaining("PolicyAccessFixture.serve")
+        .hasMessageContaining("PolicyAccessFixture.trust")
+        .hasMessageContaining("PolicyAccessFixture.profile");
   }
 
   private static DescribedPredicate<JavaClass> areNoneOf(String... topLevelClasses) {
@@ -4060,7 +4260,49 @@ class BoundedContextArchitectureTest {
                   "bundleHash()",
                   "keepUntil()",
                   "signedBundle()"),
-              members(StoreException.class, "<init>(String)", "<init>(String, Throwable)"))
+              members(StoreException.class, "<init>(String)", "<init>(String, Throwable)"),
+              // T219: the start of the node chooses the root, NodePolicy runs the policy service
+              // and logs epochs and layers; the two file adapters map opaque bytes
+              members(Protocol24Suites.class, "registry()"),
+              members(EmbeddedRoot.class, "choose(Supplier, Supplier)"),
+              members(
+                  PolicyService.class,
+                  "<init>(SuiteRegistry, TrustedRoot, PolicyStore)",
+                  "accept(byte[])",
+                  "current()",
+                  "equivocation()",
+                  "provenEquivocation()",
+                  "signedPolicy()",
+                  "storedPolicy()",
+                  "storedRejection()",
+                  "unusableLayers()"),
+              members(AppliedPolicy.class, "epoch()"),
+              members(Equivocation.class, "epoch()", "proven()"),
+              members(PolicyResult.class, "decision()"),
+              members(
+                  PolicyDecision.class,
+                  "APPLIED",
+                  "BELOW_FLOOR",
+                  "MALFORMED",
+                  "NOT_STORED",
+                  "TOO_LARGE",
+                  "WRONG_ROOT"),
+              members(
+                  StoredPolicy.class,
+                  "IN_USE",
+                  "NONE",
+                  "OUTDATED",
+                  "REJECTED",
+                  "UNREADABLE",
+                  "UNSUPPORTED"),
+              members(
+                  PolicyStoreException.class,
+                  "<init>(String)",
+                  "<init>(String, Throwable)",
+                  "getCause()",
+                  "getMessage()"),
+              members(TrustedRoot.class, "<init>(RootProfile, long, byte[])", "profile()"),
+              members(RootProfile.class, "of(SuiteRegistry, int, List)", "id()"))
           .flatMap(list -> list)
           .collect(Collectors.toCollection(TreeSet::new));
 

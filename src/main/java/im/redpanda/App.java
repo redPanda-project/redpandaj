@@ -2,6 +2,7 @@ package im.redpanda;
 
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.OwnIdentityStartup;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
@@ -173,6 +174,8 @@ public class App {
     int port = connectionHandler.bind();
     serverContext.setPort(port);
     serverContext.setProtocol24(Settings.PROTOCOL_24);
+    // before any thread starts, so that an unusable test root stops the node as a whole
+    PolicyStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));

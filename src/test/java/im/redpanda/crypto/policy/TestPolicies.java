@@ -1,8 +1,14 @@
 package im.redpanda.crypto.policy;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.proto.CryptoPolicy;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.proto.SigSet;
+import im.redpanda.crypto.proto.SignedPolicy;
 import im.redpanda.crypto.suite.CountingRootRegistry;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.RootPurpose;
@@ -10,6 +16,8 @@ import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Policies signed by a test root ({@link TestRoots}, no secrets). SLH-DSA is faked and every
@@ -98,6 +106,40 @@ public final class TestPolicies {
       entries.add(new SignatureBlock.Entry(entry.algId(), signature));
     }
     return wrap(policy, new SignatureBlock(entries));
+  }
+
+  /** A policy of this root that is beyond the limits of this build, signed for real. */
+  public byte[] beyondTheLimits(long epoch, int rules, int padding) {
+    CryptoPolicy.Builder message =
+        CryptoPolicy.newBuilder()
+            .setRootProfile(root.profileId())
+            .setEpoch(epoch)
+            .addNodeSigSets(SigSet.newBuilder().addAlgIds(0x0201));
+    for (int i = 0; i < rules; i++) {
+      message.addRules(im.redpanda.crypto.proto.SuiteRule.newBuilder().setSuiteId(0x7000 + i));
+    }
+    message.setUnknownFields(
+        UnknownFieldSet.newBuilder()
+            .addField(
+                99,
+                UnknownFieldSet.Field.newBuilder()
+                    .addLengthDelimited(ByteString.copyFrom(new byte[padding]))
+                    .build())
+            .build());
+    byte[] bytes = message.build().toByteArray();
+    return SignedPolicy.newBuilder()
+        .setPolicy(ByteString.copyFrom(bytes))
+        .addAllRootSigs(CryptoProtoCodec.signatures(sign(bytes)))
+        .build()
+        .toByteArray();
+  }
+
+  /** The root choice of a build with the switch in the given position. */
+  public static Optional<TrustedRoot> chooseRoot(
+      boolean active,
+      Supplier<Optional<TrustedRoot>> embedded,
+      Supplier<Optional<TrustedRoot>> injected) {
+    return EmbeddedRoot.choose(active, embedded, injected);
   }
 
   public TrustedRoot trusted(long minPolicyEpoch, byte[] signedBaseline) {
