@@ -221,11 +221,18 @@ public final class HandshakeCodecV24 {
         .toByteArray();
   }
 
-  /** Checks the form of the block only; whose signatures it must hold, the identity says. */
-  public static SignatureBlock decodeVerify(byte[] body) throws HandshakeRejectedV24 {
+  /**
+   * Checks the form of the block only; whose signatures it must hold, the identity says.
+   *
+   * @param maxEntries most entries a block may have; more are rejected before they are translated
+   */
+  public static SignatureBlock decodeVerify(byte[] body, int maxEntries)
+      throws HandshakeRejectedV24 {
     SignatureBlock block;
     try {
-      block = CryptoProtoCodec.fromProto(Verify.parseFrom(body).getTranscriptSig());
+      var transcriptSig = Verify.parseFrom(body).getTranscriptSig();
+      require(transcriptSig.getSigsCount() <= maxEntries, HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
+      block = CryptoProtoCodec.fromProto(transcriptSig);
     } catch (InvalidProtocolBufferException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     } catch (MalformedCryptoMessageException e) {

@@ -36,7 +36,23 @@ public enum HandshakeFailureV24 {
   BAD_IDENTITY,
   /** A ref to an older bundle than the stored one. */
   REF_OUTDATED,
-  /** No signature, or signatures out of order. */
+  /** No signature, more than a bundle has signing keys, or signatures out of order. */
   BAD_SIGNATURE_BLOCK,
-  MAC_MISMATCH
+  MAC_MISMATCH,
+  /** No suite that both sides accept, or the own policy offers none. */
+  NO_COMMON_SUITE,
+  /** A frame that does not open, or a record key that can seal or open nothing more. */
+  RECORD_FAILED,
+  /** A delivered bundle with another fingerprint or {@code seq} than its ref. */
+  BUNDLE_MISMATCH,
+  /** A bundle that is not valid, or not acceptable at this moment. */
+  BUNDLE_REFUSED,
+  /** The transcript signature is not that of every signing key of the bundle, and no other. */
+  SIGNATURE_INVALID,
+  /** The policy in force at the end of the handshake no longer accepts the suite. */
+  SUITE_NOT_ACCEPTED,
+  /** An unexpected error on this side, not a rule of the protocol. */
+  INTERNAL_ERROR,
+  /** The handshake was given up by {@link HandshakeV24#abort} before this call. */
+  ABORTED
 }

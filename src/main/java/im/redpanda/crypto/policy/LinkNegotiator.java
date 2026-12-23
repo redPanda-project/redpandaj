@@ -70,6 +70,11 @@ public final class LinkNegotiator {
         .map(NegotiatedSuite::new);
   }
 
+  /** Whether {@code number} of a hello field names the negotiated suite. */
+  public boolean names(NegotiatedSuite selected, int number) {
+    return CryptoProtoCodec.wireValue(selected.suite().id()) == number;
+  }
+
   /** The check both sides repeat after authentication, against the policy in force by then. */
   public boolean stillAcceptable(NegotiatedSuite selected, PolicyView current) {
     return SuiteSelector.stillAcceptable(selected.suite().id(), current, Layer.LINK);
