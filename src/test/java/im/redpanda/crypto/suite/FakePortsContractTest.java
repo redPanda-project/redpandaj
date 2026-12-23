@@ -6,6 +6,9 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.DiffieHellmanContract;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.KdfContract;
+import im.redpanda.crypto.Kem;
+import im.redpanda.crypto.KemContract;
+import java.util.HexFormat;
 import java.util.List;
 import org.junit.jupiter.api.Nested;
 
@@ -51,6 +54,41 @@ class FakePortsContractTest {
     @Override
     protected Kdf kdf() {
       return TestSuites.FAKE_KDF;
+    }
+  }
+
+  @Nested
+  class FakeKemContract extends KemContract {
+    @Override
+    protected Kem kem() {
+      return TestSuites.fakeKemLink().kem();
+    }
+
+    /** Computed outside the fake, from the SHA-512 formulas of {@link FakeKem}. */
+    @Override
+    protected List<KnownAnswer> knownAnswers() {
+      byte[] seed = new byte[43];
+      byte[] ciphertext = new byte[44];
+      for (int i = 0; i < seed.length; i++) {
+        seed[i] = (byte) i;
+      }
+      for (int i = 0; i < ciphertext.length; i++) {
+        ciphertext[i] = (byte) (100 + i);
+      }
+      return List.of(
+          new KnownAnswer(
+              seed,
+              NO_LABEL,
+              ciphertext,
+              HexFormat.of()
+                  .parseHex(
+                      "636d31c06b325a681661974c6dbcb9bd7b56b7b7ad0c8b5325d841fd05b48a8fa8b8d7789243004fdf55bdfa2b")));
+    }
+
+    /** The fake has no Diffie-Hellman part. */
+    @Override
+    protected List<byte[]> degenerateRecipientKeys() {
+      return List.of();
     }
   }
 }
