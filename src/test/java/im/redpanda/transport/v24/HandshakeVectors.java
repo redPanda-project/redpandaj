@@ -6,6 +6,7 @@ import static im.redpanda.transport.v24.FrameTypeV24.FINISHED;
 import static im.redpanda.transport.v24.FrameTypeV24.IDENTITY;
 import static im.redpanda.transport.v24.FrameTypeV24.NEED_BUNDLE;
 import static im.redpanda.transport.v24.FrameTypeV24.PING;
+import static im.redpanda.transport.v24.FrameTypeV24.POLICY_OFFER;
 import static im.redpanda.transport.v24.FrameTypeV24.PONG;
 import static im.redpanda.transport.v24.FrameTypeV24.SERVER_HELLO;
 import static im.redpanda.transport.v24.FrameTypeV24.VERIFY;
@@ -413,7 +414,9 @@ final class HandshakeVectors {
         false,
         acceptorKey,
         FINISHED,
-        HandshakeCodecV24.encodeFinished(schedule.serverFinished(hand.hash())));
+        withUnknownField(
+            !unknownFromDialer,
+            HandshakeCodecV24.encodeFinished(schedule.serverFinished(hand.hash()))));
 
     RecordKeyV24 dialerKey = schedule.clientHandshake();
     IdentitySpeaker dialer = spec.dialerBundle < 0 ? null : speaker(spec.dialerBundle);
@@ -424,7 +427,9 @@ final class HandshakeVectors {
         true,
         dialerKey,
         FINISHED,
-        HandshakeCodecV24.encodeFinished(schedule.clientFinished(hand.hash())));
+        withUnknownField(
+            unknownFromDialer,
+            HandshakeCodecV24.encodeFinished(schedule.clientFinished(hand.hash()))));
     built.handshakeFrames = built.wire.size();
 
     KeyScheduleV24.Traffic keys = schedule.traffic(hand.hash());
@@ -716,7 +721,15 @@ final class HandshakeVectors {
         byte[] th = built.hash(i - 1, Map.of());
         byte[] mac =
             fromDialer ? built.schedule.clientFinished(th) : built.schedule.serverFinished(th);
-        assertThat(body).isEqualTo(HandshakeCodecV24.encodeFinished(mac));
+        boolean unknown =
+            built.json.has("unknownFieldsFrom")
+                && built
+                    .json
+                    .get("unknownFieldsFrom")
+                    .getAsString()
+                    .equals(fromDialer ? DIALER : ACCEPTOR);
+        assertThat(body)
+            .isEqualTo(withUnknownField(unknown, HandshakeCodecV24.encodeFinished(mac)));
         JsonObject one = new JsonObject();
         one.addProperty("frame", i);
         one.addProperty("finishedKey", fromDialer ? "clientFinishedKey" : "serverFinishedKey");
@@ -1079,7 +1092,7 @@ final class HandshakeVectors {
         8,
         "DONE",
         "UNEXPECTED_TYPE",
-        whole(node.wire.get(0)));
+        edited(node, 0, node.wire.get(0)));
     cases.add(
         "alert-after-done",
         "ALERT under the traffic key: a handshake type, so it is not skipped",
@@ -1118,9 +1131,173 @@ final class HandshakeVectors {
         3,
         "WAIT_FINISHED",
         "MAC_MISMATCH",
-        sealed(light, "serverHandshake", 1, VERIFY, wrongSignature),
+        edited(light, 3, light.key("serverHandshake", 1).seal(VERIFY, wrongSignature)),
         sealed(light, "serverHandshake", 2, FINISHED, wrongMac));
+    ruleCases(cases, node, light, first, second);
     return cases.json;
+  }
+
+  /** One case for each further rule a receiver judges a message by. */
+  private static void ruleCases(
+      MustFail cases, Built node, Built light, Signature first, Signature second)
+      throws GeneralSecurityException {
+    cases.add(
+        "selected-suite-not-listed",
+        "ServerHello.suites = 0112, without the selected suite 0111",
+        2,
+        "dialer",
+        1,
+        "WAIT_SERVER_HELLO",
+        "BAD_SELECTED_SUITE",
+        edited(light, 1, serverHello(light, b -> b.clearSuites().addSuites(0x0112))));
+    cases.add(
+        "policy-epoch-zero",
+        "ServerHello.policy_epoch = 0, so the field is not serialized",
+        2,
+        "dialer",
+        1,
+        "WAIT_SERVER_HELLO",
+        "BAD_POLICY_EPOCH",
+        edited(light, 1, serverHello(light, b -> b.setPolicyEpoch(0))));
+    cases.add(
+        "policy-epoch-too-large",
+        "ClientHello.policy_epoch = 2^63",
+        0,
+        "acceptor",
+        0,
+        "WAIT_CLIENT_HELLO",
+        "BAD_POLICY_EPOCH",
+        edited(node, 0, clientHello(node, b -> b.setPolicyEpoch(Long.MIN_VALUE))));
+    cases.add(
+        "too-many-suites",
+        "ClientHello.suites with 17 different entries: 0111 0112 and 0200 to 020e",
+        0,
+        "acceptor",
+        0,
+        "WAIT_CLIENT_HELLO",
+        "BAD_SUITE_LIST",
+        edited(
+            node,
+            0,
+            clientHello(
+                node,
+                b -> {
+                  for (int id = 0x0200; b.getSuitesCount() <= HandshakeCodecV24.MAX_SUITES; id++) {
+                    b.addSuites(id);
+                  }
+                  return b;
+                })));
+    cases.add(
+        "suite-id-too-large",
+        "ClientHello.suites = 0111 0112 10000",
+        0,
+        "acceptor",
+        0,
+        "WAIT_CLIENT_HELLO",
+        "BAD_SUITE_ID",
+        edited(node, 0, clientHello(node, b -> b.addSuites(0x10000))));
+    cases.add(
+        "client-type-unknown",
+        "ClientHello.client_type = 2",
+        0,
+        "acceptor",
+        0,
+        "WAIT_CLIENT_HELLO",
+        "BAD_CLIENT_TYPE",
+        edited(node, 0, clientHello(node, b -> b.setClientType(2))));
+    cases.add(
+        "listen-port-too-large",
+        "ClientHello.listen_port = 65536",
+        0,
+        "acceptor",
+        0,
+        "WAIT_CLIENT_HELLO",
+        "BAD_LISTEN_PORT",
+        edited(node, 0, clientHello(node, b -> b.setListenPort(0x10000))));
+
+    ByteString ref = identity(light.bodies.get(2)).getKeyBundleRef();
+    cases.add(
+        "identity-ref-too-short",
+        "Identity.key_bundle_ref of 39 bytes; sealed correctly",
+        2,
+        "dialer",
+        2,
+        "WAIT_IDENTITY",
+        "BAD_IDENTITY",
+        sealed(light, "serverHandshake", 0, IDENTITY, refBody(resized(ref, -1))));
+    byte[] seqZero = ref.toByteArray();
+    Arrays.fill(seqZero, seqZero.length - Long.BYTES, seqZero.length, (byte) 0);
+    cases.add(
+        "identity-ref-seq-zero",
+        "Identity.key_bundle_ref with seq 0; sealed correctly",
+        2,
+        "dialer",
+        2,
+        "WAIT_IDENTITY",
+        "BAD_IDENTITY",
+        sealed(light, "serverHandshake", 0, IDENTITY, refBody(ByteString.copyFrom(seqZero))));
+
+    // appended, so that the edits of the sealed frame stay small
+    byte[] extra =
+        verifyBody(
+            first,
+            second,
+            Signature.newBuilder()
+                .setAlgId(0x0204)
+                .setSig(ByteString.copyFrom(new byte[1]))
+                .build());
+    cases.add(
+        "extra-signature-entry",
+        "Verify holds both valid entries and a third one, 0204; Finished made over the changed"
+            + " transcript",
+        2,
+        "dialer",
+        3,
+        "WAIT_FINISHED",
+        "SIGNATURE_INVALID",
+        edited(light, 3, light.key("serverHandshake", 1).seal(VERIFY, extra)),
+        finishedOver(light, 4, Map.of(3, extra)));
+    ByteString one = ByteString.copyFrom(new byte[1]);
+    cases.add(
+        "signature-block-unsorted",
+        "Verify holds the entries 0203 0201, each with a signature of one byte; refused on arrival",
+        2,
+        "dialer",
+        3,
+        "WAIT_VERIFY",
+        "BAD_SIGNATURE_BLOCK",
+        sealed(
+            light,
+            "serverHandshake",
+            1,
+            VERIFY,
+            verifyBody(
+                second.toBuilder().setSig(one).build(), first.toBuilder().setSig(one).build())));
+
+    cases.add(
+        "policy-offer-after-done",
+        "POLICY_OFFER under the traffic key: a handshake type, so it is not skipped",
+        2,
+        "dialer",
+        6,
+        "DONE",
+        "UNEXPECTED_TYPE",
+        sealed(light, "serverTraffic", 0, POLICY_OFFER, new byte[0]));
+    cases.add(
+        "second-need-bundle-at-dialer",
+        "two NeedBundle of the acceptor after the dialer has finished; the first is answered with"
+            + " the bundle, the second refused",
+        0,
+        "dialer",
+        8,
+        "DONE",
+        "UNEXPECTED_TYPE",
+        sealed(node, "serverHandshake", 3, NEED_BUNDLE, new byte[0]),
+        sealed(node, "serverHandshake", 4, NEED_BUNDLE, new byte[0]));
+  }
+
+  private static byte[] refBody(ByteString ref) {
+    return Identity.newBuilder().setKeyBundleRef(ref).build().toByteArray();
   }
 
   private static final class MustFail {
@@ -1233,20 +1410,25 @@ final class HandshakeVectors {
     return edits;
   }
 
-  /** The smallest skip in both after which they agree again for a while or to their ends. */
+  /**
+   * The smallest skip in both after which they agree again for a while or to their ends; a shorter
+   * while only if there is no longer one.
+   */
   private static int[] resync(byte[] from, int i, byte[] to, int j) {
-    for (int sum = 1; sum <= 64; sum++) {
-      for (int a = Math.max(0, sum - 32); a <= Math.min(sum, 32); a++) {
-        int b = sum - a;
-        if (i + a > from.length || j + b > to.length) {
-          continue;
-        }
-        int rest = Math.min(from.length - i - a, to.length - j - b);
-        boolean ends = from.length - i - a == to.length - j - b;
-        int window = Math.min(rest, 8);
-        if ((window == 8 || ends)
-            && Arrays.equals(from, i + a, i + a + window, to, j + b, j + b + window)) {
-          return new int[] {a, b};
+    for (int wanted : new int[] {8, 4}) {
+      for (int sum = 1; sum <= 64; sum++) {
+        for (int a = Math.max(0, sum - 32); a <= Math.min(sum, 32); a++) {
+          int b = sum - a;
+          if (i + a > from.length || j + b > to.length) {
+            continue;
+          }
+          int rest = Math.min(from.length - i - a, to.length - j - b);
+          boolean ends = from.length - i - a == to.length - j - b;
+          int window = Math.min(rest, wanted);
+          if ((window == wanted || ends)
+              && Arrays.equals(from, i + a, i + a + window, to, j + b, j + b + window)) {
+            return new int[] {a, b};
+          }
         }
       }
     }
@@ -1344,6 +1526,7 @@ final class HandshakeVectors {
     return switch (type) {
       case CLIENT_HELLO -> "CLIENT_HELLO";
       case SERVER_HELLO -> "SERVER_HELLO";
+      case POLICY_OFFER -> "POLICY_OFFER";
       case IDENTITY -> "IDENTITY";
       case NEED_BUNDLE -> "NEED_BUNDLE";
       case VERIFY -> "VERIFY";
