@@ -55,4 +55,59 @@ class PeerJobsFailureGuardTest {
     assertThat(healthy.isConnecting).as("the healthy peer was timed out").isFalse();
     assertThat(broken.isConnecting).as("the broken peer is still tried").isTrue();
   }
+
+  @Test
+  void maintenanceRound_survivesAnErrorInTheRound() {
+    PeerJobs jobs =
+        new PeerJobs(context()) {
+          @Override
+          void runOnce() {
+            throw new IllegalStateException("round failed");
+          }
+        };
+
+    assertThatCode(jobs::maintenanceRound).doesNotThrowAnyException();
+  }
+
+  @Test
+  void runOnce_handlesThePeersWhenTheReapOfStaleHandshakesThrows() {
+    ServerContext ctx = context();
+    Peer healthy = timedOutPeer(59559, false);
+    ctx.getPeerList().add(healthy);
+    PeerJobs jobs =
+        new PeerJobs(ctx) {
+          @Override
+          void reapStaleHandshakes() {
+            throw new IllegalStateException("reap failed");
+          }
+        };
+
+    assertThatCode(jobs::runOnce).doesNotThrowAnyException();
+
+    assertThat(healthy.isConnecting).as("the peer was still handled").isFalse();
+  }
+
+  @Test
+  void runOnce_handlesThePeersWhenTheEvictionOfUndialablePeersThrows() {
+    ServerContext ctx = context();
+    boolean[] armed = new boolean[1];
+    Peer broken =
+        new Peer("46.224.156.238", 59558, NodeId.generateWithSimpleKey()) {
+          @Override
+          public boolean isDialable() {
+            if (armed[0]) {
+              throw new IllegalStateException("eviction failed");
+            }
+            return super.isDialable();
+          }
+        };
+    Peer healthy = timedOutPeer(59559, false);
+    ctx.getPeerList().add(broken);
+    ctx.getPeerList().add(healthy);
+    armed[0] = true;
+
+    assertThatCode(() -> new PeerJobs(ctx).runOnce()).doesNotThrowAnyException();
+
+    assertThat(healthy.isConnecting).as("the peer was still handled").isFalse();
+  }
 }

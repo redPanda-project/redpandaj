@@ -5,35 +5,51 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /** An error while dialling one peer must not stop the dialling of the others. */
 class OutboundHandlerFailureGuardTest {
 
-  /** A port out of range makes the dial fail at once, without network access. */
-  private static Peer peer(int host) {
-    return new Peer("203.0.113." + host, 70000, NodeId.generateWithSimpleKey());
+  @AfterEach
+  void closeTheDialledChannels() throws IOException {
+    for (PeerInHandshake handshake : new ArrayList<>(ConnectionHandler.peerInHandshakes)) {
+      handshake.getSocketChannel().close();
+    }
+    ConnectionHandler.peerInHandshakes.clear();
+  }
+
+  private static ServerContext context() {
+    ServerContext ctx = ServerContext.buildDefaultServerContext();
+    ctx.setConnectionHandler(new ConnectionHandler(ctx, false));
+    ConnectionHandler.peerInHandshakes.clear();
+    return ctx;
+  }
+
+  private static boolean wasDialled(Peer peer) {
+    List<PeerInHandshake> handshakes = new ArrayList<>(ConnectionHandler.peerInHandshakes);
+    return handshakes.stream().anyMatch(handshake -> handshake.getPeer() == peer);
   }
 
   @Test
   void connectTo_stillDialsWhenTheNodeLookupThrows() {
-    ServerContext ctx = ServerContext.buildDefaultServerContext();
+    ServerContext ctx = context();
     // the lookup of a peer with an id dereferences the store
     ctx.setNodeStore(null);
-    Peer peer = peer(1);
+    Peer peer = new Peer("127.0.0.1", 1, NodeId.generateWithSimpleKey());
 
-    boolean[] result = new boolean[1];
-    assertThatCode(() -> result[0] = OutboundHandler.connectTo(ctx, peer))
-        .doesNotThrowAnyException();
+    assertThatCode(() -> OutboundHandler.connectTo(ctx, peer)).doesNotThrowAnyException();
 
-    assertThat(result[0]).as("the dial was tried and failed on the port").isFalse();
+    assertThat(wasDialled(peer)).as("the dial was attempted after the failed lookup").isTrue();
   }
 
   @Test
   void runOnce_dialsThePeerBehindOneThatThrows() {
-    ServerContext ctx = ServerContext.buildDefaultServerContext();
-    ctx.setConnectionHandler(new ConnectionHandler(ctx, false));
+    ServerContext ctx = context();
     Peer broken =
         new Peer("127.0.0.1", 1, NodeId.generateWithSimpleKey()) {
           @Override
@@ -48,11 +64,21 @@ class OutboundHandlerFailureGuardTest {
     OutboundHandler handler = new OutboundHandler(ctx);
     assertThatCode(handler::runOnce).doesNotThrowAnyException();
 
-    try {
-      assertThat(healthy.isConnecting).as("the healthy peer was claimed for a dial").isTrue();
-    } finally {
-      healthy.disconnect("test done");
-      ConnectionHandler.peerInHandshakes.clear();
-    }
+    assertThat(wasDialled(healthy)).as("the healthy peer was dialled").isTrue();
+  }
+
+  @Test
+  void round_survivesAnErrorInTheRound() {
+    OutboundHandler handler =
+        new OutboundHandler(context()) {
+          @Override
+          boolean runOnce() {
+            throw new IllegalStateException("round failed");
+          }
+        };
+    // no seed lookup in the test
+    handler.lastAddedKnownNodes = System.currentTimeMillis();
+
+    assertThatCode(handler::round).doesNotThrowAnyException();
   }
 }

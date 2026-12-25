@@ -19,7 +19,7 @@ public class OutboundHandler extends Thread {
   long lastAddedKnownNodes;
   private final PeerList peerList;
   private final ServerContext serverContext;
-  private final RepeatedFailureReport failures = new RepeatedFailureReport();
+  private static final RepeatedFailureReport failures = new RepeatedFailureReport();
 
   public OutboundHandler(ServerContext serverContext) {
     this.peerList = serverContext.getPeerList();
@@ -94,7 +94,7 @@ public class OutboundHandler extends Thread {
       }
     } catch (RuntimeException | Error e) {
       // the retry count is only bookkeeping; the dial itself must still happen
-      Log.put("could not look up the node of " + peer.ip + ":" + peer.port + ": " + e, 20);
+      failures.failed("node lookup of " + peer.ip + ":" + peer.port, e);
     }
 
     if (links != null) {
@@ -306,18 +306,7 @@ public class OutboundHandler extends Thread {
 
       // System.out.println("Peers: " + PeerList.size());
 
-      boolean sorted = true;
-      try {
-        if (peerList.size() < 5) {
-          reseed();
-        }
-        sorted = runOnce();
-      } catch (Throwable e) {
-        // a failed round must not end the thread: nothing would be dialled again
-        failures.failed("outbound round", e);
-      }
-      failures.endRound();
-      if (!sorted) {
+      if (!round()) {
         continue;
       }
 
@@ -332,6 +321,26 @@ public class OutboundHandler extends Thread {
         allowInterrupt = false;
       }
     }
+  }
+
+  /**
+   * One round that survives errors; package-private for tests.
+   *
+   * @return false if the list could not be sorted and the pass was skipped
+   */
+  boolean round() {
+    boolean sorted = true;
+    try {
+      if (peerList.size() < 5) {
+        reseed();
+      }
+      sorted = runOnce();
+    } catch (Throwable e) {
+      // an error must not end the thread: nothing would be dialled again
+      failures.failed("outbound round", e);
+    }
+    failures.endRound();
+    return sorted;
   }
 
   /**

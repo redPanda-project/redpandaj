@@ -50,14 +50,19 @@ public class PeerJobs extends Thread {
         logger.debug("interrupted between two peer maintenance rounds", ex);
       }
 
-      try {
-        runOnce();
-      } catch (Throwable e) {
-        // a failed round must not end the thread: no deadline, ping or cleanup would run again
-        failures.failed("peer maintenance round", e);
-      }
-      failures.endRound();
+      maintenanceRound();
     }
+  }
+
+  /** One round that survives errors; package-private for tests. */
+  void maintenanceRound() {
+    try {
+      runOnce();
+    } catch (Throwable e) {
+      // an error must not end the thread: no deadline, ping or cleanup would run again
+      failures.failed("peer maintenance round", e);
+    }
+    failures.endRound();
   }
 
   /**
@@ -69,7 +74,12 @@ public class PeerJobs extends Thread {
     // completes is not in the peer list yet, so gating this on `peerList.size() != 0` left
     // those channels open forever whenever the node had no established peers (fresh start,
     // total connection loss) — exactly the situation in which handshakes pile up.
-    reapStaleHandshakes();
+    try {
+      reapStaleHandshakes();
+    } catch (Throwable e) {
+      // the peers below still need their deadline and ping
+      failures.failed("reaping of stale handshakes", e);
+    }
 
     if (peerList.size() == 0) {
       return;
@@ -95,7 +105,11 @@ public class PeerJobs extends Thread {
     // touches the peer list itself, only the Peer objects, which the peer list lock never guarded.
     List<Peer> peers = peerList.snapshot();
 
-    evictUndialableDisconnectedPeers(peers);
+    try {
+      evictUndialableDisconnectedPeers(peers);
+    } catch (Throwable e) {
+      failures.failed("eviction of undialable peers", e);
+    }
 
     for (Peer peer : peers) {
 
