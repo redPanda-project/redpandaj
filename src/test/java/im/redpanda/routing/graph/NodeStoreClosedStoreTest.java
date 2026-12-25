@@ -374,7 +374,9 @@ class NodeStoreClosedStoreTest {
     writer.start();
     assertThat(writerIsWarm.await(10, TimeUnit.SECONDS)).isTrue();
 
-    firstStore.breakDiskTierForTest();
+    // The flush fails inside saveToDisk(): the nodes of this test carry no keys and cannot be
+    // persisted. Closing the disk tier from outside would open a window in which the tier is closed
+    // but the store is not yet marked closed, which the real recovery never shows.
     firstStore.saveToDisk();
 
     writer.join(30_000);
@@ -382,6 +384,8 @@ class NodeStoreClosedStoreTest {
     assertThat(failed.get())
         .as("a cached NodeStore reference must survive the swap without throwing")
         .isNull();
+    assertThat(firstStore.isClosed()).as("the broken store was closed").isTrue();
     assertThat(serverContext.getNodeStore()).isNotSameAs(firstStore);
+    assertThat(serverContext.getNodeStore().isClosed()).as("its successor is open").isFalse();
   }
 }
