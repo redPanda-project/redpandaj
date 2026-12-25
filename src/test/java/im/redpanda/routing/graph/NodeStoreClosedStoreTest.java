@@ -334,14 +334,12 @@ class NodeStoreClosedStoreTest {
   }
 
   /**
-   * The TD215 scenario as it actually happens: a thread hammering a cached reference while the
-   * recovery swaps the store underneath it. Covers both the resolution through {@link
-   * NodeStore#liveStore()} and its residual check-then-act window (which the accessors answer with
-   * one retry) — that window cannot be hit deterministically without another production seam, so
-   * this is a bounded stress run whose only failure mode is an escaping throwable.
+   * Reads and writes through a cached reference while the recovery replaces the store. A bounded
+   * stress run whose only failure mode is an escaping throwable. It does not prove the retry in
+   * {@code put()}: that window is a few instructions wide and the run hardly ever enters it.
    */
   @Test
-  void put_concurrentWithTheRecovery_neverLetsAThrowableEscape() throws Exception {
+  void putAndGet_whileTheStoreIsReplaced_letNothingEscape() throws Exception {
     firstStore = NodeStore.buildWithDiskCache(serverContext);
     serverContext.setNodeStore(firstStore);
 
@@ -387,5 +385,37 @@ class NodeStoreClosedStoreTest {
     assertThat(firstStore.isClosed()).as("the broken store was closed").isTrue();
     assertThat(serverContext.getNodeStore()).isNotSameAs(firstStore);
     assertThat(serverContext.getNodeStore().isClosed()).as("its successor is open").isFalse();
+  }
+
+  /**
+   * The store is closed while a read is inside the on-heap tier, and MapDB answers the read with a
+   * {@code DBException.GetVoid} instead of "Store was closed". That is no sign of a corrupt cache:
+   * the read must take the same retry as the closed-store error and not clear the closed on-disk
+   * tier, which throws.
+   *
+   * <p>The key closes the store and throws from {@code hashCode()}, which the tier calls first.
+   */
+  @Test
+  void get_whenTheTierFailsBecauseTheStoreWasClosed_retriesInsteadOfClearingTheDiskTier() {
+    firstStore = NodeStore.buildWithDiskCache(serverContext);
+    serverContext.setNodeStore(firstStore);
+    NodeStore store = firstStore;
+    NodeId nodeId = new NodeId();
+    store.put(nodeId.getKademliaId(), unregisteredNode(nodeId));
+    KademliaId key =
+        new KademliaId(nodeId.getKademliaId().getBytes()) {
+          @Override
+          public int hashCode() {
+            store.close();
+            throw new org.mapdb.DBException.GetVoid(1L);
+          }
+        };
+
+    Object[] result = new Object[1];
+    assertThatCode(() -> result[0] = store.get(key))
+        .as("a read of a store that is closed meanwhile must not throw")
+        .doesNotThrowAnyException();
+
+    assertThat(result[0]).isNull();
   }
 }
