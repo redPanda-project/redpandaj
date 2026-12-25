@@ -396,9 +396,7 @@ public class ConnectionReaderThread implements Runnable {
       key.cancel();
       // After a concurrent re-handshake the IOException stems from the old, already closed
       // channel — tearing the peer down then would kill the freshly established connection.
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect("could not read peer...");
-      }
+      peer.disconnectIfCurrent(channel, "could not read peer...");
       return 0;
     } catch (Throwable e) {
       lastReadNanos = System.nanoTime() - readStartNanos;
@@ -412,9 +410,7 @@ public class ConnectionReaderThread implements Runnable {
       Log.sentry(
           "Could not read in ConnectionReaderThread, buffer before read was: " + debugStringRead);
       key.cancel();
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect("could not read...");
-      }
+      peer.disconnectIfCurrent(channel, "could not read...");
       return 0;
     }
 
@@ -451,9 +447,7 @@ public class ConnectionReaderThread implements Runnable {
       return 0;
     } else if (read == -1) {
       Log.put("closing connection " + peer.ip + ": not readable! ", 100);
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect(" read == -1 ");
-      }
+      peer.disconnectIfCurrent(channel, " read == -1 ");
       key.cancel();
     } else {
 
