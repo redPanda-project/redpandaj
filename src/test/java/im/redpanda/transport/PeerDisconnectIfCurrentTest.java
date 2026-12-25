@@ -41,7 +41,8 @@ class PeerDisconnectIfCurrentTest {
       remote.close(); // the reader will read -1 on the old channel
 
       ConnectionReaderThread reader =
-          new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+          ConnectionReaderThread.newUnstartedForTest(
+              new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
       Thread readerThread =
           new Thread(
               () -> {
