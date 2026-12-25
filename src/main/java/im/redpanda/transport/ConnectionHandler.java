@@ -468,7 +468,7 @@ public class ConnectionHandler extends Thread {
     SelectionKey key = keyIterator.next();
     keyIterator.remove();
     if (!key.isValid()) {
-      Log.putStd("key was invalid");
+      logger.debug("key was invalid");
       key.cancel();
       return;
     }
