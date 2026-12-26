@@ -39,6 +39,9 @@
         <!-- Default empty argLine so @{argLine} resolves even when Jacoco is inactive -->
         <argLine></argLine>
 
+        <!-- Parallel unit test JVMs; override with -DforkCount=1 -->
+        <forkCount>8</forkCount>
+
         <!-- Kill a hung test fork instead of letting it block CI until the job timeout. Read by
              surefire/failsafe as forkedProcessTimeoutInSeconds; with reuseForks the clock runs
              from the fork's first test class to its last, so this bounds the whole test phase.
@@ -204,7 +207,7 @@
                         <trimStackTrace>false</trimStackTrace>
 
                         <reuseForks>true</reuseForks>
-                        <forkCount>8</forkCount>
+                        <forkCount>${forkCount}</forkCount>
 
                     </configuration>
 
@@ -290,7 +293,7 @@
                 <configuration>
                     <trimStackTrace>false</trimStackTrace>
                     <reuseForks>true</reuseForks>
-                    <forkCount>8</forkCount>
+                    <forkCount>${forkCount}</forkCount>
                     <argLine>@{argLine} -Dredpanda.android.update.file=${project.build.directory}/android-${surefire.forkNumber}.apk</argLine>
                     <systemPropertyVariables>
                         <!-- NodeId() skips the HashCash proof of work in tests (TD176) -->
@@ -533,6 +536,8 @@
                                  put it on the module path and collide with the real
                                  jgrapht-core jar, collecting 0 tests. Force the plain classpath
                                  and run ITs against the classes directory instead of the jar. -->
+                            <!-- ITs start real nodes: one JVM, independent of the unit test forkCount -->
+                            <forkCount>1</forkCount>
                             <useModulePath>false</useModulePath>
                             <classesDirectory>${project.build.outputDirectory}</classesDirectory>
                             <systemPropertyVariables>
