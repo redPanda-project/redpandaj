@@ -199,7 +199,7 @@ public final class HandshakeV24 {
 
   private boolean policyReceived;
 
-  /** Whether a policy of the other side has taken effect. */
+  /** Whether an answer of the other side left a newer policy in force than the held one. */
   private boolean appliedPolicy;
 
   private boolean peerIsLightClient;
@@ -391,7 +391,10 @@ public final class HandshakeV24 {
     return Optional.ofNullable(failure);
   }
 
-  /** Whether a policy the other side sent in this handshake was newer and has taken effect. */
+  /**
+   * Whether a policy newer than the one held at the start was in force after this side had handed
+   * on the policy of the other side, whoever applied it.
+   */
   public boolean appliedPolicy() {
     return appliedPolicy;
   }
@@ -634,10 +637,13 @@ public final class HandshakeV24 {
     state = State.ALERTED;
   }
 
-  /** Hands a policy of the other side on and notes whether it has taken effect. */
+  /**
+   * Hands a policy of the other side on and notes whether a newer one than the held one is in force
+   * afterwards, whoever applied it.
+   */
   private PolicyResult accept(byte[] signedPolicy) {
     PolicyResult result = environment.policies.accept(signedPolicy);
-    appliedPolicy |= result.decision() == PolicyDecision.APPLIED;
+    appliedPolicy |= environment.policies.current().view().epoch() > held.view().epoch();
     return result;
   }
 
