@@ -582,8 +582,8 @@ final class LinkV24 implements HalfOpenConnection {
     try {
       submit(() -> {}, true);
     } finally {
-      // after the peer is released and the task is queued: an idle link that has left the set has
-      // nothing more to queue; a busy one hands the task on when its running task returns
+      // after the peer is released; the task comes first, so that an idle link is not seen to have
+      // left the set while its task is still missing in the queue
       links.removed(this);
     }
     // a cancelled key is deregistered, and its socket released, by the next select

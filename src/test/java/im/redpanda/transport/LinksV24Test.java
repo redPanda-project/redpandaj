@@ -277,9 +277,9 @@ class LinksV24Test {
       assertThat(client.closedByNode()).isTrue();
     }
 
-    await(() -> a.links.links().isEmpty());
+    // the slot is released a moment after the link has left the set
+    await(() -> a.links.links().isEmpty() && a.halfOpen() == 0);
     assertThat(operations).hasValue(0);
-    assertThat(a.halfOpen()).isZero();
   }
 
   @Test
@@ -518,7 +518,8 @@ class LinksV24Test {
 
     await(() -> failing.linkV24 == null && !failing.isConnecting);
     await(() -> c.links.links().isEmpty());
-    assertThat(a.links.links()).containsExactly(healthy);
+    // the peer is released a moment before its link leaves the set
+    await(() -> a.links.links().equals(List.of(healthy)));
     a.redial(failing);
     await(() -> a.established().size() == 2);
   }
