@@ -21,6 +21,8 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mapdb.DBException;
 
 /**
@@ -394,13 +396,23 @@ class NodeStoreClosedStoreTest {
    * before} and then fails the way MapDB does on a missing record. Later calls succeed.
    */
   private KademliaId keyFailingOnce(NodeId nodeId, Runnable before) {
+    return keyFailingOnce(nodeId, before, new DBException.GetVoid(1L));
+  }
+
+  /** What a tier throws on a missing record, and on a record number which was handed out again. */
+  private static Stream<RuntimeException> tierFailures() {
+    return Stream.of(new DBException.GetVoid(1L), new ClassCastException("foreign record"));
+  }
+
+  /** As {@link #keyFailingOnce(NodeId, Runnable)}, but the first call throws {@code failure}. */
+  private KademliaId keyFailingOnce(NodeId nodeId, Runnable before, RuntimeException failure) {
     AtomicBoolean failed = new AtomicBoolean();
     return new KademliaId(nodeId.getKademliaId().getBytes()) {
       @Override
       public int hashCode() {
         if (failed.compareAndSet(false, true)) {
           before.run();
-          throw new DBException.GetVoid(1L);
+          throw failure;
         }
         return super.hashCode();
       }
@@ -449,14 +461,15 @@ class NodeStoreClosedStoreTest {
   }
 
   /** A write which fails on an open store is dropped, and the store is left as it is. */
-  @Test
-  void put_whenTheTierFailsOnAnOpenStore_dropsTheEntryAndKeepsTheStore() {
+  @ParameterizedTest
+  @MethodSource("tierFailures")
+  void put_whenTheTierFailsOnAnOpenStore_dropsTheEntryAndKeepsTheStore(RuntimeException failure) {
     firstStore = NodeStore.buildWithDiskCache(serverContext);
     serverContext.setNodeStore(firstStore);
     NodeId known = new NodeId();
     firstStore.put(known.getKademliaId(), unregisteredNode(known));
     NodeId nodeId = new NodeId();
-    KademliaId key = keyFailingOnce(nodeId, () -> {});
+    KademliaId key = keyFailingOnce(nodeId, () -> {}, failure);
 
     assertThatCode(() -> firstStore.put(key, unregisteredNode(nodeId))).doesNotThrowAnyException();
 
@@ -467,13 +480,14 @@ class NodeStoreClosedStoreTest {
   }
 
   /** The write side of the closed store that MapDB reports as some other error. */
-  @Test
-  void put_whenTheTierFailsBecauseTheStoreWasClosed_writesToTheSuccessor() {
+  @ParameterizedTest
+  @MethodSource("tierFailures")
+  void put_whenTheTierFailsBecauseTheStoreWasClosed_writesToTheSuccessor(RuntimeException failure) {
     firstStore = NodeStore.buildWithDiskCache(serverContext);
     NodeStore successor = installSuccessor();
     NodeId nodeId = new NodeId();
     Node node = unregisteredNode(nodeId);
-    KademliaId key = keyFailingOnce(nodeId, firstStore::close);
+    KademliaId key = keyFailingOnce(nodeId, firstStore::close, failure);
 
     assertThatCode(() -> firstStore.put(key, node)).doesNotThrowAnyException();
 
