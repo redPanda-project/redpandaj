@@ -495,13 +495,23 @@ public class NodeStore {
       reportToSentry(e);
       return null;
     } catch (Exception e) {
+      if (live.closed) {
+        // The store was closed under the read and MapDB reported it as some other error (for
+        // example a missing record). Not a corrupt cache: take the same retry as above.
+        NodeStore retry = live.liveStore();
+        if (retry == null) {
+          reportNoLiveStore();
+          return null;
+        }
+        return retry.onHeap.get(kademliaId);
+      }
       logger.warn(
           "could not read node {} from the node cache, dropping the on-disk tier", kademliaId, e);
       reportToSentry(e);
       if (live.onDisk != null) {
         try {
           live.onDisk.clear();
-        } catch (RuntimeException clearFailure) {
+        } catch (RuntimeException | IllegalAccessError clearFailure) {
           logger.warn("could not clear the on-disk tier, replacing the store", clearFailure);
           live.replaceBrokenStore();
         }
