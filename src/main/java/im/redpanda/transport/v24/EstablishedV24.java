@@ -11,9 +11,11 @@ import java.util.Optional;
  * 24 after the handshake only {@code PING} and {@code PONG} are known; every other type that is not
  * a handshake message is opened, counted and discarded.
  *
- * <p>Order of sending: the accepting side sends first. A dialing node sends traffic only after it
- * has opened a traffic frame of the other side, which has then authenticated it; a light client may
- * send at once. {@link #maySend} says which of it applies.
+ * <p>Both sides may send at once. A dialer has authenticated the node then, not the node the
+ * dialer: that it has, shows the first traffic frame of the node ({@link #trafficReceived}). The
+ * accepting side may have held traffic of the dialer until it could authenticate it: the caller
+ * takes those frames with {@link #nextEarly} and gives each to {@link #receive}, before any frame
+ * that follows.
  *
  * <p>A dialing node keeps its handshake keys until that first traffic frame, to answer one {@code
  * NeedBundle} with the bundle its ref named. After any failure the instance is dead and has erased
@@ -40,11 +42,11 @@ public final class EstablishedV24 {
   }
 
   private final int tagLength;
-  private final boolean dialingNode;
-  private final boolean lightClient;
   private final Fingerprint peer;
   private final RecordKeyV24 send;
   private final RecordKeyV24 receive;
+
+  private final EarlyFramesV24 earlyFrames;
 
   private RecordKeyV24 handshakeSend;
   private RecordKeyV24 handshakeReceive;
@@ -56,17 +58,15 @@ public final class EstablishedV24 {
 
   EstablishedV24(
       NegotiatedSuite negotiated,
-      boolean dialer,
-      boolean lightClient,
       Fingerprint peer,
       RecordKeyV24 send,
       RecordKeyV24 receive,
       RecordKeyV24 handshakeSend,
       RecordKeyV24 handshakeReceive,
-      byte[] ownBundle) {
+      byte[] ownBundle,
+      EarlyFramesV24 earlyFrames) {
     this.tagLength = negotiated.suite().aead().tagLength();
-    this.dialingNode = dialer && !lightClient;
-    this.lightClient = lightClient;
+    this.earlyFrames = earlyFrames;
     this.peer = peer;
     this.send = send;
     this.receive = receive;
@@ -83,9 +83,25 @@ public final class EstablishedV24 {
     return Optional.ofNullable(peer);
   }
 
-  /** Whether this side may send traffic now. */
+  /** Whether this side may send traffic: as long as it is not closed. */
   public boolean maySend() {
-    return !closed && (lightClient || !dialingNode || trafficReceived);
+    return !closed;
+  }
+
+  /**
+   * Whether a traffic frame of the other side has been opened; a {@code NeedBundle} is none. For a
+   * dialer this is the proof that the node has authenticated it.
+   */
+  public boolean trafficReceived() {
+    return trafficReceived;
+  }
+
+  /**
+   * The next traffic frame the acceptor has held before it was done, in the order of arrival; empty
+   * if there is none (any more).
+   */
+  public Optional<FrameReaderV24.Frame> nextEarly() {
+    return earlyFrames.poll();
   }
 
   /** The frames opened and discarded because their type is unknown. */
@@ -134,6 +150,11 @@ public final class EstablishedV24 {
   /**
    * Seals one traffic frame.
    *
+   * <p>A dialer must not send more than {@code earlyFramesMaxBytes} of the registry, 5-byte headers
+   * included, before {@link #trafficReceived}: a node that waits for its bundle holds these frames
+   * and closes beyond that. This method does not count them; a link of a node sends one {@code
+   * PING} and otherwise only answers frames it has received.
+   *
    * @return the whole frame
    * @throws IllegalStateException if this side may not send now
    * @throws GeneralSecurityException if the key can seal nothing more; this side is dead then,
@@ -161,6 +182,7 @@ public final class EstablishedV24 {
   /** Erases all keys; nothing is sealed or opened afterwards. */
   public void close() {
     closed = true;
+    earlyFrames.clear();
     send.erase();
     receive.erase();
     eraseHandshakeKeys();

@@ -328,7 +328,7 @@ final class LinkV24 implements HalfOpenConnection {
   private boolean processNextFrame() throws GeneralSecurityException {
     Optional<FrameReaderV24.Frame> next =
         established == null
-            ? reader.next(handshake::accepts, handshake::minimumLength)
+            ? reader.next(handshake::accepts, handshake::minimumLength, handshake::holds)
             : reader.next(established::accepts, established.minimumLength());
     if (next.isEmpty()) {
       return false;
@@ -358,10 +358,16 @@ final class LinkV24 implements HalfOpenConnection {
     if (dialer) {
       // the other side has not judged this one yet: traffic() establishes the link
       send.forEach(this::write);
+      // the answer is due at once, also from a node that had nothing to send of its own
+      write(established.seal(FrameTypeV24.PING, new byte[0]));
     } else if (establish()) {
       send.forEach(this::write);
-      // the accepting side sends first
       ping();
+      // what the dialer has sent ahead goes before anything that is still in the reader
+      Optional<FrameReaderV24.Frame> early;
+      while (state.get() != State.CLOSED && (early = established.nextEarly()).isPresent()) {
+        traffic(early.get());
+      }
     }
   }
 
@@ -418,8 +424,8 @@ final class LinkV24 implements HalfOpenConnection {
 
   private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
     EstablishedV24.Received result = established.receive(frame);
-    // on a dialing node maySend turns true with the first traffic frame of the other side
-    if (state.get() == State.HANDSHAKING && established.maySend() && !establish()) {
+    // a dialled link: the first traffic frame shows that the other side has accepted this node
+    if (state.get() == State.HANDSHAKING && established.trafficReceived() && !establish()) {
       return;
     }
     if (result.kind() == EstablishedV24.Kind.PING) {

@@ -136,18 +136,28 @@ class HandshakeV24Test {
   }
 
   @Test
-  void aDialingNodeSendsTrafficOnlyAfterTheFirstFrameOfTheAcceptor() {
-    Wire wire = Wire.of(alice(), bob()).run();
+  void aDialingNodeSendsAtOnceAndLearnsFromTheFirstFrameThatItIsAccepted() {
+    Wire wire = Wire.of(alice(), bob().knows(ALICE.speaker())).run();
 
-    assertThat(wire.acceptor.link.maySend()).isTrue();
-    assertThat(wire.dialer.link.maySend()).isFalse();
-    assertThatThrownBy(() -> wire.dialer.link.seal(PING, new byte[0]))
-        .isInstanceOf(IllegalStateException.class);
-    wire.acceptor.send(PING);
-    wire.pump();
     assertThat(wire.dialer.link.maySend()).isTrue();
+    assertThat(wire.dialer.link.trafficReceived()).isFalse();
+    wire.dialer.send(PING);
+    wire.pump();
+    assertThat(wire.acceptor.traffic).containsExactly(EstablishedV24.Kind.PING);
+    assertThat(wire.dialer.link.trafficReceived()).isFalse();
+    wire.acceptor.send(PONG);
+    wire.pump();
+    assertThat(wire.dialer.link.trafficReceived()).isTrue();
     assertThatThrownBy(() -> wire.dialer.link.seal(FINISHED, new byte[0]))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void aNeedBundleIsNoTrafficFrame() {
+    Wire wire = Wire.of(alice(), bob()).run();
+
+    assertThat(needBundles(wire.dialer)).isOne();
+    assertThat(wire.dialer.link.trafficReceived()).isFalse();
   }
 
   @Test
@@ -208,7 +218,12 @@ class HandshakeV24Test {
               for (int type = 0; type < 256; type++) {
                 assertThat(to.handshake.accepts((byte) type))
                     .as("%s after %s, type %s", to.name, state.processed, type)
-                    .isEqualTo(accepted.contains((byte) type));
+                    .isEqualTo(
+                        accepted.contains((byte) type)
+                            // the acceptor waiting for the bundle holds traffic
+                            || (!state.dialer
+                                && state.processed == 5
+                                && !FrameTypeV24.isHandshake((byte) type)));
               }
               stopped[0] = true;
               return HandshakeCodecV24.frame(wrong, new byte[32]);

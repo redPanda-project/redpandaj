@@ -156,6 +156,12 @@ class LinksV24QueueTest {
     return pings.toByteArray();
   }
 
+  /** The PING each side sends at the start, answered. */
+  private static void awaitFirstPings(LinkV24 dialed, LinkV24 accepted) {
+    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+    await(() -> accepted.pingsReceived() == 1 && dialed.pongsReceived() == 1);
+  }
+
   @Test
   void aPingWaitsForTheRunningTaskOfItsLink() throws Exception {
     Settings24 settings = new Settings24();
@@ -170,7 +176,7 @@ class LinksV24QueueTest {
     a.dial(b);
     LinkV24 dialed = a.awaitLink();
     LinkV24 accepted = b.awaitLink();
-    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+    awaitFirstPings(dialed, accepted);
 
     gate.closed.set(true);
     nodes.advance(Duration.ofSeconds(2));
@@ -180,10 +186,10 @@ class LinksV24QueueTest {
     nodes.advance(Duration.ofSeconds(2));
     a.links.tick();
     pause();
-    assertThat(accepted.pingsReceived()).isOne();
+    assertThat(accepted.pingsReceived()).isEqualTo(2);
 
     gate.open();
-    await(() -> accepted.pingsReceived() == 2);
+    await(() -> accepted.pingsReceived() == 3);
   }
 
   @Test
@@ -194,7 +200,7 @@ class LinksV24QueueTest {
     a.dial(b);
     LinkV24 dialed = a.awaitLink();
     LinkV24 accepted = b.awaitLink();
-    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+    awaitFirstPings(dialed, accepted);
 
     gate.closed.set(true);
     a.dial(c);
@@ -205,9 +211,9 @@ class LinksV24QueueTest {
     a.links.tick();
     gate.open();
 
-    await(() -> accepted.pingsReceived() >= 1);
+    await(() -> accepted.pingsReceived() >= 2);
     pause();
-    assertThat(accepted.pingsReceived()).isOne();
+    assertThat(accepted.pingsReceived()).isEqualTo(2);
   }
 
   @Test
@@ -218,7 +224,7 @@ class LinksV24QueueTest {
     a.dial(b);
     LinkV24 dialed = a.awaitLink();
     LinkV24 accepted = b.awaitLink();
-    await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
+    awaitFirstPings(dialed, accepted);
 
     gate.closed.set(true);
     // a dialled link of b holds the worker that also serves the established ones
@@ -232,12 +238,12 @@ class LinksV24QueueTest {
     pause();
     nodes.advance(Duration.ofSeconds(5));
     gate.open();
-    await(() -> dialed.pongsReceived() == 1);
+    await(() -> dialed.pongsReceived() == 2);
     // the PONG has just come, although the PING is old
     a.links.tick();
     pause();
 
-    assertThat(accepted.pingsReceived()).isOne();
+    assertThat(accepted.pingsReceived()).isEqualTo(2);
   }
 
   @Test

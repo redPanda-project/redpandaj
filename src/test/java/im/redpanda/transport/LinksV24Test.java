@@ -68,8 +68,9 @@ class LinksV24Test {
     assertThat(peer.retries).isZero();
     assertThat(peer.isConnected()).isFalse();
     assertThat(b.halfOpen()).isZero();
-    // the acceptor sends first, at once
+    // both send a PING at once
     await(() -> dialed.pingsReceived() == 1 && acceptedLink.pongsReceived() == 1);
+    await(() -> acceptedLink.pingsReceived() == 1 && dialed.pongsReceived() == 1);
 
     nodes.advance(Duration.ofSeconds(2));
     a.links.tick();
@@ -84,7 +85,6 @@ class LinksV24Test {
     Peer peer = a.dial(b);
     LinkV24 dialed = a.awaitLink();
     LinkV24 acceptedLink = b.awaitLink();
-    // the dialer may send only after the first frame of the acceptor
     await(() -> dialed.pingsReceived() >= 1);
     PeerJobs jobs = new PeerJobs(a.context);
 

@@ -836,8 +836,12 @@ Each entry of `frames` has `direction` (`dialer-to-acceptor` or `acceptor-to-dia
 `nonce` and `aad`; a traffic frame `received`, what the receiver makes of it (`PING`, `PONG`, or
 `SKIPPED` for the type `0x99` that no build knows).
 
-After the handshake the acceptor sends first. A dialing node sends traffic only after it has opened a
-traffic frame of the acceptor; a light client may send at once.
+A dialer, node or light client, may send traffic as soon as it is in `DONE`, right behind its
+`Finished`; a node sends one `PING` there. An acceptor that still waits for the dialer's bundle
+(`NeedBundle`) keeps the traffic frames unopened, up to `handshakeEarlyFramesMaxBytes` of the wire
+registry (5-byte header plus `length` of each), and opens them in order, with `clientTraffic` from
+counter 0, once it has verified the dialer; more than the value closes the connection
+(`EARLY_FRAMES_TOO_LONG`). The order of the frames in this file is one possible order on the wire.
 
 #### Must-fail cases (`mustFail`)
 
@@ -887,6 +891,7 @@ After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISH
 Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
 `RETRY_NEEDED`, `NO_COMMON_SUITE`, `REF_OUTDATED` (the ref is older than the stored bundle),
+`EARLY_FRAMES_TOO_LONG` (above),
 `BUNDLE_MISMATCH` (a delivered bundle is not the one of the ref), `BUNDLE_REFUSED` (a bundle that is
 not valid), `BUNDLE_UNACCEPTABLE` (expired, superseded or of a signature set the policy does not
 accept),

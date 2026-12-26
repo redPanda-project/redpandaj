@@ -261,11 +261,22 @@ final class Handshakes {
       if (link == null) {
         outbox.addAll(handshake.receive(frame));
         link = handshake.established().orElse(null);
+        if (link != null) {
+          var early = link.nextEarly();
+          while (early.isPresent()) {
+            traffic(early.get());
+            early = link.nextEarly();
+          }
+        }
       } else {
-        EstablishedV24.Received result = link.receive(frame);
-        traffic.add(result.kind());
-        outbox.addAll(result.reply());
+        traffic(frame);
       }
+    }
+
+    private void traffic(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
+      EstablishedV24.Received result = link.receive(frame);
+      traffic.add(result.kind());
+      outbox.addAll(result.reply());
     }
 
     void send(byte type) {
