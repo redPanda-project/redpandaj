@@ -44,14 +44,15 @@ import java.util.stream.IntStream;
  * objects in a fixed order: {@code limits}, {@code lifetimes}, {@code signatureSets}, {@code
  * anchorSets}, {@code fixedPurpose}, followed by {@code rootProfiles}. Keys are lower camel case,
  * algorithm ids are {@code 0xNNNN} strings. Integers in {@code limits} are counts, bytes or bits
- * and in {@code lifetimes} seconds, as the name says; they hold the registry's {@link BundleLimits}
- * and, in {@code limits}, its {@link PolicyLimits}, and a name that starts with {@code node} is the
- * node's default for its own stores, not a rule both sides must share. A mirror compares {@code
- * values} exactly and fails on a key it does not know; a new key inside {@code values} does not
- * raise {@link #FORMAT_VERSION} but needs a mirror sync. {@code signatureSets} and {@code
- * anchorSets} map a set name to the list of its algorithm ids (ascending). {@code rootProfiles}
- * maps a profile name to its {@code id} (written like other ids), its {@code algorithms}
- * (ascending) and its {@code use}: {@code rotation} or {@code testnet}.
+ * and in {@code lifetimes} seconds, as the name says; they hold the registry's {@link
+ * BundleLimits}, in {@code limits} also its {@link PolicyLimits}, and the build's {@link
+ * HandshakeLimits}. A name that starts with {@code node} is the node's default for its own stores,
+ * not a rule both sides must share. A mirror compares {@code values} exactly and fails on a key it
+ * does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but needs a
+ * mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of its
+ * algorithm ids (ascending). {@code rootProfiles} maps a profile name to its {@code id} (written
+ * like other ids), its {@code algorithms} (ascending) and its {@code use}: {@code rotation} or
+ * {@code testnet}.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -262,7 +263,17 @@ public final class CryptoRegistry {
             + ". The values.limits whose names contain policy or Policy are the limits of a signed"
             + " policy; policyMaxSigSetAlgorithms bounds both the algorithms of one node signature"
             + " set and the entries of root_sigs. None of these limits is ever lowered below a published value, and a published root profile"
-            + " id is never redefined.");
+            + " id is never redefined.",
+        "Protocol 24 handshake (SPEC-crypto-agility 4.1, 4.2), the limits and lifetimes whose names"
+            + " start with handshake: handshakeIdentityMaxBytes, handshakeVerifyMaxBytes,"
+            + " handshakeOfferMaxBytes (PolicyOffer) and handshakeAlertMaxBytes are the largest"
+            + " length field of a frame of that message, handshakeMessageMaxBytes that of every"
+            + " other handshake message; length counts the body as sent, with the tag if it is"
+            + " encrypted. handshakeEarlyFramesMaxBytes bounds the frames a node holds unopened"
+            + " until it has verified the dialer, each counted with its 5-byte header: a dialer"
+            + " sends no more traffic than that until it has opened the first traffic frame of the"
+            + " node. A handshake not finished within handshakeDeadlineSeconds after the"
+            + " connection was opened or accepted is closed.");
   }
 
   /**
@@ -582,6 +593,14 @@ public final class CryptoRegistry {
         entries.put("policyMaxRules", String.valueOf(policy.maxRules()));
         entries.put("policyMaxSigSets", String.valueOf(policy.maxSigSets()));
         entries.put("policyMaxSigSetAlgorithms", String.valueOf(policy.maxSigSetAlgorithms()));
+        HandshakeLimits handshake = HandshakeLimits.STANDARD;
+        entries.put("handshakeIdentityMaxBytes", String.valueOf(handshake.identityMaxBytes()));
+        entries.put("handshakeVerifyMaxBytes", String.valueOf(handshake.verifyMaxBytes()));
+        entries.put("handshakeOfferMaxBytes", String.valueOf(handshake.policyOfferMaxBytes()));
+        entries.put("handshakeAlertMaxBytes", String.valueOf(handshake.alertMaxBytes()));
+        entries.put("handshakeMessageMaxBytes", String.valueOf(handshake.messageMaxBytes()));
+        entries.put(
+            "handshakeEarlyFramesMaxBytes", String.valueOf(handshake.earlyFramesMaxBytes()));
       }
       case "lifetimes" -> {
         BundleLimits limits = registry.bundleLimits();
@@ -591,6 +610,8 @@ public final class CryptoRegistry {
         entries.put("bundleRenewAfterSeconds", String.valueOf(limits.renewAfterSeconds()));
         entries.put(
             "nodeBundleNegativeCacheSeconds", String.valueOf(limits.negativeCacheSeconds()));
+        entries.put(
+            "handshakeDeadlineSeconds", String.valueOf(HandshakeLimits.STANDARD.deadlineSeconds()));
       }
       case "fixedPurpose" ->
           registry

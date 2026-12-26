@@ -121,11 +121,21 @@ message ClientHello {
   repeated uint32 suites = 2;
   uint64 policy_epoch = 3;  // 1 .. 2^63-1
   bytes nonce = 4;          // 32 bytes
-  uint32 share_suite = 5;   // equals suites[0]
+  // Equals suites[0], except in the second ClientHello after a retry: there it is the
+  // selected_suite of that retry, and every other field except kem_public is as in the first
+  // ClientHello (the offer is never reordered or shortened).
+  uint32 share_suite = 5;
   bytes kem_public = 6;     // ephemeral (hybrid) KEM public key of share_suite
   uint32 listen_port = 7;   // 0 .. 65535
 }
 
+// Retry (retry = true), at most one: the node selects by its own preference, and selected_suite is
+// offered, is not the share_suite of the ClientHello and is listed in suites. The dialer answers
+// with a second ClientHello; the final ServerHello has retry = false and repeats selected_suite,
+// suites and policy_epoch of the retry. The transcript of such a handshake starts with
+// H(first ClientHello frame, type and length included) as bare hash bytes, H being the hash of
+// selected_suite, followed by the retry ServerHello, the second ClientHello and the final
+// ServerHello as framed bytes.
 message ServerHello {
   uint32 selected_suite = 1;  // offered; without retry it is share_suite and listed in suites
   // Everything the node would accept, preference order: 1 .. 16 entries, no duplicates.
@@ -136,6 +146,11 @@ message ServerHello {
   bool retry = 6;
 }
 
+// Sent at most once, by the side whose hello named the higher policy_epoch: the node right after
+// the final ServerHello, the dialer once it has read it, never after a retry ServerHello; and by
+// the dialer in answer to an Alert (below). It carries the policy the sender held when the
+// handshake began. A receiver takes at most one, only from a side whose hello named a higher epoch
+// than its own, and only before that side's Finished.
 message PolicyOffer {
   bytes signed_policy = 1;  // a serialized SignedPolicy; self-authenticating, sent in plaintext
 }
@@ -157,6 +172,11 @@ message Finished {
   bytes mac = 1;  // as long as the hash of the suite
 }
 
+// Plaintext. Only the node sends it, only in answer to the first ClientHello, and the dialer accepts
+// it only before any ServerHello. Code 1 means that there is no common suite; signed_policy is then
+// the sender's policy, a serialized SignedPolicy. Any other code just ends the connection. A dialer
+// that holds a newer policy than the one of the Alert, with a higher epoch in its ClientHello, sends
+// its PolicyOffer and leaves closing to the node; otherwise it closes.
 message Alert {
   uint32 code = 1;
   bytes signed_policy = 2;

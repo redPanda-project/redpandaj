@@ -59,9 +59,13 @@ class CryptoRegistryTest {
                 + " bundleMaxAnchorSigs 8, bundleMaxSuites 16, nodeBundleCacheMaxEntries 256,"
                 + " nodeBundleTombstoneMaxEntries 65536, nodeBundleNegativeCacheMaxEntries 4096,"
                 + " signedPolicyMaxBytes 40960, policyMaxRules 64, policyMaxSigSets 8,"
-                + " policyMaxSigSetAlgorithms 8\n"
+                + " policyMaxSigSetAlgorithms 8, handshakeIdentityMaxBytes 65536,"
+                + " handshakeVerifyMaxBytes 65536, handshakeOfferMaxBytes 49152,"
+                + " handshakeAlertMaxBytes 49152, handshakeMessageMaxBytes 4096,"
+                + " handshakeEarlyFramesMaxBytes 65536\n"
                 + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
-                + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600\n"
+                + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600,"
+                + " handshakeDeadlineSeconds 10\n"
                 + "- signatureSets: S-C"
                 + " [`0x0201`], S-H [`0x0201` `0x0203`]\n- anchorSets: anchor-node-v1 [`0x0201`"
                 + " `0x0203` `0x0210`]\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
@@ -145,7 +149,10 @@ class CryptoRegistryTest {
                 + "\"nodeBundleTombstoneMaxEntries\":65536,"
                 + "\"nodeBundleNegativeCacheMaxEntries\":4096,"
                 + "\"signedPolicyMaxBytes\":40960,\"policyMaxRules\":64,\"policyMaxSigSets\":8,"
-                + "\"policyMaxSigSetAlgorithms\":8}");
+                + "\"policyMaxSigSetAlgorithms\":8,\"handshakeIdentityMaxBytes\":65536,"
+                + "\"handshakeVerifyMaxBytes\":65536,\"handshakeOfferMaxBytes\":49152,"
+                + "\"handshakeAlertMaxBytes\":49152,\"handshakeMessageMaxBytes\":4096,"
+                + "\"handshakeEarlyFramesMaxBytes\":65536}");
     assertThat(values.getAsJsonObject("rootProfiles").toString())
         .isEqualTo(
             "{\"root-v1\":{\"id\":\"0x0001\",\"algorithms\":[\"0x0201\",\"0x0210\"],"
@@ -154,7 +161,8 @@ class CryptoRegistryTest {
     assertThat(values.getAsJsonObject("lifetimes").toString())
         .isEqualTo(
             "{\"bundleMaxLifetimeSeconds\":2592000,\"bundleNotAfterToleranceSeconds\":86400,"
-                + "\"bundleRenewAfterSeconds\":1296000,\"nodeBundleNegativeCacheSeconds\":600}");
+                + "\"bundleRenewAfterSeconds\":1296000,\"nodeBundleNegativeCacheSeconds\":600,"
+                + "\"handshakeDeadlineSeconds\":10}");
     JsonObject signatureSets = values.getAsJsonObject("signatureSets");
     assertThat(signatureSets.keySet()).containsExactly("S-C", "S-H");
     assertThat(signatureSets.get("S-C").toString()).isEqualTo("[\"0x0201\"]");
@@ -389,7 +397,7 @@ class CryptoRegistryTest {
         .contains("policyMaxSigSetAlgorithms bounds both")
         .contains("the entries of root_sigs")
         .contains("over \"rp-policy-v1\" || policy bytes");
-    assertThat(notes).hasSize(14);
+    assertThat(notes).hasSize(15);
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
@@ -490,19 +498,41 @@ class CryptoRegistryTest {
 
     assertThat(numbers(values.getAsJsonObject("limits")))
         .containsExactly(
-            101L, 109L, 113L, 127L, 131L, 137L, 139L, 149L, 151L, 157L, 167L, 173L, 179L, 181L);
+            101L,
+            109L,
+            113L,
+            127L,
+            131L,
+            137L,
+            139L,
+            149L,
+            151L,
+            157L,
+            167L,
+            173L,
+            179L,
+            181L,
+            // the handshake limits are the build's, not a value of this registry
+            65536L,
+            65536L,
+            49152L,
+            49152L,
+            4096L,
+            65536L);
     JsonObject profiles = values.getAsJsonObject("rootProfiles");
     assertThat(profiles.getAsJsonObject("root-other").get("id").getAsString()).isEqualTo("0x7FFF");
     assertThat(profiles.getAsJsonObject("root-other").get("use").getAsString())
         .isEqualTo("rotation");
     assertThat(profiles.getAsJsonObject("root-lab").get("id").getAsString()).isEqualTo("0x8000");
     assertThat(profiles.getAsJsonObject("root-lab").get("use").getAsString()).isEqualTo("testnet");
-    assertThat(numbers(values.getAsJsonObject("lifetimes"))).containsExactly(103L, 107L, 61L, 163L);
+    assertThat(numbers(values.getAsJsonObject("lifetimes")))
+        .containsExactly(103L, 107L, 61L, 163L, 10L);
     // no component is left out
     assertThat(values.getAsJsonObject("limits").size() + values.getAsJsonObject("lifetimes").size())
         .isEqualTo(
             BundleLimits.class.getRecordComponents().length
-                + PolicyLimits.class.getRecordComponents().length);
+                + PolicyLimits.class.getRecordComponents().length
+                + HandshakeLimits.class.getRecordComponents().length);
   }
 
   /** The checked-in JSON holds exactly the root profiles and policy limits of the Java registry. */

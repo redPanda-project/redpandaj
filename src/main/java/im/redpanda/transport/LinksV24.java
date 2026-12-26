@@ -4,6 +4,7 @@ import im.redpanda.core.NodePolicy;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.crypto.suite.HandshakeLimits;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
@@ -355,16 +356,17 @@ final class LinksV24 {
     }
   }
 
-  /** Ends every handshake that is older than {@code timeoutMillis}. */
-  void expireStale(long timeoutMillis) {
+  /** Ends every handshake that is past its deadline. */
+  void expireStale() {
     long now = nanoClock.getAsLong();
     for (LinkV24 link : links) {
-      expireIfOlder(link, now, timeoutMillis);
+      expireIfPastDeadline(link, now);
     }
   }
 
-  private static void expireIfOlder(LinkV24 link, long now, long timeoutMillis) {
-    if (now - link.createdNanos() > TimeUnit.MILLISECONDS.toNanos(timeoutMillis)) {
+  private static void expireIfPastDeadline(LinkV24 link, long now) {
+    if (now - link.createdNanos()
+        > TimeUnit.SECONDS.toNanos(HandshakeLimits.STANDARD.deadlineSeconds())) {
       link.expire();
     }
   }
@@ -375,7 +377,7 @@ final class LinksV24 {
     for (LinkV24 link : links) {
       try {
         // here too, so that the deadline does not depend on the pace of PeerJobs
-        expireIfOlder(link, now, PeerJobs.HANDSHAKE_TIMEOUT_MS);
+        expireIfPastDeadline(link, now);
         link.tick(now);
       } catch (Throwable e) {
         // the timer must go on for the other links; a task that throws is never run again

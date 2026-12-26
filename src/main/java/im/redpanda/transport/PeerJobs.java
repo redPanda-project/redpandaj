@@ -252,7 +252,7 @@ public class PeerJobs extends Thread {
     // protocol-24 links compete with their worker on one value, so no list lock is held for them
     LinksV24 links = connectionHandler.startedLinksV24();
     if (links != null) {
-      links.expireStale(HANDSHAKE_TIMEOUT_MS);
+      links.expireStale();
     }
   }
 }

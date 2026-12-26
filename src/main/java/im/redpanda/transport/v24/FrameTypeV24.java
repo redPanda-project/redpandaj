@@ -1,5 +1,7 @@
 package im.redpanda.transport.v24;
 
+import im.redpanda.crypto.suite.HandshakeLimits;
+
 /**
  * The type bytes of protocol-24 frames ({@code u8(type) ‖ u32(length) ‖ body}) and the largest
  * {@code length} each type may carry, counted as on the wire (with the tag, if encrypted). Types
@@ -23,9 +25,6 @@ public final class FrameTypeV24 {
   public static final byte PING = 5;
   public static final byte PONG = 6;
 
-  private static final int IDENTITY_OR_VERIFY_LIMIT = 64 * 1024;
-  private static final int POLICY_OR_ALERT_LIMIT = 48 * 1024;
-  private static final int HANDSHAKE_LIMIT = 4 * 1024;
   private static final int PING_OR_PONG_LIMIT = 64;
   private static final int UNKNOWN_LIMIT = 64 * 1024;
 
@@ -43,9 +42,12 @@ public final class FrameTypeV24 {
    */
   public static int maxLength(byte type) {
     return switch (type) {
-      case IDENTITY, VERIFY -> IDENTITY_OR_VERIFY_LIMIT;
-      case POLICY_OFFER, ALERT -> POLICY_OR_ALERT_LIMIT;
-      case CLIENT_HELLO, SERVER_HELLO, NEED_BUNDLE, FINISHED -> HANDSHAKE_LIMIT;
+      case IDENTITY -> HandshakeLimits.STANDARD.identityMaxBytes();
+      case VERIFY -> HandshakeLimits.STANDARD.verifyMaxBytes();
+      case POLICY_OFFER -> HandshakeLimits.STANDARD.policyOfferMaxBytes();
+      case ALERT -> HandshakeLimits.STANDARD.alertMaxBytes();
+      case CLIENT_HELLO, SERVER_HELLO, NEED_BUNDLE, FINISHED ->
+          HandshakeLimits.STANDARD.messageMaxBytes();
       case PING, PONG -> PING_OR_PONG_LIMIT;
       default -> UNKNOWN_LIMIT;
     };
