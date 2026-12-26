@@ -4574,6 +4574,8 @@ class BoundedContextArchitectureTest {
                   "UNEXPECTED_REF",
                   "SIGNATURE_ALGORITHMS",
                   "EXPIRED",
+                  "NOT_AFTER_TOO_FAR",
+                  "SIG_KEY_UNKNOWN_ALGORITHM",
                   "SIG_SET",
                   "SEQ_NOT_HIGHER"),
               members(
