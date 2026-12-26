@@ -191,6 +191,9 @@ public final class HandshakeV24 {
 
   private boolean policyReceived;
 
+  /** Whether a policy of the other side has taken effect. */
+  private boolean appliedPolicy;
+
   private boolean peerIsLightClient;
   private boolean bundleSent;
   private HandshakeCodecV24.BundleRef peerRef;
@@ -362,6 +365,16 @@ public final class HandshakeV24 {
    */
   public Optional<HandshakeFailureV24> failure() {
     return Optional.ofNullable(failure);
+  }
+
+  /** Whether a policy the other side sent in this handshake was newer and has taken effect. */
+  public boolean appliedPolicy() {
+    return appliedPolicy;
+  }
+
+  /** Whether the dialer's private KEM key is still referenced; for tests. */
+  boolean holdsEphemeralKey() {
+    return ephemeral != null;
   }
 
   /**
@@ -566,7 +579,7 @@ public final class HandshakeV24 {
    * and the signature set are judged, at the end.
    */
   private void policyOffer(byte[] body) throws HandshakeRejectedV24 {
-    PolicyResult result = environment.policies.accept(HandshakeCodecV24.decodePolicyOffer(body));
+    PolicyResult result = accept(HandshakeCodecV24.decodePolicyOffer(body));
     policyReceived = true;
     require(!result.countsAgainstSender(peerEpoch), HandshakeFailureV24.POLICY_REJECTED);
     require(state != State.ALERTED, HandshakeFailureV24.NO_COMMON_SUITE);
@@ -579,16 +592,26 @@ public final class HandshakeV24 {
   private void alert(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
     HandshakeCodecV24.AlertMessage alert = HandshakeCodecV24.decodeAlert(body);
     require(alert.code() == HandshakeCodecV24.ALERT_NO_COMMON_SUITE, HandshakeFailureV24.BAD_ALERT);
-    PolicyResult result = environment.policies.accept(alert.signedPolicy());
-    // the node takes an offer only if the epoch of the own hello is the higher one
-    boolean nodeBehind =
-        (result.decision() == PolicyDecision.LOWER_EPOCH
-                || result.decision() == PolicyDecision.BELOW_FLOOR)
-            && result.epoch() < held.view().epoch();
-    require(nodeBehind, HandshakeFailureV24.NO_COMMON_SUITE);
+    PolicyResult result = accept(alert.signedPolicy());
+    // the node takes an offer only if the epoch of the own hello is the higher one. While the own
+    // store fails, the epochs are not compared, and the answer is NOT_STORED for an older one too
+    boolean olderByDecision =
+        result.decision() == PolicyDecision.LOWER_EPOCH
+            || result.decision() == PolicyDecision.BELOW_FLOOR
+            || (result.decision() == PolicyDecision.NOT_STORED && result.epoch() > 0);
+    require(
+        olderByDecision && result.epoch() < held.view().epoch(),
+        HandshakeFailureV24.NO_COMMON_SUITE);
     ephemeral = null;
     send.add(policyFrame());
     state = State.ALERTED;
+  }
+
+  /** Hands a policy of the other side on and notes whether it has taken effect. */
+  private PolicyResult accept(byte[] signedPolicy) {
+    PolicyResult result = environment.policies.accept(signedPolicy);
+    appliedPolicy |= result.decision() == PolicyDecision.APPLIED;
+    return result;
   }
 
   private void ref(byte[] body) throws HandshakeRejectedV24 {

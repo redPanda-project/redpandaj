@@ -82,7 +82,8 @@ public final class PolicyStartup {
     log.info("crypto policy file: {}", file.file());
     PolicyService service;
     try {
-      service = new PolicyService(registry, root.get(), file);
+      service =
+          new PolicyService(registry, root.get(), new PacedPolicyStore(file, System::nanoTime));
     } catch (IllegalStateException e) {
       String origin = injected ? "test root file " + path : "embedded root";
       throw new IllegalStateException("cannot use the " + origin + ": " + e.getMessage(), e);

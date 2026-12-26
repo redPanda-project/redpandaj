@@ -18,7 +18,7 @@ public enum HandshakeFailureV24 {
   /** A suite id that is no unsigned 16-bit value. */
   BAD_SUITE_ID,
   DUPLICATE_SUITE,
-  /** {@code share_suite} is not the first offered suite. */
+  /** {@code share_suite} is not the first offered suite or, after a retry, not the selected one. */
   BAD_SHARE_SUITE,
   /** The selected suite was not offered, has no key share or is not listed by the node. */
   BAD_SELECTED_SUITE,

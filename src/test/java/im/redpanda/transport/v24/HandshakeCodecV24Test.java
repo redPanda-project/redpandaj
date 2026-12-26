@@ -180,6 +180,14 @@ class HandshakeCodecV24Test {
         HandshakeFailureV24.KEM_WRONG_LENGTH);
   }
 
+  /** The node lists it and it is not the one of the key share, but the dialer never offered it. */
+  @Test
+  void aRetryToASuiteThatWasNotOfferedIsRefused() {
+    rejectsServer(
+        server().setRetry(true).setSelectedSuite(0x0113).addSuites(0x0113).clearKemCiphertext(),
+        HandshakeFailureV24.BAD_SELECTED_SUITE);
+  }
+
   // ----- Identity, Verify, Finished, empty bodies ---------------------------------------------
 
   @Test

@@ -7,6 +7,7 @@ import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.HandshakeFailureV24;
 import im.redpanda.transport.v24.HandshakeRejectedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import java.io.IOException;
@@ -334,7 +335,7 @@ final class LinkV24 implements HalfOpenConnection {
       return false;
     }
     if (established == null) {
-      List<byte[]> send = handshake.receive(next.get());
+      List<byte[]> send = handshakeFrame(next.get());
       Optional<EstablishedV24> result = handshake.established();
       if (result.isEmpty()) {
         send.forEach(this::write);
@@ -345,6 +346,21 @@ final class LinkV24 implements HalfOpenConnection {
       traffic(next.get());
     }
     return true;
+  }
+
+  /**
+   * Hands one frame to the handshake. A dial that has brought this node a newer policy is not one
+   * to count as failed: the next one can connect.
+   */
+  private List<byte[]> handshakeFrame(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
+    boolean appliedBefore = handshake.appliedPolicy();
+    try {
+      return handshake.receive(frame);
+    } finally {
+      if (dialer && !appliedBefore && handshake.appliedPolicy()) {
+        links.takeBackDialAttempt(peer);
+      }
+    }
   }
 
   private void finish(EstablishedV24 result, List<byte[]> send) throws GeneralSecurityException {
@@ -496,6 +512,11 @@ final class LinkV24 implements HalfOpenConnection {
     // an accepted link whose handshake is still running: it was a message of the other side
     if (!dialer && established == null && rejection.failure().countsAgainstSource()) {
       links.failedHandshake(this);
+    }
+    if (rejection.failure() == HandshakeFailureV24.NO_COMMON_SUITE
+        && handshake != null
+        && !handshake.appliedPolicy()) {
+      links.reportNoCommonSuite();
     }
     close(rejection.failure().name());
   }

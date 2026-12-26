@@ -111,6 +111,12 @@ final class LinksV24 {
   /** Whether a summary line was logged yet; selector thread only. */
   private boolean roomLogged;
 
+  /** When the last warning about a missing common suite was written; guarded by this. */
+  private long noSuiteWarnedNanos;
+
+  /** Whether that warning was written yet; guarded by this. */
+  private boolean noSuiteWarned;
+
   LinksV24(
       ServerContext serverContext,
       ConnectionHandler connectionHandler,
@@ -173,7 +179,7 @@ final class LinksV24 {
     return () -> shared;
   }
 
-  private static HandshakeV24.Policies policiesOf(NodePolicy policy) {
+  static HandshakeV24.Policies policiesOf(NodePolicy policy) {
     return new HandshakeV24.Policies() {
       @Override
       public HandshakeV24.Held current() {
@@ -503,6 +509,24 @@ final class LinksV24 {
   }
 
   /** A peer whose address led back to this node. */
+  /** See {@link OutboundHandler#takeBackDialAttempt}. */
+  void takeBackDialAttempt(Peer peer) {
+    OutboundHandler.takeBackDialAttempt(serverContext, peer);
+  }
+
+  /** A handshake found no common suite and no newer policy: one warning a minute at most. */
+  synchronized void reportNoCommonSuite() {
+    long now = nanoTime();
+    if (noSuiteWarned && now - noSuiteWarnedNanos < TimeUnit.MINUTES.toNanos(1)) {
+      return;
+    }
+    noSuiteWarned = true;
+    noSuiteWarnedNanos = now;
+    logger.warn(
+        "protocol 24: no suite in common with another node or client, and no newer crypto policy"
+            + " came of it; the connection is closed");
+  }
+
   void forget(Peer peer) {
     serverContext.getPeerList().removeExact(peer);
   }

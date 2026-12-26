@@ -97,6 +97,7 @@ import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicySigning;
+import im.redpanda.crypto.policy.PolicyStore;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.RootProfile;
@@ -4691,6 +4692,8 @@ class BoundedContextArchitectureTest {
                   "REJECTED",
                   "UNREADABLE",
                   "UNSUPPORTED"),
+              // the node's pacing of writes stands between the policy service and its file
+              members(PolicyStore.class, "load()", "save(byte[])"),
               members(
                   PolicyStoreException.class,
                   "<init>(String)",

@@ -686,8 +686,8 @@ so this is `share_suite`. In this flow `Identity` carries `key_bundle_ref` =
 `32-byte fingerprint ‖ u64 seq` with `seq` from 1 to 2^63−1.
 
 A light client listens on nothing: its `listen_port` is 0 and therefore not serialized. A dialer that
-receives a `ServerHello` with `retry` = true closes the connection (`RETRY_NEEDED`); it answers with
-no second `ClientHello`.
+receives a `ServerHello` with `retry` = true answers, at most once, with a second `ClientHello` that
+repeats the first one but for `share_suite` = the selected suite and a `kem_public` of that suite.
 
 #### Unknown fields
 
@@ -886,7 +886,7 @@ After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISH
 
 Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
-`RETRY_NEEDED`, `NO_COMMON_SUITE`, `REF_OUTDATED` (the ref is older than the stored bundle),
+`BAD_RETRY`, `BAD_ALERT`, `POLICY_REJECTED`, `NO_COMMON_SUITE`, `REF_OUTDATED` (the ref is older than the stored bundle),
 `BUNDLE_MISMATCH` (a delivered bundle is not the one of the ref), `BUNDLE_REFUSED` (a bundle that is
 not valid), `BUNDLE_UNACCEPTABLE` (expired, superseded or of a signature set the policy does not
 accept),
