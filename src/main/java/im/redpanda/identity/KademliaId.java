@@ -8,7 +8,6 @@ package im.redpanda.identity;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.crypt.Base58;
 import im.redpanda.identity.crypt.SecureRandoms;
-import im.redpanda.identity.crypt.Utils;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -206,11 +205,6 @@ public class KademliaId {
      * NodeId The distance between them is ID_LENGTH - i
      */
     return ID_LENGTH - this.xor(to).getFirstSetBitIndex();
-  }
-
-  public String hexRepresentation() {
-    /* Returns the hex format of this NodeId */
-    return Utils.bytesToHexString(keyBytes);
   }
 
   @Override

@@ -53,8 +53,6 @@ class UpdateVectorsTest {
   private static final HexFormat HEX = HexFormat.of();
 
   private static final int PROFILE = 0x8001;
-  private static final int ED25519 = 0x0201;
-  private static final int SLH_DSA = 0x0210;
   private static final long TIMESTAMP = 1_800_000_000_000L;
 
   /** One protobuf entry of a block: tag, length, then the {@code Signature} message. */

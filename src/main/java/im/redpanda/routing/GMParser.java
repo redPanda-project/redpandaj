@@ -196,10 +196,6 @@ public class GMParser {
 
       Job runningJob = serverContext.getJobRegistry().get(gmAck.getAckid());
 
-      if (runningJob instanceof PeerPerformanceTestFlaschenpostJob perfJob) {
-        perfJob.success();
-      }
-
       if (runningJob instanceof PeerPerformanceTestGarlicMessageJob perfJob) {
         perfJob.success();
       }
@@ -327,17 +323,6 @@ public class GMParser {
           continue;
         }
 
-        // /**
-        // * do not add peers which are further or equally away from the key than us
-        // */
-        // int peersDistanceToKey =
-        // garlicMessage.getDestination().getDistance(p.getKademliaId());
-        // if (myDistanceToKey <= peersDistanceToKey) {
-        // continue;
-        // }
-        // System.out.println("my distance: " + myDistanceToKey + " theirs distance: " +
-        // peersDistanceToKey);
-
         peers.add(p);
       }
 
@@ -402,10 +387,6 @@ public class GMParser {
 
   private static void sendFpToPeer(Peer peerToSendFP, byte[] content) {
     sendFpToPeer(peerToSendFP, content, null, 0, null);
-  }
-
-  public static void sendFpToPeer(Peer peerToSendFP, byte[] content, OhId ohId, int hopCount) {
-    sendFpToPeer(peerToSendFP, content, ohId, hopCount, null);
   }
 
   /**

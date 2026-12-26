@@ -16,13 +16,6 @@ public class GMAck extends GMContent {
   }
 
   public GMAck(byte[] contentToParse) {
-
-    //        ByteBuffer buffer = ByteBuffer.wrap(contentToParse);
-    //
-    //        byte[] content = new byte[4];
-    //
-    //        buffer.get(content);
-
     setContent(contentToParse);
   }
 
@@ -58,13 +51,6 @@ public class GMAck extends GMContent {
   public GMType getGMType() {
     return GMType.ACK;
   }
-
-  //    @Override
-  //    public GMContent fromContent(byte[] bytes) {
-  //        ByteBuffer wrap = ByteBuffer.wrap(bytes);
-  //        int ackId = wrap.getInt();
-  //        return new GMAck(ackId);
-  //    }
 
   public int getAckid() {
     return ackid;

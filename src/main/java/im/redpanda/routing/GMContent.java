@@ -2,8 +2,6 @@ package im.redpanda.routing;
 
 public abstract class GMContent {
 
-  protected byte TYPE;
-
   private byte[] content;
 
   protected abstract void computeContent();

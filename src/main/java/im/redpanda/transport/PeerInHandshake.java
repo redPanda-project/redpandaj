@@ -421,10 +421,6 @@ public class PeerInHandshake implements HalfOpenConnection {
     return createdAt;
   }
 
-  public String getIp() {
-    return ip;
-  }
-
   public void setLightClient(boolean lightClient) {
     this.lightClient = lightClient;
   }

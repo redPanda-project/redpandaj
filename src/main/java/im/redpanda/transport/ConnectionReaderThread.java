@@ -670,10 +670,6 @@ public class ConnectionReaderThread implements Runnable {
     }
   }
 
-  public void loopCommands(Peer peer, ByteBuffer readBuffer) {
-    inboundProcessor.loopCommands(peer, readBuffer);
-  }
-
   private static void requestPublicKey(PeerInHandshake peerInHandshake) {
     peerInHandshake.setStatus(1);
     ByteBuffer writeBuffer = ByteBuffer.allocate(1);
@@ -687,10 +683,6 @@ public class ConnectionReaderThread implements Runnable {
     } catch (IOException e) {
       logger.debug("could not request the peer's public key", e);
     }
-  }
-
-  public int parseCommand(byte command, ByteBuffer readBuffer, Peer peer) {
-    return inboundProcessor.parseCommand(command, readBuffer, peer);
   }
 
   @Override

@@ -7,7 +7,6 @@ import java.util.Arrays;
 public class Settings {
 
   public static final int DEFAULT_PORT = 59558;
-  public static boolean DEBUG = true;
   public static boolean NAT_OPEN = false;
   public static int STD_PORT = 59558;
 
@@ -170,11 +169,6 @@ public class Settings {
 
   public static final String SAVE_DIR = "data";
 
-  public static final int k = 20; // k value from kademlia (nodes in one bucket)
-
-  public static boolean IPV6_ONLY = false;
-  public static boolean IPV4_ONLY = false;
-
   public static void init(ServerContext serverContext) {
     File file = new File("redpanda.jar");
     if (!file.exists()) {
@@ -288,8 +282,6 @@ public class Settings {
     System.err.println("ignoring invalid known-node entry: '" + entry + "' (expected host:port)");
     return false;
   }
-
-  public static String[] blacklistIps = {};
 
   public static int getStartPort() {
     return STD_PORT;

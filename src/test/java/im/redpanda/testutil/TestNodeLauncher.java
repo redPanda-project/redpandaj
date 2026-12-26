@@ -208,7 +208,6 @@ public final class TestNodeLauncher {
       ConnectionHandler.selector.wakeup();
       Server.shutdown(serverContext);
       // T150: the node cache expiry pool is per NodeStore now and dies with the store.
-      Server.threadPool.shutdownNow();
       shutdownJobScheduler();
       shutdownConnectionReaderPool();
       joinQuietly(connectionHandler, TimeUnit.SECONDS.toMillis(5));
