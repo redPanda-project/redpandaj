@@ -12,6 +12,10 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,7 +71,10 @@ class ReadConnectionOwnershipHandoffTest {
   }
 
   private Peer newConnectedPeer() {
-    Peer peer = new Peer("127.0.0.1", 0, new NodeId());
+    return connect(new Peer("127.0.0.1", 0, new NodeId()));
+  }
+
+  private Peer connect(Peer peer) {
     peer.setSocketChannel(peerSide);
     peer.setConnected(true);
     peer.writeBuffer = ByteBuffer.allocate(1024 * 100);
@@ -236,10 +243,21 @@ class ReadConnectionOwnershipHandoffTest {
     assertThat(peerSide.isOpen()).isFalse();
   }
 
-  /** A connection swapped in during the read is not affected by a protocol error of the old one. */
+  /**
+   * A connection swapped in after the failed decrypt, before the reader loop sees the error, is not
+   * affected by it.
+   */
   @Test
-  void protocolErrorLeavesConnectionSwappedInDuringTheReadAlone() throws Exception {
-    Peer peer = newConnectedPeer();
+  void protocolErrorLeavesConnectionSwappedInBeforeItIsHandledAlone() throws Exception {
+    SwapOnReleaseLock lock = new SwapOnReleaseLock();
+    Peer peer =
+        connect(
+            new Peer("127.0.0.1", 0, new NodeId()) {
+              @Override
+              ReentrantLock getWriteBufferLock() {
+                return lock;
+              }
+            });
     PeerChiperStreams freshStreams = newStreams();
     try (SocketChannel fresh = SocketChannel.open()) {
       peer.setPeerChiperStreams(
@@ -251,20 +269,56 @@ class ReadConnectionOwnershipHandoffTest {
 
             @Override
             public void decrypt(ByteBuffer input, ByteBuffer output) throws PeerProtocolException {
-              peer.setSocketChannel(fresh);
-              peer.setPeerChiperStreams(freshStreams);
+              lock.onRelease =
+                  () -> {
+                    peer.setSocketChannel(fresh);
+                    peer.setPeerChiperStreams(freshStreams);
+                    peer.setConnected(true);
+                  };
               throw new PeerProtocolException("test");
             }
           });
       remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
-      ConnectionReaderThread reader = newUnstartedReaderThread();
 
-      assertThatThrownBy(() -> reader.readConnection(peer))
-          .isInstanceOf(PeerProtocolException.class);
+      runReaderLoopOnce(peer);
 
+      assertThat(lock.onRelease).as("the swap has run").isNull();
       assertThat(peer.isConnected()).isTrue();
       assertThat(fresh.isOpen()).isTrue();
       assertThat(peer.getPeerChiperStreams()).isSameAs(freshStreams);
+    }
+  }
+
+  /**
+   * Runs {@link ConnectionReaderThread#run()} on this thread for one queued peer. With a timeout of
+   * zero the loop ends as soon as the queue is empty.
+   */
+  private void runReaderLoopOnce(Peer peer) {
+    BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
+    String threadName = Thread.currentThread().getName();
+    // a queue of its own, so that no other reader thread can take the peer
+    ConnectionHandler.peersToReadAndParse = new LinkedBlockingQueue<>(List.of(peer));
+    try {
+      ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0).run();
+    } finally {
+      ConnectionHandler.peersToReadAndParse = originalQueue;
+      ConnectionHandler.doneRead.remove(peer);
+      Thread.currentThread().setName(threadName);
+    }
+  }
+
+  /** Runs {@link #onRelease} once, as soon as the current holder has let go of the lock. */
+  private static final class SwapOnReleaseLock extends ReentrantLock {
+    transient Runnable onRelease;
+
+    @Override
+    public void unlock() {
+      super.unlock();
+      Runnable action = onRelease;
+      if (action != null && !isHeldByCurrentThread()) {
+        onRelease = null;
+        action.run();
+      }
     }
   }
 
