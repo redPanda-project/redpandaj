@@ -572,7 +572,7 @@ class HandshakeV24Test {
     Wire cachedAndExpired = Wire.of(cached, new Party(speakers, node, L_H1)).run();
     Wire delivered = Wire.of(fresh, new Party(speakers, node, L_H1)).run();
 
-    assertThat(late.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
+    assertThat(late.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
     // the same at the acceptor, which has its own look at the dialer's bundle
     speakers.now = TestSpeakers.START;
     Party acceptor = new Party(speakers, node, L_H1).knows(dialing);
@@ -585,9 +585,9 @@ class HandshakeV24Test {
           return bytes;
         };
     acceptorLate.run();
-    assertThat(acceptorLate.acceptor.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
-    assertThat(cachedAndExpired.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
-    assertThat(delivered.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
+    assertThat(acceptorLate.acceptor.failure).isEqualTo(HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
+    assertThat(cachedAndExpired.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
+    assertThat(delivered.dialer.failure).isEqualTo(HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
   }
 
   private static Handshakes.Tamper expiringAt(
@@ -722,7 +722,7 @@ class HandshakeV24Test {
       wire.run();
 
       End end = dialerSide ? wire.dialer : wire.acceptor;
-      assertThat(end.failure).isEqualTo(HandshakeFailureV24.BUNDLE_REFUSED);
+      assertThat(end.failure).isEqualTo(HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
       assertThat(end.link).isNull();
     }
   }

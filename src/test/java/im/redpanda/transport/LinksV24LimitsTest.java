@@ -3,22 +3,28 @@ package im.redpanda.transport;
 import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.SuiteId;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.HandshakeRejectedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.security.GeneralSecurityException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -40,13 +46,13 @@ class LinksV24LimitsTest {
   }
 
   /** The first message of a light client with one of these suites. */
-  private List<byte[]> hello(im.redpanda.crypto.SuiteId suite) throws GeneralSecurityException {
+  private List<byte[]> hello(SuiteId suite) throws GeneralSecurityException {
     try {
       return HandshakeV24.lightClient(
               TestEnvironments.environment(
                   nodes.speakers.verifier(), () -> new byte[32], () -> {}, suite))
           .start();
-    } catch (im.redpanda.transport.v24.HandshakeRejectedV24 e) {
+    } catch (HandshakeRejectedV24 e) {
       throw new IllegalStateException(e);
     }
   }
@@ -183,12 +189,51 @@ class LinksV24LimitsTest {
       assertThat(reached.await(20, TimeUnit.SECONDS)).isTrue();
 
       established.send(session.seal(FrameTypeV24.PING, new byte[0]));
+      // well before the gate gives up by itself
+      established.socket.setSoTimeout(5_000);
 
       assertThat(
               session.receive(established.next(session::accepts, session.minimumLength())).kind())
           .isEqualTo(EstablishedV24.Kind.PONG);
     } finally {
       release.countDown();
+    }
+  }
+
+  @Test
+  void aFailureOnAnEstablishedLinkIsNotCharged() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.limiter = burstOf(2);
+    Node a = nodes.node(settings);
+
+    try (RawClient established = new RawClient(a.port)) {
+      nodes.lightClient(established, List.of());
+      a.awaitLink();
+      established.send(new byte[] {0x7f, 0, 0, 0, 0});
+      assertThat(isClosed(established)).isTrue();
+    }
+
+    try (RawClient second = new RawClient(a.port)) {
+      nodes.lightClient(second, List.of());
+      assertThat(a.awaitLink().isEstablished()).isTrue();
+    }
+  }
+
+  @Test
+  void aDialledLinkThatFailsOnAMessageIsChargedToNobody() throws Exception {
+    Node a = nodes.node();
+    try (Logged log = new Logged(Level.WARN, LinkV24.class);
+        ServerSocket listening = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      Peer peer = new Peer("127.0.0.1", listening.getLocalPort());
+      a.context.getPeerList().add(peer);
+      a.redial(peer);
+      try (RawClient acceptor = new RawClient(listening.accept())) {
+        acceptor.send(new byte[] {0x7f, 0, 0, 0, 0});
+        assertThat(isClosed(acceptor)).isTrue();
+      }
+      await(() -> a.links.links().isEmpty() && a.links.waitingLinks() == 0);
+
+      assertThat(log.messages).isEmpty();
     }
   }
 }

@@ -21,21 +21,33 @@ class SourceRateLimiterChargeTest {
   }
 
   @Test
-  void takesOneTokenOfTheSourceAndNeverGoesBelowZero() {
-    SourceRateLimiter limiter = new SourceRateLimiter(3, 1, 16, clock::get);
+  void costsASourceWithoutTokensItsNextOnes() {
+    SourceRateLimiter limiter = new SourceRateLimiter(1, 1, 16, clock::get);
     InetAddress source = address("192.0.2.1");
 
-    limiter.charge(source);
     assertThat(limiter.tryAcquire(source)).isTrue();
-    assertThat(limiter.tryAcquire(source)).isTrue();
-    assertThat(limiter.tryAcquire(source)).isFalse();
-    limiter.charge(source);
     limiter.charge(source);
 
-    // one second brings one token back: no debt was built up
+    // the first second pays the debt, the second one brings the next token
+    clock.addAndGet(1_000_000_000L);
+    assertThat(limiter.tryAcquire(source)).isFalse();
     clock.addAndGet(1_000_000_000L);
     assertThat(limiter.tryAcquire(source)).isTrue();
-    assertThat(limiter.rejectedTotal()).isEqualTo(1);
+  }
+
+  @Test
+  void buildsUpADebtOfEightTokensAtMost() {
+    SourceRateLimiter limiter = new SourceRateLimiter(1, 1, 16, clock::get);
+    InetAddress source = address("192.0.2.1");
+
+    for (int i = 0; i < 30; i++) {
+      limiter.charge(source);
+    }
+
+    clock.addAndGet(8_000_000_000L);
+    assertThat(limiter.tryAcquire(source)).isFalse();
+    clock.addAndGet(1_000_000_000L);
+    assertThat(limiter.tryAcquire(source)).isTrue();
   }
 
   @Test

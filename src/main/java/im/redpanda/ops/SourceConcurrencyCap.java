@@ -64,7 +64,9 @@ public final class SourceConcurrencyCap<H> {
     /** Its IPv6 /64 was at its cap and acquired a new handle. */
     SOURCE_CAP,
     /** It was the oldest of the largest group: all handles together were at their cap. */
-    LARGEST_GROUP
+    LARGEST_GROUP,
+    /** It was an older one of the source or group of a handle a shared budget needed room for. */
+    OWN_GROUP
   }
 
   /**
@@ -111,7 +113,7 @@ public final class SourceConcurrencyCap<H> {
   /** Held handles per source. Guarded by {@code this}. */
   private final Map<SourceRateLimiter.Source, Integer> perSource = new HashMap<>();
 
-  /** All evictions, for either reason. Guarded by {@code this}. */
+  /** All evictions, for any reason. Guarded by {@code this}. */
   private long evicted;
 
   /** Evictions of the oldest handle overall. Guarded by {@code this}. */
@@ -199,7 +201,7 @@ public final class SourceConcurrencyCap<H> {
     } else if (openHandlesOf(held.key()) >= capOf(held.key())) {
       eviction = new Eviction<>(byKey.get(held.key()).getFirst(), EvictionReason.KEY_CAP);
     } else if (heldOfHandle.size() >= total) {
-      eviction = new Eviction<>(oldestOfLargestGroup(), EvictionReason.LARGEST_GROUP);
+      eviction = new Eviction<>(oldestOfLargestGroup(null), EvictionReason.LARGEST_GROUP);
     }
     if (eviction != null) {
       release(eviction.handle());
@@ -229,8 +231,11 @@ public final class SourceConcurrencyCap<H> {
     throw new IllegalStateException("no handle of " + held.source());
   }
 
-  /** The handle that gives way when all together are too many; at least one is held. */
-  private H oldestOfLargestGroup() {
+  /**
+   * The handle that gives way when all together are too many, never {@code keep}; null if no other
+   * one is held.
+   */
+  private H oldestOfLargestGroup(H keep) {
     H oldest = null;
     int mostOfKey = 0;
     int mostOfSource = 0;
@@ -238,7 +243,8 @@ public final class SourceConcurrencyCap<H> {
       int ofKey = openHandlesOf(entry.getValue().key());
       int ofSource = perSource.get(entry.getValue().source());
       // strictly more: on a tie the one seen first stays chosen, which is the oldest
-      if (ofKey > mostOfKey || (ofKey == mostOfKey && ofSource > mostOfSource)) {
+      if (entry.getKey().handle != keep
+          && (ofKey > mostOfKey || (ofKey == mostOfKey && ofSource > mostOfSource))) {
         oldest = entry.getKey().handle;
         mostOfKey = ofKey;
         mostOfSource = ofSource;
@@ -251,16 +257,43 @@ public final class SourceConcurrencyCap<H> {
    * Gives up the oldest held handle of the largest group, as a full total cap does: it is no longer
    * held and is returned; the caller should end it.
    *
-   * @return the evicted handle, or empty if no handle is held
+   * @param keep a handle that is not given up
+   * @return the evicted handle, or empty if no other handle is held
    */
-  public synchronized Optional<H> evictFromLargestGroup() {
-    if (heldOfHandle.isEmpty()) {
-      return Optional.empty();
+  public synchronized Optional<H> evictFromLargestGroup(H keep) {
+    return evict(oldestOfLargestGroup(keep));
+  }
+
+  /**
+   * Gives up the oldest handle of the source of {@code address}, or else of its IPv4 address or
+   * /48: it is no longer held and is returned; the caller should end it.
+   *
+   * @param keep a handle that is not given up
+   * @return the evicted handle, or empty if the group holds no other handle
+   */
+  public synchronized Optional<H> evictFromOwnGroup(InetAddress address, H keep) {
+    Held own = heldOf(address);
+    H ofGroup = null;
+    for (H handle : byKey.getOrDefault(own.key(), new ArrayDeque<>())) {
+      if (handle == keep) {
+        continue;
+      }
+      if (heldOfHandle.get(new Ref<>(handle)).source().equals(own.source())) {
+        return evict(handle);
+      }
+      if (ofGroup == null) {
+        ofGroup = handle;
+      }
     }
-    H handle = oldestOfLargestGroup();
-    release(handle);
-    evicted++;
-    return Optional.of(handle);
+    return evict(ofGroup);
+  }
+
+  private Optional<H> evict(H handle) {
+    if (handle != null) {
+      release(handle);
+      evicted++;
+    }
+    return Optional.ofNullable(handle);
   }
 
   /**
@@ -326,7 +359,7 @@ public final class SourceConcurrencyCap<H> {
     return byKey.size();
   }
 
-  /** How many handles have been evicted so far, for either reason. */
+  /** How many handles have been evicted so far, for any reason. */
   public synchronized long evictedTotal() {
     return evicted;
   }

@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.core.ServerContext;
 import im.redpanda.ops.SourceConcurrencyCap;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -125,7 +126,7 @@ class ConnectionHandlerCapsV24Test {
         ipv4(1000),
         largestSource.get(0),
         SourceConcurrencyCap.EvictionReason.LARGEST_GROUP);
-    assertThat(halfOpen.evictFromLargestGroup()).hasValue(largestSource.get(1));
+    assertThat(halfOpen.evictFromLargestGroup(null)).hasValue(largestSource.get(1));
   }
 
   @Test
@@ -158,5 +159,49 @@ class ConnectionHandlerCapsV24Test {
         lightClients, ipv4(1000), first.get(0), SourceConcurrencyCap.EvictionReason.LARGEST_GROUP);
     assertThat(lightClients.release(second.get(0))).isTrue();
     assertThat(lightClients.openHandles()).isEqualTo(127);
+  }
+
+  @Test
+  void theOwnGroupGivesUpTheSourcesOldestAndThenTheSlash48s() {
+    List<Object> neighbour = fill(halfOpen, 1, i -> ipv6(1, 2, 1));
+    List<Object> own = fill(halfOpen, 2, i -> ipv6(1, 1, i));
+    fill(halfOpen, 1, i -> ipv6(2, 1, 1));
+    Object newcomer = new Object();
+    assertThat(halfOpen.acquire(ipv6(1, 1, 9), newcomer)).isEmpty();
+
+    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(own.get(0));
+    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(own.get(1));
+    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(neighbour.get(0));
+    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).isEmpty();
+    assertThat(halfOpen.openHandles()).isEqualTo(2);
+  }
+
+  @Test
+  void theLargestGroupNeverGivesUpTheHandleToKeep() {
+    Object only = new Object();
+    assertThat(halfOpen.acquire(ipv4(1), only)).isEmpty();
+
+    assertThat(halfOpen.evictFromLargestGroup(only)).isEmpty();
+    assertThat(halfOpen.openHandles()).isOne();
+  }
+
+  @Test
+  void withTheSwitchOffTheHandlerKeepsTheCapOfProtocol23() {
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    context.setProtocol24(false);
+    SourceConcurrencyCap<HalfOpenConnection> own =
+        new ConnectionHandler(context, false).getHalfOpenHandshakeCap();
+
+    // neither a cap per /64 nor one on all together
+    for (int i = 0; i < ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48; i++) {
+      assertThat(own.acquire(ipv6(1, 1, i), handshake())).isEmpty();
+    }
+    for (int i = 0; i <= ConnectionHandler.INBOUND_HALF_OPEN_V24_TOTAL; i++) {
+      assertThat(own.acquire(ipv4(i + 1), handshake())).isEmpty();
+    }
+  }
+
+  private static HalfOpenConnection handshake() {
+    return new PeerInHandshake("192.0.2.1", null);
   }
 }

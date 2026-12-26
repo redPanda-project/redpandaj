@@ -49,8 +49,13 @@ public enum HandshakeFailureV24 {
   RECORD_FAILED,
   /** A delivered bundle with another fingerprint or {@code seq} than its ref. */
   BUNDLE_MISMATCH,
-  /** A bundle that is not valid, or not acceptable at this moment. */
+  /** A bundle that is not valid: its form, proof of work or signatures. */
   BUNDLE_REFUSED,
+  /**
+   * A bundle that is expired, superseded by a known one, or of a signature set the own policy does
+   * not accept.
+   */
+  BUNDLE_UNACCEPTABLE,
   /** The transcript signature is not that of every signing key of the bundle, and no other. */
   SIGNATURE_INVALID,
   /** The policy in force at the end of the handshake no longer accepts the suite. */
@@ -66,7 +71,13 @@ public enum HandshakeFailureV24 {
    */
   public boolean countsAgainstSource() {
     return switch (this) {
-      case NO_COMMON_SUITE, SUITE_NOT_ACCEPTED, REF_OUTDATED, INTERNAL_ERROR, ABORTED -> false;
+      case NO_COMMON_SUITE,
+          SUITE_NOT_ACCEPTED,
+          REF_OUTDATED,
+          BUNDLE_UNACCEPTABLE,
+          INTERNAL_ERROR,
+          ABORTED ->
+          false;
       default -> true;
     };
   }
