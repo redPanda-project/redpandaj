@@ -176,7 +176,9 @@ message ServerHello {
 //   - the policy is refused for its age (its epoch is below that of the receiver's policy, or below
 //     the lowest epoch the receiver accepts) and its epoch is also below the policy_epoch of the
 //     sender's hello.
-// Signatures are not checked if the policy is refused for its age or equals the one in force. Every
+// Signatures are judged only for a policy the receiver would otherwise apply, so not for one refused
+// for its age, one for another root profile or the one in force. Of another policy with the epoch of
+// the one in force, which is never applied, a receiver may judge the Ed25519 signature alone. Every
 // other outcome goes on under the receiver's own policy, for example: the receiver has this policy
 // already, it is for another root profile, it exceeds a size limit, or it cannot be stored.
 message PolicyOffer {
