@@ -614,7 +614,8 @@ class HandshakeV24PolicyTest {
 
     assertThat(wire.dialer.failure).isEqualTo(HandshakeFailureV24.NO_COMMON_SUITE);
     assertThat(count(wire.acceptor, POLICY_OFFER)).isZero();
-    assertThat(wire.dialer.handshake.appliedPolicy()).isFalse();
+    // a newer policy than the held one is in force, though not from this answer
+    assertThat(wire.dialer.handshake.appliedPolicy()).isTrue();
   }
 
   @Test

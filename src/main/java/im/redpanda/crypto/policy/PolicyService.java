@@ -105,6 +105,19 @@ public final class PolicyService implements PolicyView {
     return new PolicyResult(judge(candidate), candidate.epoch());
   }
 
+  /**
+   * Tries again to write a policy that is waiting to be stored, which puts it into effect. Blocks
+   * for the store.
+   *
+   * @return empty if none is waiting, otherwise {@code APPLIED} or {@code NOT_STORED}
+   */
+  public synchronized Optional<PolicyDecision> retryPending() {
+    if (pending == null) {
+      return Optional.empty();
+    }
+    return Optional.of(settle() ? PolicyDecision.APPLIED : PolicyDecision.NOT_STORED);
+  }
+
   private PolicyDecision judge(PolicyVerifier.Candidate candidate) {
     Optional<PolicyDecision> refused = verifier.refusedByHeader(candidate);
     if (refused.isPresent()) {

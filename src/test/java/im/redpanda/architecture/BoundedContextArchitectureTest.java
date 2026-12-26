@@ -4671,6 +4671,7 @@ class BoundedContextArchitectureTest {
                   "current()",
                   "equivocation()",
                   "provenEquivocation()",
+                  "retryPending()",
                   "signedPolicy()",
                   "storedPolicy()",
                   "storedRejection()",

@@ -30,6 +30,20 @@ class PacedPolicyStoreTest {
     store.save(new byte[] {3});
     assertThat(attempts).hasValue(2);
     assertThat(store.load()).hasValue(new byte[] {3});
+    // a write that succeeded ends the pause
+    store.save(new byte[] {4});
+    assertThat(attempts).hasValue(3);
+  }
+
+  @Test
+  void thePauseStartsWhenTheFailedWriteEnds() {
+    disk.duringSave = () -> nanos.addAndGet(PacedPolicyStore.PAUSE.toNanos());
+    disk.failSave = true;
+    assertThatThrownBy(() -> store.save(new byte[] {1})).isInstanceOf(PolicyStoreException.class);
+
+    disk.duringSave = () -> {};
+    disk.failSave = false;
+    assertThatThrownBy(() -> store.save(new byte[] {2})).isInstanceOf(PolicyStoreException.class);
   }
 
   @Test
