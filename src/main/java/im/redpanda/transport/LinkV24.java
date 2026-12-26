@@ -32,9 +32,10 @@ import org.apache.logging.log4j.Logger;
  *
  * <p><b>Threads.</b> The selector thread only moves bytes: it connects, reads and drains the write
  * queue. Everything that parses or computes is a task of this link, and the tasks of a link run one
- * after another on the workers of {@link LinksV24}; only they touch the handshake, the keys and the
- * frame reader. While a read is being processed the link does not read on, which bounds what it
- * buffers and slows the sender down.
+ * after another on the workers of {@link LinksV24} (its own ones once established or dialled, see
+ * {@link LinksV24#execute}); only they touch the handshake, the keys and the frame reader. While a
+ * read is being processed the link does not read on, which bounds what it buffers and slows the
+ * sender down.
  *
  * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}. A
  * link is established once the other side has authenticated this one too: the accepting side when
@@ -59,6 +60,10 @@ final class LinkV24 implements HalfOpenConnection {
 
   private final LinksV24 links;
   private final SocketChannel channel;
+
+  /** Where an accepted link comes from; null for a dialled one. */
+  private final InetAddress address;
+
   private final SourceRateLimiter.Source source;
   private final String aggregate;
   private final boolean dialer;
@@ -72,6 +77,9 @@ final class LinkV24 implements HalfOpenConnection {
   private final AtomicReference<State> state = new AtomicReference<>(State.HANDSHAKING);
 
   private volatile SelectionKey key;
+
+  /** Stays true after the link has closed. */
+  private volatile boolean wasEstablished;
 
   /** The tasks of this link; {@code running} while a worker has them. Guarded by itself. */
   private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
@@ -103,31 +111,19 @@ final class LinkV24 implements HalfOpenConnection {
 
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
-    this(links, channel, peer, ip, port, null, null);
+    this(links, channel, peer, ip, port, null);
   }
 
   /** A link this node has accepted from {@code address}. */
   LinkV24(LinksV24 links, SocketChannel channel, InetAddress address, int port) {
-    this(
-        links,
-        channel,
-        null,
-        address.getHostAddress(),
-        port,
-        SourceRateLimiter.sourceOf(address),
-        SourceRateLimiter.aggregateOf(address));
+    this(links, channel, null, address.getHostAddress(), port, address);
   }
 
   private LinkV24(
-      LinksV24 links,
-      SocketChannel channel,
-      Peer peer,
-      String ip,
-      int port,
-      SourceRateLimiter.Source source,
-      String aggregate) {
-    this.source = source;
-    this.aggregate = aggregate;
+      LinksV24 links, SocketChannel channel, Peer peer, String ip, int port, InetAddress address) {
+    this.address = address;
+    this.source = address == null ? null : SourceRateLimiter.sourceOf(address);
+    this.aggregate = address == null ? null : SourceRateLimiter.aggregateOf(address);
     this.links = links;
     this.channel = channel;
     this.dialer = peer != null;
@@ -154,7 +150,7 @@ final class LinkV24 implements HalfOpenConnection {
     if (connectPending) {
       registered.interestOps(SelectionKey.OP_CONNECT);
     } else if (dialer) {
-      submit(this::start, false);
+      submit(this::start);
     } else {
       registered.interestOps(SelectionKey.OP_READ);
     }
@@ -188,7 +184,7 @@ final class LinkV24 implements HalfOpenConnection {
       return;
     }
     selected.interestOps(0);
-    submit(this::start, false);
+    submit(this::start);
   }
 
   private void read(SelectionKey selected) throws IOException {
@@ -205,8 +201,7 @@ final class LinkV24 implements HalfOpenConnection {
     selected.interestOpsAnd(~SelectionKey.OP_READ);
     byte[] bytes = new byte[read];
     buffer.flip().get(bytes);
-    // the bound of the worker queue is for handshakes; an established link has one read at a time
-    submit(() -> received(bytes), isEstablished());
+    submit(() -> received(bytes));
   }
 
   private void flush(SelectionKey selected) throws IOException {
@@ -231,8 +226,8 @@ final class LinkV24 implements HalfOpenConnection {
   // ---------------------------------------------------------------------------------------------
   // tasks
 
-  /** Queues a task of this link; {@code force} skips the bound of the worker queue. */
-  private void submit(Runnable task, boolean force) {
+  /** Queues a task of this link. */
+  private void submit(Runnable task) {
     synchronized (tasks) {
       tasks.add(task);
       if (running) {
@@ -240,14 +235,11 @@ final class LinkV24 implements HalfOpenConnection {
       }
       running = true;
     }
-    if (!links.execute(this::runTask, force)) {
-      synchronized (tasks) {
-        running = false;
-      }
-      if (!force) {
-        close("worker queue full");
-      }
-    }
+    execute();
+  }
+
+  private void execute() {
+    links.execute(dialer || wasEstablished, this::runTask);
   }
 
   /** Runs one task and hands the link back to the pool if there is another one. */
@@ -273,10 +265,8 @@ final class LinkV24 implements HalfOpenConnection {
         more = !tasks.isEmpty();
         running = more;
       }
-      if (more && !links.execute(this::runTask, true)) {
-        synchronized (tasks) {
-          running = false;
-        }
+      if (more) {
+        execute();
       }
     }
   }
@@ -386,6 +376,7 @@ final class LinkV24 implements HalfOpenConnection {
     if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
       return false;
     }
+    wasEstablished = true;
     peerFingerprint = fingerprint;
     links.authenticated(this);
     if (peer != null) {
@@ -499,6 +490,10 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void giveUp(HandshakeRejectedV24 rejection) {
+    // an accepted link whose handshake is still running: it was a message of the other side
+    if (!dialer && established == null && rejection.failure().countsAgainstSource()) {
+      links.failedHandshake(this);
+    }
     close(rejection.failure().name());
   }
 
@@ -526,7 +521,7 @@ final class LinkV24 implements HalfOpenConnection {
         && now - lastPingNanos >= links.pingAfterNanos()
         && pingQueued.compareAndSet(false, true)) {
       // the timer only queues: it neither gets lost nor runs beside another task of this link
-      submit(this::ping, true);
+      submit(this::ping);
     }
   }
 
@@ -580,7 +575,7 @@ final class LinkV24 implements HalfOpenConnection {
     }
     // a task, so that a worker erases the keys, not this thread
     try {
-      submit(() -> {}, true);
+      submit(() -> {});
     } finally {
       // after the peer is released; the task comes first, so that an idle link is not seen to have
       // left the set while its task is still missing in the queue
@@ -606,6 +601,11 @@ final class LinkV24 implements HalfOpenConnection {
 
   boolean isDialer() {
     return dialer;
+  }
+
+  /** The address of an accepted link; null for a dialled one. */
+  InetAddress address() {
+    return address;
   }
 
   /** The source of an accepted link; null for a dialled one. */

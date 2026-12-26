@@ -61,7 +61,7 @@ final class LinkTestNodes implements AutoCloseable {
   static final class Settings24 {
     SuiteId[] suites = {L_H1};
     int workers = 2;
-    int workerQueue = 256;
+    int ownWorkers = 2;
     int writeQueueBytes = 256 * 1024;
     long tickMillis = 0;
     Runnable onKem = () -> {};
@@ -77,6 +77,10 @@ final class LinkTestNodes implements AutoCloseable {
     Consumer<ServerContext> production;
 
     Supplier<byte[]> nonces = () -> SecureRandoms.randomBytes(32);
+
+    /** The per-source limit of the node's handler; wide open unless a test needs it. */
+    SourceRateLimiter limiter = new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime);
+
     boolean ready = true;
     int sendBuffer;
 
@@ -104,8 +108,7 @@ final class LinkTestNodes implements AutoCloseable {
       context.setPort(port);
       context.setProtocol24(protocol24);
       handler =
-          new ConnectionHandler(
-              context, false, new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime)) {
+          new ConnectionHandler(context, false, settings.limiter) {
             @Override
             void releaseHalfOpen(HalfOpenConnection handle) {
               settings.onRelease.accept(handle);
@@ -140,7 +143,7 @@ final class LinkTestNodes implements AutoCloseable {
                 () -> Optional.of(speaker),
                 new LinksV24.Config(
                     settings.workers,
-                    settings.workerQueue,
+                    settings.ownWorkers,
                     settings.writeQueueBytes,
                     settings.tickMillis,
                     1_000,
