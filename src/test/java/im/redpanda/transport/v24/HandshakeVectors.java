@@ -114,7 +114,7 @@ final class HandshakeVectors {
     byte[] nonce = hex(own, "nonce");
     HandshakeV24.Environment environment =
         new HandshakeV24.Environment(
-            REGISTRY, () -> view, bundles, nonce::clone, new FixedKem(inputs));
+            REGISTRY, Handshakes.fixed(() -> view), bundles, nonce::clone, new FixedKem(inputs));
     if (own.get("bundle").isJsonNull()) {
       return HandshakeV24.lightClient(environment);
     }

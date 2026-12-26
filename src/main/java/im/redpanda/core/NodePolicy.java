@@ -151,7 +151,7 @@ public final class NodePolicy {
   }
 
   /** The policy in effect now as one fixed state, for a whole handshake. */
-  public PolicyView current() {
+  public AppliedPolicy current() {
     return service.current();
   }
 

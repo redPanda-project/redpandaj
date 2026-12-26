@@ -25,8 +25,12 @@ public enum HandshakeFailureV24 {
   BAD_POLICY_EPOCH,
   BAD_LISTEN_PORT,
   BAD_CLIENT_TYPE,
-  /** The handshake would need a retry. */
-  RETRY_NEEDED,
+  /** A second retry, or a hello after a retry that does not repeat what the one before it said. */
+  BAD_RETRY,
+  /** An {@code Alert} with a code this build does not know. */
+  BAD_ALERT,
+  /** A policy the other side sent that it is to blame for. */
+  POLICY_REJECTED,
   /** A KEM public key or ciphertext of the wrong length. */
   KEM_WRONG_LENGTH,
   KEM_INVALID_KEY,

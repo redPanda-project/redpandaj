@@ -4,6 +4,8 @@ import im.redpanda.core.NodePolicy;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.crypto.policy.AppliedPolicy;
+import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.suite.HandshakeLimits;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceRateLimiter;
@@ -163,8 +165,23 @@ final class LinksV24 {
     Optional<HandshakeV24.Environment> shared =
         Optional.of(
             new HandshakeV24.Environment(
-                serverContext.getSuiteRegistry(), policy::current, bundles, nonces));
+                serverContext.getSuiteRegistry(), policiesOf(policy), bundles, nonces));
     return () -> shared;
+  }
+
+  private static HandshakeV24.Policies policiesOf(NodePolicy policy) {
+    return new HandshakeV24.Policies() {
+      @Override
+      public HandshakeV24.Held current() {
+        AppliedPolicy current = policy.current();
+        return new HandshakeV24.Held(current, current::signedPolicy);
+      }
+
+      @Override
+      public PolicyResult accept(byte[] signedPolicy) {
+        return policy.accept(signedPolicy);
+      }
+    };
   }
 
   private static ThreadFactory daemons(String prefix) {

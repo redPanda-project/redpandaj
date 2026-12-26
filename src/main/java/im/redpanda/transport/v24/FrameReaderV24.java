@@ -35,6 +35,12 @@ public final class FrameReaderV24 {
     boolean type(byte type);
   }
 
+  /** The smallest acceptable length by type: plaintext frames may stand between encrypted ones. */
+  @FunctionalInterface
+  public interface MinimumLength {
+    int of(byte type);
+  }
+
   private ByteBuffer buffer = ByteBuffer.allocate(0);
   private int start;
   private HandshakeFailureV24 failure;
@@ -65,6 +71,12 @@ public final class FrameReaderV24 {
    * @throws HandshakeRejectedV24 if the header is not acceptable; the reader stays unusable
    */
   public Optional<Frame> next(Accepts accepts, int minimumLength) throws HandshakeRejectedV24 {
+    return next(accepts, type -> minimumLength);
+  }
+
+  /** As {@link #next(Accepts, int)}, with the smallest length given by the type. */
+  public Optional<Frame> next(Accepts accepts, MinimumLength minimumLength)
+      throws HandshakeRejectedV24 {
     if (failure != null) {
       throw new HandshakeRejectedV24(failure);
     }
@@ -79,7 +91,7 @@ public final class FrameReaderV24 {
     if (length > FrameTypeV24.maxLength(type)) {
       throw reject(HandshakeFailureV24.FRAME_TOO_LONG);
     }
-    if (length < minimumLength) {
+    if (length < minimumLength.of(type)) {
       throw reject(HandshakeFailureV24.FRAME_TOO_SHORT);
     }
     if (buffered() - HEADER_LENGTH < length) {

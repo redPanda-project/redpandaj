@@ -244,7 +244,7 @@ class HandshakeKeysV24Test {
         };
     return new HandshakeV24.Environment(
         Handshakes.REGISTRY,
-        policy,
+        Handshakes.fixed(policy),
         party.bundles,
         () -> {
           if (source.equals(side + " nonce")) {
@@ -386,7 +386,7 @@ class HandshakeKeysV24Test {
         HandshakeV24.dialer(
             new HandshakeV24.Environment(
                 Handshakes.REGISTRY,
-                () -> dialer.policy,
+                Handshakes.fixed(() -> dialer.policy),
                 dialer.bundles,
                 Handshakes::randomNonce,
                 ops),
@@ -394,7 +394,11 @@ class HandshakeKeysV24Test {
             1),
         HandshakeV24.acceptor(
             new HandshakeV24.Environment(
-                Handshakes.REGISTRY, () -> acceptor.policy, acceptor.bundles, acceptorNonces, ops),
+                Handshakes.REGISTRY,
+                Handshakes.fixed(() -> acceptor.policy),
+                acceptor.bundles,
+                acceptorNonces,
+                ops),
             acceptor.speaker));
   }
 

@@ -18,6 +18,13 @@ final class TranscriptV24 {
     frames.writeBytes(HandshakeCodecV24.frame(type, body));
   }
 
+  /** After a retry the first {@code ClientHello}, all there is so far, stands as its hash. */
+  void retry(Kdf kdf) {
+    byte[] hash = hash(kdf);
+    frames.reset();
+    frames.writeBytes(hash);
+  }
+
   /** {@code TH}: the hash of the suite over everything appended so far. */
   byte[] hash(Kdf kdf) {
     return kdf.hash(bytes());

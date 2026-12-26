@@ -48,7 +48,7 @@ final class KeyedWire {
             HandshakeV24.acceptor(
                 new HandshakeV24.Environment(
                     Handshakes.REGISTRY,
-                    () -> acceptor.policy,
+                    acceptor.policies(),
                     acceptor.bundles,
                     Handshakes::randomNonce,
                     seeing),

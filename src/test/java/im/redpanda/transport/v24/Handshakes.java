@@ -12,6 +12,10 @@ import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.crypto.identity.VerifiedBundle;
+import im.redpanda.crypto.policy.AppliedPolicy;
+import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyResult;
+import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.suite.LinkSuite;
@@ -47,6 +51,10 @@ final class Handshakes {
 
   /** A policy view that accepts exactly these LINK suites, in this order. */
   static PolicyView view(List<SuiteId> suites) {
+    return view(suites, 7);
+  }
+
+  static PolicyView view(List<SuiteId> suites, long epoch) {
     return new PolicyView() {
       @Override
       public SuiteState stateOf(SuiteId suite) {
@@ -80,12 +88,43 @@ final class Handshakes {
 
       @Override
       public long epoch() {
-        return 7;
+        return epoch;
       }
 
       @Override
       public boolean testnetRoot() {
         return true;
+      }
+    };
+  }
+
+  /** A policy that stays as {@code view} says, whatever the other side sends. */
+  static HandshakeV24.Policies fixed(Supplier<PolicyView> view) {
+    return new HandshakeV24.Policies() {
+      @Override
+      public HandshakeV24.Held current() {
+        return new HandshakeV24.Held(view.get(), () -> new byte[0]);
+      }
+
+      @Override
+      public PolicyResult accept(byte[] signedPolicy) {
+        return new PolicyResult(PolicyDecision.SAME, 0);
+      }
+    };
+  }
+
+  /** The policy of a real service, as a node has it. */
+  static HandshakeV24.Policies of(PolicyService service) {
+    return new HandshakeV24.Policies() {
+      @Override
+      public HandshakeV24.Held current() {
+        AppliedPolicy current = service.current();
+        return new HandshakeV24.Held(current, current::signedPolicy);
+      }
+
+      @Override
+      public PolicyResult accept(byte[] signedPolicy) {
+        return service.accept(signedPolicy);
       }
     };
   }
@@ -121,6 +160,10 @@ final class Handshakes {
     final TestSpeakers speakers;
     IdentitySpeaker speaker;
     PolicyView policy;
+
+    /** Instead of {@link #policy}, if set. */
+    PolicyService service;
+
     boolean acceptsSigSet = true;
     final BundleVerifier bundles;
     final CountingKem kem = new CountingKem();
@@ -129,12 +172,18 @@ final class Handshakes {
       this.speakers = speakers;
       this.speaker = speaker;
       this.policy = view(List.of(suites));
-      this.bundles = speakers.verifier(algIds -> acceptsSigSet);
+      this.bundles =
+          speakers.verifier(
+              algIds -> service == null ? acceptsSigSet : service.current().acceptsSigSet(algIds));
+    }
+
+    HandshakeV24.Policies policies() {
+      return service == null ? fixed(() -> policy) : Handshakes.of(service);
     }
 
     HandshakeV24.Environment environment() {
-      Supplier<PolicyView> current = () -> policy;
-      return new HandshakeV24.Environment(REGISTRY, current, bundles, Handshakes::randomNonce, kem);
+      return new HandshakeV24.Environment(
+          REGISTRY, policies(), bundles, Handshakes::randomNonce, kem);
     }
 
     /** Makes the bundle of the other side known, as an earlier handshake would have. */
@@ -192,7 +241,7 @@ final class Handshakes {
         while (true) {
           var next =
               link == null
-                  ? reader.next(handshake::accepts, handshake.minimumLength())
+                  ? reader.next(handshake::accepts, handshake::minimumLength)
                   : reader.next(link::accepts, link.minimumLength());
           if (next.isEmpty()) {
             return;

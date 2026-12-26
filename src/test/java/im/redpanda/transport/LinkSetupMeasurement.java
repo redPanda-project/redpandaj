@@ -152,7 +152,7 @@ class LinkSetupMeasurement {
     }
     while (handshake.established().isEmpty()) {
       for (byte[] frame :
-          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()))) {
+          handshake.receive(client.next(handshake::accepts, handshake::minimumLength))) {
         client.send(frame);
       }
     }

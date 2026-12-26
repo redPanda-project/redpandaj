@@ -335,7 +335,7 @@ final class LinkV24 implements HalfOpenConnection {
   private boolean processNextFrame() throws GeneralSecurityException {
     Optional<FrameReaderV24.Frame> next =
         established == null
-            ? reader.next(handshake::accepts, handshake.minimumLength())
+            ? reader.next(handshake::accepts, handshake::minimumLength)
             : reader.next(established::accepts, established.minimumLength());
     if (next.isEmpty()) {
       return false;

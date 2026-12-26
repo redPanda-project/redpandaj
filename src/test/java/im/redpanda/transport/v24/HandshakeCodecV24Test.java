@@ -146,7 +146,19 @@ class HandshakeCodecV24Test {
   void serverHelloValueRules() throws HandshakeRejectedV24 {
     decodeServerHello(server().build().toByteArray());
 
-    rejectsServer(server().setRetry(true), HandshakeFailureV24.RETRY_NEEDED);
+    // a retry selects another offered suite than the one of the key share, without a ciphertext
+    rejectsServer(server().setRetry(true), HandshakeFailureV24.BAD_SELECTED_SUITE);
+    rejectsServer(
+        server().setRetry(true).setSelectedSuite(H2).addSuites(H2),
+        HandshakeFailureV24.KEM_WRONG_LENGTH);
+    decodeServerHello(
+        server()
+            .setRetry(true)
+            .setSelectedSuite(H2)
+            .addSuites(H2)
+            .clearKemCiphertext()
+            .build()
+            .toByteArray());
     rejectsServer(server().setNonce(bytes(31)), HandshakeFailureV24.BAD_NONCE);
     rejectsServer(server().setPolicyEpoch(0), HandshakeFailureV24.BAD_POLICY_EPOCH);
     // offered, but not the suite of the key share
@@ -337,7 +349,7 @@ class HandshakeCodecV24Test {
     byte[] hello = server().build().toByteArray();
 
     decodeServerHello(with(hello, "3000"));
-    rejects(() -> decodeServerHello(with(hello, "3001")), HandshakeFailureV24.RETRY_NEEDED);
+    rejects(() -> decodeServerHello(with(hello, "3001")), HandshakeFailureV24.BAD_SELECTED_SUITE);
   }
 
   @Test
@@ -408,7 +420,7 @@ class HandshakeCodecV24Test {
 
   private static HandshakeCodecV24.Answer decodeServerHello(byte[] body)
       throws HandshakeRejectedV24 {
-    return HandshakeCodecV24.decodeServerHello(body, List.of(H1, H2), CIPHERTEXT_LENGTH);
+    return HandshakeCodecV24.decodeServerHello(body, List.of(H1, H2), H1, CIPHERTEXT_LENGTH);
   }
 
   private static void accepts(ClientHello.Builder hello) throws HandshakeRejectedV24 {
