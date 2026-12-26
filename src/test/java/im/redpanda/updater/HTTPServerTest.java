@@ -3,13 +3,14 @@ package im.redpanda.updater;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
+import im.redpanda.ops.Log;
 import java.io.File;
-import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -25,6 +26,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -151,12 +153,11 @@ class HTTPServerTest {
   }
 
   /**
-   * TD129. {@code run()} caught the bind {@link IOException} with an empty body (the logging was
-   * commented out), so a port-8081 conflict — a second node on the host, a leftover JVM — left the
-   * endpoint dead with nothing in the log to say so.
+   * TD129. An occupied port must not go unnoticed: exactly one line at WARN or above, which names
+   * the port and the setting, and no stack trace.
    */
   @Test
-  void logsTheBindFailure() throws Exception {
+  void logsTheBindFailureInOneLine() throws Exception {
     List<LogEvent> events = new CopyOnWriteArrayList<>();
     LoggerContext logContext = (LoggerContext) LogManager.getContext(false);
     AbstractAppender appender =
@@ -167,11 +168,13 @@ class HTTPServerTest {
           }
         };
     appender.start();
-    org.apache.logging.log4j.core.config.LoggerConfig loggerConfig =
-        new org.apache.logging.log4j.core.config.LoggerConfig(
-            HTTPServer.class.getName(), Level.ALL, true);
-    loggerConfig.addAppender(appender, Level.ALL, null);
-    logContext.getConfiguration().addLogger(HTTPServer.class.getName(), loggerConfig);
+    // Log too: Log.sentry(e) writes a line of its own
+    List<String> loggers = List.of(HTTPServer.class.getName(), Log.class.getName());
+    for (String name : loggers) {
+      LoggerConfig loggerConfig = new LoggerConfig(name, Level.ALL, true);
+      loggerConfig.addAppender(appender, Level.ALL, null);
+      logContext.getConfiguration().addLogger(name, loggerConfig);
+    }
     logContext.updateLoggers();
 
     try (ServerSocket occupied = new ServerSocket(0)) {
@@ -179,16 +182,18 @@ class HTTPServerTest {
       httpServer.run();
 
       assertEquals(-1, httpServer.boundPort(), "the endpoint must not claim to be listening");
+      List<LogEvent> reported =
+          events.stream().filter(e -> e.getLevel().isMoreSpecificThan(Level.WARN)).toList();
+      assertEquals(1, reported.size(), "one line, events: " + reported);
+      LogEvent line = reported.get(0);
+      assertEquals(Level.ERROR, line.getLevel());
+      assertNull(line.getThrown(), "no stack trace");
+      String message = line.getMessage().getFormattedMessage();
       assertTrue(
-          events.stream()
-              .anyMatch(
-                  e ->
-                      e.getLevel() == Level.ERROR
-                          && e.getMessage().getFormattedMessage().contains("could not be bound")
-                          && e.getThrown() instanceof IOException),
-          "the bind failure must be logged with its exception, events: " + events);
+          message.contains("port " + occupied.getLocalPort() + " could not be bound"), message);
+      assertTrue(message.contains("REDPANDA_HTTP_PORT"), message);
     } finally {
-      logContext.getConfiguration().removeLogger(HTTPServer.class.getName());
+      loggers.forEach(logContext.getConfiguration()::removeLogger);
       logContext.updateLoggers();
       appender.stop();
     }

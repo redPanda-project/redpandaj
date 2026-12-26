@@ -128,4 +128,14 @@ class SettingsKnownNodesTest {
     assertEquals(Settings.DEFAULT_MIN_CONNECTIONS, Settings.parseMinConnections("-3"));
     assertEquals(3, Settings.parseMinConnections(" 3 "));
   }
+
+  @Test
+  void httpPortFallsBackToTheDefaultForAnythingUnusable() {
+    assertEquals(8081, Settings.parseHttpPort(null));
+    assertEquals(8081, Settings.parseHttpPort("  "));
+    assertEquals(8081, Settings.parseHttpPort("http"));
+    assertEquals(8081, Settings.parseHttpPort("0"));
+    assertEquals(8081, Settings.parseHttpPort("65536"));
+    assertEquals(8090, Settings.parseHttpPort(" 8090 "));
+  }
 }
