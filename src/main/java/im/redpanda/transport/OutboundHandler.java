@@ -19,6 +19,7 @@ public class OutboundHandler extends Thread {
   long lastAddedKnownNodes;
   private final PeerList peerList;
   private final ServerContext serverContext;
+  private static final RepeatedFailureReport failures = new RepeatedFailureReport();
 
   public OutboundHandler(ServerContext serverContext) {
     this.peerList = serverContext.getPeerList();
@@ -85,13 +86,15 @@ public class OutboundHandler extends Thread {
       return false;
     }
 
-    Node byKademliaId = Node.getByKademliaId(serverContext, peer.getKademliaId());
-
-    int retries = 0;
-    if (byKademliaId != null) {
-      retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
-      peer.retries = retries;
-      // todo if retries to high disconnect?
+    try {
+      Node byKademliaId = Node.getByKademliaId(serverContext, peer.getKademliaId());
+      if (byKademliaId != null) {
+        peer.retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
+        // todo if retries to high disconnect?
+      }
+    } catch (RuntimeException | Error e) {
+      // the retry count is only bookkeeping; the dial itself must still happen
+      failures.failed("node lookup of " + peer.ip + ":" + peer.port, e);
     }
 
     if (links != null) {
@@ -303,18 +306,14 @@ public class OutboundHandler extends Thread {
 
       // System.out.println("Peers: " + PeerList.size());
 
-      if (peerList.size() < 5) {
-        reseed();
-      }
-
-      if (!runOnce()) {
+      if (!round()) {
         continue;
       }
 
       try {
         allowInterrupt = true;
 
-        sleep(1000 + SecureRandoms.nextInt(3000));
+        pauseBetweenRounds();
 
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
@@ -322,6 +321,31 @@ public class OutboundHandler extends Thread {
         allowInterrupt = false;
       }
     }
+  }
+
+  /** The wait after a round; package-private so tests can run the loop without it. */
+  void pauseBetweenRounds() throws InterruptedException {
+    sleep(1000 + SecureRandoms.nextInt(3000));
+  }
+
+  /**
+   * One round that survives errors; package-private for tests.
+   *
+   * @return false if the list could not be sorted and the pass was skipped
+   */
+  boolean round() {
+    boolean sorted = true;
+    try {
+      if (peerList.size() < 5) {
+        reseed();
+      }
+      sorted = runOnce();
+    } catch (Throwable e) {
+      // an error must not end the thread: nothing would be dialled again
+      failures.failed("outbound round", e);
+    }
+    failures.endRound();
+    return sorted;
   }
 
   /**
@@ -524,7 +548,14 @@ public class OutboundHandler extends Thread {
 
         Log.put("try to connect to new node: " + peer.ip + ":" + peer.port, 150);
 
-        boolean success = connectTo(serverContext, peer);
+        boolean success;
+        try {
+          success = connectTo(serverContext, peer);
+        } catch (Throwable e) {
+          // one bad peer must not keep the ones behind it from being dialled
+          failures.failed("dial of " + peer.ip + ":" + peer.port, e);
+          success = false;
+        }
         actCons++;
         newConnections++;
         if (!success) {
