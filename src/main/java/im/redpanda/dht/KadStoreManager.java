@@ -115,6 +115,7 @@ public class KadStoreManager {
 
             if (c.getTimestamp() < currTime - keepTime) {
               kademliaIds.add(c.getId());
+              // entries.remove(c.getId());
               size -= c.getContent().length;
             }
           }

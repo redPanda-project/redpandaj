@@ -110,6 +110,10 @@ public class KadContent {
     return content;
   }
 
+  public void setContent(byte[] content) {
+    this.content = content;
+  }
+
   public byte[] getSignature() {
     if (signature == null) {
       throw new RuntimeException("this content was not signed, signature is null!");
