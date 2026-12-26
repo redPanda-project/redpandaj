@@ -25,10 +25,14 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -88,7 +92,8 @@ class LinksV24EarlyFramesTest {
 
       await(() -> link.pingsReceived() == 3 && link.pongsReceived() == 2);
       assertThat(dialer.next().kind()).isEqualTo(EstablishedV24.Kind.PING);
-      for (int i = 0; i < 3; i++) {
+      // one PONG for the two held PINGs, one for the third
+      for (int i = 0; i < 2; i++) {
         assertThat(dialer.next().kind()).isEqualTo(EstablishedV24.Kind.PONG);
       }
       // every frame before has used its counter, so this one opens
@@ -180,6 +185,165 @@ class LinksV24EarlyFramesTest {
       assertThat(link.peerFingerprint()).isPresent();
       assertThat(link.pingsReceived()).isOne();
       assertThat(log.messages).anyMatch(line -> line.endsWith("closed: RECORD_FAILED"));
+    }
+  }
+
+  @Test
+  void allHeldPingsGetOnePong() throws Exception {
+    Node node = nodes.node();
+    try (HandDialer dialer = new HandDialer(node, nodes.speakers.node().speaker())) {
+      byte[][] pings = new byte[3000][];
+      for (int i = 0; i < pings.length; i++) {
+        pings[i] = dialer.seal(FrameTypeV24.PING, 0);
+      }
+      dialer.sendFlightWith(pings);
+      byte[] bundle = dialer.takeNeedBundle();
+      LinkV24 link = node.links.links().get(0);
+
+      dialer.send(bundle);
+
+      assertThat(dialer.next().kind()).isEqualTo(EstablishedV24.Kind.PING);
+      assertThat(dialer.next().kind()).isEqualTo(EstablishedV24.Kind.PONG);
+      assertThat(link.pingsReceived()).isEqualTo(pings.length);
+      dialer.client.socket.setSoTimeout(500);
+      assertThatThrownBy(() -> dialer.client.socket.getInputStream().read())
+          .isInstanceOf(SocketTimeoutException.class);
+    }
+  }
+
+  /**
+   * Held PONGs, of 21 bytes each: 391 of them are the first 8 KiB. The node reads its clock for
+   * each, on the thread that takes it.
+   */
+  @Test
+  void heldFramesAreTakenInPortionsAndTheRestOnTheOwnWorkers() throws Exception {
+    HeldPongs held = new HeldPongs();
+    try (HandDialer dialer = held.dialer) {
+      // a task of another link, queued while the second portion is taken
+      held.at(
+          400,
+          () ->
+              held.node.links.execute(
+                  true, () -> held.seenByAnotherTask.add(held.link.pongsReceived())));
+
+      held.dialer.send(held.bundle);
+
+      await(() -> held.link.pongsReceived() == HeldPongs.COUNT);
+      assertThat(held.seenByAnotherTask).containsExactly(2 * 391L);
+      assertThat(held.threads.get(390L)).startsWith("link24-worker-");
+      assertThat(held.threads.get(391L)).startsWith("link24-own-");
+      assertThat(held.threads.get(HeldPongs.COUNT - 1L)).startsWith("link24-own-");
+    }
+  }
+
+  /** Within a portion, and between two while the task for the rest is queued. */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void closingDropsTheHeldFramesThatAreLeft(boolean withinAPortion) throws Exception {
+    HeldPongs held = new HeldPongs();
+    try (HandDialer dialer = held.dialer) {
+      Runnable close = () -> held.link.close("test");
+      held.at(400, withinAPortion ? close : () -> held.node.links.execute(true, close));
+
+      held.dialer.send(held.bundle);
+
+      await(() -> held.node.links.links().isEmpty());
+      Object session = field(held.link, "established");
+      await(() -> TestEnvironments.heldCapacity(session) == 0);
+      assertThat(held.link.pongsReceived()).isEqualTo(withinAPortion ? 401 : 2 * 391);
+    }
+  }
+
+  /** A link that has been sent held frames and waits for the bundle. */
+  private final class HeldPongs {
+    static final int COUNT = 3000;
+
+    final Node node;
+    final HandDialer dialer;
+    final byte[] bundle;
+    final LinkV24 link;
+    final Map<Long, String> threads = new ConcurrentHashMap<>();
+    final List<Long> seenByAnotherTask = new CopyOnWriteArrayList<>();
+    private final Map<Long, Runnable> actions = new ConcurrentHashMap<>();
+    private volatile LinkV24 watched;
+
+    HeldPongs() throws Exception {
+      Settings24 settings = new Settings24();
+      settings.ownWorkers = 1;
+      settings.onClock = this::onClock;
+      node = nodes.node(settings);
+      dialer = new HandDialer(node, nodes.speakers.node().speaker());
+      byte[][] pongs = new byte[COUNT][];
+      for (int i = 0; i < COUNT; i++) {
+        pongs[i] = dialer.seal(FrameTypeV24.PONG, 0);
+      }
+      dialer.sendFlightWith(pongs);
+      bundle = dialer.takeNeedBundle();
+      link = node.links.links().get(0);
+      watched = link;
+    }
+
+    /** Runs once, while the frame behind this many PONGs is taken. */
+    void at(long pongs, Runnable action) {
+      actions.put(pongs, action);
+    }
+
+    private void onClock() {
+      String thread = Thread.currentThread().getName();
+      if (watched == null || !thread.startsWith("link24-")) {
+        return;
+      }
+      long pongs = watched.pongsReceived();
+      threads.put(pongs, thread);
+      Runnable action = actions.remove(pongs);
+      if (action != null) {
+        action.run();
+      }
+    }
+  }
+
+  private static Object field(Object owner, String name) throws ReflectiveOperationException {
+    var field = owner.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(owner);
+  }
+
+  @Test
+  void theDeadlineEndsTheWaitForTheBundle() throws Exception {
+    Node node = nodes.node();
+    try (HandDialer dialer = new HandDialer(node, nodes.speakers.node().speaker());
+        Logged log = new Logged(Level.DEBUG, LinkV24.class)) {
+      dialer.sendFlightWith(dialer.seal(FrameTypeV24.PING, 0), dialer.seal(UNKNOWN, 30_000));
+      dialer.takeNeedBundle();
+      LinkV24 link = node.links.links().get(0);
+      Object handshake = field(link, "handshake");
+      await(() -> TestEnvironments.heldCapacity(handshake) >= 30_000);
+      assertThat(node.halfOpen()).isOne();
+
+      nodes.advance(Duration.ofSeconds(11));
+      node.links.tick();
+
+      assertThat(dialer.client.closedByNode()).isTrue();
+      await(() -> node.links.links().isEmpty());
+      assertThat(node.halfOpen()).isZero();
+      await(() -> TestEnvironments.heldCapacity(handshake) == 0);
+      assertThat(log.messages).anyMatch(line -> line.contains("not finished in time"));
+    }
+  }
+
+  /** The limits of a held frame are judged at its header, like those of any other. */
+  @ParameterizedTest
+  @CsvSource({"5, FRAME_TOO_SHORT", "61440, FRAME_TOO_LONG"})
+  void aHeldFrameKeepsToTheLimitsOfItsType(int length, String reason) throws Exception {
+    Node node = nodes.node();
+    try (HandDialer dialer = new HandDialer(node, nodes.speakers.node().speaker());
+        Logged log = new Logged(Level.DEBUG, LinkV24.class)) {
+      dialer.sendFlightWith(ByteBuffer.allocate(5).put(FrameTypeV24.PING).putInt(length).array());
+      dialer.takeNeedBundle();
+
+      assertThat(dialer.client.closedByNode()).isTrue();
+      await(() -> node.links.links().isEmpty());
+      assertThat(log.messages).anyMatch(line -> line.endsWith("closed: " + reason));
     }
   }
 

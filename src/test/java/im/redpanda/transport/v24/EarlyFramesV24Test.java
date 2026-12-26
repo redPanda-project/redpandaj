@@ -124,6 +124,19 @@ class EarlyFramesV24Test {
   }
 
   @Test
+  void closingAnEstablishedSideReleasesTheBuffer() {
+    Wire wire = wire(alice());
+    wire.run();
+    EarlyFramesV24 held = held(wire.acceptor.handshake);
+    held.add(new FrameReaderV24.Frame(PING, new byte[16]));
+    assertThat(held.capacity()).isEqualTo(21);
+
+    wire.acceptor.link.close();
+
+    assertThat(held.capacity()).isZero();
+  }
+
+  @Test
   void theBufferGrowsWithWhatArrivesUpToTheLimit() {
     EarlyFramesV24 frames = new EarlyFramesV24();
     assertThat(frames.capacity()).isZero();

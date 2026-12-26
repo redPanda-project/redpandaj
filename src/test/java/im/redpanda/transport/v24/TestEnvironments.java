@@ -62,4 +62,18 @@ public final class TestEnvironments {
     return new HandshakeV24.Environment(
         Protocol24Suites.registry(), Handshakes.fixed(() -> view), bundles, nonces, observed);
   }
+
+  /**
+   * The size of the buffer for held frames of a {@link HandshakeV24} or of the {@link
+   * EstablishedV24} it has become.
+   */
+  public static int heldCapacity(Object side) {
+    try {
+      var field = side.getClass().getDeclaredField("earlyFrames");
+      field.setAccessible(true);
+      return ((EarlyFramesV24) field.get(side)).capacity();
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
 }

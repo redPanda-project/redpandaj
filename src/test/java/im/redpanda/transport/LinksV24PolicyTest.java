@@ -156,10 +156,13 @@ class LinksV24PolicyTest {
                     frame,
                     body -> clientHello(body).clearSuites().addSuites(0x0111).build().toByteArray())
                 : frame;
-    try (Logged logged = new Logged(Level.DEBUG, LinkV24.class)) {
+    try (Logged logged = new Logged(Level.DEBUG, LinkV24.class);
+        Logged warnings = new Logged(Level.WARN, LinksV24.class)) {
       Peer peer = dial(from, relay.port());
       awaitFailed(from, to, peer);
       assertThat(logged.messages).anyMatch(line -> line.endsWith("closed: RECORD_FAILED"));
+      // a failure other than the missing suite says nothing about suites
+      assertThat(warnings.messages).isEmpty();
 
       relay.pass();
       from.node.redial(peer);
@@ -325,6 +328,67 @@ class LinksV24PolicyTest {
     assertThat(from.service.epoch()).isEqualTo(3);
     assertThat(peer.retries).isEqualTo(4);
     assertThat(known.incrRetry("127.0.0.1", to.node.port)).isEqualTo(5);
+  }
+
+  @Test
+  void aPolicyThatAnotherConnectionAppliedSparesTheDialToo() {
+    Side from = new Side(1, H1_ONLY);
+    Side to = new Side(3, H2_ONLY);
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+    relayTo(to);
+    // the same policy gets there first, after the handshake of this dial has begun
+    relay.change =
+        (toAcceptor, frame, back) -> {
+          if (frame[0] == ALERT) {
+            from.service.accept(to.service.signedPolicy());
+          }
+          return frame;
+        };
+    try (Logged warnings = new Logged(Level.WARN, LinksV24.class)) {
+      Peer peer = dialAfterFourFailures(from, relay.port(), id, known);
+      awaitFailed(from, to, peer);
+
+      assertThat(from.service.epoch()).isEqualTo(3);
+      assertThat(peer.retries).isEqualTo(4);
+      assertThat(known.incrRetry("127.0.0.1", relay.port())).isEqualTo(5);
+      assertThat(warnings.messages).isEmpty();
+    }
+  }
+
+  @Test
+  void theAttemptOfADialIsTakenBackOnceAndOnlyWhereItWasCounted() {
+    Side from = new Side(1, H1_FIRST);
+    Side to = new Side(3, H1_FIRST);
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+    known.addConnectionPoint("127.0.0.2", 1);
+    known.incrRetry("127.0.0.2", 1);
+    known.incrRetry("127.0.0.2", 1);
+    relayTo(to);
+    // the offer arrives and further frames of the handshake follow before it fails
+    int[] afterTheOffer = {0};
+    boolean[] offered = {false};
+    relay.change =
+        (toAcceptor, frame, back) -> {
+          if (toAcceptor) {
+            return frame;
+          }
+          if (frame[0] == POLICY_OFFER) {
+            offered[0] = true;
+          } else if (offered[0] && ++afterTheOffer[0] == 3) {
+            frame[frame.length - 1] ^= 1;
+          }
+          return frame;
+        };
+    Peer peer = dialAfterFourFailures(from, relay.port(), id, known);
+    awaitFailed(from, to, peer);
+
+    assertThat(afterTheOffer[0]).isGreaterThanOrEqualTo(3);
+    assertThat(from.service.epoch()).isEqualTo(3);
+    assertThat(peer.retries).isEqualTo(4);
+    assertThat(known.incrRetry("127.0.0.1", relay.port())).isEqualTo(5);
+    assertThat(known.incrRetry("127.0.0.2", 1)).isEqualTo(3);
   }
 
   @Test
