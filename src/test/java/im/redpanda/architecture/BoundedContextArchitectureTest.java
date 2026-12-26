@@ -3705,10 +3705,10 @@ class BoundedContextArchitectureTest {
    * offers crypto; {@code org.mapdb} uses a {@code SecureRandom} internally for the seed of its
    * hash maps, which hands out nothing. Not on the list although on the compile class path
    * (transitively): the rest of Guava ({@code com.google.common.hash} computes HMACs),
-   * kotlin-stdlib, commons-lang3/-text, eclipse-collections, apfloat, antlr, jheaps, log4j-core,
-   * the sub-packages of sentry. A package goes on the list with its first use, consciously; never
-   * one that offers crypto. Exact in both directions ({@link #theJdkAndLibraryListsAreExact()}): a
-   * package nobody uses any more fails as stale.
+   * kotlin-stdlib, eclipse-collections, apfloat, jheaps, log4j-core, the sub-packages of sentry. A
+   * package goes on the list with its first use, consciously; never one that offers crypto. Exact
+   * in both directions ({@link #theJdkAndLibraryListsAreExact()}): a package nobody uses any more
+   * fails as stale.
    *
    * <p>{@code lombok} and {@code org.jetbrains.annotations} are annotations, but with {@code CLASS}
    * retention, so they are in the class files and ArchUnit reports them as dependencies (review
@@ -3730,7 +3730,6 @@ class BoundedContextArchitectureTest {
     "org.jgrapht", // routing.graph
     "org.jgrapht.alg.shortestpath",
     "org.jgrapht.graph",
-    "org.jgrapht.nio.csv", // jgrapht-io
     "org.mapdb", // stores
     "org.mapdb.serializer",
     "com.sun.net.httpserver", // JDK module jdk.httpserver, updater.HTTPServer
