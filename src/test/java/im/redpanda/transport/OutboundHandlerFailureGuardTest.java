@@ -8,6 +8,7 @@ import im.redpanda.identity.NodeId;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -80,5 +81,39 @@ class OutboundHandlerFailureGuardTest {
     handler.lastAddedKnownNodes = System.currentTimeMillis();
 
     assertThatCode(handler::round).doesNotThrowAnyException();
+  }
+
+  /** Ends the thread under test; thrown outside of what run() guards. */
+  private static final class EndOfTest extends RuntimeException {}
+
+  @Test
+  void run_startsAnotherRoundAfterOneThatThrew() throws InterruptedException {
+    AtomicInteger rounds = new AtomicInteger();
+    OutboundHandler handler =
+        new OutboundHandler(context()) {
+          @Override
+          boolean runOnce() {
+            rounds.incrementAndGet();
+            throw new IllegalStateException("round failed");
+          }
+
+          @Override
+          void pauseBetweenRounds() {
+            if (rounds.get() >= 2) {
+              throw new EndOfTest();
+            }
+          }
+        };
+    // no seed lookup in the test
+    handler.lastAddedKnownNodes = System.currentTimeMillis();
+    handler.setDaemon(true);
+    // the expected end of the thread, and in a failing test the error that killed it
+    handler.setUncaughtExceptionHandler((thread, e) -> {});
+
+    handler.start();
+    handler.join(20_000);
+
+    assertThat(handler.isAlive()).as("the thread has ended").isFalse();
+    assertThat(rounds).hasValue(2);
   }
 }

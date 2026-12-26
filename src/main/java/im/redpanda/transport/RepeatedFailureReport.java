@@ -11,7 +11,8 @@ import org.apache.logging.log4j.Logger;
  * Reports the failures of a maintenance loop that must go on after an error. Failures are counted
  * per kind (exception class plus top stack frame), so one permanent failure does not hide another.
  * The first three failures of a kind are reported, then every hundredth; the others go to the debug
- * log. A kind that did not occur in a round starts again. Used by one thread only.
+ * log. A kind that did not occur for {@link #FORGET_AFTER_ROUNDS} rounds starts again. Used by one
+ * thread only.
  */
 final class RepeatedFailureReport {
 
@@ -20,11 +21,20 @@ final class RepeatedFailureReport {
   /** Upper bound of the kinds that are tracked; further kinds share one entry. */
   static final int MAX_KINDS = 32;
 
+  /**
+   * A kind is forgotten after this many rounds in a row without it. It must outlast the gaps of a
+   * failure that does not occur in every round: a failed dial leaves its peer "connecting" for 10
+   * to 15 s, in which it is not dialled again, and the rounds of both loops take 1 s or a little
+   * more at the least. 120 rounds are therefore two minutes or more, several such cycles.
+   */
+  static final int FORGET_AFTER_ROUNDS = 120;
+
   private static final String OTHER = "other";
 
   private final BiConsumer<String, Throwable> reporter;
   private final Map<String, Integer> counts = new HashMap<>();
-  private final Map<String, Integer> countsOfThisRound = new HashMap<>();
+  private final Map<String, Integer> lastRounds = new HashMap<>();
+  private int round;
 
   RepeatedFailureReport() {
     this(RepeatedFailureReport::reportToLogAndSentry);
@@ -40,7 +50,7 @@ final class RepeatedFailureReport {
       kind = OTHER;
     }
     int count = counts.merge(kind, 1, Integer::sum);
-    countsOfThisRound.put(kind, count);
+    lastRounds.put(kind, round);
     if (count <= 3 || count % 100 == 0) {
       try {
         reporter.accept(what, failure);
@@ -52,10 +62,11 @@ final class RepeatedFailureReport {
     }
   }
 
-  /** Call after every round: kinds that did not occur in it are forgotten. */
+  /** Call after every round: kinds that have not occurred for long enough are forgotten. */
   void endRound() {
-    counts.keySet().retainAll(countsOfThisRound.keySet());
-    countsOfThisRound.clear();
+    round++;
+    lastRounds.values().removeIf(last -> round - last > FORGET_AFTER_ROUNDS);
+    counts.keySet().retainAll(lastRounds.keySet());
   }
 
   private static String kindOf(Throwable failure) {
@@ -65,7 +76,7 @@ final class RepeatedFailureReport {
 
   private static void reportToLogAndSentry(String what, Throwable failure) {
     logger.warn("{} failed, going on", what, failure);
-    // Log.sentry throws before Log.init has run; failed() catches that
+    // with Sentry allowed, Log.sentry throws until Log.init has run; failed() catches that
     Log.sentry(failure);
   }
 }
