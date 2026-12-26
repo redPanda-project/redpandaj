@@ -88,12 +88,6 @@ public class Server {
     outboundHandler = new OutboundHandler(serverContext);
   }
 
-  public static void triggerOutboundThread() {
-    if (outboundHandler != null) {
-      outboundHandler.tryInterrupt();
-    }
-  }
-
   public static void startUpRoutines(ServerContext serverContext) {
     Settings.init(serverContext);
 

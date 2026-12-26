@@ -5,7 +5,6 @@
 package im.redpanda.transport;
 
 import im.redpanda.core.Command;
-import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
@@ -54,7 +53,6 @@ public class Peer implements Comparable<Peer> {
   int connectAble = 0;
 
   private boolean lightClient = false;
-  int protocolVersion;
 
   int retries = 0;
   @Getter private long lastPongReceived = 0;
@@ -89,14 +87,11 @@ public class Peer implements Comparable<Peer> {
   private boolean authed = false;
   ByteBuffer writeBufferCrypted;
   final ReentrantLock writeBufferLock = new ReentrantLock();
-  Thread connectingThread;
   ArrayList<Integer> removedSendMessages = new ArrayList<>();
   byte lastCommand;
 
   long sendBytes = 0;
   long receivedBytes = 0;
-
-  boolean isConnectionInitializedByMe = false;
 
   private boolean isIntegrated = false;
 
@@ -319,10 +314,6 @@ public class Peer implements Comparable<Peer> {
         link.close(reason);
       }
 
-      if (isConnecting && connectingThread != null) {
-        connectingThread.interrupt();
-      }
-
       if (selectionKey != null) {
         selectionKey.cancel();
       }
@@ -354,8 +345,6 @@ public class Peer implements Comparable<Peer> {
     } finally {
       writeBufferLock.unlock();
     }
-
-    Server.triggerOutboundThread();
   }
 
   public void sendPing() {
@@ -862,7 +851,6 @@ public class Peer implements Comparable<Peer> {
       authed = true;
       retries = 0;
       lightClient = peerInHandshake.lightClient;
-      protocolVersion = peerInHandshake.protocolVersion;
       connectedSince = System.currentTimeMillis();
 
       /** setup the buffers */

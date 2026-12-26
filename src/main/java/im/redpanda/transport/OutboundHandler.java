@@ -26,12 +26,6 @@ public class OutboundHandler extends Thread {
     this.serverContext = serverContext;
   }
 
-  boolean allowInterrupt = false;
-
-  public void tryInterrupt() {
-    // System.out.println("try interrupt");
-  }
-
   /**
    * Marks a peer as being dialled by us, or refuses when it already has a connection.
    *
@@ -61,7 +55,6 @@ public class OutboundHandler extends Thread {
       }
       peer.retries++;
       peer.isConnecting = true;
-      peer.isConnectionInitializedByMe = true;
       peer.setLastPongReceived(System.currentTimeMillis());
       return true;
     } finally {
@@ -311,14 +304,10 @@ public class OutboundHandler extends Thread {
       }
 
       try {
-        allowInterrupt = true;
-
         sleep(1000 + SecureRandoms.nextInt(3000));
 
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
-      } finally {
-        allowInterrupt = false;
       }
     }
   }
