@@ -313,7 +313,7 @@ public class OutboundHandler extends Thread {
       try {
         allowInterrupt = true;
 
-        sleep(1000 + SecureRandoms.nextInt(3000));
+        pauseBetweenRounds();
 
       } catch (InterruptedException ex) {
         Thread.currentThread().interrupt();
@@ -321,6 +321,11 @@ public class OutboundHandler extends Thread {
         allowInterrupt = false;
       }
     }
+  }
+
+  /** The wait after a round; package-private so tests can run the loop without it. */
+  void pauseBetweenRounds() throws InterruptedException {
+    sleep(1000 + SecureRandoms.nextInt(3000));
   }
 
   /**
