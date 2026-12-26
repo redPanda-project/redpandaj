@@ -439,7 +439,7 @@ class HandshakeV24PolicyTest {
           End end = towardsDialer ? wire.dialer : wire.acceptor;
           assertThat(end.failure)
               .as("towards dialer %s, cached %s, late %s", towardsDialer, cached, late)
-              .isIn(HandshakeFailureV24.BUNDLE_REFUSED, HandshakeFailureV24.SIGNATURE_INVALID);
+              .isIn(HandshakeFailureV24.BUNDLE_UNACCEPTABLE, HandshakeFailureV24.SIGNATURE_INVALID);
           assertThat(end.link).isNull();
         }
       }
