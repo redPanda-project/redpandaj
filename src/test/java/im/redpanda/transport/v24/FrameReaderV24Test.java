@@ -199,4 +199,18 @@ class FrameReaderV24Test {
   private static byte[] header(int type, int length) {
     return ByteBuffer.allocate(5).put((byte) type).putInt(length).array();
   }
+
+  @Test
+  void theSmallestLengthIsGivenByTheType() throws HandshakeRejectedV24 {
+    FrameReaderV24.MinimumLength minimum = type -> type == FrameTypeV24.POLICY_OFFER ? 0 : 16;
+    FrameReaderV24 reader = new FrameReaderV24();
+    reader.feed(HandshakeCodecV24.frame(FrameTypeV24.POLICY_OFFER, new byte[1]));
+    reader.feed(HandshakeCodecV24.frame(FrameTypeV24.IDENTITY, new byte[1]));
+
+    assertThat(reader.next(type -> true, minimum)).isPresent();
+    assertThatThrownBy(() -> reader.next(type -> true, minimum))
+        .isInstanceOfSatisfying(
+            HandshakeRejectedV24.class,
+            e -> assertThat(e.failure()).isEqualTo(HandshakeFailureV24.FRAME_TOO_SHORT));
+  }
 }
