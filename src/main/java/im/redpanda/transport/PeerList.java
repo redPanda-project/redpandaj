@@ -4,7 +4,6 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
-import im.redpanda.ops.Settings;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -93,9 +92,6 @@ public class PeerList {
    */
   private final HashMap<String, Peer> peerlistIpPort = new HashMap<>();
 
-  /** Blacklist of ips via HashMap */
-  private final HashMap<String, Peer> blacklistIp = new HashMap<>();
-
   /**
    * We store each Peer in a ArrayList to obtain a sorted list of Peers where the good peers are on
    * top
@@ -103,10 +99,6 @@ public class PeerList {
   private final ArrayList<Peer> peerArrayList = new ArrayList<>();
 
   private final ReadWriteLock readWriteLock = new ReentrantReadWriteLock();
-
-  public PeerList() {
-    initBlacklist();
-  }
 
   /**
    * Adds a Peer to the Peerlist by handling all Hashmaps and the Arraylist. Acquires locks.
@@ -784,15 +776,5 @@ public class PeerList {
     } finally {
       readWriteLock.writeLock().unlock();
     }
-  }
-
-  private void initBlacklist() {
-    for (String ip : Settings.blacklistIps) {
-      blacklistIp.put(ip, null);
-    }
-  }
-
-  public boolean isBlacklisted(String ip) {
-    return blacklistIp.containsKey(ip);
   }
 }

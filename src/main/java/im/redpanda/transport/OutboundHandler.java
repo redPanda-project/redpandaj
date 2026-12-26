@@ -438,27 +438,11 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
-      if (peerList.isBlacklisted(peer.getIp())) {
-        continue;
-      }
-
       if (peer.isConnected()) {
         continue;
       }
 
       if (isAddressAlreadyInUse(peers, peer)) {
-        continue;
-      }
-
-      if (Settings.IPV6_ONLY && peer.ip.length() <= 15) {
-        peersToRemove.add(peer);
-        Log.put("removed peer from peerList, no ipv6 address: " + peer.ip + ":" + peer.port, 200);
-        continue;
-      }
-
-      if (Settings.IPV4_ONLY && peer.ip.length() > 15) {
-        peersToRemove.add(peer);
-        Log.put("removed peer from peerList, no ipv4 address: " + peer.ip + ":" + peer.port, 200);
         continue;
       }
 
