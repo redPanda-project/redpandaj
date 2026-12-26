@@ -448,15 +448,31 @@ public class NodeStore {
       live.onHeap.put(kademliaId, node);
     } catch (IllegalAccessError closedUnderUs) {
       // "Store was closed": the store was open when liveStore() resolved it and was closed before
-      // this line ran. See liveStore()'s note on the check-then-act window. Exactly one retry —
-      // the close has happened by now, so this resolves to the successor.
-      NodeStore retry = live.liveStore();
-      if (retry == null) {
-        reportNoLiveStore();
+      // this line ran. See liveStore()'s note on the check-then-act window.
+      live.putIntoSuccessor(kademliaId, node);
+    } catch (RuntimeException e) {
+      // Not only DBException: a failed flush frees record numbers which are handed out again, so
+      // the old index can hit a foreign object and MapDB fails with a ClassCastException.
+      if (live.closed) {
+        // closed under the write and reported by MapDB as some other error, see get()
+        live.putIntoSuccessor(kademliaId, node);
         return;
       }
-      retry.onHeap.put(kademliaId, node);
+      // A failed flush can leave index and entries apart until the store is replaced. The entry is
+      // dropped and the store left to that replacement.
+      logger.warn("could not write node {} to the node cache, dropping it", kademliaId, e);
+      reportToSentry(e);
     }
+  }
+
+  /** The one retry of a write that found this store closed. */
+  private void putIntoSuccessor(KademliaId kademliaId, Node node) {
+    NodeStore successor = liveStore();
+    if (successor == null) {
+      reportNoLiveStore();
+      return;
+    }
+    successor.onHeap.put(kademliaId, node);
   }
 
   /**
@@ -495,13 +511,23 @@ public class NodeStore {
       reportToSentry(e);
       return null;
     } catch (Exception e) {
+      if (live.closed) {
+        // The store was closed under the read and MapDB reported it as some other error (for
+        // example a missing record). Not a corrupt cache: take the same retry as above.
+        NodeStore retry = live.liveStore();
+        if (retry == null) {
+          reportNoLiveStore();
+          return null;
+        }
+        return retry.onHeap.get(kademliaId);
+      }
       logger.warn(
           "could not read node {} from the node cache, dropping the on-disk tier", kademliaId, e);
       reportToSentry(e);
       if (live.onDisk != null) {
         try {
           live.onDisk.clear();
-        } catch (RuntimeException clearFailure) {
+        } catch (RuntimeException | IllegalAccessError clearFailure) {
           logger.warn("could not clear the on-disk tier, replacing the store", clearFailure);
           live.replaceBrokenStore();
         }

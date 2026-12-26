@@ -2,12 +2,14 @@ package im.redpanda.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.policy.UpdateStatement;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -37,6 +39,20 @@ class FatJarCryptoProviderIT {
     Path jar = Path.of(System.getProperty("basedir", "."), "target", "redpanda.jar");
     assertThat(jar).as("the assembly of the package phase").isRegularFile();
     return jar;
+  }
+
+  /** Headroom below the limit, so that a new dependency is noticed before it blocks releases. */
+  private static final long MAX_JAR_BYTES = 38L * 1024 * 1024;
+
+  @Test
+  void theFatJarIsSmallEnoughToBeDistributedAsAnUpdate() throws IOException {
+    long size = Files.size(fatJar());
+    assertThat(size)
+        .as(
+            "update files above %d bytes (UpdateStatement.MAX_FILE_BYTES) cannot be distributed;"
+                + " the jar is kept at or below %d bytes (38 MiB) to stay clear of that limit",
+            UpdateStatement.MAX_FILE_BYTES, MAX_JAR_BYTES)
+        .isLessThanOrEqualTo(MAX_JAR_BYTES);
   }
 
   @Test
