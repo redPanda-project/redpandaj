@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -73,6 +74,9 @@ final class LinkTestNodes implements AutoCloseable {
     /** Runs before the node's handler releases the half-open slot of a connection. */
     Consumer<HalfOpenConnection> onRelease = handle -> {};
 
+    /** Whether the handler does not release the slot after all. */
+    Predicate<HalfOpenConnection> keepSlot = handle -> false;
+
     /** Instead of the test environment and identity: the links as the node builds them. */
     Consumer<ServerContext> production;
 
@@ -112,7 +116,9 @@ final class LinkTestNodes implements AutoCloseable {
             @Override
             void releaseHalfOpen(HalfOpenConnection handle) {
               settings.onRelease.accept(handle);
-              super.releaseHalfOpen(handle);
+              if (!settings.keepSlot.test(handle)) {
+                super.releaseHalfOpen(handle);
+              }
             }
           };
       context.setConnectionHandler(handler);

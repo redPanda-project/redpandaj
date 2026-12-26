@@ -29,16 +29,19 @@ class HandshakeFailureV24Test {
   }
 
   @Test
-  void aBundleRefusedForItsAgeOrThePolicyDoesNotCount() {
-    for (BundleException.Reason reason : BundleException.Reason.values()) {
-      boolean honest =
-          reason == BundleException.Reason.EXPIRED
-              || reason == BundleException.Reason.SIG_SET
-              || reason == BundleException.Reason.SEQ_NOT_HIGHER;
+  void aBundleRefusedForItsAgeThePolicyOrAnUnknownAlgorithmDoesNotCount() {
+    Set<BundleException.Reason> honest =
+        EnumSet.of(
+            BundleException.Reason.EXPIRED,
+            BundleException.Reason.NOT_AFTER_TOO_FAR,
+            BundleException.Reason.SIG_SET,
+            BundleException.Reason.SIG_KEY_UNKNOWN_ALGORITHM,
+            BundleException.Reason.SEQ_NOT_HIGHER);
 
+    for (BundleException.Reason reason : BundleException.Reason.values()) {
       assertThat(HandshakeV24.failureOf(reason).countsAgainstSource())
           .as(reason.name())
-          .isEqualTo(!honest);
+          .isEqualTo(!honest.contains(reason));
     }
   }
 }

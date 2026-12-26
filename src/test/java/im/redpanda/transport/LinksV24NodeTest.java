@@ -23,6 +23,7 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
@@ -272,36 +273,100 @@ class LinksV24NodeTest {
     assertThat(isOpen(established)).isTrue();
   }
 
-  @Test
-  void anAddressThatKeepsOpeningConnectionsClosesOneEstablishedLinkOnly() throws Exception {
-    Node a = nodes.node();
-    for (int i = 0; i < 4; i++) {
-      lightClientFrom(a, "192.0.2." + (i + 1), false);
+  /** A light client over an accepted connection completes its handshake. */
+  private void finishHandshake(RawClient client) throws IOException, GeneralSecurityException {
+    EstablishedV24 session = nodes.lightClient(client, List.of());
+    session.receive(client.next(session::accepts, session.minimumLength()));
+  }
+
+  /** {@code count} established light clients, each from an address of its own. */
+  private List<RawClient> singles(Node node, int count)
+      throws IOException, GeneralSecurityException {
+    List<RawClient> clients = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      clients.add(lightClientFrom(node, "192.0.2." + (i + 1), false));
     }
-
-    RawClient first = connectFrom(a, "192.0.2.9", true);
-    RawClient second = connectFrom(a, "192.0.2.9", true);
-    RawClient third = connectFrom(a, "192.0.2.9", true);
-
-    assertThat(first.closedByNode()).isTrue();
-    assertThat(second.closedByNode()).isTrue();
-    assertThat(isOpen(third)).isTrue();
-    assertThat(a.established()).hasSize(3);
-    assertThat(a.halfOpen()).isOne();
+    return clients;
   }
 
   @Test
-  void theSubnetsOfOneSlash48ThatKeepConnectingCloseOneEstablishedLinkOnly() throws Exception {
+  void twoHandshakesOfOneAddressBothFinishWithAFullBudget() throws Exception {
     Node a = nodes.node();
-    lightClientFrom(a, "192.0.2.1", false);
-    lightClientFrom(a, "192.0.2.2", false);
+    singles(a, 2);
 
-    RawClient first = connectFrom(a, "2001:db8:7:1::1", true);
-    RawClient second = connectFrom(a, "2001:db8:7:2::1", true);
+    RawClient first = connectFrom(a, "192.0.2.9", true);
+    RawClient second = connectFrom(a, "192.0.2.9", true);
+    finishHandshake(first);
+    finishHandshake(second);
 
-    assertThat(first.closedByNode()).isTrue();
+    assertThat(isOpen(first)).isTrue();
     assertThat(isOpen(second)).isTrue();
-    assertThat(a.established()).hasSize(1);
+    assertThat(a.established()).hasSize(2);
+  }
+
+  @Test
+  void theFifthConnectionOfAnAddressTakesThePlaceOfItsFirst() throws Exception {
+    Node a = nodes.node();
+    List<RawClient> others = singles(a, 6);
+    List<RawClient> own = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      own.add(connectFrom(a, "192.0.2.9", true));
+    }
+    // the first four close established links
+    assertThat(a.established()).hasSize(2);
+
+    own.add(connectFrom(a, "192.0.2.9", true));
+
+    assertThat(own.get(0).closedByNode()).isTrue();
+    assertThat(isOpen(own.get(1))).isTrue();
+    assertThat(isOpen(own.get(4))).isTrue();
+    assertThat(isOpen(others.get(4))).isTrue();
+    assertThat(isOpen(others.get(5))).isTrue();
+    assertThat(a.halfOpen()).isEqualTo(4);
+  }
+
+  @Test
+  void theNinthConnectionOfOneSlash48ClosesOneOfItsSubnetWithTheMost() throws Exception {
+    Node a = nodes.node();
+    singles(a, 10);
+    RawClient single = connectFrom(a, "2001:db8:7:1::1", true);
+    List<RawClient> largest = new ArrayList<>();
+    for (int i = 1; i <= 3; i++) {
+      largest.add(connectFrom(a, "2001:db8:7:2::" + i, true));
+    }
+    for (int i = 3; i <= 6; i++) {
+      connectFrom(a, "2001:db8:7:" + i + "::1", true);
+    }
+    // the first eight close established links
+    assertThat(a.established()).hasSize(2);
+
+    RawClient ninth = connectFrom(a, "2001:db8:7:9::1", true);
+
+    assertThat(largest.get(0).closedByNode()).isTrue();
+    assertThat(isOpen(largest.get(1))).isTrue();
+    assertThat(isOpen(single)).isTrue();
+    assertThat(isOpen(ninth)).isTrue();
+    assertThat(a.established()).hasSize(2);
+    assertThat(a.halfOpen()).isEqualTo(8);
+  }
+
+  @Test
+  void anEstablishedLinkGivesWayIfTheChosenHandshakeHasJustFinished() throws Exception {
+    Settings24 settings = new Settings24();
+    // established links keep their slot, as at the moment their handshake finishes
+    AtomicBoolean keepSlots = new AtomicBoolean(true);
+    settings.keepSlot =
+        handle -> keepSlots.get() && handle instanceof LinkV24 link && link.isEstablished();
+    Node a = nodes.node(settings);
+    for (int i = 0; i < 4; i++) {
+      lightClientFrom(a, "192.0.2.1", false);
+    }
+    assertThat(a.halfOpen()).isEqualTo(4);
+
+    connectFrom(a, "192.0.2.1", true);
+
+    await(() -> a.established().size() == 3);
+    keepSlots.set(false);
   }
 
   @Test
