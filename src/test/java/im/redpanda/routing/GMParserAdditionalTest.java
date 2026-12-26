@@ -64,19 +64,6 @@ class GMParserAdditionalTest {
     }
   }
 
-  private static class StubFlaschenpostJob extends PeerPerformanceTestFlaschenpostJob {
-    boolean successCalled;
-
-    StubFlaschenpostJob(ServerContext serverContext) {
-      super(serverContext, new TestPeer("127.0.0.1", 9999));
-    }
-
-    @Override
-    public void success() {
-      successCalled = true;
-    }
-  }
-
   private static class StubGarlicJob extends PeerPerformanceTestGarlicMessageJob {
     boolean successCalled;
 
@@ -189,19 +176,6 @@ class GMParserAdditionalTest {
 
     assertNotNull(GMParser.parse(serverContext, content));
     assertNull(GMParser.parse(serverContext, content));
-  }
-
-  @Test
-  void ackNotifiesFlaschenpostJob() {
-    ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    StubFlaschenpostJob job = new StubFlaschenpostJob(serverContext);
-    int ackId = 424242;
-    registerJob(serverContext, job, ackId);
-
-    GMContent parsed = GMParser.parse(serverContext, new GMAck(ackId).getContent());
-
-    assertNotNull(parsed);
-    assertTrue(job.successCalled);
   }
 
   @Test

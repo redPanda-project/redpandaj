@@ -196,10 +196,6 @@ public class GMParser {
 
       Job runningJob = serverContext.getJobRegistry().get(gmAck.getAckid());
 
-      if (runningJob instanceof PeerPerformanceTestFlaschenpostJob perfJob) {
-        perfJob.success();
-      }
-
       if (runningJob instanceof PeerPerformanceTestGarlicMessageJob perfJob) {
         perfJob.success();
       }
