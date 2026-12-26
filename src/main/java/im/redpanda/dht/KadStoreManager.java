@@ -4,7 +4,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.Base58;
 import im.redpanda.ops.Log;
-import im.redpanda.routing.graph.Node;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -137,10 +136,6 @@ public class KadStoreManager {
     }
 
     return saved;
-  }
-
-  public KadContent get(Node node) {
-    return get(KadContent.createKademliaId(node.getNodeId()));
   }
 
   /**

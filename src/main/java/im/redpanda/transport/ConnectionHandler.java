@@ -25,7 +25,6 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -188,7 +187,6 @@ public class ConnectionHandler extends Thread {
   public static BlockingQueue<Peer> peersToReadAndParse = new LinkedBlockingQueue<>(600);
   public static ArrayList<Peer> workingRead = new ArrayList<>();
   public static BlockingQueue<Peer> doneRead = new LinkedBlockingQueue<>(600);
-  public static DecimalFormat df = new DecimalFormat("#.000");
   boolean startFurther;
 
   private final ServerContext serverContext;

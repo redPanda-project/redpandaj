@@ -13,8 +13,6 @@ import im.redpanda.transport.Saver;
 import im.redpanda.updater.HTTPServer;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -81,7 +79,6 @@ public class Server {
   private ConnectionHandler connectionHandler;
   private static OutboundHandler outboundHandler;
   private static final Logger log = LoggerFactory.getLogger(Server.class);
-  public static final ExecutorService threadPool = Executors.newVirtualThreadPerTaskExecutor();
 
   public Server(ServerContext serverContext, ConnectionHandler connectionHandler) {
     this.connectionHandler = connectionHandler;

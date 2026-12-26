@@ -400,10 +400,6 @@ public class GMParser {
     sendFpToPeer(peerToSendFP, content, null, 0, null);
   }
 
-  public static void sendFpToPeer(Peer peerToSendFP, byte[] content, OhId ohId, int hopCount) {
-    sendFpToPeer(peerToSendFP, content, ohId, hopCount, null);
-  }
-
   /**
    * Writes a FlaschenpostPut to the peer. MS02b (Option A): when {@code ohId} is non-null it is
    * preserved on the forwarded packet, so the destination node can deposit into the correct mailbox
