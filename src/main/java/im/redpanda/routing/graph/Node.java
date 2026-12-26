@@ -212,11 +212,6 @@ public class Node {
         return point.getRetries();
       }
     }
-
-    //        for (ConnectionPoint point : connectionPoints) {
-    //            System.out.println("ip list for node: " + point.getIp() + ":" + point.getPort() +
-    // " reties: " + point.getRetries());
-    //        }
     return 0;
   }
 

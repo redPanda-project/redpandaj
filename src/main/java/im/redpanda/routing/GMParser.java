@@ -323,17 +323,6 @@ public class GMParser {
           continue;
         }
 
-        // /**
-        // * do not add peers which are further or equally away from the key than us
-        // */
-        // int peersDistanceToKey =
-        // garlicMessage.getDestination().getDistance(p.getKademliaId());
-        // if (myDistanceToKey <= peersDistanceToKey) {
-        // continue;
-        // }
-        // System.out.println("my distance: " + myDistanceToKey + " theirs distance: " +
-        // peersDistanceToKey);
-
         peers.add(p);
       }
 

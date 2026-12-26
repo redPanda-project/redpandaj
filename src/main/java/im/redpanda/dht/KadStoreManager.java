@@ -83,7 +83,6 @@ public class KadStoreManager {
         if (foundContent != null) {
           size -= foundContent.getContent().length;
         }
-        // System.out.println("stored");
         saved = true;
       }
 
@@ -107,7 +106,6 @@ public class KadStoreManager {
 
             int distance = serverContext.getOwnNodeId().getDistance(c.getId());
 
-            // long keepTime = (long) Math.ceil(MAX_KEEP_TIME * (160 - distance) / 160);
             long keepTime = (long) Math.ceil(1000L * 60L * 60L * 24L * (long) (160 - distance));
 
             keepTime =
@@ -115,12 +113,8 @@ public class KadStoreManager {
             // routine can spread the entry
             keepTime = Math.min(keepTime, MAX_KEEP_TIME); // max time
 
-            // System.out.println("keep time: " +
-            // formatDuration(Duration.ofMillis(keepTime)) + " distance: " + distance);
-
             if (c.getTimestamp() < currTime - keepTime) {
               kademliaIds.add(c.getId());
-              // entries.remove(c.getId());
               size -= c.getContent().length;
             }
           }

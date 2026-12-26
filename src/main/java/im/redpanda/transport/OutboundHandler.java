@@ -297,8 +297,6 @@ public class OutboundHandler extends Thread {
 
     while (!Server.isShuttingDown()) {
 
-      // System.out.println("Peers: " + PeerList.size());
-
       if (!round()) {
         continue;
       }
@@ -396,12 +394,6 @@ public class OutboundHandler extends Thread {
           dialableCons++;
         }
       }
-
-      // if ((peer.isConnecting || peer.isConnected()) && (System.currentTimeMillis()
-      // - peer.lastActionOnConnection > 30000)) {
-      // peer.disconnect("timeout ...");
-      // }
-
     }
 
     actCons += connectingCons;
@@ -477,27 +469,13 @@ public class OutboundHandler extends Thread {
 
       if (peer.isConnected() || peer.isConnecting) {
         continue;
-        // peer.disconnect();
-        // if (DEBUG) {
-        // System.out.println("closing con, cuz i wanna connect...");
-        // }
       }
 
-      // if (peerList.size() > 20) {
-      // (System.currentTimeMillis() - peer.lastActionOnConnection > 1000 * 60 * 60 *
-      // 4)
       if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
           && peer.ping != -1) {
-        // peerList.remove(peer);
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {
-
-          // Test.messageStore.insertPeerConnectionInformation(peer.ip, peer.port, 0, 0);
-          // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
-          // peer.retries, System.currentTimeMillis() + 1000L * 60L * peer.retries);
-          // Test.messageStore.setStatusForPeerConnectionInformation(peer.ip, peer.port,
-          // peer.retries, System.currentTimeMillis() + 1000L * 60L * 5L);
 
           Log.put("removed peer from peerList, too many retries: " + peer.ip + ":" + peer.port, 20);
 
@@ -531,11 +509,6 @@ public class OutboundHandler extends Thread {
           // thus we should release the peerlist lock sooner...
           newConnections += 5;
         }
-        // try {
-        // sleep(200);
-        // } catch (InterruptedException ex) {
-        // }
-
       } else {
         System.out.println(
             "connect state: " + peer.connectAble + " -- " + peer.ip + ":" + peer.port);
@@ -543,7 +516,6 @@ public class OutboundHandler extends Thread {
     }
 
     for (Peer toRemove : peersToRemove) {
-      // System.out.println("removing peer from OH: " + toRemove.getKademliaId());
       peerList.remove(toRemove);
     }
     peersToRemove.clear();
