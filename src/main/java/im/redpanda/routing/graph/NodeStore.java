@@ -448,15 +448,29 @@ public class NodeStore {
       live.onHeap.put(kademliaId, node);
     } catch (IllegalAccessError closedUnderUs) {
       // "Store was closed": the store was open when liveStore() resolved it and was closed before
-      // this line ran. See liveStore()'s note on the check-then-act window. Exactly one retry —
-      // the close has happened by now, so this resolves to the successor.
-      NodeStore retry = live.liveStore();
-      if (retry == null) {
-        reportNoLiveStore();
+      // this line ran. See liveStore()'s note on the check-then-act window.
+      live.putIntoSuccessor(kademliaId, node);
+    } catch (DBException e) {
+      if (live.closed) {
+        // closed under the write and reported by MapDB as some other error, see get()
+        live.putIntoSuccessor(kademliaId, node);
         return;
       }
-      retry.onHeap.put(kademliaId, node);
+      // A failed flush can leave index and entries apart until the store is replaced. The entry is
+      // dropped and the store left to that replacement.
+      logger.warn("could not write node {} to the node cache, dropping it", kademliaId, e);
+      reportToSentry(e);
     }
+  }
+
+  /** The one retry of a write that found this store closed. */
+  private void putIntoSuccessor(KademliaId kademliaId, Node node) {
+    NodeStore successor = liveStore();
+    if (successor == null) {
+      reportNoLiveStore();
+      return;
+    }
+    successor.onHeap.put(kademliaId, node);
   }
 
   /**
