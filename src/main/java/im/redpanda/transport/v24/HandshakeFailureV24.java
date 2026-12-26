@@ -58,5 +58,16 @@ public enum HandshakeFailureV24 {
   /** An unexpected error on this side, not a rule of the protocol. */
   INTERNAL_ERROR,
   /** The handshake was given up by {@link HandshakeV24#abort} before this call. */
-  ABORTED
+  ABORTED;
+
+  /**
+   * Whether the accepting side holds this failure against the source of the connection: all but
+   * those an honest other side can run into and those of this side.
+   */
+  public boolean countsAgainstSource() {
+    return switch (this) {
+      case NO_COMMON_SUITE, SUITE_NOT_ACCEPTED, REF_OUTDATED, INTERNAL_ERROR, ABORTED -> false;
+      default -> true;
+    };
+  }
 }

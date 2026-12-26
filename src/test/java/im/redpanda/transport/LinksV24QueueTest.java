@@ -13,6 +13,7 @@ import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -25,6 +26,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -76,9 +78,10 @@ class LinksV24QueueTest {
     nodes.close();
   }
 
-  private Node gatedNode(int workers) {
+  private Node gatedNode() {
     Settings24 settings = new Settings24();
-    settings.workers = workers;
+    settings.workers = 1;
+    settings.ownWorkers = 1;
     settings.onKem = gate::pass;
     return nodes.node(settings);
   }
@@ -90,7 +93,7 @@ class LinksV24QueueTest {
   @Test
   void aLinkDoesNotReadOnWhileItsBytesAreProcessed() throws Exception {
     gate.closed.set(true);
-    Node a = gatedNode(1);
+    Node a = gatedNode();
     Node b = nodes.node();
     b.dial(a);
     gate.awaitReached();
@@ -184,7 +187,7 @@ class LinksV24QueueTest {
 
   @Test
   void onlyOnePingWaitsForABusyWorker() throws Exception {
-    Node a = gatedNode(1);
+    Node a = gatedNode();
     Node b = nodes.node();
     Node c = nodes.node();
     a.dial(b);
@@ -209,7 +212,7 @@ class LinksV24QueueTest {
   @Test
   void aPingIsSentOnlyAfterSilenceAndNotAgainAtOnce() throws Exception {
     Node a = nodes.node();
-    Node b = gatedNode(1);
+    Node b = gatedNode();
     Node c = nodes.node();
     a.dial(b);
     LinkV24 dialed = a.awaitLink();
@@ -217,7 +220,8 @@ class LinksV24QueueTest {
     await(() -> dialed.pingsReceived() == 1 && accepted.pongsReceived() == 1);
 
     gate.closed.set(true);
-    c.dial(b);
+    // a dialled link of b holds the worker that also serves the established ones
+    b.dial(c);
     gate.awaitReached();
     nodes.advance(Duration.ofSeconds(2));
     a.links.tick();
@@ -275,31 +279,137 @@ class LinksV24QueueTest {
     }
   }
 
-  @Test
-  void aFullWorkerQueueSparesEstablishedLinks() throws Exception {
-    Settings24 narrow = new Settings24();
-    narrow.workers = 1;
-    narrow.workerQueue = 1;
-    narrow.onKem = gate::pass;
-    Node b = nodes.node(narrow);
-    Node a = nodes.node();
+  /** A light client that has read the node's flight and not sent its own last one. */
+  private final class HeldClient implements AutoCloseable {
+    final RawClient client;
+    final HandshakeV24 handshake;
+    final List<byte[]> last = new ArrayList<>();
 
-    try (RawClient client = new RawClient(b.port)) {
-      EstablishedV24 session = nodes.lightClient(client, List.of());
-      LinkV24 link = b.awaitLink();
-      gate.closed.set(true);
-      a.dial(b);
-      gate.awaitReached();
-      try (RawClient waiting = new RawClient(b.port)) {
-        waiting.send(new byte[] {FrameTypeV24.CLIENT_HELLO});
-        await(() -> b.links.waitingLinks() == 1);
-        client.send(pings(session, 1));
-        await(() -> b.links.waitingLinks() == 2);
+    HeldClient(Node node) throws Exception {
+      client = new RawClient(node.port);
+      handshake =
+          HandshakeV24.lightClient(
+              TestEnvironments.environment(
+                  nodes.speakers.verifier(), () -> new byte[32], () -> {}, LinkTestNodes.L_H1));
+    }
+
+    void sendHello() throws Exception {
+      for (byte[] frame : handshake.start()) {
+        client.send(frame);
       }
+    }
+
+    void readTheFlight() throws Exception {
+      while (handshake.established().isEmpty()) {
+        List<byte[]> send =
+            handshake.receive(client.next(handshake::accepts, handshake::minimumLength));
+        if (handshake.established().isPresent()) {
+          last.addAll(send);
+        } else {
+          for (byte[] frame : send) {
+            client.send(frame);
+          }
+        }
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      client.close();
+    }
+  }
+
+  private static HandshakeV24 handshakeOf(LinkV24 link) {
+    try {
+      var field = LinkV24.class.getDeclaredField("handshake");
+      field.setAccessible(true);
+      return (HandshakeV24) field.get(link);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** The keys of a handshake are erased when it is aborted, and then its link drops it. */
+  private static void awaitErased(LinkV24 link, HandshakeV24 handshake) {
+    await(() -> handshakeOf(link) == null);
+    assertThat(stateOf(handshake)).isEqualTo("FAILED");
+  }
+
+  private static String stateOf(HandshakeV24 handshake) {
+    try {
+      var field = HandshakeV24.class.getDeclaredField("state");
+      field.setAccessible(true);
+      return field.get(handshake).toString();
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static LinkV24 linkFrom(Node node, RawClient client) {
+    return node.links.links().stream()
+        .filter(link -> keyOf(link).channel() instanceof SocketChannel)
+        .filter(
+            link ->
+                ((SocketChannel) keyOf(link).channel()).socket().getPort()
+                    == client.socket.getLocalPort())
+        .findFirst()
+        .orElseThrow();
+  }
+
+  @Test
+  void aDeadlineWhileATaskWaitsForAWorkerErasesTheKeys() throws Exception {
+    Node a = gatedNode();
+    try (HeldClient held = new HeldClient(a);
+        HeldClient other = new HeldClient(a)) {
+      held.sendHello();
+      held.readTheFlight();
+      LinkV24 link = linkFrom(a, held.client);
+      HandshakeV24 handshake = handshakeOf(link);
+      gate.closed.set(true);
+      other.sendHello();
+      gate.awaitReached();
+      held.client.send(held.last.get(0));
+      await(() -> a.links.waitingLinks() == 1);
+
+      assertThat(link.expire()).isTrue();
       gate.open();
 
-      await(() -> link.pingsReceived() == 1);
-      assertThat(link.isEstablished()).isTrue();
+      awaitErased(link, handshake);
+    }
+  }
+
+  @Test
+  void aDeadlineAfterTheTaskOfALinkErasesTheKeys() throws Exception {
+    Node a = nodes.node();
+    try (HeldClient held = new HeldClient(a)) {
+      held.sendHello();
+      held.readTheFlight();
+      LinkV24 link = linkFrom(a, held.client);
+      HandshakeV24 handshake = handshakeOf(link);
+      // a part of the last frame: its task runs and leaves the handshake open
+      held.client.send(new byte[] {held.last.get(0)[0]});
+      await(() -> (keyOf(link).interestOps() & SelectionKey.OP_READ) != 0);
+
+      assertThat(link.expire()).isTrue();
+
+      awaitErased(link, handshake);
+    }
+  }
+
+  @Test
+  void aDeadlineWhileATaskOfTheLinkRunsErasesTheKeys() throws Exception {
+    Node a = gatedNode();
+    try (HeldClient held = new HeldClient(a)) {
+      gate.closed.set(true);
+      held.sendHello();
+      gate.awaitReached();
+      LinkV24 link = a.links.links().get(0);
+      HandshakeV24 handshake = handshakeOf(link);
+
+      assertThat(link.expire()).isTrue();
+      gate.open();
+
+      awaitErased(link, handshake);
     }
   }
 
@@ -310,9 +420,9 @@ class LinksV24QueueTest {
         new ConnectionHandler(
             a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
           @Override
-          void admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+          boolean admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
             ((LinkV24) link).close("stopped meanwhile");
-            super.admitHalfOpen(source, link, budgetFull);
+            return super.admitHalfOpen(source, link, budgetFull);
           }
         };
     LinksV24 links = linksOf(a, closing);
@@ -337,9 +447,10 @@ class LinksV24QueueTest {
         new ConnectionHandler(
             a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
           @Override
-          void admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
-            super.admitHalfOpen(source, link, budgetFull);
+          boolean admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+            boolean gaveWay = super.admitHalfOpen(source, link, budgetFull);
             links.get().stop();
+            return gaveWay;
           }
         };
     links.set(linksOf(a, stopping));
@@ -468,7 +579,7 @@ class LinksV24QueueTest {
         () -> Optional.of(node.speaker),
         new LinksV24.Config(
             standard.workers(),
-            standard.workerQueue(),
+            standard.ownWorkers(),
             standard.writeQueueBytes(),
             0,
             standard.pingAfterMillis(),

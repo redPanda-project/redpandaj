@@ -8,6 +8,7 @@ import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.suite.HandshakeLimits;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.transport.v24.HandshakeV24;
@@ -52,8 +53,8 @@ final class LinksV24 {
   private static final int NONCE_LENGTH = 32;
 
   /**
-   * @param workers threads that parse and compute
-   * @param workerQueue links that may wait for a worker before a link is closed instead
+   * @param workers threads that parse and compute for accepted links that are not established
+   * @param ownWorkers threads that do so for established and dialled links
    * @param writeQueueBytes bytes one link may have waiting for the socket
    * @param tickMillis period of the timer; 0 for no timer
    * @param pingAfterMillis silence after which a PING is sent
@@ -61,7 +62,7 @@ final class LinksV24 {
    */
   record Config(
       int workers,
-      int workerQueue,
+      int ownWorkers,
       int writeQueueBytes,
       long tickMillis,
       long pingAfterMillis,
@@ -70,7 +71,7 @@ final class LinksV24 {
     static Config standard() {
       return new Config(
           Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
-          256,
+          2,
           256 * 1024,
           250,
           1_000,
@@ -86,7 +87,18 @@ final class LinksV24 {
   private final LongSupplier nanoClock;
 
   private final Set<LinkV24> links = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The workers for accepted links until they are established. Strangers can keep them busy, so the
+   * links of this node and the established ones have threads of their own.
+   */
   private final ThreadPoolExecutor workers;
+
+  private final ThreadPoolExecutor ownWorkers;
+
+  /** The established accepted links of light clients. */
+  private final SourceConcurrencyCap<LinkV24> lightClients = ConnectionHandler.newLightClientCap();
+
   private final ScheduledExecutorService timer;
   private volatile boolean stopped;
 
@@ -112,16 +124,8 @@ final class LinksV24 {
     this.speaker = speaker;
     this.config = config;
     this.nanoClock = nanoClock;
-    this.workers =
-        new ThreadPoolExecutor(
-            config.workers(),
-            config.workers(),
-            0,
-            TimeUnit.MILLISECONDS,
-            new LinkedBlockingQueue<>(),
-            daemons("link24-worker-"));
-    // all at once: no thread has to be started while a task of a link is handed over
-    workers.prestartAllCoreThreads();
+    this.workers = pool(config.workers(), "link24-worker-");
+    this.ownWorkers = pool(config.ownWorkers(), "link24-own-");
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -184,6 +188,20 @@ final class LinksV24 {
     };
   }
 
+  private static ThreadPoolExecutor pool(int threads, String prefix) {
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            threads,
+            threads,
+            0,
+            TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(),
+            daemons(prefix));
+    // all at once: no thread has to be started while a task of a link is handed over
+    pool.prestartAllCoreThreads();
+    return pool;
+  }
+
   private static ThreadFactory daemons(String prefix) {
     AtomicInteger number = new AtomicInteger();
     return task -> {
@@ -199,7 +217,8 @@ final class LinksV24 {
 
   /**
    * Takes over an accepted connection, which counts against the cap on half-open handshakes until
-   * it is authenticated.
+   * it is authenticated. If the cap has room and the socket budget is full, one other connection
+   * gives way, so a new connection never displaces more than one.
    *
    * @return false if it is not taken: the caller closes the channel
    */
@@ -207,17 +226,16 @@ final class LinksV24 {
     if (!ready()) {
       return false;
     }
-    // no half-open handshake can give way: an established link does
-    if (budgetFull && connectionHandler.halfOpenCount() == 0) {
-      makeRoom();
-    }
     int port = channel.socket().getPort();
     configure(channel);
     LinkV24 link = new LinkV24(this, channel, source, port);
     links.add(link);
     boolean registered = false;
     try {
-      connectionHandler.admitHalfOpen(source, link, budgetFull);
+      boolean gaveWay = connectionHandler.admitHalfOpen(source, link, false);
+      if (budgetFull && !gaveWay) {
+        makeRoom(source);
+      }
       if (stopped) {
         return false;
       }
@@ -244,7 +262,15 @@ final class LinksV24 {
     return !link.isDialer() && link.isEstablished();
   }
 
-  private void makeRoom() {
+  /** Makes room in the full socket budget for the connection that has just taken its slot. */
+  private void makeRoom(InetAddress source) {
+    int others = connectionHandler.halfOpenCount() - 1;
+    if (others > 0
+        && (others >= ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED
+            || !hasEstablishedInbound())) {
+      connectionHandler.evictHalfOpenForRoom(source);
+      return;
+    }
     linkToCloseForRoom()
         .ifPresent(
             link -> {
@@ -411,31 +437,50 @@ final class LinksV24 {
     }
     links.forEach(link -> link.close("node stops"));
     workers.shutdown();
+    ownWorkers.shutdown();
   }
 
   // ---------------------------------------------------------------------------------------------
   // for the links
 
-  boolean execute(Runnable task, boolean force) {
-    if (!force && workers.getQueue().size() >= config.workerQueue()) {
-      return false;
-    }
+  /**
+   * Runs a task of a link. The queues need no bound: a link has one task in them at most, and the
+   * socket budget bounds the links.
+   *
+   * @param own whether the link is dialled or has been established
+   */
+  void execute(boolean own, Runnable task) {
     try {
-      workers.execute(task);
-      return true;
+      (own ? ownWorkers : workers).execute(task);
     } catch (RejectedExecutionException e) {
+      // only after stop(), which has closed every link first
       logger.debug("task dropped: the link workers are stopped");
-      return false;
     }
   }
 
   void authenticated(LinkV24 link) {
     connectionHandler.releaseHalfOpen(link);
+    if (link.isDialer() || !link.isLightClient()) {
+      return;
+    }
+    lightClients
+        .acquire(link.address(), link)
+        .ifPresent(oldest -> oldest.close("made room for a newer light client"));
+    // closed meanwhile: its removal may have passed and would not come again
+    if (link.state() == LinkV24.State.CLOSED) {
+      lightClients.release(link);
+    }
+  }
+
+  /** The source of an accepted link pays for a handshake its messages have failed. */
+  void failedHandshake(LinkV24 link) {
+    connectionHandler.chargeInbound(link.address());
   }
 
   void removed(LinkV24 link) {
     links.remove(link);
     connectionHandler.releaseHalfOpen(link);
+    lightClients.release(link);
   }
 
   /** The address answered: forget the failed attempts counted for it. */
@@ -492,10 +537,17 @@ final class LinksV24 {
 
   /** Links waiting for a worker. */
   int waitingLinks() {
-    return workers.getQueue().size();
+    return workers.getQueue().size() + ownWorkers.getQueue().size();
+  }
+
+  /** Established light-client links that count against their cap. */
+  int lightClientCount() {
+    return lightClients.openHandles();
   }
 
   boolean isTerminated() {
-    return workers.isTerminated() && (timer == null || timer.isTerminated());
+    return workers.isTerminated()
+        && ownWorkers.isTerminated()
+        && (timer == null || timer.isTerminated());
   }
 }

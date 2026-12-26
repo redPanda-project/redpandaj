@@ -9,6 +9,7 @@ import im.redpanda.ops.Settings;
 import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
+import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
@@ -61,13 +62,18 @@ class LinksV24NodeTest {
    * @param budgetFull whether the node has no socket left for it
    */
   private RawClient connectFrom(Node node, String address, boolean budgetFull) throws IOException {
+    return connectFrom(node, InetAddress.getByName(address), budgetFull);
+  }
+
+  private RawClient connectFrom(Node node, InetAddress address, boolean budgetFull)
+      throws IOException {
     try (ServerSocketChannel listening = ServerSocketChannel.open()) {
       listening.bind(new InetSocketAddress("127.0.0.1", 0));
       RawClient client = new RawClient(listening.socket().getLocalPort());
       open.add(client);
       SocketChannel channel = listening.accept();
       open.add(channel);
-      assertThat(node.links.accept(channel, InetAddress.getByName(address), budgetFull)).isTrue();
+      assertThat(node.links.accept(channel, address, budgetFull)).isTrue();
       return client;
     }
   }
@@ -227,16 +233,158 @@ class LinksV24NodeTest {
     assertThat(a.established()).hasSize(2);
   }
 
+  private static InetAddress source(int n) throws IOException {
+    return InetAddress.getByAddress(new byte[] {10, 0, (byte) (n >> 8), (byte) n});
+  }
+
+  private List<RawClient> silentFrom(Node node, int first, int count) throws IOException {
+    List<RawClient> clients = new ArrayList<>();
+    for (int i = first; i < first + count; i++) {
+      clients.add(connectFrom(node, source(i), false));
+    }
+    return clients;
+  }
+
   @Test
-  void aHalfOpenHandshakeGivesWayBeforeAnEstablishedLink() throws Exception {
+  void anEstablishedLinkGivesWayWhileFewHandshakesAreHalfOpen() throws Exception {
     Node a = nodes.node();
     RawClient established = lightClientFrom(a, "192.0.2.1", false);
-    RawClient halfOpen = connectFrom(a, "192.0.2.2", false);
+    List<RawClient> halfOpen =
+        silentFrom(a, 1, ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED - 1);
 
-    lightClientFrom(a, "192.0.2.3", true);
+    connectFrom(a, "192.0.2.3", true);
 
-    assertThat(halfOpen.closedByNode()).isTrue();
+    assertThat(established.closedByNode()).isTrue();
+    assertThat(isOpen(halfOpen.get(0))).isTrue();
+    assertThat(a.halfOpen()).isEqualTo(ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED);
+  }
+
+  @Test
+  void aHalfOpenHandshakeGivesWayOnceThereAreManyOfThem() throws Exception {
+    Node a = nodes.node();
+    RawClient established = lightClientFrom(a, "192.0.2.1", false);
+    List<RawClient> halfOpen =
+        silentFrom(a, 1, ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED);
+
+    connectFrom(a, "192.0.2.3", true);
+
+    assertThat(halfOpen.get(0).closedByNode()).isTrue();
     assertThat(isOpen(established)).isTrue();
+  }
+
+  @Test
+  void aConnectionThatHasDisplacedAHandshakeDisplacesNoEstablishedLink() throws Exception {
+    Node a = nodes.node();
+    RawClient established = lightClientFrom(a, "192.0.2.1", false);
+    List<RawClient> halfOpen = new ArrayList<>();
+    for (int i = 0; i < ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV4; i++) {
+      halfOpen.add(connectFrom(a, "192.0.2.2", false));
+    }
+
+    connectFrom(a, "192.0.2.2", true);
+
+    assertThat(halfOpen.get(0).closedByNode()).isTrue();
+    assertThat(isOpen(established)).isTrue();
+  }
+
+  @Test
+  void theHandshakeThatIsOneTooManyInTotalTakesThePlaceOfTheOldest() throws Exception {
+    Node a = nodes.node();
+    List<RawClient> halfOpen = silentFrom(a, 1, ConnectionHandler.INBOUND_HALF_OPEN_V24_TOTAL + 1);
+
+    assertThat(halfOpen.get(0).closedByNode()).isTrue();
+    assertThat(a.halfOpen()).isEqualTo(ConnectionHandler.INBOUND_HALF_OPEN_V24_TOTAL);
+  }
+
+  @Test
+  void silentConnectionsFromManyAddressesDoNotPushOutTheLinksOfOneAddress() throws Exception {
+    Node a = nodes.node();
+    for (int i = 0; i < 40; i++) {
+      lightClientFrom(a, "192.0.2.1", false);
+    }
+    List<LinkV24> established = a.established();
+
+    // 160 places for inbound connections; a new one finds them full from then on
+    for (int i = 0; i < 400; i++) {
+      connectFrom(a, source(i), a.links.links().size() >= 160);
+    }
+
+    assertThat(a.established()).containsExactlyInAnyOrderElementsOf(established);
+    assertThat(a.halfOpen()).isLessThanOrEqualTo(ConnectionHandler.INBOUND_HALF_OPEN_V24_TOTAL);
+    assertThat(a.links.links()).hasSizeLessThanOrEqualTo(160);
+  }
+
+  @Test
+  void aNewConnectionGetsInAgainst150EstablishedLinks() throws Exception {
+    Node a = nodes.node();
+    for (int i = 0; i < ConnectionHandler.INBOUND_LIGHT_CLIENTS_TOTAL; i++) {
+      lightClient(a, source(i), false);
+    }
+    for (int i = 0; i < 22; i++) {
+      nodeFrom(a, "198.51.100." + i, nodes.speakers.node().speaker(), false);
+    }
+    assertThat(a.established()).hasSize(150);
+
+    lightClient(a, source(1000), true);
+
+    await(() -> a.established().size() == 150 && a.halfOpen() == 0);
+  }
+
+  @Test
+  void anAddressKeeps64LightClientsAndTheNewestStays() throws Exception {
+    Node a = nodes.node();
+    RawClient oldest = lightClientFrom(a, "192.0.2.1", false);
+    for (int i = 1; i < ConnectionHandler.INBOUND_LIGHT_CLIENTS_PER_IPV4; i++) {
+      lightClientFrom(a, "192.0.2.1", false);
+    }
+
+    RawClient newest = lightClientFrom(a, "192.0.2.1", false);
+
+    assertThat(oldest.closedByNode()).isTrue();
+    assertThat(isOpen(newest)).isTrue();
+    await(() -> a.links.links().size() == 64);
+    assertThat(a.links.lightClientCount()).isEqualTo(64);
+  }
+
+  @Test
+  void aLinkClosedAfterItWasCountedAsLightClientGivesItsPlaceBack() throws Exception {
+    Node a = nodes.node();
+    lightClientFrom(a, "192.0.2.1", false);
+    assertThat(a.links.lightClientCount()).isOne();
+
+    a.awaitLink().close("test");
+
+    assertThat(a.links.lightClientCount()).isZero();
+  }
+
+  @Test
+  void aLinkClosedBeforeItIsCountedAsLightClientTakesNoPlace() throws Exception {
+    Settings24 settings = new Settings24();
+    // the slot of the handshake is given back before the link is counted
+    settings.onRelease =
+        handle -> {
+          if (handle instanceof LinkV24 link && link.isEstablished()) {
+            link.close("test");
+          }
+        };
+    Node a = nodes.node(settings);
+
+    try (RawClient client = new RawClient(a.port)) {
+      nodes.lightClient(client, List.of());
+      assertThat(client.closedByNode()).isTrue();
+    }
+
+    await(() -> a.links.links().isEmpty() && a.links.waitingLinks() == 0);
+    await(() -> a.links.lightClientCount() == 0);
+  }
+
+  /** Like {@link #lightClientFrom(Node, String, boolean)}. */
+  private RawClient lightClient(Node node, InetAddress address, boolean budgetFull)
+      throws IOException, GeneralSecurityException {
+    RawClient client = connectFrom(node, address, budgetFull);
+    EstablishedV24 session = nodes.lightClient(client, List.of());
+    session.receive(client.next(session::accepts, session.minimumLength()));
+    return client;
   }
 
   @Test

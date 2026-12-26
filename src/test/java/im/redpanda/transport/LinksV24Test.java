@@ -241,7 +241,7 @@ class LinksV24Test {
     assertThat(operations.get()).isGreaterThanOrEqualTo(7);
     assertThat(threads)
         .doesNotContain(nodes.selectorThread())
-        .allMatch(thread -> thread.getName().startsWith("link24-worker-"));
+        .allMatch(thread -> thread.getName().matches("link24-(worker|own)-\\d+"));
   }
 
   @Test
@@ -398,54 +398,6 @@ class LinksV24Test {
       }
     }
     await(() -> a.halfOpen() == 0 && a.links.links().isEmpty());
-  }
-
-  @Test
-  void aFullWorkerQueueClosesTheLink() throws Exception {
-    CountDownLatch release = new CountDownLatch(1);
-    CountDownLatch inWorker = new CountDownLatch(1);
-    Settings24 narrow = new Settings24();
-    narrow.workers = 1;
-    narrow.workerQueue = 1;
-    Settings24 blocking = narrow;
-    blocking.onKem =
-        () -> {
-          inWorker.countDown();
-          awaitLatch(release);
-        };
-    Node b = nodes.node(narrow);
-    // the dialer must not answer while links still wait at b, or b would close it as well
-    CountDownLatch answer = new CountDownLatch(1);
-    AtomicInteger dialerOperations = new AtomicInteger();
-    Settings24 held = new Settings24();
-    held.onKem =
-        () -> {
-          // the decapsulation, after the key pair of the hello
-          if (dialerOperations.incrementAndGet() == 2) {
-            awaitLatch(answer);
-          }
-        };
-    Node a = nodes.node(held);
-    try {
-      a.dial(b);
-      awaitLatch(inWorker);
-      byte[] some = {FrameTypeV24.CLIENT_HELLO};
-      try (RawClient waiting = new RawClient(b.port);
-          RawClient refused = new RawClient(b.port)) {
-        waiting.send(some);
-        await(() -> b.links.waitingLinks() == 1);
-        // the queue holds one link: the next one that needs a worker is closed
-        refused.send(some);
-        assertThat(refused.closedByNode()).isTrue();
-      }
-    } finally {
-      release.countDown();
-    }
-    // the two clients are gone and their last tasks done
-    await(() -> b.links.links().size() == 1);
-    await(() -> b.links.waitingLinks() == 0);
-    answer.countDown();
-    b.awaitLink();
   }
 
   @Test

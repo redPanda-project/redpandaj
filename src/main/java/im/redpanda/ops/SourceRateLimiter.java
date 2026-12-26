@@ -327,6 +327,26 @@ public final class SourceRateLimiter {
     }
   }
 
+  /**
+   * Takes up to one token from the bucket of {@code address}'s source and, for a native IPv6
+   * source, from the bucket of its /48; a bucket never goes below zero. For work that turned out to
+   * be more expensive for this side than the token it was granted with.
+   */
+  public void charge(InetAddress address) {
+    Source source = sourceOf(address);
+    long now = nanoClock.getAsLong();
+    synchronized (this) {
+      if (source.ipv6()) {
+        take(aggregates.bucketFor(source.bits() >>> 16, now));
+      }
+      take(sources.bucketFor(source, now));
+    }
+  }
+
+  private static void take(Bucket bucket) {
+    bucket.tokens = Math.max(0, bucket.tokens - 1);
+  }
+
   /** Number of source buckets kept right now; never more than {@code maxTrackedSources}. */
   public synchronized int trackedSources() {
     return sources.size();
