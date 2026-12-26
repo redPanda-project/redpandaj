@@ -450,7 +450,9 @@ public class NodeStore {
       // "Store was closed": the store was open when liveStore() resolved it and was closed before
       // this line ran. See liveStore()'s note on the check-then-act window.
       live.putIntoSuccessor(kademliaId, node);
-    } catch (DBException e) {
+    } catch (RuntimeException e) {
+      // Not only DBException: a failed flush frees record numbers which are handed out again, so
+      // the old index can hit a foreign object and MapDB fails with a ClassCastException.
       if (live.closed) {
         // closed under the write and reported by MapDB as some other error, see get()
         live.putIntoSuccessor(kademliaId, node);
