@@ -1,0 +1,84 @@
+package im.redpanda.transport;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+
+import im.redpanda.core.ServerContext;
+import im.redpanda.identity.NodeId;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/** An error while dialling one peer must not stop the dialling of the others. */
+class OutboundHandlerFailureGuardTest {
+
+  @AfterEach
+  void closeTheDialledChannels() throws IOException {
+    for (PeerInHandshake handshake : new ArrayList<>(ConnectionHandler.peerInHandshakes)) {
+      handshake.getSocketChannel().close();
+    }
+    ConnectionHandler.peerInHandshakes.clear();
+  }
+
+  private static ServerContext context() {
+    ServerContext ctx = ServerContext.buildDefaultServerContext();
+    ctx.setConnectionHandler(new ConnectionHandler(ctx, false));
+    ConnectionHandler.peerInHandshakes.clear();
+    return ctx;
+  }
+
+  private static boolean wasDialled(Peer peer) {
+    List<PeerInHandshake> handshakes = new ArrayList<>(ConnectionHandler.peerInHandshakes);
+    return handshakes.stream().anyMatch(handshake -> handshake.getPeer() == peer);
+  }
+
+  @Test
+  void connectTo_stillDialsWhenTheNodeLookupThrows() {
+    ServerContext ctx = context();
+    // the lookup of a peer with an id dereferences the store
+    ctx.setNodeStore(null);
+    Peer peer = new Peer("127.0.0.1", 1, NodeId.generateWithSimpleKey());
+
+    assertThatCode(() -> OutboundHandler.connectTo(ctx, peer)).doesNotThrowAnyException();
+
+    assertThat(wasDialled(peer)).as("the dial was attempted after the failed lookup").isTrue();
+  }
+
+  @Test
+  void runOnce_dialsThePeerBehindOneThatThrows() {
+    ServerContext ctx = context();
+    Peer broken =
+        new Peer("127.0.0.1", 1, NodeId.generateWithSimpleKey()) {
+          @Override
+          ReentrantLock getWriteBufferLock() {
+            throw new IllegalStateException("broken peer");
+          }
+        };
+    Peer healthy = new Peer("127.0.0.1", 2, NodeId.generateWithSimpleKey());
+    ctx.getPeerList().add(broken);
+    ctx.getPeerList().add(healthy);
+
+    OutboundHandler handler = new OutboundHandler(ctx);
+    assertThatCode(handler::runOnce).doesNotThrowAnyException();
+
+    assertThat(wasDialled(healthy)).as("the healthy peer was dialled").isTrue();
+  }
+
+  @Test
+  void round_survivesAnErrorInTheRound() {
+    OutboundHandler handler =
+        new OutboundHandler(context()) {
+          @Override
+          boolean runOnce() {
+            throw new IllegalStateException("round failed");
+          }
+        };
+    // no seed lookup in the test
+    handler.lastAddedKnownNodes = System.currentTimeMillis();
+
+    assertThatCode(handler::round).doesNotThrowAnyException();
+  }
+}
