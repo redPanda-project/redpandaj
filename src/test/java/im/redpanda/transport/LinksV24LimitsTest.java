@@ -221,7 +221,7 @@ class LinksV24LimitsTest {
   @Test
   void aDialledLinkThatFailsOnAMessageIsChargedToNobody() throws Exception {
     Node a = nodes.node();
-    try (Logged log = new Logged(Level.WARN, LinkV24.class);
+    try (Logged log = new Logged(Level.DEBUG, LinkV24.class);
         ServerSocket listening = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
       Peer peer = new Peer("127.0.0.1", listening.getLocalPort());
       a.context.getPeerList().add(peer);
@@ -230,9 +230,11 @@ class LinksV24LimitsTest {
         acceptor.send(new byte[] {0x7f, 0, 0, 0, 0});
         assertThat(isClosed(acceptor)).isTrue();
       }
-      await(() -> a.links.links().isEmpty() && a.links.waitingLinks() == 0);
 
-      assertThat(log.messages).isEmpty();
+      // closed for what was wrong with the message, not for an error while dealing with it
+      await(() -> log.messages.stream().anyMatch(message -> message.contains(" closed: ")));
+      assertThat(log.messages).filteredOn(message -> message.contains(" closed: ")).hasSize(1);
+      assertThat(log.messages).anyMatch(message -> message.endsWith("closed: UNEXPECTED_TYPE"));
     }
   }
 }

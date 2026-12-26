@@ -887,7 +887,9 @@ After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISH
 Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
 `RETRY_NEEDED`, `NO_COMMON_SUITE`, `REF_OUTDATED` (the ref is older than the stored bundle),
-`BUNDLE_MISMATCH` (a delivered bundle is not the one of the ref), `BUNDLE_REFUSED`,
+`BUNDLE_MISMATCH` (a delivered bundle is not the one of the ref), `BUNDLE_REFUSED` (a bundle that is
+not valid), `BUNDLE_UNACCEPTABLE` (expired, superseded or of a signature set the policy does not
+accept),
 `SUITE_NOT_ACCEPTED` (the policy no longer accepts the suite at the end).
 
 ### `kem-0x0120-dart.json`
