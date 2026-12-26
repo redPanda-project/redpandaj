@@ -39,6 +39,8 @@ class PeerDisconnectIfCurrentTest {
       peer.setSocketChannel(old);
       peer.setSelectionKey(oldKey);
       remote.close(); // the reader will read -1 on the old channel
+      // the end of the stream may arrive later; the reader would read nothing and not take the lock
+      assertThat(selector.select(10_000)).as("the old channel is readable").isEqualTo(1);
 
       ConnectionReaderThread reader =
           ConnectionReaderThread.newUnstartedForTest(
