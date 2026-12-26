@@ -70,6 +70,9 @@ final class LinkTestNodes implements AutoCloseable {
     /** Runs on the thread of every reading of the node's clock. */
     Runnable onClock = () -> {};
 
+    /** Runs before the node's handler releases the half-open slot of a connection. */
+    Consumer<HalfOpenConnection> onRelease = handle -> {};
+
     /** Instead of the test environment and identity: the links as the node builds them. */
     Consumer<ServerContext> production;
 
@@ -102,7 +105,13 @@ final class LinkTestNodes implements AutoCloseable {
       context.setProtocol24(protocol24);
       handler =
           new ConnectionHandler(
-              context, false, new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime));
+              context, false, new SourceRateLimiter(10_000, 10_000, 16, System::nanoTime)) {
+            @Override
+            void releaseHalfOpen(HalfOpenConnection handle) {
+              settings.onRelease.accept(handle);
+              super.releaseHalfOpen(handle);
+            }
+          };
       context.setConnectionHandler(handler);
       if (protocol24 && settings.production != null) {
         settings.production.accept(context);
