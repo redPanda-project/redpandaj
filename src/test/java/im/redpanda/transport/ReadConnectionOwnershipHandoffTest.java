@@ -1,6 +1,7 @@
 package im.redpanda.transport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
@@ -71,11 +72,20 @@ class ReadConnectionOwnershipHandoffTest {
     peer.setConnected(true);
     peer.writeBuffer = ByteBuffer.allocate(1024 * 100);
     peer.writeBufferCrypted = ByteBuffer.allocate(1024 * 100);
+    peer.setPeerChiperStreams(newStreams());
+    return peer;
+  }
+
+  private PeerChiperStreams newStreams() {
     // Same 32-byte key for both directions so the peer's receive stream decrypts frames encrypted
     // by its own send stream (loopback test trick, see PeerTest).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
-    return peer;
+    return new GcmFramedStreams(Protocol23Suites.link().aead(), key, key);
+  }
+
+  private ConnectionReaderThread newUnstartedReaderThread() {
+    return ConnectionReaderThread.newUnstartedForTest(
+        new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
   }
 
   private ConnectionReaderThread newReaderThread() {
@@ -206,6 +216,56 @@ class ReadConnectionOwnershipHandoffTest {
     assertThat(read).isGreaterThan(0);
     assertThat(peer.readBuffer).as("no buffer may be borrowed for dropped stale bytes").isNull();
     assertThat(peer.lastCommand).as("stale bytes must not be parsed").isEqualTo((byte) 0);
+  }
+
+  /** A frame that fails to decrypt closes the connection it was read from. */
+  @Test
+  void protocolErrorDisconnectsTheConnectionThatWasRead() throws Exception {
+    Peer peer = newConnectedPeer();
+    // long enough for a whole frame, with a length header no frame may have
+    ByteBuffer garbage = ByteBuffer.allocate(64);
+    garbage.putInt(-1).position(0);
+    while (garbage.hasRemaining()) {
+      remoteSide.write(garbage);
+    }
+    ConnectionReaderThread reader = newUnstartedReaderThread();
+
+    assertThatThrownBy(() -> reader.readConnection(peer)).isInstanceOf(PeerProtocolException.class);
+
+    assertThat(peer.isConnected()).isFalse();
+    assertThat(peerSide.isOpen()).isFalse();
+  }
+
+  /** A connection swapped in during the read is not affected by a protocol error of the old one. */
+  @Test
+  void protocolErrorLeavesConnectionSwappedInDuringTheReadAlone() throws Exception {
+    Peer peer = newConnectedPeer();
+    PeerChiperStreams freshStreams = newStreams();
+    try (SocketChannel fresh = SocketChannel.open()) {
+      peer.setPeerChiperStreams(
+          new PeerChiperStreams() {
+            @Override
+            public void encrypt(ByteBuffer input, ByteBuffer output) {
+              throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void decrypt(ByteBuffer input, ByteBuffer output) throws PeerProtocolException {
+              peer.setSocketChannel(fresh);
+              peer.setPeerChiperStreams(freshStreams);
+              throw new PeerProtocolException("test");
+            }
+          });
+      remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
+      ConnectionReaderThread reader = newUnstartedReaderThread();
+
+      assertThatThrownBy(() -> reader.readConnection(peer))
+          .isInstanceOf(PeerProtocolException.class);
+
+      assertThat(peer.isConnected()).isTrue();
+      assertThat(fresh.isOpen()).isTrue();
+      assertThat(peer.getPeerChiperStreams()).isSameAs(freshStreams);
+    }
   }
 
   /**

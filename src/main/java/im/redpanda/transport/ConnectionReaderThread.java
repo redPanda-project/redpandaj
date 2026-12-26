@@ -512,6 +512,9 @@ public class ConnectionReaderThread implements Runnable {
         // peer's corruption. Clear it here, at the actual source of the dirty state, instead of
         // relying on the invariant guard further down to notice (TD009 / T53 review follow-up).
         myReaderBuffer.clear();
+        // Only the connection the bytes were read from: still under writeBufferLock, so no other
+        // connection can be swapped in between this check and the disconnect.
+        peer.disconnectIfCurrent(channel, "PeerProtocolException");
         throw e;
       } finally {
         lastDecryptNanos = System.nanoTime() - decryptStartNanos;
@@ -786,8 +789,8 @@ public class ConnectionReaderThread implements Runnable {
       try {
         readConnection(peer);
       } catch (PeerProtocolException e) {
+        // readConnection() has already disconnected the connection it read from
         Log.sentry(e);
-        peer.disconnect("PeerProtocolException");
       } catch (Throwable e) {
         Log.sentry(e);
       }
@@ -848,9 +851,9 @@ public class ConnectionReaderThread implements Runnable {
    *
    * <p>The four numbers do not have to add up to the total. The remainder is what is deliberately
    * not measured: the buffer borrow from the pool, the invariant check, the backoff of a zero-byte
-   * read, and the error handling of the caller ({@code peer.disconnect()} plus {@code Log.sentry}
-   * after a {@code PeerProtocolException}, which can itself block on a lock). A total with four
-   * small phases therefore means "the time went somewhere on those paths", not "nowhere".
+   * read, and the error handling of the caller ({@code Log.sentry} after a {@code
+   * PeerProtocolException}, which can itself block). A total with four small phases therefore means
+   * "the time went somewhere on those paths", not "nowhere".
    *
    * <p>Static and string-typed so the format can be pinned by a unit test without a live socket.
    */
