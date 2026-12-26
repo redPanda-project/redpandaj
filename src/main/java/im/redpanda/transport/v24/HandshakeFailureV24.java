@@ -52,8 +52,8 @@ public enum HandshakeFailureV24 {
   /** A bundle that is not valid: its form, proof of work or signatures. */
   BUNDLE_REFUSED,
   /**
-   * A bundle that is expired, superseded by a known one, or of a signature set the own policy does
-   * not accept.
+   * A bundle that is expired or valid too far ahead, superseded by a known one, of a signature set
+   * the own policy does not accept, or with a signature algorithm this build does not know.
    */
   BUNDLE_UNACCEPTABLE,
   /** The transcript signature is not that of every signing key of the bundle, and no other. */

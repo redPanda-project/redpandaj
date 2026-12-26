@@ -667,12 +667,12 @@ public final class HandshakeV24 {
     if (reason == BundleException.Reason.SIGNATURE_ALGORITHMS) {
       return HandshakeFailureV24.SIGNATURE_INVALID;
     }
-    // an honest peer can run into these: clocks, another connection, another policy
-    return reason == BundleException.Reason.EXPIRED
-            || reason == BundleException.Reason.SIG_SET
-            || reason == BundleException.Reason.SEQ_NOT_HIGHER
-        ? HandshakeFailureV24.BUNDLE_UNACCEPTABLE
-        : HandshakeFailureV24.BUNDLE_REFUSED;
+    // an honest peer can run into these: clocks, another connection, another policy, a newer build
+    return switch (reason) {
+      case EXPIRED, NOT_AFTER_TOO_FAR, SIG_SET, SIG_KEY_UNKNOWN_ALGORITHM, SEQ_NOT_HIGHER ->
+          HandshakeFailureV24.BUNDLE_UNACCEPTABLE;
+      default -> HandshakeFailureV24.BUNDLE_REFUSED;
+    };
   }
 
   private void authenticate(List<byte[]> send) throws HandshakeRejectedV24 {

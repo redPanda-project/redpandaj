@@ -65,7 +65,7 @@ public final class SourceConcurrencyCap<H> {
     SOURCE_CAP,
     /** It was the oldest of the largest group: all handles together were at their cap. */
     LARGEST_GROUP,
-    /** It was an older one of the source or group of a handle a shared budget needed room for. */
+    /** A shared budget needed room for a handle whose source or group held many already. */
     OWN_GROUP
   }
 
@@ -265,27 +265,45 @@ public final class SourceConcurrencyCap<H> {
   }
 
   /**
-   * Gives up the oldest handle of the source of {@code address}, or else of its IPv4 address or
-   * /48: it is no longer held and is returned; the caller should end it.
+   * Gives up one handle of the group of {@code address} (its IPv4 address or /48), if the group
+   * holds enough of them: the oldest of the source of {@code address} if that source holds at least
+   * {@code leastOfSource}, else, if the whole group holds at least {@code leastOfGroup}, the oldest
+   * of the source with the most in it, on a tie the oldest of those. It is no longer held and is
+   * returned; the caller should end it.
    *
-   * @param keep a handle that is not given up
-   * @return the evicted handle, or empty if the group holds no other handle
+   * @param keep a handle that is not given up and counts for neither number
+   * @return the evicted handle, or empty if neither number is reached
    */
-  public synchronized Optional<H> evictFromOwnGroup(InetAddress address, H keep) {
+  public synchronized Optional<H> evictFromOwnGroup(
+      InetAddress address, H keep, int leastOfSource, int leastOfGroup) {
     Held own = heldOf(address);
-    H ofGroup = null;
+    // in the order of each source's oldest handle
+    Map<SourceRateLimiter.Source, H> oldest = new LinkedHashMap<>();
+    Map<SourceRateLimiter.Source, Integer> counts = new HashMap<>();
+    int ofGroup = 0;
     for (H handle : byKey.getOrDefault(own.key(), new ArrayDeque<>())) {
-      if (handle == keep) {
-        continue;
-      }
-      if (heldOfHandle.get(new Ref<>(handle)).source().equals(own.source())) {
-        return evict(handle);
-      }
-      if (ofGroup == null) {
-        ofGroup = handle;
+      if (handle != keep) {
+        SourceRateLimiter.Source source = heldOfHandle.get(new Ref<>(handle)).source();
+        oldest.putIfAbsent(source, handle);
+        counts.merge(source, 1, Integer::sum);
+        ofGroup++;
       }
     }
-    return evict(ofGroup);
+    if (counts.getOrDefault(own.source(), 0) >= leastOfSource) {
+      return evict(oldest.get(own.source()));
+    }
+    if (ofGroup < leastOfGroup) {
+      return Optional.empty();
+    }
+    H ofLargest = null;
+    int most = 0;
+    for (Map.Entry<SourceRateLimiter.Source, H> entry : oldest.entrySet()) {
+      if (counts.get(entry.getKey()) > most) {
+        ofLargest = entry.getValue();
+        most = counts.get(entry.getKey());
+      }
+    }
+    return evict(ofLargest);
   }
 
   private Optional<H> evict(H handle) {

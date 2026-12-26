@@ -201,10 +201,26 @@ public class ConnectionHandler extends Thread {
    * connection only from this many on; below it an established inbound link does. New connections
    * therefore always have at least this many places, and at one moment connections that are never
    * authenticated keep established links out of at most this many of them. It does not bound how
-   * many links they close over time. Before any of this, an older half-open handshake of the new
-   * connection's own source or /48 gives way, so that one source does not close a link per socket.
+   * many links they close over time. Before any of this, the new connection's own source or /48
+   * gives way once it has several half-open handshakes, see {@link
+   * #INBOUND_OWN_HALF_OPEN_OF_SOURCE_TO_GIVE_WAY}.
    */
   static final int INBOUND_HALF_OPEN_BEFORE_ESTABLISHED = 64;
+
+  /**
+   * Protocol 24, with the inbound socket budget full: a source that has this many other half-open
+   * handshakes gives up its oldest one for its new connection. Below it, handshakes that honest
+   * clients behind one address run at the same time do not close each other; from it on, one source
+   * does not close an established link per socket.
+   */
+  static final int INBOUND_OWN_HALF_OPEN_OF_SOURCE_TO_GIVE_WAY = 4;
+
+  /**
+   * Like {@link #INBOUND_OWN_HALF_OPEN_OF_SOURCE_TO_GIVE_WAY}, for all sources of one /48 together:
+   * from this many other half-open handshakes on, the source with the most of them gives up its
+   * oldest one. More because a /48 is shared by many subscribers.
+   */
+  static final int INBOUND_OWN_HALF_OPEN_OF_SLASH48_TO_GIVE_WAY = 8;
 
   /**
    * Protocol 24: established light-client links of one IPv4 address. Light clients need no
@@ -885,26 +901,33 @@ public class ConnectionHandler extends Thread {
    * {@link #removePeerInHandshake} or {@link #releaseHalfOpen}. Protocol 24 calls it with {@code
    * budgetFull} false and makes room itself.
    *
-   * @return whether another handshake gave way
+   * @return whether another handshake was closed for it; not if the chosen one was established or
+   *     closed at that moment
    */
   boolean admitHalfOpen(InetAddress remoteAddress, HalfOpenConnection handle, boolean budgetFull) {
     Optional<SourceConcurrencyCap.Eviction<HalfOpenConnection>> eviction =
         budgetFull
             ? halfOpenHandshakes().acquireInPlaceOfOldest(remoteAddress, handle)
             : halfOpenHandshakes().acquireWithReason(remoteAddress, handle);
-    eviction.ifPresent(evicted -> evictHalfOpenHandshake(evicted, remoteAddress));
-    return eviction.isPresent();
+    return eviction.map(evicted -> evictHalfOpenHandshake(evicted, remoteAddress)).orElse(false);
   }
 
   /**
    * Protocol 24: an older half-open handshake of the source of a new connection, or else of its
-   * /48, gives way to it.
+   * /48, gives way to it, if there are enough of them ({@link
+   * #INBOUND_OWN_HALF_OPEN_OF_SOURCE_TO_GIVE_WAY}, {@link
+   * #INBOUND_OWN_HALF_OPEN_OF_SLASH48_TO_GIVE_WAY}).
    *
-   * @return whether there was one
+   * @return whether one was closed
    */
   boolean evictOwnHalfOpenForRoom(InetAddress remoteAddress, HalfOpenConnection newcomer) {
     return evictForRoom(
-        halfOpenHandshakes().evictFromOwnGroup(remoteAddress, newcomer),
+        halfOpenHandshakes()
+            .evictFromOwnGroup(
+                remoteAddress,
+                newcomer,
+                INBOUND_OWN_HALF_OPEN_OF_SOURCE_TO_GIVE_WAY,
+                INBOUND_OWN_HALF_OPEN_OF_SLASH48_TO_GIVE_WAY),
         SourceConcurrencyCap.EvictionReason.OWN_GROUP,
         remoteAddress);
   }
@@ -912,7 +935,7 @@ public class ConnectionHandler extends Thread {
   /**
    * Protocol 24: a half-open handshake of the largest group gives way to a new connection.
    *
-   * @return whether there was one besides {@code newcomer}
+   * @return whether one besides {@code newcomer} was closed
    */
   boolean evictHalfOpenForRoom(InetAddress remoteAddress, HalfOpenConnection newcomer) {
     return evictForRoom(
@@ -925,11 +948,12 @@ public class ConnectionHandler extends Thread {
       Optional<HalfOpenConnection> evicted,
       SourceConcurrencyCap.EvictionReason reason,
       InetAddress remoteAddress) {
-    evicted.ifPresent(
-        handle ->
-            evictHalfOpenHandshake(
-                new SourceConcurrencyCap.Eviction<>(handle, reason), remoteAddress));
-    return evicted.isPresent();
+    return evicted
+        .map(
+            handle ->
+                evictHalfOpenHandshake(
+                    new SourceConcurrencyCap.Eviction<>(handle, reason), remoteAddress))
+        .orElse(false);
   }
 
   /** The inbound handshakes that are half-open now. */
@@ -972,15 +996,19 @@ public class ConnectionHandler extends Thread {
   }
 
   /**
-   * Ends a half-open handshake that gave way to a new one: the oldest of a source that went over
-   * its cap on half-open handshakes, or the oldest of all sources while the inbound socket budget
-   * is full. Cancels its key, closes its socket without an answer (like a quiet drop) and removes
-   * it, then counts it for the summary line.
+   * Ends a half-open handshake that gave way to a new one, at a cap on half-open handshakes or
+   * while the inbound socket budget is full. Cancels its key, closes its socket without an answer
+   * (like a quiet drop) and removes it, then counts it for the summary line.
+   *
+   * @return false if a protocol-24 link was established or closed at this moment, so that nothing
+   *     was closed here
    */
-  private void evictHalfOpenHandshake(
+  private boolean evictHalfOpenHandshake(
       SourceConcurrencyCap.Eviction<HalfOpenConnection> eviction, InetAddress source) {
     if (eviction.handle() instanceof LinkV24 link) {
-      link.expire();
+      if (!link.expire()) {
+        return false;
+      }
     } else {
       PeerInHandshake evicted = (PeerInHandshake) eviction.handle();
       SelectionKey evictedKey = evicted.getKey();
@@ -1004,11 +1032,13 @@ public class ConnectionHandler extends Thread {
                   + INBOUND_HALF_OPEN_V24_PER_IPV6_64
                   + " half-open handshakes per /64";
           case OLDEST_OVERALL -> describeInboundBudget();
-          case OWN_GROUP -> "a full socket budget: an older one of the same address or /48";
+          case OWN_GROUP ->
+              "a full socket budget: one of the same address or /48, which had several";
           case LARGEST_GROUP ->
               "a full total of half-open handshakes or socket budget: the oldest of the largest"
                   + " group";
         });
+    return true;
   }
 
   /**
