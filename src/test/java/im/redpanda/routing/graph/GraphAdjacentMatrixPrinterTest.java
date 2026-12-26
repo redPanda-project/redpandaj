@@ -76,6 +76,36 @@ class GraphAdjacentMatrixPrinterTest {
   }
 
   @Test
+  void printsWeightsThatAreNoFiniteNumber() {
+    DefaultDirectedWeightedGraph<Node, NodeEdge> graph =
+        new DefaultDirectedWeightedGraph<>(NodeEdge.class);
+    Node a = node();
+    Node b = node();
+    graph.addVertex(a);
+    graph.addVertex(b);
+    edge(graph, a, a, Double.NaN);
+    edge(graph, a, b, Double.POSITIVE_INFINITY);
+    edge(graph, b, a, Double.NEGATIVE_INFINITY);
+
+    assertThat(print(graph))
+        .isEqualTo(
+            String.join(",", "NaN", RED + "\u221E" + RESET)
+                + "\n"
+                + String.join(",", BAD, BAD)
+                + "\n"
+                + System.lineSeparator());
+  }
+
+  @Test
+  void printsOneMissingValueForASingleNodeWithoutAnEdge() {
+    DefaultDirectedWeightedGraph<Node, NodeEdge> graph =
+        new DefaultDirectedWeightedGraph<>(NodeEdge.class);
+    graph.addVertex(node());
+
+    assertThat(print(graph)).isEqualTo(BAD + "\n" + System.lineSeparator());
+  }
+
+  @Test
   void printsOneMissingValueForAnEmptyGraph() {
     assertThat(print(new DefaultDirectedWeightedGraph<>(NodeEdge.class)))
         .isEqualTo(BAD + "\n" + System.lineSeparator());

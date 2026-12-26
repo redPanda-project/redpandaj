@@ -54,17 +54,18 @@ public class HTTPServer extends Thread {
       executor = createdExecutor;
       server = created;
     } catch (BindException e) {
-      // An occupied port is a matter of configuration: one line that names the setting.
+      // TD129: this failure must show in the node log, or a dead apk endpoint looks like a node
+      // that never had an apk to serve. The node itself keeps running on purpose: the peer wire
+      // protocol still distributes the apk. An occupied port (a second node on the host, a
+      // leftover JVM) or a port this process may not bind is a matter of configuration: one line
+      // that names the setting.
       logger.error(
           "android.apk HTTP server not started: port {} could not be bound ({}), set another one"
               + " with -Dredpanda.httpPort or REDPANDA_HTTP_PORT",
           PORT,
           e.getMessage());
     } catch (IOException e) {
-      // TD129: this was an empty catch with the logging commented out, so a port conflict (a
-      // second node on the host, a leftover JVM) silently left the apk endpoint dead — nothing
-      // in the node log distinguished that from a node that never had an apk to serve. The node
-      // itself keeps running on purpose: the peer wire protocol still distributes the apk.
+      // any other failure to start is unexpected: with the stack trace, and reported
       logger.error("android.apk HTTP server not started on port {}", PORT, e);
       Log.sentry(e);
     }

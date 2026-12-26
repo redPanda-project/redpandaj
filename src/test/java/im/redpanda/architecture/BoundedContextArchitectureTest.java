@@ -658,7 +658,7 @@ class BoundedContextArchitectureTest {
   //    those classes do. The crypto packages are held to the whitelists of
   //    cryptoPackagesFollowTheirDependencyTable(), everything else to the third-party packages it
   //    uses today (contextsUseTheLibrariesTheyUseToday()): a transitive jar that is on the compile
-  //    class path anyway (Guava's com.google.common.hash via mapdb, kotlin.random, commons-lang3)
+  //    class path anyway (Guava's com.google.common.hash via mapdb, kotlin.random)
   //    fails the rule on first use, not only a pom.xml change. Packages are listed exactly, not
   //    with their sub-packages: pass 1 listed io.sentry.. and org.apache.logging.log4j.., which
   //    admitted io.sentry.util.StringUtils.calculateStringHash (SHA-1) and log4j-core's
