@@ -28,6 +28,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -109,6 +110,77 @@ class LinksV24Test {
     assertThat(b.established()).containsExactly(acceptedLink);
     assertThat(b.accepted).hasValue(1);
     assertThat(a.context.getPeerList().snapshot()).contains(peer);
+  }
+
+  /** Whoever sees a PONG counted must see its time: the clock is read before the count. */
+  @Test
+  void theTimeOfAPongIsSetBeforeThePongIsCounted() {
+    AtomicReference<Node> acceptor = new AtomicReference<>();
+    List<Long> countedAtClockReading = new CopyOnWriteArrayList<>();
+    Settings24 settings = new Settings24();
+    // on the accepting side the only clock reading while a frame is handled is that of a PONG
+    settings.onClock =
+        () -> {
+          if (LinkTestNodes.inLinkMethod("traffic")) {
+            countedAtClockReading.add(acceptor.get().links.links().get(0).pongsReceived());
+          }
+        };
+    acceptor.set(nodes.node(settings));
+    Node a = node(LinkTestNodes.L_H1);
+
+    a.dial(acceptor.get());
+    LinkV24 acceptedLink = acceptor.get().awaitLink();
+    await(() -> acceptedLink.pongsReceived() == 1);
+
+    assertThat(countedAtClockReading).containsExactly(0L);
+  }
+
+  /** A link that no longer is in the set has already queued the task that erases its keys. */
+  @Test
+  void aClosedLinkQueuesItsLastTaskBeforeItLeavesTheSet() throws Exception {
+    CountDownLatch inWorker = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Node> node = new AtomicReference<>();
+    AtomicReference<LinkV24> closing = new AtomicReference<>();
+    List<Integer> waitingAtRelease = new CopyOnWriteArrayList<>();
+    Settings24 narrow = new Settings24();
+    narrow.workers = 1;
+    narrow.onKem =
+        () -> {
+          inWorker.countDown();
+          awaitLatch(release);
+        };
+    // also called when a link is authenticated: only the closed one counts
+    narrow.onRelease =
+        handle -> {
+          LinkV24 link = closing.get();
+          if (handle == link && link.state() == LinkV24.State.CLOSED) {
+            waitingAtRelease.add(node.get().links.waitingLinks());
+          }
+        };
+    node.set(nodes.node(narrow));
+    Node b = node.get();
+    Node a = node(LinkTestNodes.L_H1);
+    try {
+      a.dial(b);
+      awaitLatch(inWorker);
+      LinkV24 busy = b.links.links().get(0);
+      // says nothing, so its link never had a task
+      try (RawClient silent = new RawClient(b.port)) {
+        await(() -> b.links.links().size() == 2);
+        // the accepting thread holds this lock until the link is registered
+        ConnectionHandler.selectorLock.lock();
+        ConnectionHandler.selectorLock.unlock();
+        closing.set(b.links.links().stream().filter(link -> link != busy).findFirst().get());
+        assertThat(b.links.waitingLinks()).isZero();
+
+        closing.get().close("test");
+
+        assertThat(waitingAtRelease).containsExactly(1);
+      }
+    } finally {
+      release.countDown();
+    }
   }
 
   @Test

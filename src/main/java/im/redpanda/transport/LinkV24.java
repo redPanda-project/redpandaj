@@ -432,8 +432,9 @@ final class LinkV24 implements HalfOpenConnection {
       pingsReceived.incrementAndGet();
       write(established.seal(FrameTypeV24.PONG, new byte[0]));
     } else if (result.kind() == EstablishedV24.Kind.PONG) {
-      pongsReceived.incrementAndGet();
+      // before the count: whoever sees this PONG counted must also see its time
       lastPongNanos = links.nanoTime();
+      pongsReceived.incrementAndGet();
     }
     result.reply().forEach(this::write);
   }
@@ -577,10 +578,11 @@ final class LinkV24 implements HalfOpenConnection {
         peer.writeBufferLock.unlock();
       }
     }
-    // after the peer is released: a link that has left the set holds nothing any more
-    links.removed(this);
     // a task, so that a worker erases the keys, not this thread
     submit(() -> {}, true);
+    // after the peer is released and the task is queued: an idle link that has left the set has
+    // nothing more to queue; a busy one hands the task on when its running task returns
+    links.removed(this);
     // a cancelled key is deregistered, and its socket released, by the next select
     ConnectionHandler.selector.wakeup();
   }
