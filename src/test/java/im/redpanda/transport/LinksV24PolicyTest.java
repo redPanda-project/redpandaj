@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.TestNodePolicies;
+import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.PolicyService;
@@ -19,10 +20,12 @@ import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.crypto.proto.ClientHello;
 import im.redpanda.crypto.proto.ServerHello;
+import im.redpanda.identity.NodeId;
 import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.HandshakeCodecV24;
+import im.redpanda.transport.v24.HandshakeV24;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -30,6 +33,7 @@ import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -291,6 +295,120 @@ class LinksV24PolicyTest {
       from.node.redial(peer);
       awaitConnected(from, peer);
     }
+  }
+
+  /** A dial to a node that is known, with four failures in a row behind it. */
+  private Peer dialAfterFourFailures(
+      Side from, int port, NodeId id, im.redpanda.routing.graph.Node known) {
+    known.addConnectionPoint("127.0.0.1", port);
+    for (int i = 0; i < 4; i++) {
+      known.incrRetry("127.0.0.1", port);
+    }
+    Peer peer = new Peer("127.0.0.1", port);
+    peer.setNodeId(id);
+    peer.retries = 4;
+    from.node.context.getPeerList().add(peer);
+    from.node.redial(peer);
+    return peer;
+  }
+
+  @Test
+  void aDialThatBroughtANewerPolicyIsNotCountedAsFailed() {
+    Side from = new Side(1, H1_ONLY);
+    Side to = new Side(3, H2_ONLY);
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+
+    Peer peer = dialAfterFourFailures(from, to.node.port, id, known);
+    awaitFailed(from, to, peer);
+
+    assertThat(from.service.epoch()).isEqualTo(3);
+    assertThat(peer.retries).isEqualTo(4);
+    assertThat(known.incrRetry("127.0.0.1", to.node.port)).isEqualTo(5);
+  }
+
+  @Test
+  void aDialThatOnlySentTheOwnPolicyCounts() {
+    Side from = new Side(3, H1_ONLY);
+    Side to = new Side(1, H2_ONLY);
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+
+    Peer peer = dialAfterFourFailures(from, to.node.port, id, known);
+    awaitFailed(from, to, peer);
+
+    assertThat(to.service.epoch()).isEqualTo(3);
+    assertThat(peer.retries).isEqualTo(5);
+    assertThat(known.incrRetry("127.0.0.1", to.node.port)).isEqualTo(6);
+  }
+
+  @Test
+  void anAttemptTakenBackNeverGoesBelowZero() {
+    Side from = new Side(1, H1_FIRST);
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+    known.addConnectionPoint("127.0.0.1", 1);
+    Peer peer = new Peer("127.0.0.1", 1);
+    peer.setNodeId(id);
+
+    OutboundHandler.takeBackDialAttempt(from.node.context, peer);
+
+    assertThat(peer.retries).isZero();
+    assertThat(known.incrRetry("127.0.0.1", 1)).isOne();
+  }
+
+  @Test
+  void aPairWithoutACommonSuiteIsWarnedAboutOnceAMinute() {
+    // nodes with a fixed policy and the clock of the test, unlike those of a Side
+    Settings24 other = new Settings24();
+    other.suites = new SuiteId[] {LinkTestNodes.L_H2};
+    Node to = nodes.node(other);
+    Node from = nodes.node();
+    try (Logged warnings = new Logged(Level.WARN, LinksV24.class)) {
+      Peer peer = new Peer("127.0.0.1", to.port);
+      from.context.getPeerList().add(peer);
+      Runnable dialAndFail =
+          () -> {
+            from.redial(peer);
+            await(
+                () ->
+                    !peer.isConnecting
+                        && peer.linkV24 == null
+                        && from.links.links().isEmpty()
+                        && to.links.links().isEmpty());
+          };
+
+      dialAndFail.run();
+      dialAndFail.run();
+      assertThat(warnings.messages).singleElement().asString().contains("no suite in common");
+
+      nodes.advance(Duration.ofSeconds(61));
+      dialAndFail.run();
+      assertThat(warnings.messages).hasSize(2);
+    }
+  }
+
+  @Test
+  void aNodeThatCatchesUpIsNotWarnedAbout() {
+    Side from = new Side(1, H1_ONLY);
+    Side to = new Side(3, H2_ONLY);
+    try (Logged warnings = new Logged(Level.WARN, LinksV24.class)) {
+      awaitFailed(from, to, dial(from, to.node.port));
+
+      assertThat(warnings.messages).isEmpty();
+    }
+  }
+
+  @Test
+  void thePolicyHeldByAHandshakeKeepsItsBytes() {
+    Side side = new Side(1, H1_FIRST);
+    HandshakeV24.Held held = LinksV24.policiesOf(side.node.context.getNodePolicy()).current();
+    byte[] atTheStart = side.service.signedPolicy();
+
+    side.service.accept(policies.signed(2, H1_FIRST));
+
+    assertThat(held.view().epoch()).isOne();
+    assertThat(held.signedPolicy().get()).isEqualTo(atTheStart);
   }
 
   private List<ServerHello> serverHellos() {

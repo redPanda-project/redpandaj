@@ -569,7 +569,168 @@ class HandshakeV24PolicyTest {
     assertThat(acceptor.service.epoch()).isOne();
   }
 
+  // --- a policy that changes during the handshake ---
+
+  /** Another connection applies {@code newer} right before the offer of epoch 3 arrives. */
+  private void anOfferOvertakenBy(long newer) {
+    for (boolean towardsDialer : new boolean[] {true, false}) {
+      Party dialer = alice(towardsDialer ? 1 : 3, H1_FIRST);
+      Party acceptor = bob(towardsDialer ? 3 : 1, H1_FIRST);
+      Party receiver = towardsDialer ? dialer : acceptor;
+      Wire wire = Wire.of(dialer, acceptor);
+      wire.tamper =
+          before(
+              wire,
+              towardsDialer,
+              POLICY_OFFER,
+              () -> receiver.service.accept(POLICIES.signed(newer, H1_FIRST)));
+
+      wire.run();
+
+      assertConnected(wire);
+      assertThat(count(towardsDialer ? wire.dialer : wire.acceptor, POLICY_OFFER)).isOne();
+      assertThat(receiver.service.epoch()).isEqualTo(newer);
+    }
+  }
+
+  @Test
+  void anOfferIsDueByTheEpochOfTheOwnHelloNotByTheOneInForce() {
+    anOfferOvertakenBy(3);
+  }
+
+  @Test
+  void aSenderThatWasOvertakenIsNotBlamed() {
+    anOfferOvertakenBy(5);
+  }
+
+  @Test
+  void anAlertIsAnsweredByTheEpochOfTheOwnHelloNotByTheOneInForce() {
+    Party dialer = alice(1, H1_ONLY);
+    Wire wire = Wire.of(dialer, bob(3, H2_ONLY));
+    wire.tamper =
+        before(wire, true, ALERT, () -> dialer.service.accept(POLICIES.signed(5, H1_ONLY)));
+
+    wire.run();
+
+    assertThat(wire.dialer.failure).isEqualTo(HandshakeFailureV24.NO_COMMON_SUITE);
+    assertThat(count(wire.acceptor, POLICY_OFFER)).isZero();
+    assertThat(wire.dialer.handshake.appliedPolicy()).isFalse();
+  }
+
+  @Test
+  void aNodeBelowTheFloorGetsThePolicy() {
+    Party dialer = alice(3, H1_ONLY);
+    dialer.service =
+        new PolicyService(
+            TestPolicies.SUITES,
+            POLICIES.trusted(3, POLICIES.signed(3, H1_ONLY)),
+            new MemoryPolicyStore());
+    Party acceptor = bob(1, H2_ONLY);
+
+    Wire wire = Wire.of(dialer, acceptor).run();
+
+    assertThat(count(wire.acceptor, POLICY_OFFER)).isOne();
+    assertThat(acceptor.service.epoch()).isEqualTo(3);
+  }
+
+  @Test
+  void theAlertCarriesThePolicyOfTheStart() {
+    Party dialer = alice(1, H1_ONLY);
+    Party acceptor = bob(3, H2_ONLY);
+    Wire wire = Wire.of(dialer, acceptor);
+    wire.tamper =
+        before(
+            wire, false, CLIENT_HELLO, () -> acceptor.service.accept(POLICIES.signed(5, H2_ONLY)));
+
+    wire.run();
+
+    assertThat(count(wire.dialer, ALERT)).isOne();
+    assertThat(acceptor.service.epoch()).isEqualTo(5);
+    assertThat(dialer.service.epoch()).isEqualTo(3);
+  }
+
+  // --- what the dialer keeps and learns ---
+
+  @Test
+  void aPolicyThatTookEffectIsReported() {
+    for (boolean byAlert : new boolean[] {true, false}) {
+      Wire behind =
+          Wire.of(alice(1, byAlert ? H1_ONLY : H1_FIRST), bob(3, byAlert ? H2_ONLY : H1_FIRST))
+              .run();
+      assertThat(behind.dialer.handshake.appliedPolicy()).isTrue();
+      assertThat(behind.acceptor.handshake.appliedPolicy()).isFalse();
+
+      Wire ahead =
+          Wire.of(alice(3, byAlert ? H1_ONLY : H1_FIRST), bob(1, byAlert ? H2_ONLY : H1_FIRST))
+              .run();
+      assertThat(ahead.dialer.handshake.appliedPolicy()).isFalse();
+      assertThat(ahead.acceptor.handshake.appliedPolicy()).isTrue();
+    }
+  }
+
+  @Test
+  void aDialerHoldsNoKemKeyAfterAnAlertNorAfterAbort() {
+    Wire alerted = Wire.of(alice(3, H1_ONLY), bob(1, H2_ONLY));
+    alerted.run();
+    assertThat(alerted.dialer.failure).isNull();
+    assertThat(alerted.dialer.handshake.holdsEphemeralKey()).isFalse();
+
+    Wire aborted = Wire.of(alice(3, H1_ONLY), bob(3, H1_ONLY));
+    aborted.dialer.start();
+    assertThat(aborted.dialer.handshake.holdsEphemeralKey()).isTrue();
+    aborted.dialer.handshake.abort();
+    assertThat(aborted.dialer.handshake.holdsEphemeralKey()).isFalse();
+  }
+
+  // --- a policy store that fails ---
+
+  /** A dialer at epoch 3 with a verified policy of epoch 4 that cannot be stored. */
+  private static Party aliceWithAFailingStore() {
+    MemoryPolicyStore store = new MemoryPolicyStore();
+    Party dialer = alice(3, H1_ONLY);
+    dialer.service =
+        new PolicyService(
+            TestPolicies.SUITES, POLICIES.trusted(1, POLICIES.signed(3, H1_ONLY)), store);
+    store.failSave = true;
+    dialer.service.accept(POLICIES.signed(4, H1_ONLY));
+    return dialer;
+  }
+
+  @Test
+  void aDialerWithAFailingStoreStillBringsAnOlderNodeUpToDate() {
+    Party acceptor = bob(1, H2_ONLY);
+
+    Wire wire = Wire.of(aliceWithAFailingStore(), acceptor).run();
+
+    assertThat(wire.dialer.failure).isNull();
+    assertThat(count(wire.acceptor, POLICY_OFFER)).isOne();
+    assertThat(acceptor.service.epoch()).isEqualTo(3);
+  }
+
+  @Test
+  void aDialerWithAFailingStoreSendsNoOfferToANewerNode() {
+    for (long node : new long[] {3, 5}) {
+      Wire wire = Wire.of(aliceWithAFailingStore(), bob(node, H2_ONLY)).run();
+
+      assertThat(wire.dialer.failure).isEqualTo(HandshakeFailureV24.NO_COMMON_SUITE);
+      assertThat(count(wire.acceptor, POLICY_OFFER)).isZero();
+    }
+  }
+
   // --- helpers ---
+
+  /** Runs {@code change} right before the first frame of {@code type} reaches that side. */
+  private static Handshakes.Tamper before(
+      Wire wire, boolean towardsDialer, byte type, Runnable change) {
+    boolean[] done = {false};
+    return (to, index, frame) -> {
+      if (to == (towardsDialer ? wire.dialer : wire.acceptor) && frame[0] == type && !done[0]) {
+        done[0] = true;
+        change.run();
+      }
+      return frame;
+    };
+  }
 
   private static void assertConnected(Wire wire) {
     assertThat(wire.dialer.failure).isNull();

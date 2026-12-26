@@ -20,7 +20,7 @@ public enum HandshakeFailureV24 {
   /** A suite id that is no unsigned 16-bit value. */
   BAD_SUITE_ID,
   DUPLICATE_SUITE,
-  /** {@code share_suite} is not the first offered suite. */
+  /** {@code share_suite} is not the first offered suite or, after a retry, not the selected one. */
   BAD_SHARE_SUITE,
   /** The selected suite was not offered, has no key share or is not listed by the node. */
   BAD_SELECTED_SUITE,
@@ -54,8 +54,8 @@ public enum HandshakeFailureV24 {
   /** A bundle that is not valid: its form, proof of work or signatures. */
   BUNDLE_REFUSED,
   /**
-   * A bundle that is expired, superseded by a known one, or of a signature set the own policy does
-   * not accept.
+   * A bundle that is expired or valid too far ahead, superseded by a known one, of a signature set
+   * the own policy does not accept, or with a signature algorithm this build does not know.
    */
   BUNDLE_UNACCEPTABLE,
   /** The transcript signature is not that of every signing key of the bundle, and no other. */

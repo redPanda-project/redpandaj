@@ -161,19 +161,40 @@ class ConnectionHandlerCapsV24Test {
     assertThat(lightClients.openHandles()).isEqualTo(127);
   }
 
-  @Test
-  void theOwnGroupGivesUpTheSourcesOldestAndThenTheSlash48s() {
-    List<Object> neighbour = fill(halfOpen, 1, i -> ipv6(1, 2, 1));
-    List<Object> own = fill(halfOpen, 2, i -> ipv6(1, 1, i));
-    fill(halfOpen, 1, i -> ipv6(2, 1, 1));
-    Object newcomer = new Object();
-    assertThat(halfOpen.acquire(ipv6(1, 1, 9), newcomer)).isEmpty();
+  private Optional<Object> fromOwnGroup(InetAddress from, Object newcomer) {
+    return halfOpen.evictFromOwnGroup(from, newcomer, 4, 8);
+  }
 
-    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(own.get(0));
-    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(own.get(1));
-    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).hasValue(neighbour.get(0));
-    assertThat(halfOpen.evictFromOwnGroup(ipv6(1, 1, 9), newcomer)).isEmpty();
-    assertThat(halfOpen.openHandles()).isEqualTo(2);
+  @Test
+  void aSourceGivesUpItsOldestOnceItHasEnoughOthers() {
+    List<Object> own = fill(halfOpen, 3, i -> ipv4(1));
+    fill(halfOpen, 9, i -> ipv4(i + 10));
+    Object newcomer = new Object();
+    assertThat(halfOpen.acquire(ipv4(1), newcomer)).isEmpty();
+    // the newcomer does not count
+    assertThat(fromOwnGroup(ipv4(1), newcomer)).isEmpty();
+
+    assertThat(halfOpen.acquire(ipv4(1), new Object())).isEmpty();
+
+    assertThat(fromOwnGroup(ipv4(1), newcomer)).hasValue(own.get(0));
+    assertThat(fromOwnGroup(ipv4(1), newcomer)).isEmpty();
+  }
+
+  @Test
+  void aSlash48GivesUpTheOldestOfItsLargestSourceOnceItHasEnoughOthers() {
+    fill(halfOpen, 1, i -> ipv6(1, 1, 1));
+    List<Object> largest = fill(halfOpen, 3, i -> ipv6(1, 2, i));
+    // as large as the one before, but younger
+    fill(halfOpen, 3, i -> ipv6(1, 3, i));
+    fill(halfOpen, 9, i -> ipv6(2, i, 1));
+    Object newcomer = new Object();
+    assertThat(halfOpen.acquire(ipv6(1, 9, 1), newcomer)).isEmpty();
+    assertThat(fromOwnGroup(ipv6(1, 9, 1), newcomer)).isEmpty();
+
+    fill(halfOpen, 1, i -> ipv6(1, 4, 1));
+
+    assertThat(fromOwnGroup(ipv6(1, 9, 1), newcomer)).hasValue(largest.get(0));
+    assertThat(fromOwnGroup(ipv6(1, 9, 1), newcomer)).isEmpty();
   }
 
   @Test

@@ -90,7 +90,8 @@ public final class PolicyService implements PolicyView {
    * the cheap one again for a policy of the effective epoch, and after a failure of the store those
    * of a stored policy not seen before. A policy that failed is not remembered: the caller bounds
    * the rate. It does so for a failing store too: while nothing can be stored, a policy that passes
-   * the checks of its header, signed or not, is enough for another attempt.
+   * the checks of its header, signed or not, is enough for another attempt; the store bounds how
+   * often it writes.
    *
    * @param signedPolicy a {@code SignedPolicy} from anybody
    */

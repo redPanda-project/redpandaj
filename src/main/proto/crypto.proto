@@ -170,7 +170,8 @@ message ServerHello {
 //
 // The receiver applies it like any policy, before it judges the suite and the peer's signature set.
 // It judges both before it completes the handshake and closes if the policy then in force does not
-// accept them. The offer itself closes the connection only in these cases:
+// accept them. After an Alert every PolicyOffer ends the connection (see Alert). Otherwise the offer
+// itself closes the connection only in these cases:
 //   - the message is not valid protobuf, or signed_policy is malformed;
 //   - a signature is wrong, or the signatures do not have the shape of the root profile;
 //   - the policy is refused for its age (its epoch is below that of the receiver's policy, or below
@@ -180,7 +181,8 @@ message ServerHello {
 // for its age, one for another root profile or the one in force. Of another policy with the epoch of
 // the one in force, which is never applied, a receiver may judge the Ed25519 signature alone. Every
 // other outcome goes on under the receiver's own policy, for example: the receiver has this policy
-// already, it is for another root profile, it exceeds a size limit, or it cannot be stored.
+// already, it is for another root profile, it exceeds a size limit of policies, or it cannot be
+// stored.
 // The lowest accepted epoch is checked before the root profile: a policy below it counts as refused
 // for its age, here and after an Alert, whatever its root profile is.
 message PolicyOffer {

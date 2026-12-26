@@ -204,6 +204,16 @@ public class Node {
     }
   }
 
+  /** Takes one failed attempt back that was counted for this connection point. */
+  public void takeBackRetry(String ip, int port) {
+    ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
+    for (ConnectionPoint point : connectionPoints) {
+      if (point.equals(connectionPoint)) {
+        point.takeBackRetry();
+      }
+    }
+  }
+
   public int incrRetry(String ip, int port) {
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
     for (ConnectionPoint point : connectionPoints) {
@@ -267,6 +277,10 @@ public class Node {
 
     public void IncrRetries() {
       retries++;
+    }
+
+    void takeBackRetry() {
+      retries = Math.max(0, retries - 1);
     }
 
     public void resetRetries() {
