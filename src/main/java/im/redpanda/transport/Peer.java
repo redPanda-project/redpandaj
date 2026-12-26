@@ -6,6 +6,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
@@ -81,6 +82,12 @@ public class Peer implements Comparable<Peer> {
    * #nodeId}: a peer with such a link is not {@link #isConnected() connected}.
    */
   volatile LinkV24 linkV24;
+
+  /**
+   * The node last authenticated at this address over protocol 24, or null. In memory only. While a
+   * link to that node stands, this peer is not dialled.
+   */
+  volatile Fingerprint fingerprintV24;
 
   long lastPinged = 0;
   double ping = 0;

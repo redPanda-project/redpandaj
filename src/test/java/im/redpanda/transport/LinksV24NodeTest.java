@@ -118,6 +118,11 @@ class LinksV24NodeTest {
     return client;
   }
 
+  /** An identity of its own: a second link with the same one would replace the first. */
+  private IdentitySpeaker identity() {
+    return nodes.speakers.node().speaker();
+  }
+
   /** Whether the node has not closed the connection; drops what it has sent. */
   private static boolean isOpen(RawClient client) throws IOException {
     client.socket.setSoTimeout(100);
@@ -146,21 +151,19 @@ class LinksV24NodeTest {
   private void assertThatOnlyTheManyGiveWay(boolean asNode, IntFunction<String> manyFrom)
       throws Exception {
     Node a = nodes.node();
-    IdentitySpeaker own = nodes.speakers.node().speaker();
-    IdentitySpeaker honest = nodes.speakers.node().speaker();
     List<RawClient> others =
         List.of(
             lightClientFrom(a, "192.0.2.1", false),
-            nodeFrom(a, "192.0.2.2", honest, false),
+            nodeFrom(a, "192.0.2.2", identity(), false),
             lightClientFrom(a, "192.0.2.3", false),
-            nodeFrom(a, "2001:db8:0:9::1", honest, false));
+            nodeFrom(a, "2001:db8:0:9::1", identity(), false));
 
     List<RawClient> many = new ArrayList<>();
     for (int i = 0; i < 6; i++) {
       boolean budgetFull = i >= 2;
       many.add(
           asNode
-              ? nodeFrom(a, manyFrom.apply(i), own, budgetFull)
+              ? nodeFrom(a, manyFrom.apply(i), identity(), budgetFull)
               : lightClientFrom(a, manyFrom.apply(i), budgetFull));
     }
 
@@ -209,10 +212,9 @@ class LinksV24NodeTest {
   @Test
   void theSourceCountsBeforeTheLightClient() throws Exception {
     Node a = nodes.node();
-    IdentitySpeaker own = nodes.speakers.node().speaker();
     RawClient light = lightClientFrom(a, "2001:db8:7:1::1", false);
-    RawClient node1 = nodeFrom(a, "2001:db8:7:2::1", own, false);
-    RawClient node2 = nodeFrom(a, "2001:db8:7:2::2", own, false);
+    RawClient node1 = nodeFrom(a, "2001:db8:7:2::1", identity(), false);
+    RawClient node2 = nodeFrom(a, "2001:db8:7:2::2", identity(), false);
 
     lightClientFrom(a, "198.51.100.9", true);
 

@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
@@ -12,7 +13,9 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class OutboundHandler extends Thread {
 
@@ -405,12 +408,24 @@ public class OutboundHandler extends Thread {
     // true without a single one of those three being connected.
     int dialableKnown = 0;
     int dialableCons = 0;
+    // null with the protocol 24 switch off
+    LinksV24 links =
+        serverContext.isProtocol24()
+            ? serverContext.getConnectionHandler().startedLinksV24()
+            : null;
+    Set<Fingerprint> countedNodes = new HashSet<>();
     for (Peer peer : peers) {
+      // over protocol 24 connections count by node: its further addresses are no further ones
+      Fingerprint node = links == null ? null : peer.fingerprintV24;
+      boolean linked = node != null && links.isEstablishedTo(node, null);
+      if (linked && !countedNodes.add(node)) {
+        continue;
+      }
       boolean dialable = peer.isDialable();
       if (dialable) {
         dialableKnown++;
       }
-      if (peer.isConnected() || peer.hasEstablishedLinkV24()) {
+      if (peer.isConnected() || peer.hasEstablishedLinkV24() || linked) {
         actCons++;
         if (dialable) {
           dialableCons++;
@@ -462,6 +477,11 @@ public class OutboundHandler extends Thread {
       }
 
       if (isAddressAlreadyInUse(peers, peer)) {
+        continue;
+      }
+
+      // the node at this address has a link already, whichever side has dialled it
+      if (links != null && peer.fingerprintV24 != null && links.isLinkedTo(peer.fingerprintV24)) {
         continue;
       }
 

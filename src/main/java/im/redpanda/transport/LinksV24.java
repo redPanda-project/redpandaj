@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import im.redpanda.core.NodePolicy;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.PolicyResult;
@@ -95,6 +96,8 @@ final class LinksV24 {
   private final ThreadPoolExecutor workers;
 
   private final ThreadPoolExecutor ownWorkers;
+
+  private final NodeLinksV24 nodeLinks = new NodeLinksV24();
 
   /** The established accepted links of light clients. */
   private final SourceConcurrencyCap<LinkV24> lightClients = ConnectionHandler.newLightClientCap();
@@ -472,9 +475,37 @@ final class LinksV24 {
     }
   }
 
-  void authenticated(LinkV24 link) {
+  /**
+   * Reserves a dialled link for its node, see {@link NodeLinksV24#reserve}.
+   *
+   * @return false if the link is one too many
+   */
+  boolean reserve(LinkV24 link, Fingerprint node) {
+    boolean reserved = nodeLinks.reserve(link, node, nanoTime());
+    // closed meanwhile: its removal may have passed and would not come again
+    if (link.state() == LinkV24.State.CLOSED) {
+      nodeLinks.remove(link, node);
+    }
+    return reserved;
+  }
+
+  /**
+   * Books an established link and closes what is one too many.
+   *
+   * @param own the fingerprint of this node
+   */
+  void authenticated(LinkV24 link, Fingerprint own) {
     connectionHandler.releaseHalfOpen(link);
-    if (link.isDialer() || !link.isLightClient()) {
+    if (!link.isLightClient()) {
+      List<LinkV24> losers = nodeLinks.establish(link, own, link.node(), nanoTime());
+      // closed meanwhile: its removal may have passed and would not come again
+      if (link.state() == LinkV24.State.CLOSED) {
+        nodeLinks.remove(link, link.node());
+      }
+      losers.forEach(loser -> loser.close("another link to this node"));
+      return;
+    }
+    if (link.isDialer()) {
       return;
     }
     lightClients
@@ -495,6 +526,24 @@ final class LinksV24 {
     links.remove(link);
     connectionHandler.releaseHalfOpen(link);
     lightClients.release(link);
+    if (link.node() != null) {
+      nodeLinks.remove(link, link.node());
+    }
+  }
+
+  /** Whether there is a reserved or established link to this node; such a node is not dialled. */
+  boolean isLinkedTo(Fingerprint node) {
+    return nodeLinks.isLinked(node);
+  }
+
+  /** Whether there is an established link to this node, other than {@code except}. */
+  boolean isEstablishedTo(Fingerprint node, LinkV24 except) {
+    return nodeLinks.isEstablished(node, except);
+  }
+
+  /** Links in the books of {@link NodeLinksV24}. */
+  int bookedNodeLinks() {
+    return nodeLinks.size();
   }
 
   /** The address answered: forget the failed attempts counted for it. */
@@ -508,7 +557,6 @@ final class LinksV24 {
     }
   }
 
-  /** A peer whose address led back to this node. */
   /** See {@link OutboundHandler#takeBackDialAttempt}. */
   void takeBackDialAttempt(Peer peer) {
     OutboundHandler.takeBackDialAttempt(serverContext, peer);
@@ -527,6 +575,7 @@ final class LinksV24 {
             + " came of it; the connection is closed");
   }
 
+  /** A peer whose address led back to this node. */
   void forget(Peer peer) {
     serverContext.getPeerList().removeExact(peer);
   }

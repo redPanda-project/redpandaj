@@ -101,6 +101,15 @@ final class LinkV24 implements HalfOpenConnection {
 
   private volatile Fingerprint peerFingerprint;
 
+  /**
+   * The node this link is in {@link NodeLinksV24} with: a dialled link from its reservation on, an
+   * accepted one once established. Null for a light client.
+   */
+  private volatile Fingerprint node;
+
+  /** Set by {@link NodeLinksV24} for a link that is one too many. */
+  private volatile boolean duplicate;
+
   /** Whether the other side showed an identity; false for a light client. */
   private volatile boolean nodePeer;
 
@@ -109,6 +118,7 @@ final class LinkV24 implements HalfOpenConnection {
   private final AtomicLong pingsReceived = new AtomicLong();
   private final AtomicLong pongsReceived = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
+  private final AtomicBoolean attemptTakenBack = new AtomicBoolean();
 
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
@@ -358,7 +368,7 @@ final class LinkV24 implements HalfOpenConnection {
       return handshake.receive(frame);
     } finally {
       if (dialer && !appliedBefore && handshake.appliedPolicy()) {
-        links.takeBackDialAttempt(peer);
+        takeBackDialAttempt();
       }
     }
   }
@@ -372,6 +382,10 @@ final class LinkV24 implements HalfOpenConnection {
     established = result;
     handshake = null;
     if (dialer) {
+      if (!reserve(result.peer().orElseThrow())) {
+        close("another link to this node");
+        return;
+      }
       // the other side has not judged this one yet: traffic() establishes the link
       send.forEach(this::write);
       // the answer is due at once, also from a node that had nothing to send of its own
@@ -385,6 +399,16 @@ final class LinkV24 implements HalfOpenConnection {
         traffic(early.get());
       }
     }
+  }
+
+  /**
+   * The node is authenticated and this side has shown nothing of itself yet: the peer learns who is
+   * at its address, and the link takes its place in the books.
+   */
+  private boolean reserve(Fingerprint authenticated) {
+    node = authenticated;
+    peer.fingerprintV24 = authenticated;
+    return links.reserve(this, authenticated);
   }
 
   /**
@@ -403,15 +427,18 @@ final class LinkV24 implements HalfOpenConnection {
     }
     wasEstablished = true;
     peerFingerprint = fingerprint;
-    links.authenticated(this);
+    node = fingerprint;
+    links.authenticated(this, speaker.fingerprint());
     if (peer != null) {
       handOver();
     }
-    logger.info(
-        "protocol 24 link established with {}:{}, fingerprint {}",
-        ip,
-        port,
-        fingerprint == null ? "none (light client)" : fingerprint);
+    if (!duplicate) {
+      logger.info(
+          "protocol 24 link established with {}:{}, fingerprint {}",
+          ip,
+          port,
+          fingerprint == null ? "none (light client)" : fingerprint);
+    }
     return true;
   }
 
@@ -593,6 +620,8 @@ final class LinkV24 implements HalfOpenConnection {
       writeLock.unlock();
     }
     if (peer != null) {
+      // before the peer is released, so that no new attempt is counted in between
+      takeBackIfDuplicate();
       peer.writeBufferLock.lock();
       try {
         if (peer.linkV24 == this) {
@@ -615,7 +644,45 @@ final class LinkV24 implements HalfOpenConnection {
     ConnectionHandler.selector.wakeup();
   }
 
+  /**
+   * A dial that ends as a duplicate, or while another link to the same node stands, has not failed:
+   * the attempt counted for it is taken back.
+   */
+  private void takeBackIfDuplicate() {
+    Fingerprint authenticated = node;
+    if (!wasEstablished
+        && authenticated != null
+        && (duplicate || links.isEstablishedTo(authenticated, this))) {
+      takeBackDialAttempt();
+    }
+  }
+
+  /** Once per link: two reasons to take the attempt back are still one attempt. */
+  private void takeBackDialAttempt() {
+    if (attemptTakenBack.compareAndSet(false, true)) {
+      links.takeBackDialAttempt(peer);
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------
+
+  void markDuplicate() {
+    duplicate = true;
+  }
+
+  boolean isDuplicate() {
+    return duplicate;
+  }
+
+  /** The node this link is in the books with, or null. */
+  Fingerprint node() {
+    return node;
+  }
+
+  /** When the last PONG was opened, or the link was established. */
+  long lastPongNanos() {
+    return lastPongNanos;
+  }
 
   long createdNanos() {
     return createdNanos;
