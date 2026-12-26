@@ -93,8 +93,6 @@ public class Peer implements Comparable<Peer> {
   long sendBytes = 0;
   long receivedBytes = 0;
 
-  private boolean isIntegrated = false;
-
   /** How long a connection has to be up before DHT searches and stores use it. */
   private static final long INTEGRATION_DELAY_MS = 2_000;
 
@@ -297,7 +295,6 @@ public class Peer implements Comparable<Peer> {
     isConnecting = false;
     authed = false;
     connectedSince = 0;
-    isIntegrated = false;
 
     // Was previously `tryLock(2, SECONDS)` with the return value ignored: on a timeout the
     // readBuffer/writeBuffer fields below were still touched and the buffer returned to the pool
@@ -798,13 +795,8 @@ public class Peer implements Comparable<Peer> {
       return false;
     }
 
-    if (!isIntegrated
-        && connectedSince != 0
-        && System.currentTimeMillis() - connectedSince > INTEGRATION_DELAY_MS) {
-      isIntegrated = true;
-    }
-
-    return isIntegrated;
+    long since = connectedSince;
+    return since != 0 && System.currentTimeMillis() - since > INTEGRATION_DELAY_MS;
   }
 
   public PeerSaveable toSaveable() {
