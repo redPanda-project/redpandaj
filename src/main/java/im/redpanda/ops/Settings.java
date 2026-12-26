@@ -3,6 +3,8 @@ package im.redpanda.ops;
 import im.redpanda.core.ServerContext;
 import java.io.File;
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Settings {
 
@@ -225,6 +227,8 @@ public class Settings {
    */
   public static int MAX_PEERLIST_SIZE = 200;
 
+  private static final Pattern IPV6_WITH_PORT = Pattern.compile("\\[[^\\]]+\\]:(\\d{1,5})");
+
   /**
    * Bootstrap peers as {@code host:port}. Overridable without rebuilding via the system property
    * {@code redpanda.knownNodes} (same key the E2E launcher uses) or the environment variable {@code
@@ -240,6 +244,13 @@ public class Settings {
   static final String NO_KNOWN_NODES = "none";
 
   static String[] parseKnownNodes(String configured) {
+    return parseKnownNodes(configured, PROTOCOL_24);
+  }
+
+  /**
+   * @param protocol24 whether a bracketed IPv6 address may name a port, as protocol 24 reads it
+   */
+  static String[] parseKnownNodes(String configured, boolean protocol24) {
     if (configured == null) {
       return DEFAULT_KNOWN_NODES.clone();
     }
@@ -250,9 +261,18 @@ public class Settings {
         Arrays.stream(configured.split(","))
             .map(String::trim)
             .filter(s -> !s.isEmpty())
-            .filter(Settings::isValidKnownNode)
+            .filter(entry -> protocol24 && hasIpv6Port(entry) || isValidKnownNode(entry))
             .toArray(String[]::new);
     return entries.length == 0 ? DEFAULT_KNOWN_NODES.clone() : entries;
+  }
+
+  private static boolean hasIpv6Port(String entry) {
+    Matcher matcher = IPV6_WITH_PORT.matcher(entry);
+    if (!matcher.matches()) {
+      return false;
+    }
+    int port = Integer.parseInt(matcher.group(1));
+    return port >= 1 && port <= 65535;
   }
 
   /** Accepts {@code host:port} or a bracketed IPv6 literal, matching what reseeding can parse. */
@@ -281,6 +301,15 @@ public class Settings {
   private static boolean warnInvalidKnownNode(String entry) {
     System.err.println("ignoring invalid known-node entry: '" + entry + "' (expected host:port)");
     return false;
+  }
+
+  /**
+   * The configured seed pins, or null: the system property {@code redpanda.seedPins} or the
+   * environment variable {@code REDPANDA_SEED_PINS}. A method, so that a node with the protocol 24
+   * switch off reads neither.
+   */
+  public static String seedPins() {
+    return System.getProperty("redpanda.seedPins", System.getenv("REDPANDA_SEED_PINS"));
   }
 
   public static int getStartPort() {

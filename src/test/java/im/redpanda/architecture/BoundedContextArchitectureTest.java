@@ -2565,7 +2565,13 @@ class BoundedContextArchitectureTest {
   void theStartOfTheNodeWiresThePolicy() {
     // no test sees these calls: the switch is off on main and the other tests pass their own
     assertThat(targetsOf(App.class))
-        .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+        .contains(
+            "Settings.PROTOCOL_24",
+            "ServerContext.setProtocol24",
+            "PolicyStartup.start",
+            "SeedPins.start");
+    assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
+        .isLessThan(lineOfTheCall(App.class, "SeedPins.start"));
     // the start of the policy looks at the switch of the context, so it has to be set before
     assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
         .isLessThan(lineOfTheCall(App.class, "PolicyStartup.start"));

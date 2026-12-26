@@ -120,6 +120,12 @@ final class LinksV24 {
   /** Whether that warning was written yet; guarded by this. */
   private boolean noSuiteWarned;
 
+  /** When the last warning about a pin was written; guarded by this. */
+  private long pinWarnedNanos;
+
+  /** Whether that warning was written yet; guarded by this. */
+  private boolean pinWarned;
+
   LinksV24(
       ServerContext serverContext,
       ConnectionHandler connectionHandler,
@@ -351,8 +357,13 @@ final class LinksV24 {
     try {
       channel = SocketChannel.open();
       configure(channel);
-      boolean connected = channel.connect(new InetSocketAddress(peer.ip, peer.port));
-      link = new LinkV24(this, channel, peer, peer.ip, peer.port);
+      // read once: the pin is looked up for the very address that is connected to
+      String ip = peer.ip;
+      int port = peer.port;
+      InetSocketAddress address = new InetSocketAddress(ip, port);
+      boolean connected = channel.connect(address);
+      Fingerprint pinned = serverContext.getSeedPins().at(address).orElse(null);
+      link = new LinkV24(this, channel, peer, ip, port, pinned);
       links.add(link);
       // after the add: stop() closes what it sees, this sees that it has stopped
       if (stopped) {
@@ -576,6 +587,21 @@ final class LinksV24 {
   }
 
   /** A peer whose address led back to this node. */
+  /** A node at a pinned address has named another identity: one warning a minute at most. */
+  synchronized void reportPinMismatch(String ip, int port, Fingerprint pinned) {
+    long now = nanoTime();
+    if (pinWarned && now - pinWarnedNanos < TimeUnit.MINUTES.toNanos(1)) {
+      return;
+    }
+    pinWarned = true;
+    pinWarnedNanos = now;
+    logger.warn(
+        "protocol 24: the node at {}:{} is not the pinned one ({}); the connection is closed",
+        ip,
+        port,
+        pinned);
+  }
+
   void forget(Peer peer) {
     serverContext.getPeerList().removeExact(peer);
   }

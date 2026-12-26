@@ -241,7 +241,7 @@ public class OutboundHandler extends Thread {
 
     lastAddedKnownNodes = System.currentTimeMillis();
 
-    if (!addKnownNodes(peerList, Settings.knownNodes, DNS)) {
+    if (!addKnownNodes(peerList, Settings.knownNodes, DNS, serverContext.isProtocol24())) {
       lastAddedKnownNodes -= RESEED_INTERVAL_MS - RESEED_RETRY_AFTER_DNS_FAILURE_MS;
     }
   }
@@ -281,16 +281,29 @@ public class OutboundHandler extends Thread {
    * @return {@code false} if at least one seed could not be resolved
    */
   static boolean addKnownNodes(PeerList peerList, String[] knownNodes, HostResolver resolver) {
+    return addKnownNodes(peerList, knownNodes, resolver, false);
+  }
+
+  /**
+   * @param ipv6Port whether the port behind a bracketed IPv6 address counts, as protocol 24 reads
+   *     it; without it such a seed has the default port
+   */
+  static boolean addKnownNodes(
+      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean ipv6Port) {
     boolean allResolved = true;
     // No lock around the loop (T115): PeerList.add() takes the write lock itself and is atomic
     // per peer, which is all this needs — the seeds are independent and a concurrent add of the
     // same address is handled by add()'s own duplicate check.
     for (String hostport : knownNodes) {
       if (hostport.contains("[")) {
-        // todo add port
+        // todo add port with the protocol 24 switch off
         String[] split = hostport.split("]");
         String ipv6 = split[0].substring(1);
-        peerList.add(new Peer(ipv6, 59558));
+        int port =
+            ipv6Port && split.length > 1
+                ? Integer.parseInt(split[1].substring(1))
+                : SeedPins.DEFAULT_IPV6_SEED_PORT;
+        peerList.add(new Peer(ipv6, port));
         continue;
       }
 

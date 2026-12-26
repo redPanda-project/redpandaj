@@ -8,6 +8,7 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.identity.BundleException;
 import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.LinkNegotiator;
@@ -167,6 +168,9 @@ public final class HandshakeV24 {
 
   private final int listenPort;
 
+  /** The identity a dialer expects at the other end; null for any. */
+  private final Fingerprint pinned;
+
   /** The policy of the start: the one of the own hello, and the one that is sent. */
   private final Held held;
 
@@ -210,7 +214,12 @@ public final class HandshakeV24 {
   private SignatureBlock peerSignature;
 
   private HandshakeV24(
-      Environment environment, boolean dialer, IdentitySpeaker speaker, int listenPort) {
+      Environment environment,
+      boolean dialer,
+      IdentitySpeaker speaker,
+      int listenPort,
+      Fingerprint pinned) {
+    this.pinned = pinned;
     this.environment = environment;
     this.dialer = dialer;
     this.speaker = speaker;
@@ -223,15 +232,26 @@ public final class HandshakeV24 {
   /** The side of a node that opened the connection. */
   public static HandshakeV24 dialer(
       Environment environment, IdentitySpeaker speaker, int listenPort) {
+    return dialer(environment, speaker, listenPort, null);
+  }
+
+  /**
+   * The side of a node that opened the connection to a pinned address.
+   *
+   * @param pinned the identity expected there, or null; a ref that names another one ends the
+   *     handshake before any signature is checked and before this side shows its own identity
+   */
+  public static HandshakeV24 dialer(
+      Environment environment, IdentitySpeaker speaker, int listenPort, Fingerprint pinned) {
     if (speaker == null) {
       throw new IllegalArgumentException("a node dials with its identity");
     }
-    return new HandshakeV24(environment, true, speaker, listenPort);
+    return new HandshakeV24(environment, true, speaker, listenPort, pinned);
   }
 
   /** The dialing side of a light client, which has no transport identity. */
   public static HandshakeV24 lightClient(Environment environment) {
-    return new HandshakeV24(environment, true, null, 0);
+    return new HandshakeV24(environment, true, null, 0, null);
   }
 
   /** The side that accepted the connection. */
@@ -239,7 +259,7 @@ public final class HandshakeV24 {
     if (speaker == null) {
       throw new IllegalArgumentException("a node accepts with its identity");
     }
-    return new HandshakeV24(environment, false, speaker, 0);
+    return new HandshakeV24(environment, false, speaker, 0, null);
   }
 
   /**
@@ -643,6 +663,8 @@ public final class HandshakeV24 {
 
   private void ref(byte[] body) throws HandshakeRejectedV24 {
     peerRef = HandshakeCodecV24.decodeBundleRef(body);
+    require(
+        pinned == null || pinned.equals(peerRef.fingerprint()), HandshakeFailureV24.PIN_MISMATCH);
     transcript.append(FrameTypeV24.IDENTITY, body);
     signedHash = transcriptHash();
     BundleVerifier.Resolution resolution =

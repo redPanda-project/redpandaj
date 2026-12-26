@@ -69,6 +69,9 @@ final class LinkV24 implements HalfOpenConnection {
   private final String aggregate;
   private final boolean dialer;
 
+  /** The identity expected at the dialled address; null if it is not pinned. */
+  private final Fingerprint pinned;
+
   /** The dialled peer; null on the accepting side. */
   private final Peer peer;
 
@@ -122,16 +125,29 @@ final class LinkV24 implements HalfOpenConnection {
 
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
-    this(links, channel, peer, ip, port, null);
+    this(links, channel, peer, ip, port, (Fingerprint) null);
+  }
+
+  /** A link this node dials for {@code peer}, to an address with a pinned identity. */
+  LinkV24(
+      LinksV24 links, SocketChannel channel, Peer peer, String ip, int port, Fingerprint pinned) {
+    this(links, channel, peer, ip, port, pinned, null);
   }
 
   /** A link this node has accepted from {@code address}. */
   LinkV24(LinksV24 links, SocketChannel channel, InetAddress address, int port) {
-    this(links, channel, null, address.getHostAddress(), port, address);
+    this(links, channel, null, address.getHostAddress(), port, null, address);
   }
 
   private LinkV24(
-      LinksV24 links, SocketChannel channel, Peer peer, String ip, int port, InetAddress address) {
+      LinksV24 links,
+      SocketChannel channel,
+      Peer peer,
+      String ip,
+      int port,
+      Fingerprint pinned,
+      InetAddress address) {
+    this.pinned = pinned;
     this.address = address;
     this.source = address == null ? null : SourceRateLimiter.sourceOf(address);
     this.aggregate = address == null ? null : SourceRateLimiter.aggregateOf(address);
@@ -311,7 +327,7 @@ final class LinkV24 implements HalfOpenConnection {
     speaker = own.get();
     handshake =
         dialer
-            ? HandshakeV24.dialer(environment.get(), speaker, links.listenPort())
+            ? HandshakeV24.dialer(environment.get(), speaker, links.listenPort(), pinned)
             : HandshakeV24.acceptor(environment.get(), speaker);
     return true;
   }
@@ -550,6 +566,9 @@ final class LinkV24 implements HalfOpenConnection {
         && handshake != null
         && !handshake.appliedPolicy()) {
       links.reportNoCommonSuite();
+    }
+    if (rejection.failure() == HandshakeFailureV24.PIN_MISMATCH) {
+      links.reportPinMismatch(ip, port, pinned);
     }
     close(rejection.failure().name());
   }
