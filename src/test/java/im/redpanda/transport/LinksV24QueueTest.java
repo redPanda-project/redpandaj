@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -408,6 +409,25 @@ class LinksV24QueueTest {
 
       assertThat(link.expire()).isTrue();
       gate.open();
+
+      awaitErased(link, handshake);
+    }
+  }
+
+  @Test
+  void aTaskRefusedByStoppedWorkersErasesTheKeysAtOnce() throws Exception {
+    Node a = gatedNode();
+    try (HeldClient held = new HeldClient(a)) {
+      held.sendHello();
+      held.readTheFlight();
+      LinkV24 link = linkFrom(a, held.client);
+      HandshakeV24 handshake = handshakeOf(link);
+      await(() -> (keyOf(link).interestOps() & SelectionKey.OP_READ) != 0);
+      var workers = LinksV24.class.getDeclaredField("workers");
+      workers.setAccessible(true);
+      ((ExecutorService) workers.get(a.links)).shutdown();
+
+      assertThat(link.expire()).isTrue();
 
       awaitErased(link, handshake);
     }

@@ -273,6 +273,64 @@ class LinksV24NodeTest {
   }
 
   @Test
+  void anAddressThatKeepsOpeningConnectionsClosesOneEstablishedLinkOnly() throws Exception {
+    Node a = nodes.node();
+    for (int i = 0; i < 4; i++) {
+      lightClientFrom(a, "192.0.2." + (i + 1), false);
+    }
+
+    RawClient first = connectFrom(a, "192.0.2.9", true);
+    RawClient second = connectFrom(a, "192.0.2.9", true);
+    RawClient third = connectFrom(a, "192.0.2.9", true);
+
+    assertThat(first.closedByNode()).isTrue();
+    assertThat(second.closedByNode()).isTrue();
+    assertThat(isOpen(third)).isTrue();
+    assertThat(a.established()).hasSize(3);
+    assertThat(a.halfOpen()).isOne();
+  }
+
+  @Test
+  void theSubnetsOfOneSlash48ThatKeepConnectingCloseOneEstablishedLinkOnly() throws Exception {
+    Node a = nodes.node();
+    lightClientFrom(a, "192.0.2.1", false);
+    lightClientFrom(a, "192.0.2.2", false);
+
+    RawClient first = connectFrom(a, "2001:db8:7:1::1", true);
+    RawClient second = connectFrom(a, "2001:db8:7:2::1", true);
+
+    assertThat(first.closedByNode()).isTrue();
+    assertThat(isOpen(second)).isTrue();
+    assertThat(a.established()).hasSize(1);
+  }
+
+  @Test
+  void withoutAnEstablishedLinkAHalfOpenHandshakeGivesWay() throws Exception {
+    Node a = nodes.node();
+    List<RawClient> halfOpen = silentFrom(a, 1, 3);
+
+    connectFrom(a, "192.0.2.3", true);
+
+    assertThat(halfOpen.get(0).closedByNode()).isTrue();
+    assertThat(a.halfOpen()).isEqualTo(3);
+  }
+
+  @Test
+  void forAFullBudgetTheLargestGroupGivesWayNotTheOldest() throws Exception {
+    Node a = nodes.node();
+    List<RawClient> single =
+        silentFrom(a, 1, ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED);
+    RawClient first = connectFrom(a, "192.0.2.2", false);
+    RawClient second = connectFrom(a, "192.0.2.2", false);
+
+    connectFrom(a, "192.0.2.3", true);
+
+    assertThat(first.closedByNode()).isTrue();
+    assertThat(isOpen(second)).isTrue();
+    assertThat(isOpen(single.get(0))).isTrue();
+  }
+
+  @Test
   void aConnectionThatHasDisplacedAHandshakeDisplacesNoEstablishedLink() throws Exception {
     Node a = nodes.node();
     RawClient established = lightClientFrom(a, "192.0.2.1", false);

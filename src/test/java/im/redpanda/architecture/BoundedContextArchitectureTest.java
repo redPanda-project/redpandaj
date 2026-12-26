@@ -4565,7 +4565,13 @@ class BoundedContextArchitectureTest {
               members(BundleVerifier.Resolution.class, "state()", "bundle()"),
               members(BundleVerifier.RefState.class, "OUTDATED", "REFUSED"),
               members(BundleException.class, "reason()"),
-              members(BundleException.Reason.class, "UNEXPECTED_REF", "SIGNATURE_ALGORITHMS"),
+              members(
+                  BundleException.Reason.class,
+                  "UNEXPECTED_REF",
+                  "SIGNATURE_ALGORITHMS",
+                  "EXPIRED",
+                  "SIG_SET",
+                  "SEQ_NOT_HIGHER"),
               members(
                   IdentitySpeaker.class,
                   "bundle()",

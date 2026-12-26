@@ -217,7 +217,7 @@ final class LinksV24 {
     try {
       boolean gaveWay = connectionHandler.admitHalfOpen(source, link, false);
       if (budgetFull && !gaveWay) {
-        makeRoom(source);
+        makeRoom(source, link);
       }
       if (stopped) {
         return false;
@@ -246,12 +246,15 @@ final class LinksV24 {
   }
 
   /** Makes room in the full socket budget for the connection that has just taken its slot. */
-  private void makeRoom(InetAddress source) {
+  private void makeRoom(InetAddress source, LinkV24 newcomer) {
+    if (connectionHandler.evictOwnHalfOpenForRoom(source, newcomer)) {
+      return;
+    }
     int others = connectionHandler.halfOpenCount() - 1;
     if (others > 0
         && (others >= ConnectionHandler.INBOUND_HALF_OPEN_BEFORE_ESTABLISHED
-            || !hasEstablishedInbound())) {
-      connectionHandler.evictHalfOpenForRoom(source);
+            || !hasEstablishedInbound())
+        && connectionHandler.evictHalfOpenForRoom(source, newcomer)) {
       return;
     }
     linkToCloseForRoom()
@@ -427,17 +430,22 @@ final class LinksV24 {
   // for the links
 
   /**
-   * Runs a task of a link. The queues need no bound: a link has one task in them at most, and the
-   * socket budget bounds the links.
+   * Runs a task of a link. The queues have no bound of their own. A link has one task in them at
+   * most, but a closed link leaves the socket budget at once while its last task stays queued and
+   * holds it, so under a flood of short connections the queue grows with their rate and the waiting
+   * time. Such a task returns at once.
    *
    * @param own whether the link is dialled or has been established
+   * @return false if the workers are stopped and the task will not run
    */
-  void execute(boolean own, Runnable task) {
+  boolean execute(boolean own, Runnable task) {
     try {
       (own ? ownWorkers : workers).execute(task);
+      return true;
     } catch (RejectedExecutionException e) {
       // only after stop(), which has closed every link first
       logger.debug("task dropped: the link workers are stopped");
+      return false;
     }
   }
 

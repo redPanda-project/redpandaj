@@ -239,7 +239,10 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void execute() {
-    links.execute(dialer || wasEstablished, this::runTask);
+    if (!links.execute(dialer || wasEstablished, this::runTask)) {
+      // the node stops; this thread has the link as a worker would, and running stays set
+      eraseKeys();
+    }
   }
 
   /** Runs one task and hands the link back to the pool if there is another one. */
