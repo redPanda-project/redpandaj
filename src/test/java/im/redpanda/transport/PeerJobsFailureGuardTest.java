@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -67,6 +68,40 @@ class PeerJobsFailureGuardTest {
         };
 
     assertThatCode(jobs::maintenanceRound).doesNotThrowAnyException();
+  }
+
+  /** Ends the thread under test; thrown outside of what run() guards. */
+  private static final class EndOfTest extends RuntimeException {}
+
+  @Test
+  void run_startsAnotherRoundAfterOneThatThrew() throws InterruptedException {
+    AtomicInteger rounds = new AtomicInteger();
+    PeerJobs jobs =
+        new PeerJobs(context()) {
+          private int pauses;
+
+          @Override
+          void runOnce() {
+            rounds.incrementAndGet();
+            throw new IllegalStateException("round failed");
+          }
+
+          @Override
+          void pauseBetweenRounds() {
+            if (rounds.get() >= 2 || ++pauses > 10) {
+              throw new EndOfTest();
+            }
+          }
+        };
+    jobs.setDaemon(true);
+    // the expected end of the thread, and in a failing test the error that killed it
+    jobs.setUncaughtExceptionHandler((thread, e) -> {});
+
+    jobs.start();
+    jobs.join(20_000);
+
+    assertThat(jobs.isAlive()).as("the thread has ended").isFalse();
+    assertThat(rounds).hasValue(2);
   }
 
   @Test

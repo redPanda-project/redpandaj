@@ -1,6 +1,7 @@
 package im.redpanda.transport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -55,12 +56,54 @@ class RepeatedFailureReportTest {
       fail("x", first());
       report.endRound();
     }
-    report.endRound(); // a round without it
+    roundsWithoutFailure(RepeatedFailureReport.FORGET_AFTER_ROUNDS);
     reported.clear();
 
     fail("x", first());
 
     assertThat(reported).containsExactly("x");
+  }
+
+  @Test
+  void aKindIsStillKnownShortlyBeforeItIsForgotten() {
+    for (int i = 0; i < 5; i++) {
+      fail("x", first());
+      report.endRound();
+    }
+    roundsWithoutFailure(RepeatedFailureReport.FORGET_AFTER_ROUNDS - 1);
+    reported.clear();
+
+    fail("x", first());
+
+    assertThat(reported).isEmpty();
+  }
+
+  @Test
+  void aFailureThatOccursOnlyEveryThirdRoundIsThrottled() {
+    for (int i = 1; i <= 10; i++) {
+      fail("x" + i, first());
+      report.endRound();
+      roundsWithoutFailure(2);
+    }
+
+    assertThat(reported).containsExactly("x1", "x2", "x3");
+  }
+
+  @Test
+  void nothingEscapesWhenTheReporterThrows() {
+    RepeatedFailureReport throwing =
+        new RepeatedFailureReport(
+            (what, failure) -> {
+              throw new IllegalStateException("cannot report");
+            });
+
+    assertThatCode(() -> throwing.failed("x", first())).doesNotThrowAnyException();
+  }
+
+  private void roundsWithoutFailure(int rounds) {
+    for (int i = 0; i < rounds; i++) {
+      report.endRound();
+    }
   }
 
   @Test

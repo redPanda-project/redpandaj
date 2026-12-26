@@ -45,13 +45,18 @@ public class PeerJobs extends Thread {
     while (!Server.isShuttingDown()) {
 
       try {
-        sleep(1000 + SecureRandoms.nextInt(4000));
+        pauseBetweenRounds();
       } catch (InterruptedException ex) {
         logger.debug("interrupted between two peer maintenance rounds", ex);
       }
 
       maintenanceRound();
     }
+  }
+
+  /** The wait before each round; package-private so tests can run the loop without it. */
+  void pauseBetweenRounds() throws InterruptedException {
+    sleep(1000 + SecureRandoms.nextInt(4000));
   }
 
   /** One round that survives errors; package-private for tests. */
