@@ -102,6 +102,12 @@ message SignedPolicy {
 // 16-bit values. A receiver ignores unknown fields; the transcript covers the bytes as received.
 // A value that breaks one of the rules below closes the connection.
 //
+// The transcript holds the handshake frames in the order of the message flow. Four are never part of
+// it: PolicyOffer, Alert, NeedBundle and the Identity that answers a NeedBundle. PolicyOffer and
+// Alert are plaintext and use no number of a record counter. NeedBundle and the Identity that answers
+// it are encrypted with the sender's handshake key and take the next number of its counter, also
+// after the sender's Finished.
+//
 // The rules apply to the values after protobuf parsing:
 //   - a uint32 field keeps the low 32 bits of a longer varint;
 //   - an empty bytes field counts as not set;
@@ -122,8 +128,9 @@ message ClientHello {
   uint64 policy_epoch = 3;  // 1 .. 2^63-1
   bytes nonce = 4;          // 32 bytes
   // Equals suites[0], except in the second ClientHello after a retry: there it is the
-  // selected_suite of that retry, and every other field except kem_public is as in the first
-  // ClientHello (the offer is never reordered or shortened).
+  // selected_suite of that retry, and kem_public is a newly generated key for it (the node does not
+  // check that it differs from the first one). Every other field is as in the first ClientHello; the
+  // offer is never reordered or shortened.
   uint32 share_suite = 5;
   bytes kem_public = 6;     // ephemeral (hybrid) KEM public key of share_suite
   uint32 listen_port = 7;   // 0 .. 65535
@@ -132,7 +139,8 @@ message ClientHello {
 // Retry (retry = true), at most one: the node selects by its own preference, and selected_suite is
 // offered, is not the share_suite of the ClientHello and is listed in suites. The dialer answers
 // with a second ClientHello; the final ServerHello has retry = false and repeats selected_suite,
-// suites and policy_epoch of the retry. The transcript of such a handshake starts with
+// suites and policy_epoch of the retry. Its nonce is drawn anew; the dialer does not compare it
+// with the nonce of the retry. The transcript of such a handshake starts with
 // H(first ClientHello frame, type and length included) as bare hash bytes, H being the hash of
 // selected_suite, followed by the retry ServerHello, the second ClientHello and the final
 // ServerHello as framed bytes.
@@ -146,11 +154,31 @@ message ServerHello {
   bool retry = 6;
 }
 
-// Sent at most once, by the side whose hello named the higher policy_epoch: the node right after
-// the final ServerHello, the dialer once it has read it, never after a retry ServerHello; and by
-// the dialer in answer to an Alert (below). It carries the policy the sender held when the
-// handshake began. A receiver takes at most one, only from a side whose hello named a higher epoch
-// than its own, and only before that side's Finished.
+// Brings the policy of one side to the other. "Higher epoch" always compares the policy_epoch of the
+// two hellos, not what a side holds by now. signed_policy is the policy the sender held when the
+// handshake began.
+//
+// Sending, at most once: the side whose hello named the higher epoch sends it. The node sends it
+// right after the final ServerHello. The dialer sends it as its next frame once it has read the
+// final ServerHello. Nobody sends it after a retry ServerHello. The only other case is the dialer's
+// answer to an Alert (see Alert).
+//
+// Receiving, at most once: from the final ServerHello until the receiver has accepted the sender's
+// Finished, and only if the sender's hello named the higher epoch. After its Alert the node takes
+// it if the epoch of the ClientHello is higher than that of the node's policy. A PolicyOffer at any
+// other time closes the connection.
+//
+// The receiver applies it like any policy, before it judges the suite and the peer's signature set.
+// It judges both before it completes the handshake and closes if the policy then in force does not
+// accept them. The offer itself closes the connection only in these cases:
+//   - the message is not valid protobuf, or signed_policy is malformed;
+//   - a signature is wrong, or the signatures do not have the shape of the root profile;
+//   - the policy is refused for its age (its epoch is below that of the receiver's policy, or below
+//     the lowest epoch the receiver accepts) and its epoch is also below the policy_epoch of the
+//     sender's hello.
+// Signatures are not checked if the policy is refused for its age or equals the one in force. Every
+// other outcome goes on under the receiver's own policy, for example: the receiver has this policy
+// already, it is for another root profile, it exceeds a size limit, or it cannot be stored.
 message PolicyOffer {
   bytes signed_policy = 1;  // a serialized SignedPolicy; self-authenticating, sent in plaintext
 }
@@ -172,11 +200,23 @@ message Finished {
   bytes mac = 1;  // as long as the hash of the suite
 }
 
-// Plaintext. Only the node sends it, only in answer to the first ClientHello, and the dialer accepts
-// it only before any ServerHello. Code 1 means that there is no common suite; signed_policy is then
-// the sender's policy, a serialized SignedPolicy. Any other code just ends the connection. A dialer
-// that holds a newer policy than the one of the Alert, with a higher epoch in its ClientHello, sends
-// its PolicyOffer and leaves closing to the node; otherwise it closes.
+// Plaintext. Only the node sends it, only in answer to the first ClientHello. The dialer accepts it
+// only before any ServerHello, so never after a retry. Code 1 means that there is no common suite;
+// signed_policy is then the policy the node held when the handshake began, a serialized
+// SignedPolicy. On any other code the dialer closes and ignores signed_policy.
+//
+// On code 1 the dialer verifies signed_policy like any policy and applies it if it is newer. Then it
+// closes and dials again the normal way. The one exception is a node that is behind, which is the
+// case only if both hold: the dialer refused the policy for its age (its epoch is below that of the
+// dialer's policy, or below the lowest epoch the dialer accepts), and its epoch is below the
+// policy_epoch of the dialer's own ClientHello. Then the dialer sends its PolicyOffer and waits for
+// the node to close.
+//
+// An Alert is not authenticated: without a valid newer policy it changes nothing the dialer stores
+// and sets no lasting penalty.
+//
+// After its Alert the node closes once it has read and applied a PolicyOffer it may take (see
+// PolicyOffer). Otherwise the dialer or the handshake deadline ends the connection.
 message Alert {
   uint32 code = 1;
   bytes signed_policy = 2;
