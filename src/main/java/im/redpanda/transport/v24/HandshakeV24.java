@@ -457,11 +457,13 @@ public final class HandshakeV24 {
       return HandshakeFailureV24.SIGNATURE_INVALID;
     }
     // an honest peer can run into these: clocks, another connection, another policy, a newer build
-    return switch (reason) {
-      case EXPIRED, NOT_AFTER_TOO_FAR, SIG_SET, SIG_KEY_UNKNOWN_ALGORITHM, SEQ_NOT_HIGHER ->
-          HandshakeFailureV24.BUNDLE_UNACCEPTABLE;
-      default -> HandshakeFailureV24.BUNDLE_REFUSED;
-    };
+    return reason == BundleException.Reason.EXPIRED
+            || reason == BundleException.Reason.NOT_AFTER_TOO_FAR
+            || reason == BundleException.Reason.SIG_SET
+            || reason == BundleException.Reason.SIG_KEY_UNKNOWN_ALGORITHM
+            || reason == BundleException.Reason.SEQ_NOT_HIGHER
+        ? HandshakeFailureV24.BUNDLE_UNACCEPTABLE
+        : HandshakeFailureV24.BUNDLE_REFUSED;
   }
 
   private void authenticate(List<byte[]> send) throws HandshakeRejectedV24 {
