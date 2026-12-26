@@ -579,10 +579,13 @@ final class LinkV24 implements HalfOpenConnection {
       }
     }
     // a task, so that a worker erases the keys, not this thread
-    submit(() -> {}, true);
-    // after the peer is released and the task is queued: an idle link that has left the set has
-    // nothing more to queue; a busy one hands the task on when its running task returns
-    links.removed(this);
+    try {
+      submit(() -> {}, true);
+    } finally {
+      // after the peer is released and the task is queued: an idle link that has left the set has
+      // nothing more to queue; a busy one hands the task on when its running task returns
+      links.removed(this);
+    }
     // a cancelled key is deregistered, and its socket released, by the next select
     ConnectionHandler.selector.wakeup();
   }
