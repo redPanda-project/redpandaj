@@ -95,6 +95,9 @@ public class Peer implements Comparable<Peer> {
 
   private boolean isIntegrated = false;
 
+  /** How long a connection has to be up before DHT searches and stores use it. */
+  private static final long INTEGRATION_DELAY_MS = 2_000;
+
   // new variables since redpanda2.0
   private PeerChiperStreams peerChiperStreams;
 
@@ -795,15 +798,13 @@ public class Peer implements Comparable<Peer> {
       return false;
     }
 
-    if (isIntegrated) {
-      return true;
-    }
-
-    if (connectedSince != 0 && System.currentTimeMillis() - connectedSince > 1000L * 10L) {
+    if (!isIntegrated
+        && connectedSince != 0
+        && System.currentTimeMillis() - connectedSince > INTEGRATION_DELAY_MS) {
       isIntegrated = true;
     }
 
-    return false;
+    return isIntegrated;
   }
 
   public PeerSaveable toSaveable() {
