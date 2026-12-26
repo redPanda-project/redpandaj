@@ -96,10 +96,6 @@ class PolicyVectorsTest {
   private static final int EVERYTHING = 3;
   private static final int UPDATE_REQUIRED = 4;
   private static final int PRODUCTION_POLICY = 5;
-  private static final int RULE_ORDER = 6;
-  private static final int EXPERIMENTAL_FIRST = 7;
-  private static final int SUNSET_FIRST = 8;
-  private static final int ENCODING = 9;
 
   /** The verifications a case starts, in order, one repeated over the same policy named once. */
   private enum Checks {
