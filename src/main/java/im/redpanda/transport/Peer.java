@@ -278,6 +278,21 @@ public class Peer implements Comparable<Peer> {
     return link != null && link.isEstablished();
   }
 
+  /**
+   * Disconnects only if {@code channel} is still this peer's channel. The check and the disconnect
+   * run under {@link #writeBufferLock}, so a connection swapped in meanwhile is not closed.
+   */
+  void disconnectIfCurrent(SocketChannel channel, String reason) {
+    writeBufferLock.lock();
+    try {
+      if (socketChannel == channel) {
+        disconnect(reason);
+      }
+    } finally {
+      writeBufferLock.unlock();
+    }
+  }
+
   public void disconnect(String reason) {
 
     clearNode();

@@ -140,22 +140,19 @@ public class PeerInHandshake implements HalfOpenConnection {
     try {
       socketChannel.configureBlocking(false);
 
-      SelectionKey key = null;
       ConnectionHandler.selectorLock.lock();
       try {
         ConnectionHandler.selector.wakeup();
 
         if (alreadyConnected) {
-          key = socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_READ);
+          this.key = socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_READ, this);
         } else {
-          key = socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_CONNECT);
+          this.key =
+              socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_CONNECT, this);
         }
       } finally {
         ConnectionHandler.selectorLock.unlock();
       }
-
-      key.attach(this);
-      this.key = key;
 
       ConnectionHandler.selector.wakeup();
       registered = true;
