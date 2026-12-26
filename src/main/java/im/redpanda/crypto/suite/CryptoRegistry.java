@@ -269,11 +269,20 @@ public final class CryptoRegistry {
             + " handshakeOfferMaxBytes (PolicyOffer) and handshakeAlertMaxBytes are the largest"
             + " length field of a frame of that message, handshakeMessageMaxBytes that of every"
             + " other handshake message; length counts the body as sent, with the tag if it is"
-            + " encrypted. handshakeEarlyFramesMaxBytes bounds the frames a node holds unopened"
-            + " until it has verified the dialer, each counted with its 5-byte header: a dialer"
-            + " sends no more traffic than that until it has opened the first traffic frame of the"
-            + " node. A handshake not finished within handshakeDeadlineSeconds after the"
-            + " connection was opened or accepted is closed.");
+            + " encrypted. handshakeEarlyFramesMaxBytes bounds the traffic frames a dialer sends"
+            + " before it has opened the first traffic frame of the node; this binds nodes and light"
+            + " clients that dial. Each traffic frame counts as its 5-byte header plus its length"
+            + " (tag included), so the largest single one has a length of the value minus 5. The"
+            + " Identity with the bundle that answers NeedBundle is no traffic frame and does not"
+            + " count. A node holds such frames unopened until it has verified the dialer and closes"
+            + " the connection if they exceed the value. handshakeDeadlineSeconds runs from the"
+            + " moment the dialer starts to connect, at the node from accepting the connection. It"
+            + " ends when the peer's Verify has verified; a node that waits for a bundle is still"
+            + " inside it. At the node, for a light client, it ends when the client's Finished is"
+            + " accepted. A dialing node keeps it until it has opened the first traffic frame of the"
+            + " node. A connection that is still inside the deadline when it passes is closed. None of"
+            + " the handshake limits is ever lowered below a published value, and the deadline is"
+            + " never shortened.");
   }
 
   /**

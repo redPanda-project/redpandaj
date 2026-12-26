@@ -398,6 +398,11 @@ class CryptoRegistryTest {
         .contains("the entries of root_sigs")
         .contains("over \"rp-policy-v1\" || policy bytes");
     assertThat(notes).hasSize(15);
+    assertThat(notes.get(14))
+        .contains("this binds nodes and light clients that dial")
+        .contains("has a length of the value minus 5")
+        .contains("it ends when the client's Finished is accepted")
+        .contains("until it has opened the first traffic frame of the node");
 
     List<String> withFakeRows = CryptoRegistry.notes(TestSuites.registry());
     assertThat(withFakeRows.get(1))
