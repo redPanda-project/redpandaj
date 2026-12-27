@@ -23,9 +23,15 @@ class FrameTypeV24Test {
               FrameTypeV24.FINISHED,
               FrameTypeV24.ALERT,
               FrameTypeV24.PING,
-              FrameTypeV24.PONG
+              FrameTypeV24.PONG,
+              FrameTypeV24.KEY_BUNDLE_REQUEST,
+              FrameTypeV24.KEY_BUNDLE_ANSWER,
+              FrameTypeV24.POLICY_ANNOUNCE,
+              FrameTypeV24.POLICY_REQUEST,
+              FrameTypeV24.POLICY_ANSWER
             })
-        .containsExactly(0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 5, 6);
+        .containsExactly(
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 5, 6, 0x28, 0x29, 0x2A, 0x2B, 0x2C);
     assertThat(FrameTypeV24.PING).isEqualTo(Command.PING);
     assertThat(FrameTypeV24.PONG).isEqualTo(Command.PONG);
   }
@@ -37,7 +43,7 @@ class FrameTypeV24Test {
     commands.remove(Byte.valueOf(Command.PING));
     commands.remove(Byte.valueOf(Command.PONG));
 
-    assertThat(types).hasSize(10).doesNotHaveDuplicates().doesNotContain((byte) 'k');
+    assertThat(types).hasSize(15).doesNotHaveDuplicates().doesNotContain((byte) 'k');
     assertThat(commands).isNotEmpty().doesNotContain((byte) 'k');
     assertThat(types).doesNotContainAnyElementsOf(commands);
   }
@@ -48,7 +54,7 @@ class FrameTypeV24Test {
     assertThat(limits(0x22, 0x27)).containsOnly(49_152);
     assertThat(limits(0x20, 0x21, 0x24, 0x26)).containsOnly(4_096);
     assertThat(limits(5, 6)).containsOnly(64);
-    assertThat(limits(0, 0x28, 0x6B, 0x8E, 0xFF)).containsOnly(65_536);
+    assertThat(limits(0, 0x2D, 0x6B, 0xFF)).containsOnly(65_536);
   }
 
   @Test

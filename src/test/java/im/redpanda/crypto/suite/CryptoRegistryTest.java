@@ -62,7 +62,7 @@ class CryptoRegistryTest {
                 + " policyMaxSigSetAlgorithms 8, handshakeIdentityMaxBytes 65536,"
                 + " handshakeVerifyMaxBytes 65536, handshakeOfferMaxBytes 49152,"
                 + " handshakeAlertMaxBytes 49152, handshakeMessageMaxBytes 4096,"
-                + " handshakeEarlyFramesMaxBytes 65536\n"
+                + " handshakeEarlyFramesMaxBytes 65536, bundleFetchesPerConnectionAndDay 256\n"
                 + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
                 + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600,"
                 + " handshakeDeadlineSeconds 10\n"
@@ -152,7 +152,8 @@ class CryptoRegistryTest {
                 + "\"policyMaxSigSetAlgorithms\":8,\"handshakeIdentityMaxBytes\":65536,"
                 + "\"handshakeVerifyMaxBytes\":65536,\"handshakeOfferMaxBytes\":49152,"
                 + "\"handshakeAlertMaxBytes\":49152,\"handshakeMessageMaxBytes\":4096,"
-                + "\"handshakeEarlyFramesMaxBytes\":65536}");
+                + "\"handshakeEarlyFramesMaxBytes\":65536,"
+                + "\"bundleFetchesPerConnectionAndDay\":256}");
     assertThat(values.getAsJsonObject("rootProfiles").toString())
         .isEqualTo(
             "{\"root-v1\":{\"id\":\"0x0001\",\"algorithms\":[\"0x0201\",\"0x0210\"],"
@@ -397,7 +398,10 @@ class CryptoRegistryTest {
         .contains("policyMaxSigSetAlgorithms bounds both")
         .contains("the entries of root_sigs")
         .contains("over \"rp-policy-v1\" || policy bytes");
-    assertThat(notes).hasSize(15);
+    assertThat(notes).hasSize(16);
+    assertThat(notes.get(15))
+        .startsWith("Key bundle exchange")
+        .contains("bundleFetchesPerConnectionAndDay");
     assertThat(notes.get(14))
         .contains("this binds nodes and light clients that dial")
         .contains("has a length of the value minus 5")
@@ -523,7 +527,9 @@ class CryptoRegistryTest {
             49152L,
             49152L,
             4096L,
-            65536L);
+            65536L,
+            // nor is the bundle fetch limit
+            256L);
     JsonObject profiles = values.getAsJsonObject("rootProfiles");
     assertThat(profiles.getAsJsonObject("root-other").get("id").getAsString()).isEqualTo("0x7FFF");
     assertThat(profiles.getAsJsonObject("root-other").get("use").getAsString())
@@ -537,7 +543,8 @@ class CryptoRegistryTest {
         .isEqualTo(
             BundleLimits.class.getRecordComponents().length
                 + PolicyLimits.class.getRecordComponents().length
-                + HandshakeLimits.class.getRecordComponents().length);
+                + HandshakeLimits.class.getRecordComponents().length
+                + BundleFetchLimits.class.getRecordComponents().length);
   }
 
   /** The checked-in JSON holds exactly the root profiles and policy limits of the Java registry. */

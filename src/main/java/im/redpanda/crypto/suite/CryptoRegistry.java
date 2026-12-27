@@ -46,13 +46,13 @@ import java.util.stream.IntStream;
  * algorithm ids are {@code 0xNNNN} strings. Integers in {@code limits} are counts, bytes or bits
  * and in {@code lifetimes} seconds, as the name says; they hold the registry's {@link
  * BundleLimits}, in {@code limits} also its {@link PolicyLimits}, and the build's {@link
- * HandshakeLimits}. A name that starts with {@code node} is the node's default for its own stores,
- * not a rule both sides must share. A mirror compares {@code values} exactly and fails on a key it
- * does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but needs a
- * mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of its
- * algorithm ids (ascending). {@code rootProfiles} maps a profile name to its {@code id} (written
- * like other ids), its {@code algorithms} (ascending) and its {@code use}: {@code rotation} or
- * {@code testnet}.
+ * HandshakeLimits} and {@link BundleFetchLimits}. A name that starts with {@code node} is the
+ * node's default for its own stores, not a rule both sides must share. A mirror compares {@code
+ * values} exactly and fails on a key it does not know; a new key inside {@code values} does not
+ * raise {@link #FORMAT_VERSION} but needs a mirror sync. {@code signatureSets} and {@code
+ * anchorSets} map a set name to the list of its algorithm ids (ascending). {@code rootProfiles}
+ * maps a profile name to its {@code id} (written like other ids), its {@code algorithms}
+ * (ascending) and its {@code use}: {@code rotation} or {@code testnet}.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -282,7 +282,14 @@ public final class CryptoRegistry {
             + " accepted. A dialing node keeps it until it has opened the first traffic frame of the"
             + " node. A connection that is still inside the deadline when it passes is closed. None of"
             + " the handshake limits is ever lowered below a published value, and the deadline is"
-            + " never shortened.");
+            + " never shortened.",
+        "Key bundle exchange (protocol 24, SPEC-crypto-agility 3.2): bundleFetchesPerConnectionAndDay"
+            + " is the most key bundles a node hands out on one connection within a day. A day is a"
+            + " period of 24 h counted from the establishment of the connection; the count starts"
+            + " again with each period. An answer with an empty bundle hands out none and does not"
+            + " count; above the value every answer of that period is such an empty one. A light"
+            + " client asks for no further bundle once it has received that many in a period. The"
+            + " value is never lowered below a published one.");
   }
 
   /**
@@ -610,6 +617,9 @@ public final class CryptoRegistry {
         entries.put("handshakeMessageMaxBytes", String.valueOf(handshake.messageMaxBytes()));
         entries.put(
             "handshakeEarlyFramesMaxBytes", String.valueOf(handshake.earlyFramesMaxBytes()));
+        entries.put(
+            "bundleFetchesPerConnectionAndDay",
+            String.valueOf(BundleFetchLimits.STANDARD.bundlesPerConnectionAndDay()));
       }
       case "lifetimes" -> {
         BundleLimits limits = registry.bundleLimits();

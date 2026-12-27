@@ -43,7 +43,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  */
 class LinksV24EarlyFramesTest {
 
-  private static final byte UNKNOWN = (byte) 0x99;
+  private static final byte UNKNOWN = (byte) 0xFE;
   private static final int LIMIT = 65536;
 
   /** Header and tag of a frame. */
