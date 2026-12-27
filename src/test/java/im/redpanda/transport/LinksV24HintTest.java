@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /** What a higher {@code seq} in a peer list sets off, and the limits of it. */
@@ -34,6 +35,11 @@ class LinksV24HintTest {
   private static final byte[] NONE = new byte[0];
 
   private final BundleNodesV24 nodes = new BundleNodesV24();
+
+  @BeforeEach
+  void freezeClock() {
+    nodes.freezeClock();
+  }
 
   @AfterEach
   void tearDown() throws IOException {
