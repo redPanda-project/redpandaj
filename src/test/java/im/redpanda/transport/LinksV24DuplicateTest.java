@@ -11,6 +11,7 @@ import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import java.io.IOException;
+import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -115,6 +116,15 @@ class LinksV24DuplicateTest {
   /** Freezes the relay once no answer is under way that would make {@code link} fresh again. */
   private static void freeze(TestRelay relay, LinkV24 link) {
     await(() -> link.pongsReceived() > 0);
+    relay.freeze();
+  }
+
+  /**
+   * Freezes the relay once both ends of the connection through it have their answer, so that none
+   * is under way.
+   */
+  private static void freeze(TestRelay relay, LinkV24 one, LinkV24 other) {
+    await(() -> one.pongsReceived() > 0 && other.pongsReceived() > 0);
     relay.freeze();
   }
 
@@ -360,6 +370,81 @@ class LinksV24DuplicateTest {
     await(() -> settled(direct) && direct.linkV24 != null && a.established().size() == 1);
     assertThat(a.established().get(0).isDialer()).isTrue();
     assertThat(b.accepted).hasValue(2);
+  }
+
+  private static int closedPort() throws IOException {
+    try (ServerSocket socket = new ServerSocket(0)) {
+      return socket.getLocalPort();
+    }
+  }
+
+  /** Only one side knows an address, and the dead link is the one it has dialled itself. */
+  @Test
+  void aDeadDialledLinkIsDialledAgainAtOnce() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    TestRelay relay = relayTo(b);
+    Peer peer = peerAt(a, relay.port());
+    a.redial(peer);
+    await(() -> settled(peer) && oneLinkEach(a, b));
+    LinkV24 stale = a.established().get(0);
+    freeze(relay, stale);
+    // silent for a moment only: the link stays, also when the pass goes on to another address
+    Peer unanswered = peerAt(a, closedPort());
+    new OutboundHandler(a.context).runOnce();
+    assertThat(peer.linkV24).isSameAs(stale);
+    await(() -> !unanswered.isConnecting);
+    a.context.getPeerList().removeExact(unanswered);
+
+    nodes.advance(Duration.ofSeconds(6));
+    new OutboundHandler(a.context).runOnce();
+
+    assertThat(stale.state()).isEqualTo(LinkV24.State.CLOSED);
+    await(() -> settled(peer) && peer.linkV24 != null && a.established().size() == 1);
+    assertThat(b.accepted).hasValue(2);
+    assertThat(peer.retries).isZero();
+  }
+
+  /**
+   * Two losses in a row: each side has dialled a link that is dead by now. Whichever side comes
+   * first brings them back.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void twoNodesWithADeadDialledLinkEachAreBackAtOnce(boolean smallerFirst) throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    TestRelay toA = relayTo(a);
+    Peer atB = peerAt(b, toA.port());
+    b.redial(atB);
+    await(() -> settled(atB) && oneLinkEach(a, b));
+    freeze(toA, atB.linkV24, a.established().get(0));
+    nodes.advance(Duration.ofSeconds(6));
+    TestRelay toB = relayTo(b);
+    Peer atA = peerAt(a, toB.port());
+    a.redial(atA);
+    await(() -> settled(atA) && atA.linkV24 != null && a.established().size() == 1);
+    await(() -> b.established().size() == 2);
+    LinkV24 newAtB =
+        b.established().stream().filter(link -> !link.isDialer()).findFirst().orElseThrow();
+    freeze(toB, atA.linkV24, newAtB);
+    nodes.advance(Duration.ofSeconds(6));
+    assertThat(a.links.isAliveTo(larger.fingerprint())).isFalse();
+    assertThat(b.links.isAliveTo(smaller.fingerprint())).isFalse();
+
+    Node first = smallerFirst ? a : b;
+    Peer peer = smallerFirst ? atA : atB;
+    LinkV24 stale = peer.linkV24;
+    new OutboundHandler(first.context).runOnce();
+
+    assertThat(stale.state()).isEqualTo(LinkV24.State.CLOSED);
+    await(
+        () ->
+            settled(peer)
+                && a.links.isAliveTo(larger.fingerprint())
+                && b.links.isAliveTo(smaller.fingerprint()));
+    assertThat(peer.linkV24).isNotNull();
+    assertThat(peer.retries).isZero();
   }
 
   @Test
