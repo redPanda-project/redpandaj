@@ -31,6 +31,7 @@ public final class UpdateV24Fixture implements AutoCloseable {
   public final CountDownLatch restart = new CountDownLatch(1);
   private final boolean loadUpdatesBefore = Settings.loadUpdates;
   private final Executor poolBefore = UpdateTransfer.updateTaskPool;
+  private final long restartDelayBefore = UpdateTransfer.restartDelayMillis;
   private final AtomicInteger tasks = new AtomicInteger();
 
   public UpdateV24Fixture(File directory) {
@@ -41,6 +42,9 @@ public final class UpdateV24Fixture implements AutoCloseable {
     System.setProperty(UpdateTransfer.APK_PATH_PROPERTY, apk.getAbsolutePath());
     System.setProperty(UpdateTransfer.INSTALL_PATH_PROPERTY, install.getAbsolutePath());
     UpdateTransfer.restartAction = restart::countDown;
+    // no test waits for the delay: the latch opens on the installing thread, after the file and
+    // the record are stored
+    UpdateTransfer.restartDelayMillis = 0;
     Settings.loadUpdates = true;
     UpdateTransfer.updateTaskPool =
         task -> {
@@ -107,11 +111,13 @@ public final class UpdateV24Fixture implements AutoCloseable {
 
   @Override
   public void close() {
+    // never System.exit: a straggling restart must not end the test JVM. Before the delay is back:
+    // a delayed restart would read the action only later, in the next test
+    UpdateTransfer.restartAction = () -> {};
+    UpdateTransfer.restartDelayMillis = restartDelayBefore;
     System.clearProperty(UpdateTransfer.JAR_PATH_PROPERTY);
     System.clearProperty(UpdateTransfer.APK_PATH_PROPERTY);
     System.clearProperty(UpdateTransfer.INSTALL_PATH_PROPERTY);
-    // never System.exit: a straggling restart must not end the test JVM
-    UpdateTransfer.restartAction = () -> {};
     Settings.loadUpdates = loadUpdatesBefore;
     UpdateExchangeV24.writeHookForTests = file -> {};
     UpdateTransfer.updateTaskPool = poolBefore;
