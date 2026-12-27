@@ -712,15 +712,21 @@ public final class UpdateExchangeV24 {
           () -> {
             ended.io.lock();
             try {
-              ended.out.close();
-            } catch (IOException e) {
-              logger.warn("could not close {}", ended.file, e);
+              closeAndDelete(ended);
             } finally {
-              delete(ended.file);
               ended.io.unlock();
             }
           });
     }
+  }
+
+  private static void closeAndDelete(Download ended) {
+    try {
+      ended.out.close();
+    } catch (IOException e) {
+      logger.warn("could not close {}", ended.file, e);
+    }
+    delete(ended.file);
   }
 
   private static void delete(Path file) {
