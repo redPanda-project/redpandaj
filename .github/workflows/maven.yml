@@ -7,7 +7,7 @@ on:
       - develop
   pull_request:
   schedule:
-    - cron: "0 0 * * 0"
+    - cron: "23 1 * * *"  # nightly, full E2E suite
   workflow_dispatch:
     inputs:
       force_sonar_smoke:
@@ -72,7 +72,9 @@ jobs:
           echo "skipped=true" >> "$GITHUB_OUTPUT"
         else
           echo "skipped=false" >> "$GITHUB_OUTPUT"
-          mvn -B jacoco:prepare-agent verify jacoco:report sonar:sonar -Dsonar.projectKey=redPanda-project_redpandaj
+          # No second test run: classes, surefire reports and jacoco.xml are those of the coverage
+          # step. generate-sources keeps the generated protobuf source root registered.
+          mvn -B generate-sources sonar:sonar -Dsonar.projectKey=redPanda-project_redpandaj
         fi
 
     # TD054: the analysis above is skipped on Dependabot runs, so a bump of the Sonar
@@ -129,7 +131,12 @@ jobs:
   e2e:
     name: E2E Integration Tests
     runs-on: ubuntu-latest
-    needs: build
+    # Runs next to `build`, not after it.
+    env:
+      # The short selection of pull requests (T253), read by the run and by the check after it.
+      # Every other event runs the full suite.
+      E2E_PR_SELECTION: >-
+        TwoNodesE2EIT,HandshakeVersionsE2EIT,FatJarCryptoProviderIT,SelfReturnHopE2EIT,OwnIdentityE2EIT,Protocol24LinksE2EIT#twoNodesConnectWithTheSecondLinkSuiteWhenThePolicyAllowsNoOther
     steps:
       - uses: actions/checkout@v4
         with:
@@ -147,7 +154,8 @@ jobs:
           # Own key: with the build job's key this step always got an exact hit, and an exact
           # hit is never saved again, so the e2e-only plugins (maven-failsafe-plugin) never
           # reached the cache and were fetched from Maven Central on every run (HTTP 429 seen).
-          # First run on a new key starts from the build job's cache, then saves its own.
+          # First run on a new key starts from the newest cache of an earlier run (the build job
+          # of this run has not saved yet, it runs in parallel), then saves its own.
           key: ${{ runner.os }}-m2e2e-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-m2-${{ github.ref_name }}-${{ hashFiles('**/pom.xml') }}
@@ -157,7 +165,50 @@ jobs:
       - name: Run E2E ITs (Failsafe)
         run: |
           mvn -v
-          mvn -B -Pe2e verify
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            # SpotBugs and coverage run in the build job.
+            mvn -B -Pe2e verify "-Dit.test=$E2E_PR_SELECTION" -Dspotbugs.skip=true -Djacoco.skip=true
+          else
+            mvn -B -Pe2e verify
+          fi
+      - name: Check that the E2E tests really ran
+        # Failsafe stays green when one entry of a selection matches nothing, or when no IT is
+        # found at all.
+        run: |
+          python3 -I - <<'PY'
+          import glob, os, sys
+          import xml.etree.ElementTree as ET
+
+          def cases(path):
+              return ET.parse(path).getroot().findall("testcase")
+
+          def ran(case):
+              return case.find("skipped") is None
+
+          reports = "target/failsafe-reports"
+          errors = []
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              for entry in os.environ["E2E_PR_SELECTION"].split(","):
+                  cls, _, method = entry.strip().partition("#")
+                  path = f"{reports}/TEST-im.redpanda.e2e.{cls}.xml"
+                  found = cases(path) if os.path.isfile(path) else []
+                  if method:
+                      found = [c for c in found if c.get("name", "").split("(")[0].split("[")[0] == method]
+                  if not found:
+                      errors.append(f"{entry}: did not run")
+                  elif not all(map(ran, found)):
+                      errors.append(f"{entry}: skipped")
+                  else:
+                      print(f"{entry}: {len(found)} test(s) ran")
+          else:
+              total = sum(ran(c) for p in glob.glob(f"{reports}/TEST-*.xml") for c in cases(p))
+              print(f"{total} E2E test(s) ran")
+              if total == 0:
+                  errors.append("no E2E test ran")
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(1 if errors else 0)
+          PY
       - name: Show test fork dumps
         if: failure()
         run: cat target/failsafe-reports/*.dump target/failsafe-reports/*.dumpstream 2>/dev/null || true
@@ -165,7 +216,7 @@ jobs:
         # Only after a green E2E run: the key is fixed per pom.xml, and an exact hit is never saved
         # again, so a ~/.m2 stored by a run that died while resolving plugins (e.g. HTTP 429) or was
         # cancelled would stay incomplete until the pom changes. A failed run saves nothing; the
-        # next run starts again from the build job's cache and saves once it passes.
+        # next run starts again from an older cache and saves once it passes.
         if: success() && steps.m2-e2e.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
