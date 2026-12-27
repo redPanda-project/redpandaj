@@ -1031,6 +1031,11 @@ final class LinkV24 implements HalfOpenConnection {
     return read - frame > 0 ? read : frame;
   }
 
+  /** When the last frame was opened, or the link was established. */
+  long lastFrameNanos() {
+    return lastFrameNanos;
+  }
+
   long createdNanos() {
     return createdNanos;
   }
