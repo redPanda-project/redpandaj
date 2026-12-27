@@ -88,7 +88,7 @@ public class Server {
   public static void startUpRoutines(ServerContext serverContext) {
     Settings.init(serverContext);
 
-    new HTTPServer(serverContext).start();
+    new HTTPServer(serverContext, Settings.HTTP_PORT).start();
 
     outboundHandler.start();
 
