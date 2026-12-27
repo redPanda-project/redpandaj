@@ -26,11 +26,17 @@ import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.ServiceCodecV24;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
@@ -115,6 +121,10 @@ class LinksV24ExchangeTest {
 
     long epoch() {
       return service.epoch();
+    }
+
+    long changedEpoch() {
+      return node.links.policyExchange().changedEpoch();
     }
 
     Peer dial(int port) {
@@ -490,12 +500,39 @@ class LinksV24ExchangeTest {
     LinkV24 link = from.connect(from.dial(to.node.port));
     await(() -> to.node.established().size() == 1);
 
-    from.apply(
-        policies.signed(policies.bytes(2, 0, H1_FIRST, List.of(List.of(TestPolicies.SLH_DSA)))));
+    from.apply(slhOnly(2));
+    await(() -> heard(link, 2));
     from.tick();
-    advance(21);
+    advance(4);
+    from.tick();
+    assertThat(link.isEstablished()).isTrue();
+    advance(17);
     from.tick();
 
+    assertThat(link.isEstablished()).isFalse();
+  }
+
+  @Test
+  void aRefusedSignatureSetWaitsForTheOtherSideToNameTheEpochButNoLongerThanAMinute() {
+    Side from = new Side();
+    Side to = new Side();
+    LinkV24 link = from.connect(from.dial(to.node.port));
+    await(() -> to.node.established().size() == 1);
+    // the other node does not get the change: it cannot store it
+    to.store.failSave = true;
+
+    from.apply(slhOnly(2));
+    from.tick();
+    advance(39);
+    from.tick();
+    advance(0);
+    from.tick();
+    assertThat(link.isEstablished()).isTrue();
+
+    advance(1);
+    from.tick();
+    advance(20);
+    from.tick();
     assertThat(link.isEstablished()).isFalse();
   }
 
@@ -534,7 +571,7 @@ class LinksV24ExchangeTest {
       await(() -> to.node.established().size() == 1);
 
       (atTheDialer ? from : to).apply(signed(2, H2_FIRST));
-      await(() -> from.epoch() == 2 && to.epoch() == 2);
+      awaitChange(2, from, to);
       await(() -> heard(link, 2));
       advance(9);
       tickAll();
@@ -555,25 +592,33 @@ class LinksV24ExchangeTest {
   }
 
   @Test
-  void aPeerThatCannotDoTheFirstSuiteIsRenewedOnlyOnce() {
+  void aPeerThatCannotDoTheFirstSuiteIsNotRenewed() {
     Side from = new Side();
     // ships the first suite only
     Side to = new Side(1, H1_FIRST, onlyH1(), settings -> {});
-    Peer peer = from.dial(to.node.port);
-    LinkV24 link = from.connect(peer);
+    LinkV24 link = from.connect(from.dial(to.node.port));
     await(() -> to.node.established().size() == 1);
     from.apply(signed(2, H2_FIRST));
     await(() -> to.epoch() == 2 && heard(link, 2));
     advance(121);
     from.tick();
-    await(() -> from.node.links.links().isEmpty() && to.node.links.links().isEmpty());
 
-    from.node.redial(peer);
-    LinkV24 next = from.connect(peer);
-    advance(300);
+    assertThat(link.isEstablished()).isTrue();
+  }
+
+  @Test
+  void aSuiteThatTheOldPolicyForbadeIsNotTakenForOneThePeerLacks() {
+    List<SuiteRule> h1Only = rules(SuiteState.PREFERRED, SuiteState.FORBIDDEN);
+    Side from = new Side(1, h1Only);
+    Side to = new Side(1, h1Only);
+    LinkV24 link = from.connect(from.dial(to.node.port));
+    await(() -> to.node.established().size() == 1);
+    from.apply(signed(2, H2_FIRST));
+    await(() -> to.epoch() == 2 && heard(link, 2));
+    advance(121);
     from.tick();
 
-    assertThat(next.isEstablished()).isTrue();
+    assertThat(link.isEstablished()).isFalse();
   }
 
   @Test
@@ -601,6 +646,7 @@ class LinksV24ExchangeTest {
     Side to = new Side();
     byte[] otherSet =
         policies.signed(policies.bytes(2, 0, H1_FIRST, List.of(List.of(TestPolicies.SLH_DSA))));
+    advance(300);
     from.apply(otherSet);
     to.apply(otherSet);
     NodeId id = new NodeId();
@@ -636,10 +682,11 @@ class LinksV24ExchangeTest {
   @Test
   void aDialRefusedForTheSuiteShortlyAfterAChangeIsNotCounted() {
     Side from = new Side();
-    from.apply(signed(2, H2_ONLY));
     // the other node does not get the change: it cannot store it
     Side behind = new Side(1, rules(SuiteState.PREFERRED, SuiteState.FORBIDDEN));
     behind.store.failSave = true;
+    advance(300);
+    from.apply(signed(2, H2_ONLY));
     Peer peer = from.dial(behind.node.port);
 
     await(() -> !peer.isConnecting && peer.linkV24 == null && from.node.links.links().isEmpty());
@@ -648,7 +695,298 @@ class LinksV24ExchangeTest {
     assertThat(peer.retries).isZero();
   }
 
+  @Test
+  void aNewDialToANodeWithTheOldOrderIsRenewed() {
+    Side from = new Side(2, H2_FIRST);
+    Side to = new Side(1, H1_FIRST);
+    relay = new LinksV24PolicyTest.Relay(to.node.port);
+    LinkV24 link = from.connect(from.dial(relay.port()));
+    await(() -> to.changedEpoch() == 2 && heard(link, 2));
+    assertThat(lastSelectedSuite()).isEqualTo(0x0111);
+    advance(9);
+    from.tick();
+    assertThat(link.isEstablished()).isTrue();
+    advance(112);
+    from.tick();
+
+    assertThat(link.isEstablished()).as("renewed").isFalse();
+  }
+
+  @Test
+  void aDialJustAfterAChangeToANodeWithTheOldOrderIsRenewed() {
+    Side from = new Side();
+    from.apply(signed(2, H2_FIRST));
+    advance(600);
+    Side to = new Side(1, H1_FIRST);
+    LinkV24 link = from.connect(from.dial(to.node.port));
+    await(() -> to.changedEpoch() == 2 && heard(link, 2));
+    // counted from the link, not from the change long ago
+    advance(9);
+    from.tick();
+    assertThat(link.isEstablished()).isTrue();
+    advance(112);
+    from.tick();
+
+    assertThat(link.isEstablished()).as("renewed").isFalse();
+  }
+
+  @Test
+  void aNodeWhoseHelloKeepsNamingAnOldEpochIsRenewedTwiceAtMost() {
+    Side from = new Side(2, H2_FIRST);
+    Side to = new Side(1, H1_FIRST);
+    // its hellos keep naming epoch 1; it says that it has epoch 2
+    to.store.failSave = true;
+    Peer peer = from.dial(to.node.port);
+    for (int renewal = 0; renewal <= 2; renewal++) {
+      if (renewal > 0) {
+        from.node.redial(peer);
+      }
+      LinkV24 link = from.connect(peer);
+      await(() -> to.node.established().size() == 1);
+      to.node.established().get(0).send(ANNOUNCE, ServiceCodecV24.encodePolicyAnnounce(2));
+      await(() -> heard(link, 2));
+      advance(121);
+      from.tick();
+
+      assertThat(link.isEstablished()).as("link " + renewal).isEqualTo(renewal == 2);
+      if (renewal < 2) {
+        await(() -> from.node.links.links().isEmpty() && to.node.links.links().isEmpty());
+      }
+    }
+    assertThat(to.epoch()).isOne();
+  }
+
+  @Test
+  void aChangeWhileALinkIsBeingAttachedIsAnnounced() throws Exception {
+    Side from = new Side();
+    Side to = new Side();
+    LinkV24 link = from.connect(from.dial(to.node.port));
+    await(() -> to.node.established().size() == 1 && link.policyState().isAttached());
+    var state = link.policyState();
+    var attached = PolicyExchangeV24.State.class.getDeclaredField("attached");
+    attached.setAccessible(true);
+    Thread worker;
+    synchronized (state) {
+      attached.set(state, false); // as before the first traffic frame
+      worker = new Thread(() -> from.node.links.policyExchange().attached(link));
+      worker.start();
+      while (worker.getState() != Thread.State.BLOCKED) {
+        Thread.onSpinWait();
+      }
+      from.apply(signed(2, H1_FIRST));
+    }
+    worker.join();
+
+    await(() -> to.epoch() == 2);
+  }
+
+  @Test
+  void aSideThatGotThePolicyInTheHandshakeSaysSo() {
+    Side from = new Side();
+    Side to = new Side(2, H1_FIRST);
+    from.connect(from.dial(to.node.port));
+    LinkV24 accepted = to.node.awaitLink();
+
+    await(() -> heard(accepted, 2));
+  }
+
+  @Test
+  void aRequestWhoseAnswerIsBeingAppliedDoesNotTimeOut() throws Exception {
+    Side side = new Side();
+    client = lightClient(side);
+    announce(8);
+    client.next(CommandV24.POLICY_REQUEST);
+    announce(9);
+    assertThat(client.commandsUntilPong()).isEmpty();
+    var saving = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    side.store.duringSave =
+        () -> {
+          saving.countDown();
+          try {
+            release.await();
+          } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
+        };
+
+    answer(signed(8, H1_FIRST));
+    assertThat(saving.await(20, TimeUnit.SECONDS)).isTrue();
+    advance(15);
+    side.tick();
+    release.countDown();
+
+    // no pause: the next request at once, for the higher epoch
+    client.next(CommandV24.POLICY_REQUEST);
+  }
+
+  @Test
+  void anAnswerThatBringsNothingIsNotAskedForAgainAtOnce() throws Exception {
+    Side side = new Side();
+    client = lightClient(side);
+    side.store.failSave = true;
+    side.apply(signed(2, H1_FIRST));
+    side.store.failSave = false;
+    side.store.content = policies.beyondTheLimits(5, 80, 10);
+    announce(5);
+    client.next(CommandV24.POLICY_REQUEST);
+    answer(signed(5, H1_FIRST));
+
+    assertThat(client.commandsUntilPong()).isEmpty();
+    assertThat(side.epoch()).isOne();
+  }
+
+  @Test
+  void aRequestIsNotAnsweredIfTheHelloNamedTheEpoch() throws Exception {
+    Side side = new Side(2, H1_FIRST);
+    client = lightClient(side, 2);
+
+    client.send(CommandV24.POLICY_REQUEST, new byte[0]);
+
+    assertThat(client.commandsUntilPong()).isEmpty();
+  }
+
+  @Test
+  void anAddressThatIsAtFaultAgainAndAgainLeavesTheList() {
+    for (boolean known : new boolean[] {false, true}) {
+      sides.clear();
+      Side from = new Side();
+      Side to = new Side(2, H1_FIRST);
+      if (relay != null) {
+        relay.close();
+      }
+      relay = new LinksV24PolicyTest.Relay(to.node.port);
+      relay.change = (toAcceptor, frame, back) -> frame[0] == POLICY_OFFER ? new byte[0] : frame;
+      to.node
+          .links
+          .commands()
+          .register(
+              CommandV24.POLICY_REQUEST,
+              null,
+              request ->
+                  request.link().send(ANSWER, ServiceCodecV24.encodePolicyAnswer(new byte[1])));
+      Peer peer = new Peer("127.0.0.1", relay.port());
+      if (known) {
+        NodeId id = new NodeId();
+        new im.redpanda.routing.graph.Node(from.node.context, id)
+            .addConnectionPoint("127.0.0.1", relay.port());
+        peer.setNodeId(id);
+      }
+      from.node.context.getPeerList().add(peer);
+      int faults = known ? 11 : 5;
+      for (int i = 1; i <= faults; i++) {
+        int counted = i;
+        from.node.redial(peer);
+        await(
+            () ->
+                !peer.isConnecting
+                    && peer.linkV24 == null
+                    && from.node.links.links().isEmpty()
+                    && peer.retries >= counted);
+        assertThat(peer.retries).isEqualTo(i);
+      }
+      assertThat(peer.wasLinkedV24Recently(from.node.links.nanoTime())).isFalse();
+
+      new OutboundHandler(from.node.context).runOnce();
+
+      assertThat(from.node.context.getPeerList().snapshot()).doesNotContain(peer);
+    }
+  }
+
+  @Test
+  void linksUnderAForbiddenSuiteAreNotAllClosedAtOnce() throws Exception {
+    Side side = new Side();
+    List<LightClientV24> clients = new ArrayList<>();
+    try {
+      for (int i = 0; i < 6; i++) {
+        clients.add(new LightClientV24(nodes, side.node, new NodeId(), 1));
+      }
+      await(
+          () ->
+              side.node.established().size() == 6
+                  && side.node.established().stream()
+                      .allMatch(link -> link.policyState().isAttached()));
+      List<LinkV24> links = side.node.established();
+      side.apply(signed(2, H2_ONLY));
+
+      assertThat(secondsInWhichTheyClose(side, links, 30)).hasSizeGreaterThan(1);
+    } finally {
+      for (LightClientV24 each : clients) {
+        each.close();
+      }
+    }
+  }
+
+  @Test
+  void linksAreNotAllRenewedAtOnce() {
+    Side from = new Side();
+    List<LinkV24> links = new ArrayList<>();
+    List<Side> others = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      Side to = new Side();
+      others.add(to);
+      links.add(from.connect(from.dial(to.node.port)));
+    }
+    from.apply(signed(2, H2_FIRST));
+    await(() -> others.stream().allMatch(to -> to.changedEpoch() == 2));
+    await(() -> links.stream().allMatch(link -> heard(link, 2)));
+
+    assertThat(secondsInWhichTheyClose(from, links, 130)).hasSizeGreaterThan(1);
+  }
+
+  @Test
+  void anAddressThatClosesBeforeItHasSeenAnythingCountsAfterAChangeToo() throws Exception {
+    Side from = new Side();
+    from.apply(signed(2, H1_FIRST));
+    try (ServerSocket silent = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      Peer peer = from.dial(silent.getLocalPort());
+      silent.accept().close();
+      await(() -> !peer.isConnecting && from.node.links.links().isEmpty());
+
+      assertThat(peer.retries).isOne();
+    }
+  }
+
+  @Test
+  void aDialRefusedForTheSuiteShortlyAfterAStartIsNotCounted() {
+    Side from = new Side(2, H2_ONLY);
+    Side behind = new Side(1, rules(SuiteState.PREFERRED, SuiteState.FORBIDDEN));
+    behind.store.failSave = true;
+    Peer peer = from.dial(behind.node.port);
+
+    await(() -> !peer.isConnecting && peer.linkV24 == null && from.node.links.links().isEmpty());
+
+    assertThat(peer.retries).isZero();
+  }
+
   // ---------------------------------------------------------------------------------------------
+
+  /** Runs the timer of this side once a second and notes when the links are found closed. */
+  private Set<Integer> secondsInWhichTheyClose(Side side, List<LinkV24> links, int seconds) {
+    Set<LinkV24> open = new HashSet<>(links);
+    Set<Integer> closed = new HashSet<>();
+    for (int second = 1; second <= seconds; second++) {
+      advance(1);
+      side.tick();
+      if (open.removeIf(link -> !link.isEstablished())) {
+        closed.add(second);
+      }
+    }
+    assertThat(open).isEmpty();
+    return closed;
+  }
+
+  /** Waits until the change has reached these nodes and their exchange has taken note of it. */
+  private static void awaitChange(long epoch, Side... changed) {
+    for (Side side : changed) {
+      await(() -> side.changedEpoch() == epoch);
+    }
+  }
+
+  private byte[] slhOnly(long epoch) {
+    return policies.signed(
+        policies.bytes(epoch, 0, H1_FIRST, List.of(List.of(TestPolicies.SLH_DSA))));
+  }
 
   private void dialAndFail(Side from, Peer peer, Side to) {
     from.node.redial(peer);

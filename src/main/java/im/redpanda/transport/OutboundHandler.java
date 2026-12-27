@@ -97,6 +97,7 @@ public class OutboundHandler extends Thread {
     peer.getWriteBufferLock().lock();
     try {
       peer.retries = Math.max(peer.retries, Math.max(1, attempts));
+      peer.faultAttempts = peer.retries;
     } finally {
       peer.getWriteBufferLock().unlock();
     }
@@ -124,6 +125,11 @@ public class OutboundHandler extends Thread {
       if (byKademliaId != null) {
         peer.retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
         // todo if retries to high disconnect?
+      }
+      // the known node's count starts anew with every dial that connects, also one that was at
+      // fault afterwards
+      if (peer.faultAttempts > 0) {
+        peer.retries = Math.max(peer.retries, peer.faultAttempts + 1);
       }
     } catch (RuntimeException | Error e) {
       // the retry count is only bookkeeping; the dial itself must still happen

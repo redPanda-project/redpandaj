@@ -216,6 +216,9 @@ final class LinkV24 implements HalfOpenConnection {
   private final AtomicBoolean pingQueued = new AtomicBoolean();
   private final AtomicBoolean attemptTakenBack = new AtomicBoolean();
 
+  /** Set for a dialled link closed because the other side is at fault. */
+  private volatile boolean atFault;
+
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
     this(links, channel, peer, ip, port, (SeedPins.Pin) null);
@@ -1013,7 +1016,7 @@ final class LinkV24 implements HalfOpenConnection {
     if (peer != null) {
       // before the peer is released, so that no new attempt is counted in between
       takeBackIfDuplicate();
-      if (wasEstablished) {
+      if (wasEstablished && !atFault) {
         peer.linkedV24(links.nanoTime());
       }
       peer.writeBufferLock.lock();
@@ -1059,6 +1062,11 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   // ---------------------------------------------------------------------------------------------
+
+  /** The other side is at fault: the end of this link does not keep its address. */
+  void markAtFault() {
+    atFault = true;
+  }
 
   void markDuplicate() {
     duplicate = true;

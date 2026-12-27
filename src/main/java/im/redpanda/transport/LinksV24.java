@@ -614,6 +614,9 @@ final class LinksV24 {
    */
   void penalizePolicy(LinkV24 link) {
     if (link.isDialer()) {
+      // such a link does not keep its address in the list
+      link.markAtFault();
+      link.dialedPeer().forgetLinkedV24();
       OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts());
     } else {
       failedHandshake(link);

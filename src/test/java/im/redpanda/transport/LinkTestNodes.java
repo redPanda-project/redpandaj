@@ -148,7 +148,7 @@ final class LinkTestNodes implements AutoCloseable {
                 ? LinksV24.of(
                     context,
                     handler,
-                    new LinksV24.Config(2, 4, 2, 256 * 1024, 0, 1_000, 65_000),
+                    new LinksV24.Config(2, 4, 2, 256 * 1024, 0, 1_000, 65_000, settings.pingBurst),
                     () -> System.nanoTime() + offset.get())
                 : LinksV24.of(context, handler);
         handler.setLinksV24(links);

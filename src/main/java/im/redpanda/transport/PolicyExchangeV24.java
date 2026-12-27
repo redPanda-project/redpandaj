@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.NodePolicy;
 import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyResult;
@@ -11,6 +12,8 @@ import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.LinkTermsV24;
 import im.redpanda.transport.v24.ServiceCodecV24;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -25,10 +28,11 @@ import org.apache.logging.log4j.Logger;
  * delivered policy that is at fault closes the link.
  *
  * <p><b>Applying.</b> After a change, links whose suite or whose bundle signature set the policy
- * refuses are closed, once the node's own new bundle is out. A link made under an older epoch whose
- * suite is no longer the first choice is closed once by its dialer, which then dials again. For
- * {@link #GRACE} after a change a dial refused for bundle, suite or policy does not count as
- * failed.
+ * refuses are closed, once the node's own new bundle is out; for a refused signature set the other
+ * side also gets time to sign anew. A link with a hello epoch below the one in effect, on either
+ * side, whose suite is not the first one both sides can use is closed by its dialer, which then
+ * dials again: {@link #MAX_RENEWALS} times at most per node and epoch. For {@link #GRACE} after the
+ * start and after a change a dial refused for bundle, suite or policy does not count as failed.
  *
  * <p>All times come from the clock of the links. The state of a link is guarded by itself; nothing
  * is sent or closed under it.
@@ -54,10 +58,22 @@ final class PolicyExchangeV24 {
 
   static final Duration GRACE = Duration.ofMinutes(5);
 
+  /** Renewals of links to one node for one epoch. */
+  static final int MAX_RENEWALS = 2;
+
+  /** Nodes whose renewals are counted for one epoch; no further one is renewed. */
+  static final int MAX_RENEWED_NODES = 1024;
+
   static final Duration CLOSE_EARLIEST = Duration.ofSeconds(5);
   static final Duration CLOSE_LATEST = Duration.ofSeconds(20);
   static final Duration RENEW_EARLIEST = Duration.ofSeconds(10);
   static final Duration RENEW_LATEST = Duration.ofSeconds(120);
+
+  /**
+   * How long after a change the close of a link with a refused signature set waits for the other
+   * side to name the new epoch; it is closed {@link #PUBLISH_WAIT} after the change at the latest.
+   */
+  static final Duration PEER_WAIT = PUBLISH_WAIT.minus(CLOSE_LATEST);
 
   /** The state of one established link. */
   static final class State {
@@ -65,6 +81,8 @@ final class PolicyExchangeV24 {
 
     // guarded by this
     private boolean attached;
+
+    private long attachedNanos;
 
     /** The highest epoch the other side has named. */
     private long peerEpoch;
@@ -123,12 +141,20 @@ final class PolicyExchangeV24 {
 
   private volatile Change change;
 
+  /** When the node started or the policy last changed. */
+  private volatile long graceFromNanos;
+
+  // guarded by itself: renewals per node, all for the epoch renewalsEpoch
+  private final Map<Fingerprint, Integer> renewals = new HashMap<>();
+  private long renewalsEpoch;
+
   PolicyExchangeV24(
       LinksV24 links, NodePolicy policy, BundleVerifier bundles, BooleanSupplier published) {
     this.links = links;
     this.policy = policy;
     this.bundles = bundles;
     this.published = published;
+    this.graceFromNanos = links.nanoTime();
   }
 
   /** Follows the policy from now on. */
@@ -142,10 +168,18 @@ final class PolicyExchangeV24 {
     commands.register(CommandV24.POLICY_ANSWER, null, this::answer);
   }
 
-  /** Whether the policy changed less than {@link #GRACE} ago. */
+  /**
+   * Whether the node started or the policy changed less than {@link #GRACE} ago. After a start too:
+   * the node cannot tell which policy the others have seen, and nobody else can start this time.
+   */
   boolean inGrace() {
+    return links.nanoTime() - graceFromNanos < GRACE.toNanos();
+  }
+
+  /** The epoch of the last change this exchange has been told of, 0 before the first one. */
+  long changedEpoch() {
     Change last = change;
-    return last != null && links.nanoTime() - last.nanos() < GRACE.toNanos();
+    return last == null ? 0 : last.epoch();
   }
 
   /**
@@ -157,11 +191,14 @@ final class PolicyExchangeV24 {
     if (state == null) {
       return;
     }
-    long own = policy.current().epoch();
+    long own;
     boolean announce;
     boolean request;
     synchronized (state) {
+      // under the lock: a change either is seen here or finds the link attached
+      own = policy.current().epoch();
       state.attached = true;
+      state.attachedNanos = links.nanoTime();
       announce = own > state.terms.peerEpoch() || own > state.terms.ownEpoch();
       if (announce) {
         state.announced = own;
@@ -179,7 +216,9 @@ final class PolicyExchangeV24 {
   /** A listener of {@link NodePolicy}: queues one announcement per link that has not heard it. */
   private void changed(AppliedPolicy applied) {
     long epoch = applied.epoch();
-    change = new Change(epoch, links.nanoTime());
+    long now = links.nanoTime();
+    change = new Change(epoch, now);
+    graceFromNanos = now;
     for (LinkV24 link : links.links()) {
       State state = link.policyState();
       if (state == null) {
@@ -366,14 +405,19 @@ final class PolicyExchangeV24 {
 
   private void tick(
       LinkV24 link, State state, AppliedPolicy current, Change last, boolean mayClose, long now) {
-    boolean accepted = last == null || state.terms.acceptedBy(current, bundles);
+    boolean suiteAccepted = last == null || state.terms.suiteAcceptedBy(current);
+    boolean accepted = suiteAccepted && (last == null || state.terms.bundleAcceptedBy(bundles));
     boolean request;
     String closing = null;
     synchronized (state) {
       request = requestDue(state, current.epoch(), now);
       if (accepted) {
         state.refused = false;
-      } else if (mayClose) {
+      } else if (mayClose
+          // only the signature set: the other side may still be signing its new bundle
+          && !(suiteAccepted
+              && state.peerEpoch < current.epoch()
+              && now - last.nanos() < PEER_WAIT.toNanos())) {
         if (!state.refused) {
           state.refused = true;
           state.closeAtNanos = now + between(CLOSE_EARLIEST, CLOSE_LATEST);
@@ -394,25 +438,53 @@ final class PolicyExchangeV24 {
 
   /**
    * Whether the dialer closes this link to get the suite its policy now wants first. Only a link
-   * made under an older epoch, so at most once per policy: the next one is made under this one.
-   * Holds the lock of {@code state}.
+   * with a hello epoch below the one in effect: one made with both sides on it is as it should be.
+   * The delay counts from the change, for a link attached after it from then. Holds the lock of
+   * {@code state}.
    */
   private boolean renewalDue(
       LinkV24 link, State state, AppliedPolicy current, Change last, long now) {
     long epoch = current.epoch();
-    if (last == null
+    long ownHello = state.terms.ownEpoch();
+    if (!state.attached
         || !link.isDialer()
         || link.isLightClient()
-        || state.terms.ownEpoch() >= epoch) {
+        || Math.min(ownHello, state.terms.peerEpoch()) >= epoch
+        // the policy has changed and the listener has not run yet
+        || (ownHello < epoch && (last == null || last.epoch() < epoch))) {
       return false;
     }
-    if (state.renewEpoch != last.epoch()) {
-      state.renewEpoch = last.epoch();
-      state.renewAtNanos = last.nanos() + between(RENEW_EARLIEST, RENEW_LATEST);
+    if (state.renewEpoch != epoch) {
+      state.renewEpoch = epoch;
+      long from =
+          last != null && last.nanos() - state.attachedNanos > 0
+              ? last.nanos()
+              : state.attachedNanos;
+      state.renewAtNanos = from + between(RENEW_EARLIEST, RENEW_LATEST);
     }
     return now - state.renewAtNanos >= 0
         && state.peerEpoch >= epoch
-        && !state.terms.isFirstChoice(current);
+        && !state.terms.isFirstCommonChoice(current)
+        && countRenewal(link.node(), epoch);
+  }
+
+  /**
+   * Counts one renewal of a link to this node, unless it has had {@link #MAX_RENEWALS} for this
+   * epoch: a node whose hello keeps naming an old one must not have its links made anew for ever.
+   */
+  private boolean countRenewal(Fingerprint node, long epoch) {
+    synchronized (renewals) {
+      if (renewalsEpoch != epoch) {
+        renewalsEpoch = epoch;
+        renewals.clear();
+      }
+      int done = renewals.getOrDefault(node, 0);
+      if (done >= MAX_RENEWALS || (done == 0 && renewals.size() >= MAX_RENEWED_NODES)) {
+        return false;
+      }
+      renewals.put(node, done + 1);
+      return true;
+    }
   }
 
   private static long between(Duration earliest, Duration latest) {
