@@ -41,6 +41,12 @@ public final class FrameReaderV24 {
     int of(byte type);
   }
 
+  /** The largest acceptable length by type, where it depends on who sends. */
+  @FunctionalInterface
+  public interface MaximumLength {
+    int of(byte type);
+  }
+
   /** Whether the caller can still keep a frame of this type and length. */
   @FunctionalInterface
   public interface Room {
@@ -92,6 +98,18 @@ public final class FrameReaderV24 {
    */
   public Optional<Frame> next(Accepts accepts, MinimumLength minimumLength, Room room)
       throws HandshakeRejectedV24 {
+    return next(accepts, minimumLength, FrameTypeV24::maxLength, room);
+  }
+
+  /** As {@link #next(Accepts, int)}, with the largest length of the caller. */
+  public Optional<Frame> next(Accepts accepts, int minimumLength, MaximumLength maximumLength)
+      throws HandshakeRejectedV24 {
+    return next(accepts, type -> minimumLength, maximumLength, (type, length) -> true);
+  }
+
+  private Optional<Frame> next(
+      Accepts accepts, MinimumLength minimumLength, MaximumLength maximumLength, Room room)
+      throws HandshakeRejectedV24 {
     if (failure != null) {
       throw new HandshakeRejectedV24(failure);
     }
@@ -103,7 +121,7 @@ public final class FrameReaderV24 {
     if (!accepts.type(type)) {
       throw reject(HandshakeFailureV24.UNEXPECTED_TYPE);
     }
-    if (length > FrameTypeV24.maxLength(type)) {
+    if (length > maximumLength.of(type)) {
       throw reject(HandshakeFailureV24.FRAME_TOO_LONG);
     }
     if (length < minimumLength.of(type)) {

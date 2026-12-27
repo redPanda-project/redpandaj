@@ -64,6 +64,7 @@ final class LinksV24 {
   record Config(
       int workers,
       int ownWorkers,
+      int clientWorkers,
       int writeQueueBytes,
       long tickMillis,
       long pingAfterMillis,
@@ -72,7 +73,8 @@ final class LinksV24 {
     static Config standard() {
       return new Config(
           Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
-          2,
+          4,
+          Math.max(4, Runtime.getRuntime().availableProcessors()),
           256 * 1024,
           250,
           1_000,
@@ -97,7 +99,15 @@ final class LinksV24 {
 
   private final ThreadPoolExecutor ownWorkers;
 
+  /** The workers for established light clients, so that they cannot delay the nodes. */
+  private final ThreadPoolExecutor clientWorkers;
+
   private final NodeLinksV24 nodeLinks = new NodeLinksV24();
+
+  private final ServicePeersV24 servicePeers;
+
+  /** Built on the first use, when the context of the node is complete. */
+  private volatile CommandDispatcherV24 commands;
 
   /** The established accepted links of light clients. */
   private final SourceConcurrencyCap<LinkV24> lightClients = ConnectionHandler.newLightClientCap();
@@ -153,6 +163,8 @@ final class LinksV24 {
     this.nanoClock = nanoClock;
     this.workers = pool(config.workers(), "link24-worker-");
     this.ownWorkers = pool(config.ownWorkers(), "link24-own-");
+    this.clientWorkers = pool(config.clientWorkers(), "link24-client-");
+    this.servicePeers = new ServicePeersV24(serverContext, this);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -473,6 +485,7 @@ final class LinksV24 {
     links.forEach(link -> link.close("node stops"));
     workers.shutdown();
     ownWorkers.shutdown();
+    clientWorkers.shutdown();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -496,6 +509,45 @@ final class LinksV24 {
       logger.debug("task dropped: the link workers are stopped");
       return false;
     }
+  }
+
+  /** As {@link #execute} for a task of an established light client. */
+  boolean executeLightClient(Runnable task) {
+    try {
+      clientWorkers.execute(task);
+      return true;
+    } catch (RejectedExecutionException e) {
+      logger.debug("task dropped: the link workers are stopped");
+      return false;
+    }
+  }
+
+  /** The handlers of the commands. */
+  CommandDispatcherV24 commands() {
+    CommandDispatcherV24 current = commands;
+    if (current == null) {
+      synchronized (this) {
+        if (commands == null) {
+          commands = new CommandDispatcherV24(serverContext);
+        }
+        current = commands;
+      }
+    }
+    return current;
+  }
+
+  /** The link has shown that the other side takes services. */
+  void attach(LinkV24 link) {
+    servicePeers.attach(link);
+  }
+
+  ServicePeersV24 servicePeers() {
+    return servicePeers;
+  }
+
+  /** Closes every link to this node. */
+  void closeLinksTo(Fingerprint node, String reason) {
+    links.stream().filter(link -> node.equals(link.node())).forEach(link -> link.close(reason));
   }
 
   /**
@@ -555,6 +607,7 @@ final class LinksV24 {
     if (link.node() != null) {
       nodeLinks.remove(link, link.node());
     }
+    servicePeers.detach(link);
   }
 
   /** See {@link NodeLinksV24#isLinked}; such a node is not dialled. */

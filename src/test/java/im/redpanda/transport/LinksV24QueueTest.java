@@ -606,6 +606,7 @@ class LinksV24QueueTest {
         new LinksV24.Config(
             standard.workers(),
             standard.ownWorkers(),
+            standard.clientWorkers(),
             standard.writeQueueBytes(),
             0,
             standard.pingAfterMillis(),

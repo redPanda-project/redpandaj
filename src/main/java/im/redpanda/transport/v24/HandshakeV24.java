@@ -773,6 +773,7 @@ public final class HandshakeV24 {
             negotiator.name(suite),
             negotiator.isSunset(suite, inForce),
             peerBundle == null ? null : peerBundle.fingerprint(),
+            inbound(),
             dialer ? traffic.client() : traffic.server(),
             dialer ? traffic.server() : traffic.client(),
             answersNeedBundle ? schedule.clientHandshake() : null,
@@ -782,6 +783,14 @@ public final class HandshakeV24 {
                 : null,
             earlyFrames);
     state = State.DONE;
+  }
+
+  /** How the traffic of the other side is directed. */
+  private CommandV24.Direction inbound() {
+    if (speaker == null) {
+      return CommandV24.Direction.TO_CLIENT;
+    }
+    return peerBundle == null ? CommandV24.Direction.FROM_CLIENT : CommandV24.Direction.NODE;
   }
 
   /** {@code Identity} with the own ref, {@code Verify} and {@code Finished}. */

@@ -155,6 +155,15 @@ public final class CryptoProtoCodec {
     return signatures;
   }
 
+  /**
+   * Fails unless the bytes are a message of the type of {@code prototype} without a varint of more
+   * than 10 bytes: the reading rule for messages that are parsed elsewhere.
+   */
+  public static void requireWellFormed(Message prototype, byte[] bytes)
+      throws MalformedCryptoMessageException {
+    parse(prototype.getParserForType(), prototype.getDescriptorForType(), bytes);
+  }
+
   private static <T extends Message> T parse(Parser<T> parser, Descriptor type, byte[] bytes)
       throws MalformedCryptoMessageException {
     T message;
