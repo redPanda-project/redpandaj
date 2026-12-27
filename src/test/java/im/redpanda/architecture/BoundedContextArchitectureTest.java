@@ -125,6 +125,7 @@ import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.crypto.suite.CryptoRegistry;
 import im.redpanda.crypto.suite.CryptoRegistry$DollarFixture;
 import im.redpanda.crypto.suite.E2eSuite;
+import im.redpanda.crypto.suite.HandshakeLimits;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
@@ -4528,6 +4529,16 @@ class BoundedContextArchitectureTest {
                   "names(NegotiatedSuite, int)",
                   "stillAcceptable(NegotiatedSuite, PolicyView)"),
               members(PolicyView.class, "epoch()"),
+              // T222: the frame sizes and the deadline of the handshake are registry values
+              members(
+                  HandshakeLimits.class,
+                  "STANDARD",
+                  "identityMaxBytes()",
+                  "verifyMaxBytes()",
+                  "policyOfferMaxBytes()",
+                  "alertMaxBytes()",
+                  "messageMaxBytes()",
+                  "deadlineSeconds()"),
               // T221: the links of a node build its one bundle verifier from the policy in
               // effect, speak with its own identity and recognise a connection to themselves
               members(BundleVerifier.class, "<init>(SuiteRegistry, UnixClock, SigSetPolicy)"),
