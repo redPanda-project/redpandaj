@@ -188,8 +188,10 @@ class LinksV24Test {
     Node a = node(LinkTestNodes.L_H1);
     Node b = node(LinkTestNodes.L_H1);
     Peer peer = a.dial(b);
-    a.awaitLink();
+    LinkV24 link = a.awaitLink();
     b.awaitLink();
+    // a PONG still under way would be newer than the move of the clock
+    await(() -> link.pongsReceived() > 0);
 
     nodes.advance(Duration.ofSeconds(66));
     a.links.tick();

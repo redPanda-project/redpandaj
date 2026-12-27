@@ -9,6 +9,7 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.util.List;
@@ -26,17 +27,36 @@ public final class TestEnvironments {
    */
   public static HandshakeV24.Environment environment(
       BundleVerifier bundles, Supplier<byte[]> nonces, Runnable onKem, SuiteId... suites) {
-    return environment(bundles, nonces, onKem, Handshakes.view(List.of(suites)));
+    return environment(Protocol24Suites.registry(), bundles, nonces, onKem, suites);
+  }
+
+  /** The same over the LINK suites of {@code registry}, for a node that ships other ones. */
+  public static HandshakeV24.Environment environment(
+      SuiteRegistry registry,
+      BundleVerifier bundles,
+      Supplier<byte[]> nonces,
+      Runnable onKem,
+      SuiteId... suites) {
+    return environment(registry, bundles, nonces, onKem, Handshakes.view(List.of(suites)));
   }
 
   /** The same with a policy at {@code epoch}, for a node whose real policy is compared with it. */
   public static HandshakeV24.Environment environmentAt(
       long epoch, BundleVerifier bundles, Supplier<byte[]> nonces, SuiteId... suites) {
-    return environment(bundles, nonces, () -> {}, Handshakes.view(List.of(suites), epoch));
+    return environment(
+        Protocol24Suites.registry(),
+        bundles,
+        nonces,
+        () -> {},
+        Handshakes.view(List.of(suites), epoch));
   }
 
   private static HandshakeV24.Environment environment(
-      BundleVerifier bundles, Supplier<byte[]> nonces, Runnable onKem, PolicyView view) {
+      SuiteRegistry registry,
+      BundleVerifier bundles,
+      Supplier<byte[]> nonces,
+      Runnable onKem,
+      PolicyView view) {
     HandshakeV24.KemOps observed =
         new HandshakeV24.KemOps() {
           @Override
@@ -60,7 +80,7 @@ public final class TestEnvironments {
           }
         };
     return new HandshakeV24.Environment(
-        Protocol24Suites.registry(), Handshakes.fixed(() -> view), bundles, nonces, observed);
+        registry, Handshakes.fixed(() -> view), bundles, nonces, observed);
   }
 
   /**

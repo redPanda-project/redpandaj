@@ -32,6 +32,7 @@ import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.NegotiatedSuite;
+import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyView;
@@ -39,7 +40,10 @@ import im.redpanda.crypto.policy.RootProfile;
 import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.proto.ClientHello;
+import im.redpanda.crypto.proto.CryptoPolicy;
 import im.redpanda.crypto.proto.ServerHello;
+import im.redpanda.crypto.proto.SigSet;
+import im.redpanda.crypto.proto.SuiteRule;
 import im.redpanda.crypto.provider.bc.DeterministicCrypto;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
@@ -57,6 +61,8 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.function.UnaryOperator;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -104,7 +110,7 @@ final class HandshakeFlowVectors {
     final HandshakeV24 handshake;
     final PolicyService policy;
 
-    /** The KEM secret of an acceptor, once it has encapsulated. */
+    /** The KEM secret of this side, once it has encapsulated or decapsulated. */
     byte[] secret;
 
     private Side(JsonObject vector, boolean dialer) {
@@ -164,7 +170,9 @@ final class HandshakeFlowVectors {
         @Override
         public byte[] decapsulate(Kem kem, PrivateKey privateKey, byte[] ciphertext)
             throws GeneralSecurityException {
-          return kem.decapsulate(privateKey, ciphertext);
+          byte[] decapsulated = kem.decapsulate(privateKey, ciphertext);
+          secret = decapsulated.clone();
+          return decapsulated;
         }
       };
     }
@@ -352,6 +360,18 @@ final class HandshakeFlowVectors {
               "No common suite, and the node is behind: the client sends its policy",
               new Peer(LIGHT, "switch", H2, true),
               new Peer(0, "baseline", H1, true),
+              false),
+          new Spec(
+              "policy-offer-from-node-to-a-dialer-at-epoch-2",
+              "The dialing node holds epoch 2, the node epoch 7",
+              new Peer(0, "switch", BOTH, true),
+              new Peer(1, "encoding", H2, true),
+              false),
+          new Spec(
+              "alert-at-the-same-epoch",
+              "No common suite and both hold the same policy: the client closes",
+              new Peer(LIGHT, "baseline", H1, true),
+              new Peer(0, "baseline", H2, true),
               false));
 
   // ================================================================ running a case
@@ -563,6 +583,7 @@ final class HandshakeFlowVectors {
       }
       inputs.add(dialer ? DIALER : ACCEPTOR, side);
     }
+    inputs.addProperty("earlyFrames", spec.earlyFrames);
     inputs.addProperty("kemSeed", HEX.formatHex(derive("kem-seed", index, 32)));
     if (retry) {
       inputs.addProperty("retryKemSeed", HEX.formatHex(derive("retry-kem-seed", index, 32)));
@@ -585,7 +606,7 @@ final class HandshakeFlowVectors {
     final Map<String, RecordKeyV24> keys = new LinkedHashMap<>();
 
     /** The transcript input after each of its frames, by frame index. */
-    final Map<Integer, byte[]> transcript = new LinkedHashMap<>();
+    final NavigableMap<Integer, byte[]> transcript = new TreeMap<>();
 
     /** A copy of a key that stands at {@code counter}. */
     RecordKeyV24 key(String name, long counter) {
@@ -945,6 +966,32 @@ final class HandshakeFlowVectors {
       entry.addProperty("expect", expect.name());
       all.add(entry);
     }
+
+    /** Frames that are all taken: how the receiver stands afterwards. */
+    void goesOn(
+        String name,
+        String description,
+        Built base,
+        boolean atDialer,
+        int at,
+        String state,
+        long policyEpoch,
+        JsonObject... frames) {
+      JsonObject entry = new JsonObject();
+      entry.addProperty("name", name);
+      entry.addProperty("description", description);
+      entry.addProperty("case", base.index);
+      entry.addProperty("receiver", atDialer ? DIALER : ACCEPTOR);
+      entry.addProperty("at", at);
+      JsonArray list = new JsonArray();
+      for (JsonObject frame : frames) {
+        list.add(frame);
+      }
+      entry.add("frames", list);
+      entry.addProperty("state", state);
+      entry.addProperty("policyEpoch", policyEpoch);
+      all.add(entry);
+    }
   }
 
   /** Frame {@code index} of the case again, with edits that make {@code wire} of it. */
@@ -1014,6 +1061,9 @@ final class HandshakeFlowVectors {
     alerts(cases);
     offers(cases);
     bundles(cases);
+    offeredPolicies(cases);
+    rejectedAlert(cases);
+    higherSeq(cases);
     return cases.all;
   }
 
@@ -1378,11 +1428,6 @@ final class HandshakeFlowVectors {
 
     Built early = cases.of("need-bundle-at-acceptor-early-frames");
     int answer = early.find(true, IDENTITY, 1);
-    int held =
-        early.frames.subList(0, answer).stream()
-            .filter(sent -> sent.held)
-            .mapToInt(sent -> sent.wire.length)
-            .sum();
     cases.add(
         "early-frames-over-the-limit",
         "The header of one more early frame that would take the held frames one byte past the limit",
@@ -1391,8 +1436,7 @@ final class HandshakeFlowVectors {
         answer,
         "WAIT_BUNDLE",
         HandshakeFailureV24.EARLY_FRAMES_TOO_LONG,
-        whole(
-            header(UNKNOWN_TYPE, EarlyFramesV24.LIMIT - held - FrameReaderV24.HEADER_LENGTH + 1)));
+        whole(header(UNKNOWN_TYPE, roomLeft(early, answer) + 1)));
     int finished = early.find(true, FINISHED, 0);
     int ping = early.find(true, PING, 0);
     cases.add(
@@ -1404,6 +1448,241 @@ final class HandshakeFlowVectors {
         "WAIT_FINISHED",
         HandshakeFailureV24.UNEXPECTED_TYPE,
         unchanged(early, ping));
+  }
+
+  /** A {@code PolicyOffer} with a policy of {@code policy.json}, as a frame of the file. */
+  private static JsonObject offering(String policy) {
+    byte[] body = HandshakeCodecV24.encodePolicyOffer(hex(policyEntry(policy), "signedPolicy"));
+    JsonObject frame = new JsonObject();
+    frame.addProperty("type", HandshakeVectors.typeName(POLICY_OFFER));
+    body(frame, HandshakeCodecV24.frame(POLICY_OFFER, body), body, false);
+    return frame;
+  }
+
+  /** The frames of the case that the receiver gets after frame {@code index}, unchanged. */
+  private static List<JsonObject> rest(Built built, boolean atDialer, int index, byte last) {
+    List<JsonObject> rest = new ArrayList<>();
+    for (int i = index + 1; i <= built.find(!atDialer, last, 0); i++) {
+      if (built.frame(i).fromDialer != atDialer) {
+        rest.add(unchanged(built, i));
+      }
+    }
+    return rest;
+  }
+
+  private static JsonObject[] then(JsonObject first, List<JsonObject> rest) {
+    List<JsonObject> all = new ArrayList<>(List.of(first));
+    all.addAll(rest);
+    return all.toArray(JsonObject[]::new);
+  }
+
+  private static void offeredPolicies(MustFail cases) throws GeneralSecurityException {
+    // the node holds epoch 7, the dialer epoch 1
+    Built fromNode = cases.of("policy-offer-from-node");
+    int offer = fromNode.find(false, POLICY_OFFER, 0);
+    cases.add(
+        "offer-of-the-own-epoch-with-wrong-signature",
+        "Another policy of the epoch the receiver holds, below the announced one: the epoch byte of"
+            + " the offered policy is changed, so that its signatures do not verify",
+        fromNode,
+        true,
+        offer,
+        "WAIT_IDENTITY",
+        HandshakeFailureV24.POLICY_REJECTED,
+        edited(fromNode, offer, withEpoch(fromNode.frame(offer).wire, 7, 1, "baseline")));
+    Built newer = cases.of("policy-offer-from-node-to-a-dialer-at-epoch-2");
+    int newerOffer = newer.find(false, POLICY_OFFER, 0);
+    cases.add(
+        "offer-of-a-lower-epoch-than-held-and-announced",
+        "The node announced epoch 7 and offers epoch 1 to a dialer at epoch 2",
+        newer,
+        true,
+        newerOffer,
+        "WAIT_IDENTITY",
+        HandshakeFailureV24.POLICY_REJECTED,
+        offering("baseline"));
+    cases.add(
+        "offer-under-which-the-suite-is-forbidden",
+        "A newer, correctly signed policy of the test testnet root that forbids L-H1, the selected"
+            + " suite: it is applied, and the end fails",
+        fromNode,
+        true,
+        offer,
+        "WAIT_FINISHED",
+        HandshakeFailureV24.SUITE_NOT_ACCEPTED,
+        then(
+            whole(
+                HandshakeCodecV24.frame(
+                    POLICY_OFFER, HandshakeCodecV24.encodePolicyOffer(withoutFirstSuite()))),
+            rest(fromNode, true, offer, FINISHED)));
+  }
+
+  /**
+   * The frame with another value in the one byte that holds the epoch of its policy; checked
+   * against a receiver that holds {@code held}.
+   */
+  private static byte[] withEpoch(byte[] offer, int from, int to, String held) {
+    byte[] changed = offer.clone();
+    int at = -1;
+    // field 2 (epoch), then field 3 (issued_at)
+    for (int i = 0; i + 2 < changed.length && at < 0; i++) {
+      if (changed[i] == 0x10 && changed[i + 1] == from && changed[i + 2] == 0x18) {
+        at = i + 1;
+      }
+    }
+    changed[at] = (byte) to;
+    try {
+      PolicyResult result =
+          service(held)
+              .accept(
+                  HandshakeCodecV24.decodePolicyOffer(
+                      Arrays.copyOfRange(changed, FrameReaderV24.HEADER_LENGTH, changed.length)));
+      assertThat(result.decision()).isEqualTo(PolicyDecision.BAD_SIGNATURE);
+      assertThat(result.epoch()).isEqualTo(to);
+    } catch (HandshakeRejectedV24 e) {
+      throw new IllegalStateException(e);
+    }
+    return changed;
+  }
+
+  /** A policy of epoch 8 under root 0 in which L-H1 is FORBIDDEN and L-H2 PREFERRED. */
+  private static byte[] withoutFirstSuite() throws GeneralSecurityException {
+    JsonObject root = POLICIES.getAsJsonArray("roots").get(0).getAsJsonObject();
+    JsonArray members = root.getAsJsonArray("members");
+    byte[] policy =
+        CryptoPolicy.newBuilder()
+            .setRootProfile(root.get("profileId").getAsInt())
+            .setEpoch(8)
+            .addRules(rule(0x0111, im.redpanda.crypto.proto.SuiteState.FORBIDDEN))
+            .addRules(rule(0x0112, im.redpanda.crypto.proto.SuiteState.PREFERRED))
+            .addNodeSigSets(SigSet.newBuilder().addAlgIds(0x0201).addAlgIds(0x0203))
+            .build()
+            .toByteArray();
+    return DeterministicCrypto.signedPolicy(
+        hex(members.get(0).getAsJsonObject(), "seed"),
+        hex(members.get(1).getAsJsonObject(), "seed"),
+        derive("slh-dsa-opt-rand", 0, 32),
+        policy);
+  }
+
+  private static SuiteRule rule(int suite, im.redpanda.crypto.proto.SuiteState state) {
+    return SuiteRule.newBuilder().setSuiteId(suite).setState(state).build();
+  }
+
+  private static void rejectedAlert(MustFail cases) {
+    Built alert = cases.of("alert");
+    byte[] damaged = alert.frame(1).wire.clone();
+    damaged[damaged.length - 1] ^= 1;
+    cases.add(
+        "alert-with-wrong-signature",
+        "The last byte of the Alert's policy is flipped: the client closes for the missing suite",
+        alert,
+        true,
+        1,
+        "WAIT_SERVER_HELLO",
+        HandshakeFailureV24.NO_COMMON_SUITE,
+        edited(alert, 1, damaged));
+  }
+
+  /** A ref with a higher seq than the held bundle: the receiver asks for the bundle. */
+  private static void higherSeq(MustFail cases) throws GeneralSecurityException {
+    for (boolean atDialer : new boolean[] {true, false}) {
+      Built base =
+          cases.of(atDialer ? "retry-l-h2-to-l-h1-node-node" : "retry-l-h1-to-l-h2-node-node");
+      int identity = base.find(!atDialer, IDENTITY, 0);
+      int verify = base.find(!atDialer, VERIFY, 0);
+      int finished = base.find(!atDialer, FINISHED, 0);
+      HandshakeCodecV24.BundleRef ref = decodeRef(base.frame(identity).plaintext);
+      byte[] higher =
+          HandshakeCodecV24.encodeBundleRef(
+              new HandshakeCodecV24.BundleRef(ref.fingerprint(), ref.seq() + 1));
+      // the transcript up to the frame before Identity, then the changed one
+      int before = base.keys.transcript.headMap(identity).lastKey();
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      bytes.writeBytes(base.keys.transcript.get(before));
+      bytes.writeBytes(HandshakeCodecV24.frame(IDENTITY, higher));
+      bytes.writeBytes(HandshakeCodecV24.frame(VERIFY, base.frame(verify).plaintext));
+      byte[] hash = base.keys.hash(bytes.toByteArray());
+      byte[] mac =
+          atDialer
+              ? base.keys.schedule.serverFinished(hash)
+              : base.keys.schedule.clientFinished(hash);
+      String key = base.frame(identity).keyName;
+      cases.add(
+          "higher-seq-at-" + (atDialer ? DIALER : ACCEPTOR),
+          "The ref names a higher seq than that of the held bundle: the receiver sends NeedBundle,"
+              + " and the held bundle does not answer it",
+          base,
+          atDialer,
+          identity,
+          "WAIT_BUNDLE",
+          HandshakeFailureV24.BUNDLE_MISMATCH,
+          sealed(base, key, base.frame(identity).counter, IDENTITY, higher),
+          unchanged(base, verify),
+          sealed(
+              base,
+              key,
+              base.frame(finished).counter,
+              FINISHED,
+              HandshakeCodecV24.encodeFinished(mac)),
+          sealed(
+              base,
+              key,
+              base.frame(finished).counter + 1,
+              IDENTITY,
+              // the sender of both cases is bundle 1
+              HandshakeCodecV24.encodeBundle(referenced(bundle(1)))));
+    }
+  }
+
+  // ================================================================ changed frames that pass
+
+  private static JsonArray goesOn(List<Built> built) {
+    MustFail cases = new MustFail(built);
+    Built fromNode = cases.of("policy-offer-from-node");
+    int offer = fromNode.find(false, POLICY_OFFER, 0);
+    List<JsonObject> rest = rest(fromNode, true, offer, FINISHED);
+    cases.goesOn(
+        "offer-of-another-root",
+        "A correctly signed policy of another root is not applied and no fault",
+        fromNode,
+        true,
+        offer,
+        "DONE",
+        1,
+        then(offering("production"), rest));
+    cases.goesOn(
+        "offer-of-the-held-policy",
+        "The policy the receiver holds, below the announced epoch: nothing changes",
+        fromNode,
+        true,
+        offer,
+        "DONE",
+        1,
+        then(offering("baseline"), rest));
+    Built early = cases.of("need-bundle-at-acceptor-early-frames");
+    int answer = early.find(true, IDENTITY, 1);
+    cases.goesOn(
+        "early-frames-at-the-limit",
+        "The header of one more early frame that fills the limit: the node takes it and waits for"
+            + " the body",
+        early,
+        false,
+        answer,
+        "WAIT_BUNDLE",
+        2,
+        whole(header(UNKNOWN_TYPE, roomLeft(early, answer))));
+    return cases.all;
+  }
+
+  /** The largest {@code length} a further early frame may have before frame {@code answer}. */
+  private static int roomLeft(Built early, int answer) {
+    int held =
+        early.frames.subList(0, answer).stream()
+            .filter(sent -> sent.held)
+            .mapToInt(sent -> sent.wire.length)
+            .sum();
+    return EarlyFramesV24.LIMIT - held - FrameReaderV24.HEADER_LENGTH;
   }
 
   private static JsonObject bundle(int index) {
@@ -1447,6 +1726,7 @@ final class HandshakeFlowVectors {
     }
     root.add("cases", cases);
     root.add("mustFail", mustFail(built));
+    root.add("goesOn", goesOn(built));
     return GSON.toJson(root) + "\n";
   }
 

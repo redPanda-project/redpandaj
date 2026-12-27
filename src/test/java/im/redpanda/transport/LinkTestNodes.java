@@ -8,6 +8,8 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.TestSpeakers;
+import im.redpanda.crypto.suite.Protocol24Suites;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.transport.v24.EstablishedV24;
@@ -61,6 +63,7 @@ final class LinkTestNodes implements AutoCloseable {
   /** What a node is built from; the defaults are those of a ready node without a timer. */
   static final class Settings24 {
     SuiteId[] suites = {L_H1};
+    SuiteRegistry registry = Protocol24Suites.registry();
     int workers = 2;
     int ownWorkers = 2;
     int writeQueueBytes = 256 * 1024;
@@ -136,6 +139,7 @@ final class LinkTestNodes implements AutoCloseable {
             settings.ready
                 ? Optional.of(
                     TestEnvironments.environment(
+                        settings.registry,
                         settings.bundles != null ? settings.bundles : speakers.verifier(),
                         () -> settings.nonces.get(),
                         () -> settings.onKem.run(),

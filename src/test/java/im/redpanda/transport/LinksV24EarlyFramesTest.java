@@ -21,6 +21,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -233,6 +235,23 @@ class LinksV24EarlyFramesTest {
       assertThat(held.threads.get(390L)).startsWith("link24-worker-");
       assertThat(held.threads.get(391L)).startsWith("link24-own-");
       assertThat(held.threads.get(HeldPongs.COUNT - 1L)).startsWith("link24-own-");
+    }
+  }
+
+  /** The brake on the sender: what it sends meanwhile stays in the socket. */
+  @Test
+  void theSocketIsNotReadWhileFramesAreHeld() throws Exception {
+    HeldPongs held = new HeldPongs();
+    try (HandDialer dialer = held.dialer) {
+      SelectionKey key = LinkTestNodes.keyOf(held.link);
+      AtomicInteger duringTheSecondPortion = new AtomicInteger(-1);
+      held.at(400, () -> duringTheSecondPortion.set(key.interestOps() & SelectionKey.OP_READ));
+
+      held.dialer.send(held.bundle);
+
+      await(() -> held.link.pongsReceived() == HeldPongs.COUNT);
+      assertThat(duringTheSecondPortion).hasValue(0);
+      await(() -> (key.interestOps() & SelectionKey.OP_READ) != 0);
     }
   }
 
