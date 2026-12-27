@@ -106,9 +106,12 @@ class LinksV24UpdateTest {
   @AfterEach
   void tearDown() {
     latches.forEach(CountDownLatch::countDown);
-    nodes.close();
-    started.forEach(node -> LocalSettings.settingsFile(node.port).delete());
-    fixture.close();
+    try {
+      nodes.close();
+      started.forEach(node -> LocalSettings.settingsFile(node.port).delete());
+    } finally {
+      fixture.close();
+    }
   }
 
   private static byte[] content(int length) {
@@ -155,6 +158,8 @@ class LinksV24UpdateTest {
     Peer peer = from.dial(to);
     LinkV24 link = from.awaitDialed(peer);
     await(() -> link.servicePeer() != null && linkTo(to, from) != null);
+    // the dialer pings with its handshake: that PONG must not count for a later settle()
+    await(() -> link.pongsReceived() > 0);
     return link;
   }
 

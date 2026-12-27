@@ -111,13 +111,13 @@ public final class UpdateV24Fixture implements AutoCloseable {
 
   @Override
   public void close() {
-    // first: nothing that may throw comes before it
+    // never System.exit: a straggling restart must not end the test JVM. Before the delay is back:
+    // a delayed restart would read the action only later, in the next test
+    UpdateTransfer.restartAction = () -> {};
     UpdateTransfer.restartDelayMillis = restartDelayBefore;
     System.clearProperty(UpdateTransfer.JAR_PATH_PROPERTY);
     System.clearProperty(UpdateTransfer.APK_PATH_PROPERTY);
     System.clearProperty(UpdateTransfer.INSTALL_PATH_PROPERTY);
-    // never System.exit: a straggling restart must not end the test JVM
-    UpdateTransfer.restartAction = () -> {};
     Settings.loadUpdates = loadUpdatesBefore;
     UpdateExchangeV24.writeHookForTests = file -> {};
     UpdateTransfer.updateTaskPool = poolBefore;
