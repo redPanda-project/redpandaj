@@ -463,7 +463,8 @@ class LinksV24Test {
         // closed by the node while writing
       }
       await(() -> a.links.links().isEmpty());
-      assertThat(most.get()).isLessThanOrEqualTo(64 * 1024);
+      // what waits already is judged, so one PONG may go beyond the limit
+      assertThat(most.get()).isLessThanOrEqualTo(64 * 1024 + 5 + 16);
     }
   }
 

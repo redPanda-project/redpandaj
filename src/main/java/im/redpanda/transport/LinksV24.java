@@ -749,6 +749,11 @@ final class LinksV24 {
     return workers.getPoolSize();
   }
 
+  /** Light-client links waiting for a worker. */
+  int waitingClientLinks() {
+    return clientWorkers.getQueue().size();
+  }
+
   /** Links waiting for a worker. */
   int waitingLinks() {
     return workers.getQueue().size() + ownWorkers.getQueue().size();
