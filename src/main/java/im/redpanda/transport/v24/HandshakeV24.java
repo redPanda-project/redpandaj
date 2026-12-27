@@ -743,9 +743,8 @@ public final class HandshakeV24 {
 
   /** The end of both sides: the policy of this moment, the dialer's flight, the traffic keys. */
   private void complete(List<byte[]> send) throws HandshakeRejectedV24 {
-    require(
-        negotiator.stillAcceptable(suite, environment.policies.current().view()),
-        HandshakeFailureV24.SUITE_NOT_ACCEPTED);
+    PolicyView inForce = environment.policies.current().view();
+    require(negotiator.stillAcceptable(suite, inForce), HandshakeFailureV24.SUITE_NOT_ACCEPTED);
     require(
         peerBundle == null || environment.bundles.isAcceptable(peerBundle),
         HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
@@ -771,6 +770,8 @@ public final class HandshakeV24 {
     established =
         new EstablishedV24(
             suite,
+            negotiator.name(suite),
+            negotiator.isSunset(suite, inForce),
             peerBundle == null ? null : peerBundle.fingerprint(),
             dialer ? traffic.client() : traffic.server(),
             dialer ? traffic.server() : traffic.client(),

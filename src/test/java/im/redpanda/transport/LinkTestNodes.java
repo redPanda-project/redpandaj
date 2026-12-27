@@ -92,6 +92,9 @@ final class LinkTestNodes implements AutoCloseable {
     boolean ready = true;
     int sendBuffer;
 
+    /** Whether the node's policy has its suites as SUNSET. */
+    boolean sunset;
+
     /** Instead of the node's test identity and verifier: those of a measurement. */
     IdentitySpeaker identity;
 
@@ -145,11 +148,17 @@ final class LinkTestNodes implements AutoCloseable {
                         () -> settings.onKem.run(),
                         settings.suites))
                 : Optional.empty();
+        Optional<HandshakeV24.Environment> built =
+            settings.sunset
+                ? Optional.of(
+                    TestEnvironments.sunsetEnvironment(
+                        speakers.verifier(), () -> settings.nonces.get(), settings.suites))
+                : environment;
         links =
             new LinksV24(
                 context,
                 handler,
-                () -> environment,
+                () -> built,
                 () -> Optional.of(speaker),
                 new LinksV24.Config(
                     settings.workers,

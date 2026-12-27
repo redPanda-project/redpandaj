@@ -4536,7 +4536,9 @@ class BoundedContextArchitectureTest {
                   "acceptance()",
                   "select(List)",
                   "names(NegotiatedSuite, int)",
-                  "stillAcceptable(NegotiatedSuite, PolicyView)"),
+                  "stillAcceptable(NegotiatedSuite, PolicyView)",
+                  "name(NegotiatedSuite)",
+                  "isSunset(NegotiatedSuite, PolicyView)"),
               members(PolicyView.class, "epoch()"),
               // T222: the frame sizes and the deadline of the handshake are registry values
               members(

@@ -8,6 +8,7 @@ import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.policy.PolicyView;
+import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
@@ -33,6 +34,13 @@ public final class TestEnvironments {
   public static HandshakeV24.Environment environmentAt(
       long epoch, BundleVerifier bundles, Supplier<byte[]> nonces, SuiteId... suites) {
     return environment(bundles, nonces, () -> {}, Handshakes.view(List.of(suites), epoch));
+  }
+
+  /** An environment whose policy still accepts {@code suites} and has them as SUNSET. */
+  public static HandshakeV24.Environment sunsetEnvironment(
+      BundleVerifier bundles, Supplier<byte[]> nonces, SuiteId... suites) {
+    return environment(
+        bundles, nonces, () -> {}, Handshakes.view(List.of(suites), 7, SuiteState.SUNSET));
   }
 
   private static HandshakeV24.Environment environment(

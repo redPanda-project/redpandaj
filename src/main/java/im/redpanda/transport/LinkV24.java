@@ -515,10 +515,15 @@ final class LinkV24 implements HalfOpenConnection {
     }
     if (!duplicate) {
       logger.info(
-          "protocol 24 link established with {}:{}, fingerprint {}",
+          "protocol 24 link established with {}:{}, fingerprint {}, suite {}{}",
           ip,
           port,
-          fingerprint == null ? "none (light client)" : fingerprint);
+          fingerprint == null ? "none (light client)" : fingerprint,
+          established.suiteName(),
+          established.suiteSunset() ? " (SUNSET)" : "");
+      if (established.suiteSunset()) {
+        links.reportSunsetSuite(ip, port, established.suiteName());
+      }
     }
     return true;
   }
