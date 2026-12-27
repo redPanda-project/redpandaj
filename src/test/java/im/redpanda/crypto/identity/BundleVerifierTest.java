@@ -1176,4 +1176,45 @@ class BundleVerifierTest {
             .toByteArray();
     return concat(head, tail);
   }
+
+  /** A stored entry may name the hash of a bundle with another seq: the higher one stays. */
+  @Test
+  void aKnownHashDoesNotLowerTheSeqOfARestoredEntry() throws Exception {
+    Identity a = new Identity(1);
+    byte[] wire = a.bundle(5);
+    verifier.verify(wire);
+    BundleCacheSnapshot.Entry good = verifier.snapshot().entries().get(0);
+    for (byte[] stored : new byte[][] {null, good.signedBundle()}) {
+      limits(8, 8, 8);
+      verifier.restore(
+          new BundleCacheSnapshot(
+              List.of(
+                  good,
+                  new BundleCacheSnapshot.Entry(
+                      good.fingerprint(), 9, good.bundleHash(), good.keepUntil(), stored))));
+
+      assertRejected(wire, Reason.SEQ_NOT_HIGHER, 0);
+
+      assertThat(verifier.snapshot().entries())
+          .singleElement()
+          .satisfies(entry -> assertThat(entry.seq()).isEqualTo(9));
+    }
+  }
+
+  @Test
+  void theChangeCountRisesWithWhatIsTakenInOnly() throws Exception {
+    Identity a = new Identity(1);
+    assertThat(verifier.changeCount()).isZero();
+    verifier.verify(a.bundle(5));
+    long changes = verifier.changeCount();
+    assertThat(changes).isPositive();
+
+    verifier.verify(a.bundle(5));
+    verifier.find(a.fingerprint());
+    assertRejected(a.bundle(4), Reason.SEQ_NOT_HIGHER, 0);
+    assertThat(verifier.changeCount()).isEqualTo(changes);
+
+    verifier.verify(a.bundle(6));
+    assertThat(verifier.changeCount()).isGreaterThan(changes);
+  }
 }
