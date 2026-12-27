@@ -47,7 +47,7 @@ import org.apache.logging.log4j.Logger;
  * with the protocol 24 switch on.
  *
  * <p>The node is ready once it has a crypto policy and a key bundle of its own. Until then it does
- * not dial and does not serve its listening socket; a connection accepted nevertheless is closed.
+ * not dial and closes what it accepts. Its listening socket is not served before it has the bundle.
  */
 final class LinksV24 {
 
@@ -523,7 +523,8 @@ final class LinksV24 {
    */
   void tick() {
     long now = nanoClock.getAsLong();
-    if (!connectionHandler.whenServing().isDone() && ready()) {
+    // the bundle alone: a node without a crypto policy serves its socket too, and closes on accept
+    if (!connectionHandler.whenServing().isDone() && speaker.get().isPresent()) {
       connectionHandler.serveListeningSocket();
     }
     for (LinkV24 link : links) {
