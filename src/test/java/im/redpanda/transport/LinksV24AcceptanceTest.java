@@ -33,7 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  */
 class LinksV24AcceptanceTest {
 
-  private static final byte UNKNOWN_TYPE = (byte) 0x99;
+  private static final byte UNKNOWN_TYPE = (byte) 0xFE;
 
   private final LinkTestNodes nodes = new LinkTestNodes();
   private Relay relay;

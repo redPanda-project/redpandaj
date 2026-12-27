@@ -1002,7 +1002,7 @@ the orders given here reports the same failures.
 | `policyEpochAfter` | The epoch of the policy each side holds afterwards |
 | `authenticatedPeer` | As in `handshake-v24.json` (absent after an `Alert`) |
 
-A **frame** has `direction`, `type` (the names of the frame table; `UNKNOWN` is the type `0x99`, which
+A **frame** has `direction`, `type` (the names of the frame table; `UNKNOWN` is the type `0xFE`, which
 no build knows) and:
 
 - a plaintext frame (`CLIENT_HELLO`, `SERVER_HELLO`, `POLICY_OFFER`, `ALERT`): `wire`, the whole
@@ -1108,7 +1108,7 @@ take the next number of its counter, whether sent before or after its `Finished`
 #### Traffic in these cases
 
 A dialer, node or light client, sends a `PING` right behind its `Finished`; with `inputs.earlyFrames`
-then a `0x99` frame (body `unknown-body`) and a second `PING`. An acceptor answers each `PING`
+then a `0xFE` frame (body `unknown-body`) and a second `PING`. An acceptor answers each `PING`
 with a `PONG`, but all `PING`s it has held with one. Then the node sends a `PING` of its own and the
 dialer answers. A frame of an unknown type is skipped and uses a counter like any other.
 
