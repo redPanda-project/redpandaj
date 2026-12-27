@@ -412,7 +412,8 @@ public final class HandshakeV24 {
     require(
         resolution.state() != BundleVerifier.RefState.OUTDATED, HandshakeFailureV24.REF_OUTDATED);
     require(
-        resolution.state() != BundleVerifier.RefState.REFUSED, HandshakeFailureV24.BUNDLE_REFUSED);
+        resolution.state() != BundleVerifier.RefState.REFUSED,
+        HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
     peerBundle = resolution.bundle().orElse(null);
     state = State.WAIT_VERIFY;
   }
@@ -448,12 +449,20 @@ public final class HandshakeV24 {
     authenticate(send);
   }
 
-  private static HandshakeFailureV24 failureOf(BundleException.Reason reason) {
+  static HandshakeFailureV24 failureOf(BundleException.Reason reason) {
     if (reason == BundleException.Reason.UNEXPECTED_REF) {
       return HandshakeFailureV24.BUNDLE_MISMATCH;
     }
-    return reason == BundleException.Reason.SIGNATURE_ALGORITHMS
-        ? HandshakeFailureV24.SIGNATURE_INVALID
+    if (reason == BundleException.Reason.SIGNATURE_ALGORITHMS) {
+      return HandshakeFailureV24.SIGNATURE_INVALID;
+    }
+    // an honest peer can run into these: clocks, another connection, another policy, a newer build
+    return reason == BundleException.Reason.EXPIRED
+            || reason == BundleException.Reason.NOT_AFTER_TOO_FAR
+            || reason == BundleException.Reason.SIG_SET
+            || reason == BundleException.Reason.SIG_KEY_UNKNOWN_ALGORITHM
+            || reason == BundleException.Reason.SEQ_NOT_HIGHER
+        ? HandshakeFailureV24.BUNDLE_UNACCEPTABLE
         : HandshakeFailureV24.BUNDLE_REFUSED;
   }
 
@@ -472,7 +481,7 @@ public final class HandshakeV24 {
         HandshakeFailureV24.SUITE_NOT_ACCEPTED);
     require(
         peerBundle == null || environment.bundles.isAcceptable(peerBundle),
-        HandshakeFailureV24.BUNDLE_REFUSED);
+        HandshakeFailureV24.BUNDLE_UNACCEPTABLE);
     // another connection may have brought a newer bundle of the peer meanwhile
     require(
         peerRef == null

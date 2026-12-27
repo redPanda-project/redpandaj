@@ -87,6 +87,12 @@ public final class SourceRateLimiter {
 
   private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
+  /**
+   * How far {@link #charge} may take a bucket below zero. Without a debt a charge would be lost on
+   * a source that uses up every token as soon as it is back.
+   */
+  private static final int MAX_CHARGE_DEBT = 8;
+
   /** Making room in a full table frees at least this fraction (1/n) of it at once. */
   private static final int EVICTION_BATCH_DIVISOR = 16;
 
@@ -325,6 +331,26 @@ public final class SourceRateLimiter {
       }
       return Decision.GRANTED;
     }
+  }
+
+  /**
+   * Takes one token from the bucket of {@code address}'s source and, for a native IPv6 source, from
+   * the bucket of its /48, down to a debt of {@link #MAX_CHARGE_DEBT} tokens. For work that turned
+   * out to be more expensive for this side than the token it was granted with.
+   */
+  public void charge(InetAddress address) {
+    Source source = sourceOf(address);
+    long now = nanoClock.getAsLong();
+    synchronized (this) {
+      if (source.ipv6()) {
+        take(aggregates.bucketFor(source.bits() >>> 16, now));
+      }
+      take(sources.bucketFor(source, now));
+    }
+  }
+
+  private static void take(Bucket bucket) {
+    bucket.tokens = Math.max(-MAX_CHARGE_DEBT, bucket.tokens - 1);
   }
 
   /** Number of source buckets kept right now; never more than {@code maxTrackedSources}. */
