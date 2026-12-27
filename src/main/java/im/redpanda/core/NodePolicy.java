@@ -83,6 +83,11 @@ public final class NodePolicy {
     return result;
   }
 
+  /** See {@link PolicyService#retryPending}. */
+  public void retryPending() {
+    service.retryPending().ifPresent(this::report);
+  }
+
   private synchronized void report(PolicyDecision decision) {
     // whatever the answer says: a pending or a stored policy may have taken effect as well
     AppliedPolicy current = service.current();
@@ -151,7 +156,7 @@ public final class NodePolicy {
   }
 
   /** The policy in effect now as one fixed state, for a whole handshake. */
-  public PolicyView current() {
+  public AppliedPolicy current() {
     return service.current();
   }
 

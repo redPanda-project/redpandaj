@@ -12,6 +12,8 @@ import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.LinkNegotiator;
 import im.redpanda.crypto.policy.NegotiatedSuite;
+import im.redpanda.crypto.policy.PolicyDecision;
+import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.nio.charset.StandardCharsets;
@@ -31,13 +33,21 @@ import java.util.function.Supplier;
  * <pre>
  * dialer                         acceptor
  * ClientHello           -&gt;
- *                       &lt;-       ServerHello, Identity, Verify, Finished
+ *                       &lt;-       [ServerHello(retry)]   the key share is for another suite
+ * [ClientHello]         -&gt;
+ *                       &lt;-       ServerHello, [PolicyOffer], Identity, Verify, Finished
+ * [PolicyOffer]         -&gt;
  * [NeedBundle]          -&gt;
  *                       &lt;-       [Identity with the bundle]
  * [Identity, Verify,] Finished -&gt;           [ ] a node, not a light client
  *                       &lt;-       [NeedBundle]
  * [Identity with the bundle] -&gt;
  * </pre>
+ *
+ * <p>Without a suite both accept, the acceptor answers the {@code ClientHello} with an {@code
+ * Alert} that carries its policy, and a dialer with a newer one sends a {@code PolicyOffer} back.
+ * The side whose hello named the higher policy epoch sends its policy once; the other one applies
+ * it before it judges the suite and the signature set at the end.
  *
  * <p>A dialer sends its own flight only after it has authenticated the node. A side that has failed
  * is dead and has erased its keys. No socket, thread or clock: the caller cuts the frames with a
@@ -70,38 +80,53 @@ public final class HandshakeV24 {
 
   private static final class PortKemOps implements KemOps {}
 
+  /** The crypto policy of one side as it stands: what it allows and the bytes it was made of. */
+  public record Held(PolicyView view, Supplier<byte[]> signedPolicy) {}
+
+  /** Where the policy of one side comes from and where a received one goes. */
+  public interface Policies {
+
+    /** The policy in force at the moment of the call, as one fixed state. */
+    Held current();
+
+    /**
+     * Takes a {@code SignedPolicy} the other side has sent and applies it if it is newer and valid.
+     * May block for signature verification and the disk.
+     */
+    PolicyResult accept(byte[] signedPolicy);
+  }
+
   /** What every handshake of one node or client shares. Immutable. */
   public static final class Environment {
 
     private final SuiteRegistry registry;
-    private final Supplier<PolicyView> policy;
+    private final Policies policies;
     private final BundleVerifier bundles;
     private final Supplier<byte[]> nonces;
     private final KemOps kemOps;
 
     /**
      * @param registry the LINK suites of this build
-     * @param policy the policy in force at the moment of the call, each time as one fixed state
-     *     such as {@code PolicyService.current()}
+     * @param policies the policy of this side, and where one of the other side goes
      * @param bundles the bundles of other identities; its signature set rule must follow the policy
      * @param nonces {@value HandshakeCodecV24#NONCE_LENGTH} fresh random bytes per call
      */
     public Environment(
         SuiteRegistry registry,
-        Supplier<PolicyView> policy,
+        Policies policies,
         BundleVerifier bundles,
         Supplier<byte[]> nonces) {
-      this(registry, policy, bundles, nonces, new PortKemOps());
+      this(registry, policies, bundles, nonces, new PortKemOps());
     }
 
     Environment(
         SuiteRegistry registry,
-        Supplier<PolicyView> policy,
+        Policies policies,
         BundleVerifier bundles,
         Supplier<byte[]> nonces,
         KemOps kemOps) {
       this.registry = registry;
-      this.policy = policy;
+      this.policies = policies;
       this.bundles = bundles;
       this.nonces = nonces;
       this.kemOps = kemOps;
@@ -112,6 +137,8 @@ public final class HandshakeV24 {
     START,
     WAIT_CLIENT_HELLO,
     WAIT_SERVER_HELLO,
+    /** The acceptor after its retry. */
+    WAIT_SECOND_HELLO,
     /** The acceptor after its flight: the dialer's flight, or before it one NeedBundle. */
     WAIT_CLIENT,
     WAIT_IDENTITY,
@@ -119,6 +146,11 @@ public final class HandshakeV24 {
     WAIT_FINISHED,
     WAIT_BUNDLE,
     DONE,
+    /**
+     * No common suite: the acceptor has sent its {@code Alert}, or the dialer has answered one with
+     * its newer policy. The other side or the deadline ends the connection.
+     */
+    ALERTED,
     FAILED
   }
 
@@ -129,7 +161,10 @@ public final class HandshakeV24 {
   private final IdentitySpeaker speaker;
 
   private final int listenPort;
-  private final PolicyView policy;
+
+  /** The policy of the start: the one of the own hello, and the one that is sent. */
+  private final Held held;
+
   private final LinkNegotiator negotiator;
   private final TranscriptV24 transcript = new TranscriptV24();
 
@@ -140,10 +175,24 @@ public final class HandshakeV24 {
   private NegotiatedSuite suite;
   private KeyScheduleV24 schedule;
 
-  /** The dialer's offer and ephemeral key, until the {@code ServerHello}. */
+  /**
+   * The dialer's last hello; at the acceptor the first one, between its retry and the second one.
+   */
   private HandshakeCodecV24.Offer offer;
 
+  /** The dialer's key until the final {@code ServerHello}. */
   private PrivateKey ephemeral;
+
+  /** The retry a dialer has followed. */
+  private HandshakeCodecV24.Answer retried;
+
+  /** The policy epoch of the other side's hello; 0 before it. */
+  private long peerEpoch;
+
+  private boolean policyReceived;
+
+  /** Whether an answer of the other side left a newer policy in force than the held one. */
+  private boolean appliedPolicy;
 
   private boolean peerIsLightClient;
   private boolean bundleSent;
@@ -158,8 +207,8 @@ public final class HandshakeV24 {
     this.dialer = dialer;
     this.speaker = speaker;
     this.listenPort = listenPort;
-    this.policy = environment.policy.get();
-    this.negotiator = new LinkNegotiator(environment.registry, policy);
+    this.held = environment.policies.current();
+    this.negotiator = new LinkNegotiator(environment.registry, held.view());
     this.state = dialer ? State.START : State.WAIT_CLIENT_HELLO;
   }
 
@@ -207,7 +256,7 @@ public final class HandshakeV24 {
           new HandshakeCodecV24.Offer(
               speaker == null,
               negotiator.offer(),
-              policy.epoch(),
+              held.view().epoch(),
               nonce(),
               pair.publicKey().bytes(),
               listenPort);
@@ -228,11 +277,14 @@ public final class HandshakeV24 {
 
   /** Whether a frame of this type may come now: the predicate of the frame reader. */
   public boolean accepts(byte type) {
-    if (state == State.WAIT_CLIENT_HELLO) {
+    if (type == FrameTypeV24.POLICY_OFFER) {
+      return policyDue();
+    }
+    if (state == State.WAIT_CLIENT_HELLO || state == State.WAIT_SECOND_HELLO) {
       return type == FrameTypeV24.CLIENT_HELLO;
     }
     if (state == State.WAIT_SERVER_HELLO) {
-      return type == FrameTypeV24.SERVER_HELLO;
+      return type == FrameTypeV24.SERVER_HELLO || (type == FrameTypeV24.ALERT && retried == null);
     }
     if (state == State.WAIT_CLIENT) {
       return (type == FrameTypeV24.NEED_BUNDLE && !bundleSent)
@@ -247,9 +299,28 @@ public final class HandshakeV24 {
     return state == State.WAIT_FINISHED && type == FrameTypeV24.FINISHED;
   }
 
-  /** The smallest {@code length} of the next frame: the tag length once frames are encrypted. */
-  public int minimumLength() {
-    return schedule == null ? 0 : suite.suite().aead().tagLength();
+  /**
+   * One {@code PolicyOffer}, from a side whose hello named a higher epoch, until its {@code
+   * Finished}. The epoch is known only after the final hello of that side.
+   */
+  private boolean policyDue() {
+    boolean beforeFinished =
+        state == State.WAIT_CLIENT
+            || state == State.WAIT_IDENTITY
+            || state == State.WAIT_VERIFY
+            || state == State.WAIT_FINISHED
+            || state == State.ALERTED;
+    return beforeFinished && !policyReceived && peerEpoch > held.view().epoch();
+  }
+
+  /**
+   * The smallest {@code length} of the next frame of this type: the tag length of an encrypted
+   * frame.
+   */
+  public int minimumLength(byte type) {
+    return schedule == null || type == FrameTypeV24.POLICY_OFFER
+        ? 0
+        : suite.suite().aead().tagLength();
   }
 
   /**
@@ -297,6 +368,19 @@ public final class HandshakeV24 {
   }
 
   /**
+   * Whether a policy newer than the one held at the start was in force after this side had handed
+   * on the policy of the other side, whoever applied it.
+   */
+  public boolean appliedPolicy() {
+    return appliedPolicy;
+  }
+
+  /** Whether the dialer's private KEM key is still referenced; for tests. */
+  boolean holdsEphemeralKey() {
+    return ephemeral != null;
+  }
+
+  /**
    * Gives up an unfinished handshake, for a closed connection or a passed deadline, and erases its
    * keys. Does nothing once the handshake is done: the keys then belong to {@link #established()}.
    */
@@ -307,10 +391,16 @@ public final class HandshakeV24 {
   }
 
   private void process(FrameReaderV24.Frame frame, List<byte[]> send) throws HandshakeRejectedV24 {
-    if (state == State.WAIT_CLIENT_HELLO) {
+    if (frame.type() == FrameTypeV24.POLICY_OFFER) {
+      policyOffer(frame.body());
+    } else if (state == State.WAIT_CLIENT_HELLO) {
       clientHello(frame.body(), send);
+    } else if (state == State.WAIT_SECOND_HELLO) {
+      secondClientHello(frame.body(), send);
+    } else if (frame.type() == FrameTypeV24.ALERT) {
+      alert(frame.body(), send);
     } else if (state == State.WAIT_SERVER_HELLO) {
-      serverHello(frame.body());
+      serverHello(frame.body(), send);
     } else {
       encrypted(frame.type(), open(frame), send);
     }
@@ -339,8 +429,55 @@ public final class HandshakeV24 {
 
   private void clientHello(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
     HandshakeCodecV24.Offer received = HandshakeCodecV24.decodeClientHello(body);
-    suite = select(received.suites());
-    require(negotiator.names(suite, received.shareSuite()), HandshakeFailureV24.RETRY_NEEDED);
+    peerEpoch = received.policyEpoch();
+    peerIsLightClient = received.lightClient();
+    Optional<NegotiatedSuite> selected = select(received.suites());
+    if (selected.isEmpty()) {
+      send.add(
+          HandshakeCodecV24.frame(
+              FrameTypeV24.ALERT,
+              HandshakeCodecV24.encodeAlert(
+                  HandshakeCodecV24.ALERT_NO_COMMON_SUITE, held.signedPolicy().get())));
+      state = State.ALERTED;
+      return;
+    }
+    suite = selected.get();
+    transcript.append(FrameTypeV24.CLIENT_HELLO, body);
+    if (negotiator.names(suite, received.shareSuite())) {
+      answer(received, send);
+    } else {
+      retry(received, send);
+    }
+  }
+
+  /** Asks for a key share of the selected suite; costs no key operation and no signature. */
+  private void retry(HandshakeCodecV24.Offer first, List<byte[]> send) {
+    int selected =
+        first.suites().stream()
+            .filter(number -> negotiator.names(suite, number))
+            .findFirst()
+            .orElseThrow();
+    offer = first;
+    transcript.retry(suite.suite().kdf());
+    HandshakeCodecV24.Answer retry =
+        new HandshakeCodecV24.Answer(
+            selected, negotiator.acceptance(), held.view().epoch(), nonce(), EMPTY, true);
+    send.add(plaintext(FrameTypeV24.SERVER_HELLO, HandshakeCodecV24.encodeServerHello(retry)));
+    state = State.WAIT_SECOND_HELLO;
+  }
+
+  private void secondClientHello(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
+    HandshakeCodecV24.Offer received = HandshakeCodecV24.decodeSecondClientHello(body);
+    require(received.repeats(offer), HandshakeFailureV24.BAD_RETRY);
+    require(negotiator.names(suite, received.shareSuite()), HandshakeFailureV24.BAD_SHARE_SUITE);
+    offer = null;
+    transcript.append(FrameTypeV24.CLIENT_HELLO, body);
+    answer(received, send);
+  }
+
+  /** The acceptor's flight for a hello with a key share of the selected suite. */
+  private void answer(HandshakeCodecV24.Offer received, List<byte[]> send)
+      throws HandshakeRejectedV24 {
     Kem kem = suite.suite().kem();
     byte[] encoded = received.kemPublic();
     require(encoded.length == kem.publicKeyLength(), HandshakeFailureV24.KEM_WRONG_LENGTH);
@@ -350,8 +487,6 @@ public final class HandshakeV24 {
     } catch (InvalidKeyException e) {
       throw rejected(HandshakeFailureV24.KEM_INVALID_KEY);
     }
-    peerIsLightClient = received.lightClient();
-    transcript.append(FrameTypeV24.CLIENT_HELLO, body);
 
     Encapsulation encapsulation;
     try {
@@ -364,7 +499,7 @@ public final class HandshakeV24 {
           new HandshakeCodecV24.Answer(
               received.shareSuite(),
               negotiator.acceptance(),
-              policy.epoch(),
+              held.view().epoch(),
               nonce(),
               encapsulation.ciphertext());
       send.add(plaintext(FrameTypeV24.SERVER_HELLO, HandshakeCodecV24.encodeServerHello(answer)));
@@ -372,25 +507,35 @@ public final class HandshakeV24 {
     } finally {
       encapsulation.destroy();
     }
+    offerPolicyIfNewer(send);
     ownFlight(SERVER_CONTEXT, send);
     state = State.WAIT_CLIENT;
   }
 
-  private NegotiatedSuite select(List<Integer> offered) throws HandshakeRejectedV24 {
-    Optional<NegotiatedSuite> selected;
+  /** The selected suite, or empty if the policy of the start accepts none of the offered. */
+  private Optional<NegotiatedSuite> select(List<Integer> offered) throws HandshakeRejectedV24 {
     try {
-      selected = negotiator.select(offered);
+      return negotiator.select(offered);
     } catch (GeneralSecurityException e) {
       throw rejected(HandshakeFailureV24.BAD_SUITE_LIST);
     }
-    require(selected.isPresent(), HandshakeFailureV24.NO_COMMON_SUITE);
-    return selected.get();
   }
 
-  private void serverHello(byte[] body) throws HandshakeRejectedV24 {
+  private void serverHello(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
     Kem kem = suite.suite().kem();
     HandshakeCodecV24.Answer answer =
-        HandshakeCodecV24.decodeServerHello(body, offer.suites(), kem.ciphertextLength());
+        HandshakeCodecV24.decodeServerHello(
+            body, offer.suites(), offer.shareSuite(), kem.ciphertextLength());
+    require(
+        retried == null
+            || (!answer.retry()
+                && answer.suites().equals(retried.suites())
+                && answer.policyEpoch() == retried.policyEpoch()),
+        HandshakeFailureV24.BAD_RETRY);
+    if (answer.retry()) {
+      followRetry(answer, body, send);
+      return;
+    }
     byte[] secret;
     try {
       secret = environment.kemOps.decapsulate(kem, ephemeral, answer.kemCiphertext());
@@ -400,7 +545,79 @@ public final class HandshakeV24 {
     ephemeral = null;
     transcript.append(FrameTypeV24.SERVER_HELLO, body);
     deriveHandshakeKeys(secret);
+    peerEpoch = answer.policyEpoch();
+    offerPolicyIfNewer(send);
     state = State.WAIT_IDENTITY;
+  }
+
+  /** The second hello: the first one with a key share of the suite the node has selected. */
+  private void followRetry(HandshakeCodecV24.Answer retry, byte[] body, List<byte[]> send)
+      throws HandshakeRejectedV24 {
+    suite =
+        select(List.of(retry.selectedSuite()))
+            .orElseThrow(() -> rejected(HandshakeFailureV24.BAD_SELECTED_SUITE));
+    KeyPair pair = environment.kemOps.generate(suite.suite().kem());
+    ephemeral = pair.privateKey();
+    offer = offer.retried(retry.selectedSuite(), pair.publicKey().bytes());
+    retried = retry;
+    transcript.retry(suite.suite().kdf());
+    transcript.append(FrameTypeV24.SERVER_HELLO, body);
+    send.add(plaintext(FrameTypeV24.CLIENT_HELLO, HandshakeCodecV24.encodeClientHello(offer)));
+  }
+
+  private void offerPolicyIfNewer(List<byte[]> send) {
+    if (held.view().epoch() > peerEpoch) {
+      send.add(policyFrame());
+    }
+  }
+
+  /** {@code PolicyOffer}: in plaintext and not part of the transcript. */
+  private byte[] policyFrame() {
+    return HandshakeCodecV24.frame(
+        FrameTypeV24.POLICY_OFFER, HandshakeCodecV24.encodePolicyOffer(held.signedPolicy().get()));
+  }
+
+  /**
+   * Hands the policy of the other side on. Whether it changes anything is judged where the suite
+   * and the signature set are judged, at the end.
+   */
+  private void policyOffer(byte[] body) throws HandshakeRejectedV24 {
+    PolicyResult result = accept(HandshakeCodecV24.decodePolicyOffer(body));
+    policyReceived = true;
+    require(!result.countsAgainstSender(peerEpoch), HandshakeFailureV24.POLICY_REJECTED);
+    require(state != State.ALERTED, HandshakeFailureV24.NO_COMMON_SUITE);
+  }
+
+  /**
+   * The node accepts none of the offered suites. Its policy is taken like any other; the dialer
+   * closes, unless the node is the one behind.
+   */
+  private void alert(byte[] body, List<byte[]> send) throws HandshakeRejectedV24 {
+    HandshakeCodecV24.AlertMessage alert = HandshakeCodecV24.decodeAlert(body);
+    require(alert.code() == HandshakeCodecV24.ALERT_NO_COMMON_SUITE, HandshakeFailureV24.BAD_ALERT);
+    PolicyResult result = accept(alert.signedPolicy());
+    // the node takes an offer only if the epoch of the own hello is the higher one. While the own
+    // store fails, the epochs are not compared, and the answer is NOT_STORED for an older one too
+    boolean olderByDecision =
+        result.decision() == PolicyDecision.LOWER_EPOCH
+            || result.decision() == PolicyDecision.BELOW_FLOOR
+            || (result.decision() == PolicyDecision.NOT_STORED && result.epoch() > 0);
+    require(
+        olderByDecision && result.epoch() < held.view().epoch(),
+        HandshakeFailureV24.NO_COMMON_SUITE);
+    ephemeral = null;
+    send.add(policyFrame());
+    state = State.ALERTED;
+  }
+
+  /**
+   * Hands a policy of the other side on and notes whether a newer one than the held one is in force
+   * afterwards, whoever applied it.
+   */
+  private PolicyResult accept(byte[] signedPolicy) {
+    PolicyResult result = environment.policies.accept(signedPolicy);
+    appliedPolicy |= environment.policies.current().view().epoch() > held.view().epoch();
+    return result;
   }
 
   private void ref(byte[] body) throws HandshakeRejectedV24 {
@@ -477,7 +694,7 @@ public final class HandshakeV24 {
   /** The end of both sides: the policy of this moment, the dialer's flight, the traffic keys. */
   private void complete(List<byte[]> send) throws HandshakeRejectedV24 {
     require(
-        negotiator.stillAcceptable(suite, environment.policy.get()),
+        negotiator.stillAcceptable(suite, environment.policies.current().view()),
         HandshakeFailureV24.SUITE_NOT_ACCEPTED);
     require(
         peerBundle == null || environment.bundles.isAcceptable(peerBundle),

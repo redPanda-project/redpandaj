@@ -239,6 +239,23 @@ class PolicyStartupTest {
     }
   }
 
+  @Test
+  void theNodeWaitsAfterAFailedWriteOfItsPolicy() throws Exception {
+    NodePolicy policy = start(testRoot(policies, 1)).getNodePolicy();
+    // a directory with a file in it in the place of the temporary file: writing fails
+    File tmp = new File(directory, "cryptoPolicy" + PORT + ".json.tmp");
+    assertThat(tmp.mkdir()).isTrue();
+    File inside = new File(tmp, "x");
+    Files.writeString(inside.toPath(), "x");
+    assertThat(policy.accept(policies.signed(2)).decision()).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(inside.delete()).isTrue();
+    assertThat(tmp.delete()).isTrue();
+
+    // the disk would take it now, but the node does not ask it again at once
+    assertThat(policy.accept(policies.signed(2)).decision()).isEqualTo(PolicyDecision.NOT_STORED);
+    assertThat(directory.list()).isEmpty();
+  }
+
   /** A build whose switch is on has to embed a root that is usable; one without it needs none. */
   private static void requireUsableRoot(
       SuiteRegistry registry, boolean active, Supplier<Optional<TrustedRoot>> embedded) {

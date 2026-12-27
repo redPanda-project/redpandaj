@@ -341,6 +341,24 @@ class PolicyServiceTest {
   }
 
   @Test
+  void aPendingPolicyIsWrittenWhenTriedAgain() {
+    PolicyService service = start(1);
+    assertThat(service.retryPending()).isEmpty();
+    byte[] three = policies.signed(3);
+    store.failSave = true;
+    service.accept(three);
+    assertThat(service.retryPending()).contains(PolicyDecision.NOT_STORED);
+    assertThat(service.epoch()).isEqualTo(1);
+
+    store.failSave = false;
+    assertThat(service.retryPending()).contains(PolicyDecision.APPLIED);
+    assertThat(service.epoch()).isEqualTo(3);
+    assertThat(store.content).containsExactly(three);
+    assertThat(service.retryPending()).isEmpty();
+    assertThat(store.saves).containsExactly(three);
+  }
+
+  @Test
   void aRejectedStoredPolicyIsNotVerifiedAgainWhileTheStoreDoesNotWrite() {
     store.content = policies.withBadSignature(bytesOfEpoch(9), SLH_DSA);
     PolicyService service = start(1);

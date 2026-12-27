@@ -1,5 +1,6 @@
 package im.redpanda.transport.v24;
 
+import static im.redpanda.transport.v24.FrameTypeV24.ALERT;
 import static im.redpanda.transport.v24.FrameTypeV24.CLIENT_HELLO;
 import static im.redpanda.transport.v24.FrameTypeV24.FINISHED;
 import static im.redpanda.transport.v24.FrameTypeV24.IDENTITY;
@@ -191,7 +192,7 @@ class HandshakeV24Test {
             new State(false, 3, VERIFY),
             new State(false, 4, FINISHED),
             new State(false, 5, IDENTITY),
-            new State(true, 0, SERVER_HELLO),
+            new State(true, 0, SERVER_HELLO, ALERT),
             new State(true, 1, IDENTITY),
             new State(true, 2, VERIFY),
             new State(true, 3, FINISHED),
@@ -789,28 +790,23 @@ class HandshakeV24Test {
   }
 
   @Test
-  void aPolicyThatPrefersAnotherSuiteNeedsARetryBeforeAnyKeyOperation() {
-    Party acceptor = bob(L_H2, L_H1);
-    Party dialer = alice(L_H1, L_H2);
+  void withoutACommonSuiteNothingIsComputed() {
+    Party acceptor = bob(L_H2);
     SPEAKERS.counting.signedOperational.clear();
     SPEAKERS.counting.verified.clear();
+    Wire wire = Wire.of(alice(L_H1), acceptor);
+    wire.tamper =
+        (to, index, frame) -> {
+          // the policies of these sides have no signed bytes: stop at the Alert
+          return to == wire.dialer ? new byte[0] : frame;
+        };
+    wire.run();
+    Wire nothingToOffer = Wire.of(new Party(SPEAKERS, ALICE.speaker()), bob()).run();
 
-    Wire wire = Wire.of(dialer, acceptor).run();
-
-    assertThat(wire.acceptor.failure).isEqualTo(HandshakeFailureV24.RETRY_NEEDED);
+    assertThat(wire.acceptor.handshake.accepts(CLIENT_HELLO)).isFalse();
     assertThat(acceptor.kem.encapsulated).isZero();
     assertThat(SPEAKERS.counting.signedOperational).isEmpty();
     assertThat(SPEAKERS.counting.verified).isEmpty();
-  }
-
-  @Test
-  void withoutACommonSuiteNothingIsComputed() {
-    Party acceptor = bob(L_H2);
-    Wire wire = Wire.of(alice(L_H1), acceptor).run();
-    Wire nothingToOffer = Wire.of(new Party(SPEAKERS, ALICE.speaker()), bob()).run();
-
-    assertThat(wire.acceptor.failure).isEqualTo(HandshakeFailureV24.NO_COMMON_SUITE);
-    assertThat(acceptor.kem.encapsulated).isZero();
     assertThat(nothingToOffer.dialer.failure).isEqualTo(HandshakeFailureV24.NO_COMMON_SUITE);
   }
 
@@ -968,15 +964,6 @@ class HandshakeV24Test {
             rewrite(valid, b -> clientHello(b).setShareSuite(0x0112).build().toByteArray()),
             rewrite(valid, b -> clientHello(b).setPolicyEpoch(0).build().toByteArray()),
             rewrite(valid, b -> clientHello(b).setListenPort(70000).build().toByteArray()),
-            rewrite(
-                valid,
-                b ->
-                    clientHello(b)
-                        .clearSuites()
-                        .addSuites(0x7000)
-                        .setShareSuite(0x7000)
-                        .build()
-                        .toByteArray()),
             rewrite(
                 valid, b -> clientHello(b).setKemPublic(ByteString.EMPTY).build().toByteArray()));
     for (byte[] frame : bad) {

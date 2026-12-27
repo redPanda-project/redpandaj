@@ -62,6 +62,28 @@ public class OutboundHandler extends Thread {
     }
   }
 
+  /**
+   * Takes back the attempt counted for one dial, on the peer and on the known node, never below
+   * zero. For a dial that did not connect and is not to count as failed.
+   */
+  static void takeBackDialAttempt(ServerContext serverContext, Peer peer) {
+    peer.getWriteBufferLock().lock();
+    try {
+      peer.retries = Math.max(0, peer.retries - 1);
+    } finally {
+      peer.getWriteBufferLock().unlock();
+    }
+    try {
+      Node node = Node.getByKademliaId(serverContext, peer.getKademliaId());
+      if (node != null) {
+        node.takeBackRetry(peer.getIp(), peer.getPort());
+      }
+    } catch (RuntimeException | Error e) {
+      // bookkeeping only, as when the attempt was counted
+      failures.failed("node lookup of " + peer.ip + ":" + peer.port, e);
+    }
+  }
+
   static boolean connectTo(ServerContext serverContext, final Peer peer) {
 
     // null with the protocol 24 switch off

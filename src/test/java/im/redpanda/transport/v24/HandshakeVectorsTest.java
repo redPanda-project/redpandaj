@@ -143,7 +143,7 @@ class HandshakeVectorsTest {
     List<Byte> types =
         switch (state) {
           case "WAIT_CLIENT_HELLO" -> List.of(FrameTypeV24.CLIENT_HELLO);
-          case "WAIT_SERVER_HELLO" -> List.of(FrameTypeV24.SERVER_HELLO);
+          case "WAIT_SERVER_HELLO" -> List.of(FrameTypeV24.SERVER_HELLO, FrameTypeV24.ALERT);
           case "WAIT_IDENTITY" -> List.of(FrameTypeV24.IDENTITY);
           case "WAIT_VERIFY" -> List.of(FrameTypeV24.VERIFY);
           case "WAIT_FINISHED" -> List.of(FrameTypeV24.FINISHED);

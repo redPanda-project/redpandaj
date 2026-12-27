@@ -397,7 +397,7 @@ final class LinkTestNodes implements AutoCloseable {
     ByteArrayOutputStream last = new ByteArrayOutputStream();
     while (handshake.established().isEmpty()) {
       List<byte[]> send =
-          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()));
+          handshake.receive(client.next(handshake::accepts, handshake::minimumLength));
       if (handshake.established().isPresent()) {
         send.forEach(last::writeBytes);
       } else {
@@ -469,6 +469,12 @@ final class LinkTestNodes implements AutoCloseable {
     }
 
     FrameReaderV24.Frame next(FrameReaderV24.Accepts accepts, int minimumLength)
+        throws IOException, GeneralSecurityException {
+      return next(accepts, type -> minimumLength);
+    }
+
+    FrameReaderV24.Frame next(
+        FrameReaderV24.Accepts accepts, FrameReaderV24.MinimumLength minimumLength)
         throws IOException, GeneralSecurityException {
       byte[] buffer = new byte[4096];
       while (true) {

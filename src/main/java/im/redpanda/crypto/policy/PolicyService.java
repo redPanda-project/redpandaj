@@ -90,7 +90,8 @@ public final class PolicyService implements PolicyView {
    * the cheap one again for a policy of the effective epoch, and after a failure of the store those
    * of a stored policy not seen before. A policy that failed is not remembered: the caller bounds
    * the rate. It does so for a failing store too: while nothing can be stored, a policy that passes
-   * the checks of its header, signed or not, is enough for another attempt.
+   * the checks of its header, signed or not, is enough for another attempt; the store bounds how
+   * often it writes.
    *
    * @param signedPolicy a {@code SignedPolicy} from anybody
    */
@@ -102,6 +103,19 @@ public final class PolicyService implements PolicyView {
       return new PolicyResult(e.decision(), 0);
     }
     return new PolicyResult(judge(candidate), candidate.epoch());
+  }
+
+  /**
+   * Tries again to write a policy that is waiting to be stored, which puts it into effect. Blocks
+   * for the store.
+   *
+   * @return empty if none is waiting, otherwise {@code APPLIED} or {@code NOT_STORED}
+   */
+  public synchronized Optional<PolicyDecision> retryPending() {
+    if (pending == null) {
+      return Optional.empty();
+    }
+    return Optional.of(settle() ? PolicyDecision.APPLIED : PolicyDecision.NOT_STORED);
   }
 
   private PolicyDecision judge(PolicyVerifier.Candidate candidate) {

@@ -85,6 +85,7 @@ class HandshakeWireV24Test {
             HandshakeCodecV24.decodeServerHello(
                     body(serverHello),
                     offer.suites(),
+                    offer.shareSuite(),
                     keyed.suite().suite().kem().ciphertextLength())
                 .policyEpoch())
         .isEqualTo(7);

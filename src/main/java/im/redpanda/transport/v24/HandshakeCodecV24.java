@@ -4,14 +4,17 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.proto.Alert;
 import im.redpanda.crypto.proto.ClientHello;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.Finished;
 import im.redpanda.crypto.proto.Identity;
 import im.redpanda.crypto.proto.MalformedCryptoMessageException;
+import im.redpanda.crypto.proto.PolicyOffer;
 import im.redpanda.crypto.proto.ServerHello;
 import im.redpanda.crypto.proto.Verify;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -32,8 +35,8 @@ public final class HandshakeCodecV24 {
   private static final int LIGHT_CLIENT = 1;
 
   /**
-   * {@code ClientHello}; {@code share_suite} is always the first of {@code suites}. Without a suite
-   * there is no offer: {@link IllegalArgumentException}.
+   * {@code ClientHello}; {@code share_suite} is the first of {@code suites}, except in the second
+   * hello after a retry. Without a suite there is no offer: {@link IllegalArgumentException}.
    */
   public record Offer(
       boolean lightClient,
@@ -41,7 +44,26 @@ public final class HandshakeCodecV24 {
       long policyEpoch,
       byte[] nonce,
       byte[] kemPublic,
-      int listenPort) {
+      int listenPort,
+      int shareSuite) {
+
+    /** The first hello, with a key share for the first suite. */
+    public Offer(
+        boolean lightClient,
+        List<Integer> suites,
+        long policyEpoch,
+        byte[] nonce,
+        byte[] kemPublic,
+        int listenPort) {
+      this(
+          lightClient,
+          suites,
+          policyEpoch,
+          nonce,
+          kemPublic,
+          listenPort,
+          suites.isEmpty() ? 0 : suites.get(0));
+    }
 
     public Offer {
       if (suites.isEmpty()) {
@@ -62,18 +84,39 @@ public final class HandshakeCodecV24 {
       return kemPublic.clone();
     }
 
-    public int shareSuite() {
-      return suites.get(0);
+    /** The second hello: this one again with a key share for another suite. */
+    Offer retried(int suite, byte[] publicKey) {
+      return new Offer(lightClient, suites, policyEpoch, nonce, publicKey, listenPort, suite);
+    }
+
+    /** Whether nothing but the key share differs from the first hello. */
+    boolean repeats(Offer first) {
+      return lightClient == first.lightClient
+          && suites.equals(first.suites)
+          && policyEpoch == first.policyEpoch
+          && Arrays.equals(nonce, first.nonce)
+          && listenPort == first.listenPort;
     }
   }
 
-  /** {@code ServerHello} without retry. */
+  /** {@code ServerHello}; a retry has an empty {@code kemCiphertext}. */
   public record Answer(
       int selectedSuite,
       List<Integer> suites,
       long policyEpoch,
       byte[] nonce,
-      byte[] kemCiphertext) {
+      byte[] kemCiphertext,
+      boolean retry) {
+
+    /** The final answer, not a retry. */
+    public Answer(
+        int selectedSuite,
+        List<Integer> suites,
+        long policyEpoch,
+        byte[] nonce,
+        byte[] kemCiphertext) {
+      this(selectedSuite, suites, policyEpoch, nonce, kemCiphertext, false);
+    }
 
     public Answer {
       suites = List.copyOf(suites);
@@ -91,6 +134,22 @@ public final class HandshakeCodecV24 {
       return kemCiphertext.clone();
     }
   }
+
+  /** {@code Alert}: why the acceptor ends the handshake, with its signed policy. */
+  public record AlertMessage(int code, byte[] signedPolicy) {
+
+    public AlertMessage {
+      signedPolicy = signedPolicy.clone();
+    }
+
+    @Override
+    public byte[] signedPolicy() {
+      return signedPolicy.clone();
+    }
+  }
+
+  /** The one {@code Alert} code. */
+  public static final int ALERT_NO_COMMON_SUITE = 1;
 
   /** {@code Identity} with a ref: which bundle the sender stands behind. */
   public record BundleRef(Fingerprint fingerprint, long seq) {}
@@ -119,8 +178,18 @@ public final class HandshakeCodecV24 {
         .toByteArray();
   }
 
-  /** The length of {@code kem_public} depends on the suite and is checked by its KEM. */
+  /**
+   * The first hello. The length of {@code kem_public} depends on the suite and is checked by its
+   * KEM.
+   */
   public static Offer decodeClientHello(byte[] body) throws HandshakeRejectedV24 {
+    Offer offer = decodeSecondClientHello(body);
+    require(offer.shareSuite() == offer.suites().get(0), HandshakeFailureV24.BAD_SHARE_SUITE);
+    return offer;
+  }
+
+  /** The hello after a retry: which suite its key share must be for, the handshake knows. */
+  static Offer decodeSecondClientHello(byte[] body) throws HandshakeRejectedV24 {
     ClientHello hello;
     try {
       hello = ClientHello.parseFrom(body);
@@ -131,12 +200,17 @@ public final class HandshakeCodecV24 {
     require(clientType == NODE || clientType == LIGHT_CLIENT, HandshakeFailureV24.BAD_CLIENT_TYPE);
     byte[] nonce = nonce(hello.getNonce());
     List<Integer> suites = suites(hello.getSuitesList());
-    require(hello.getShareSuite() == suites.get(0), HandshakeFailureV24.BAD_SHARE_SUITE);
     long epoch = epoch(hello.getPolicyEpoch());
     int port = hello.getListenPort();
     require(port >>> 16 == 0, HandshakeFailureV24.BAD_LISTEN_PORT);
     return new Offer(
-        clientType == LIGHT_CLIENT, suites, epoch, nonce, hello.getKemPublic().toByteArray(), port);
+        clientType == LIGHT_CLIENT,
+        suites,
+        epoch,
+        nonce,
+        hello.getKemPublic().toByteArray(),
+        port,
+        hello.getShareSuite());
   }
 
   public static byte[] encodeServerHello(Answer answer) {
@@ -146,15 +220,21 @@ public final class HandshakeCodecV24 {
         .setPolicyEpoch(answer.policyEpoch())
         .setNonce(ByteString.copyFrom(answer.nonce()))
         .setKemCiphertext(ByteString.copyFrom(answer.kemCiphertext()))
+        .setRetry(answer.retry())
         .build()
         .toByteArray();
   }
 
   /**
-   * @param offered the suites of the own {@code ClientHello}; the key share was for the first
-   * @param ciphertextLength the ciphertext length of the KEM of that first suite
+   * A final answer selects the suite of the key share; a retry selects another offered one and has
+   * no ciphertext.
+   *
+   * @param offered the suites of the own {@code ClientHello}
+   * @param shareSuite the suite of its key share
+   * @param ciphertextLength the ciphertext length of the KEM of that suite
    */
-  public static Answer decodeServerHello(byte[] body, List<Integer> offered, int ciphertextLength)
+  public static Answer decodeServerHello(
+      byte[] body, List<Integer> offered, int shareSuite, int ciphertextLength)
       throws HandshakeRejectedV24 {
     ServerHello hello;
     try {
@@ -162,17 +242,53 @@ public final class HandshakeCodecV24 {
     } catch (InvalidProtocolBufferException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
-    require(!hello.getRetry(), HandshakeFailureV24.RETRY_NEEDED);
+    boolean retry = hello.getRetry();
     byte[] nonce = nonce(hello.getNonce());
     List<Integer> suites = suites(hello.getSuitesList());
     long epoch = epoch(hello.getPolicyEpoch());
     int selected = hello.getSelectedSuite();
     require(
-        selected == offered.get(0) && suites.contains(selected),
+        (retry ? selected != shareSuite && offered.contains(selected) : selected == shareSuite)
+            && suites.contains(selected),
         HandshakeFailureV24.BAD_SELECTED_SUITE);
     byte[] ciphertext = hello.getKemCiphertext().toByteArray();
-    require(ciphertext.length == ciphertextLength, HandshakeFailureV24.KEM_WRONG_LENGTH);
-    return new Answer(selected, suites, epoch, nonce, ciphertext);
+    require(
+        ciphertext.length == (retry ? 0 : ciphertextLength), HandshakeFailureV24.KEM_WRONG_LENGTH);
+    return new Answer(selected, suites, epoch, nonce, ciphertext, retry);
+  }
+
+  public static byte[] encodePolicyOffer(byte[] signedPolicy) {
+    return PolicyOffer.newBuilder()
+        .setSignedPolicy(ByteString.copyFrom(signedPolicy))
+        .build()
+        .toByteArray();
+  }
+
+  /** The {@code SignedPolicy} bytes, not yet looked at. */
+  public static byte[] decodePolicyOffer(byte[] body) throws HandshakeRejectedV24 {
+    try {
+      return PolicyOffer.parseFrom(body).getSignedPolicy().toByteArray();
+    } catch (InvalidProtocolBufferException e) {
+      throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
+    }
+  }
+
+  public static byte[] encodeAlert(int code, byte[] signedPolicy) {
+    return Alert.newBuilder()
+        .setCode(code)
+        .setSignedPolicy(ByteString.copyFrom(signedPolicy))
+        .build()
+        .toByteArray();
+  }
+
+  /** Code and policy, neither looked at yet. */
+  public static AlertMessage decodeAlert(byte[] body) throws HandshakeRejectedV24 {
+    try {
+      Alert alert = Alert.parseFrom(body);
+      return new AlertMessage(alert.getCode(), alert.getSignedPolicy().toByteArray());
+    } catch (InvalidProtocolBufferException e) {
+      throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
+    }
   }
 
   public static byte[] encodeBundleRef(BundleRef ref) {

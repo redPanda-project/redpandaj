@@ -303,7 +303,7 @@ class LinksV24QueueTest {
     void readTheFlight() throws Exception {
       while (handshake.established().isEmpty()) {
         List<byte[]> send =
-            handshake.receive(client.next(handshake::accepts, handshake.minimumLength()));
+            handshake.receive(client.next(handshake::accepts, handshake::minimumLength));
         if (handshake.established().isPresent()) {
           last.addAll(send);
         } else {

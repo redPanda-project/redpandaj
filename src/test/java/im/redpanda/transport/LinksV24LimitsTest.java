@@ -147,7 +147,8 @@ class LinksV24LimitsTest {
       for (byte[] frame : hello(LinkTestNodes.L_H2)) {
         other.send(frame);
       }
-      assertThat(isClosed(other)).isTrue();
+      // the node answers with its Alert and leaves closing to the other side
+      other.next(type -> type == FrameTypeV24.ALERT, 0);
     }
 
     try (RawClient second = new RawClient(a.port)) {

@@ -15,6 +15,7 @@ import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
+import im.redpanda.transport.v24.HandshakeRejectedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
 import java.io.IOException;
@@ -120,8 +121,8 @@ class LinksV24WiringTest {
         return awaitsPing(client, speaker);
       } catch (SocketTimeoutException e) {
         throw e;
-      } catch (IOException e) {
-        // closed by the node, while this side was reading or writing
+      } catch (IOException | HandshakeRejectedV24 e) {
+        // closed by the node while this side was reading or writing, or refused with an Alert
         return false;
       }
     }
@@ -131,8 +132,8 @@ class LinksV24WiringTest {
       throws IOException, GeneralSecurityException {
     HandshakeV24 handshake =
         HandshakeV24.dialer(
-            TestEnvironments.environment(
-                nodes.speakers.verifier(), () -> new byte[32], () -> {}, LinkTestNodes.L_H1),
+            TestEnvironments.environmentAt(
+                1, nodes.speakers.verifier(), () -> new byte[32], LinkTestNodes.L_H1),
             speaker,
             0);
     for (byte[] frame : handshake.start()) {
@@ -140,7 +141,7 @@ class LinksV24WiringTest {
     }
     while (handshake.established().isEmpty()) {
       for (byte[] frame :
-          handshake.receive(client.next(handshake::accepts, handshake.minimumLength()))) {
+          handshake.receive(client.next(handshake::accepts, handshake::minimumLength))) {
         client.send(frame);
       }
     }

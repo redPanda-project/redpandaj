@@ -97,6 +97,7 @@ import im.redpanda.crypto.policy.PolicyRootHolderFixture;
 import im.redpanda.crypto.policy.PolicyRootProfileFixture;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicySigning;
+import im.redpanda.crypto.policy.PolicyStore;
 import im.redpanda.crypto.policy.PolicyStoreException;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.RootProfile;
@@ -105,12 +106,14 @@ import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.crypto.policy.UpdateSigning;
 import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateVerifier;
+import im.redpanda.crypto.proto.Alert;
 import im.redpanda.crypto.proto.ClientHello;
 import im.redpanda.crypto.proto.CryptoProto;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.Finished;
 import im.redpanda.crypto.proto.Identity;
 import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.PolicyOffer;
 import im.redpanda.crypto.proto.ProtoCodecDependencyFixture;
 import im.redpanda.crypto.proto.ServerHello;
 import im.redpanda.crypto.proto.Verify;
@@ -4667,6 +4670,7 @@ class BoundedContextArchitectureTest {
                   "current()",
                   "equivocation()",
                   "provenEquivocation()",
+                  "retryPending()",
                   "signedPolicy()",
                   "storedPolicy()",
                   "storedRejection()",
@@ -4690,6 +4694,8 @@ class BoundedContextArchitectureTest {
                   "REJECTED",
                   "UNREADABLE",
                   "UNSUPPORTED"),
+              // the node's pacing of writes stands between the policy service and its file
+              members(PolicyStore.class, "load()", "save(byte[])"),
               members(
                   PolicyStoreException.class,
                   "<init>(String)",
@@ -4737,6 +4743,27 @@ class BoundedContextArchitectureTest {
               members(im.redpanda.crypto.SignatureBlock.class, "size()"),
               members(
                   CryptoProtoCodec.class, "fromProto(SignatureBlock)", "toProto(SignatureBlock)"),
+              // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
+              members(AppliedPolicy.class, "signedPolicy()"),
+              members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),
+              members(PolicyDecision.class, "LOWER_EPOCH"),
+              members(ServerHello.Builder.class, "setRetry(boolean)"),
+              members(
+                  PolicyOffer.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getSignedPolicy()"),
+              members(PolicyOffer.Builder.class, "setSignedPolicy(ByteString)", "build()"),
+              members(
+                  Alert.class,
+                  "parseFrom(byte[])",
+                  "newBuilder()",
+                  "toByteArray()",
+                  "getCode()",
+                  "getSignedPolicy()"),
+              members(
+                  Alert.Builder.class, "setCode(int)", "setSignedPolicy(ByteString)", "build()"),
               members(
                   ClientHello.class,
                   "parseFrom(byte[])",
@@ -5103,6 +5130,7 @@ class BoundedContextArchitectureTest {
               "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[])",
               "im.redpanda.transport.v24.RecordKeyV24.<init>(Aead, byte[], byte[], byte[], long)",
               "im.redpanda.transport.v24.TranscriptV24.hash(Kdf)",
+              "im.redpanda.transport.v24.TranscriptV24.retry(Kdf)",
               "im.redpanda.mailbox.OutboundAuth.<init>(Verifier)",
               "im.redpanda.routing.FlaschenpostV2.bodyHeaderLength(OnionSuite)",
               "im.redpanda.routing.FlaschenpostV2.buildPacket(OnionSuite, int, KademliaId, byte[])",
