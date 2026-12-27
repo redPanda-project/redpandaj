@@ -29,7 +29,11 @@ import java.util.concurrent.TimeUnit;
  */
 final class NodeLinksV24 {
 
-  /** A link without a PONG for this long is dead for the choice between two links. */
+  /**
+   * A link without a PONG for this long is dead for the choice between two links. It does not keep
+   * its node from being dialled either: the outbound thread closes a dialled one to a node without
+   * a live link and dials again.
+   */
   static final long DEAD_AFTER_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   /** Replacements of a live link within this time count together. */

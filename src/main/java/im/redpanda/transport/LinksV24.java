@@ -120,6 +120,12 @@ final class LinksV24 {
   /** Whether that warning was written yet; guarded by this. */
   private boolean noSuiteWarned;
 
+  /** When the last warning about a suite on its way out was written; guarded by this. */
+  private long sunsetWarnedNanos;
+
+  /** Whether that warning was written yet; guarded by this. */
+  private boolean sunsetWarned;
+
   /**
    * When the last warning about each pinned address was written; guarded by this. The pins are a
    * fixed list, which bounds it.
@@ -603,6 +609,21 @@ final class LinksV24 {
     logger.warn(
         "protocol 24: no suite in common with another node or client, and no newer crypto policy"
             + " came of it; the connection is closed");
+  }
+
+  /** A link has come up over a suite on its way out: one warning a minute at most. */
+  synchronized void reportSunsetSuite(String ip, int port, String suite) {
+    long now = nanoTime();
+    if (sunsetWarned && now - sunsetWarnedNanos < TimeUnit.MINUTES.toNanos(1)) {
+      return;
+    }
+    sunsetWarned = true;
+    sunsetWarnedNanos = now;
+    logger.warn(
+        "protocol 24: the link with {}:{} uses the suite {}, which the crypto policy has as SUNSET",
+        ip,
+        port,
+        suite);
   }
 
   /**

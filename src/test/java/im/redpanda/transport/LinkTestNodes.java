@@ -19,6 +19,7 @@ import im.redpanda.transport.v24.TestEnvironments;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.StandardSocketOptions;
@@ -28,8 +29,10 @@ import java.nio.channels.SocketChannel;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,6 +40,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -90,6 +94,9 @@ final class LinkTestNodes implements AutoCloseable {
 
     boolean ready = true;
     int sendBuffer;
+
+    /** Whether the node's policy has its suites as SUNSET. */
+    boolean sunset;
 
     /** Instead of the node's test identity and verifier: those of a measurement. */
     IdentitySpeaker identity;
@@ -145,11 +152,17 @@ final class LinkTestNodes implements AutoCloseable {
                         () -> settings.onKem.run(),
                         settings.suites))
                 : Optional.empty();
+        Optional<HandshakeV24.Environment> built =
+            settings.sunset
+                ? Optional.of(
+                    TestEnvironments.sunsetEnvironment(
+                        speakers.verifier(), () -> settings.nonces.get(), settings.suites))
+                : environment;
         links =
             new LinksV24(
                 context,
                 handler,
-                () -> environment,
+                () -> built,
                 () -> Optional.of(speaker),
                 new LinksV24.Config(
                     settings.workers,
@@ -350,8 +363,34 @@ final class LinkTestNodes implements AutoCloseable {
           });
       ConnectionHandler.peerInHandshakes.clear();
       stopSelectorThread();
+      removeOwnReaderThreads();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
+    }
+  }
+
+  /**
+   * Takes the reader threads of these nodes out of the list shared by the JVM, to which every
+   * started handler adds one. Its length is limited, and a reader over the limit stops before it
+   * reads, also in a later test.
+   */
+  private void removeOwnReaderThreads() {
+    Set<ServerContext> own = nodes.stream().map(node -> node.context).collect(Collectors.toSet());
+    ConnectionReaderThread.threadLock.lock();
+    try {
+      Field list = ConnectionReaderThread.class.getDeclaredField("threads");
+      list.setAccessible(true);
+      Field context = ConnectionReaderThread.class.getDeclaredField("serverContext");
+      context.setAccessible(true);
+      for (Iterator<?> readers = ((List<?>) list.get(null)).iterator(); readers.hasNext(); ) {
+        if (own.contains((ServerContext) context.get(readers.next()))) {
+          readers.remove();
+        }
+      }
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    } finally {
+      ConnectionReaderThread.threadLock.unlock();
     }
   }
 

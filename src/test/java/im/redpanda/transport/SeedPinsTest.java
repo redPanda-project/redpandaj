@@ -8,18 +8,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.ops.Settings;
+import im.redpanda.testutil.IsolatedNodeClasses;
 import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.Settings24;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -150,6 +156,43 @@ class SeedPinsTest {
 
     assertThat(on.snapshot()).extracting(peer -> peer.port).containsExactly(4000, 59558);
     assertThat(off.snapshot()).extracting(peer -> peer.port).containsExactly(59558);
+  }
+
+  /**
+   * The two places that read the seeds hand on the switch of the node. In a copy of the node's
+   * classes, which reads the switch of the settings anew.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void theStartAndTheReseedHandOnTheSwitch(boolean protocol24, @TempDir Path temp)
+      throws Throwable {
+    String seed = "[::1]:4000";
+    System.setProperty("redpanda.protocol24", Boolean.toString(protocol24));
+    try (IsolatedNodeClasses isolated =
+        IsolatedNodeClasses.withProvider(Settings.class, BcAlgorithmProvider.class, temp)) {
+      String[] configured =
+          (String[])
+              isolated.invokeStatic(
+                  Settings.class, "parseKnownNodes", new Class<?>[] {String.class}, seed);
+      assertThat(Arrays.asList(configured).contains(seed)).isEqualTo(protocol24);
+    } finally {
+      System.clearProperty("redpanda.protocol24");
+    }
+
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    context.setProtocol24(protocol24);
+    Method reseed = OutboundHandler.class.getDeclaredMethod("reseed");
+    reseed.setAccessible(true);
+    String[] seeds = Settings.knownNodes;
+    try {
+      Settings.knownNodes = new String[] {seed};
+      reseed.invoke(new OutboundHandler(context));
+    } finally {
+      Settings.knownNodes = seeds;
+    }
+    assertThat(context.getPeerList().snapshot())
+        .extracting(peer -> peer.port)
+        .containsExactly(protocol24 ? 4000 : 59558);
   }
 
   private Node dialer(AtomicInteger signatures) {

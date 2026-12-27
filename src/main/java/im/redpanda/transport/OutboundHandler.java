@@ -195,6 +195,17 @@ public class OutboundHandler extends Thread {
   }
 
   /**
+   * Closes the link this node has dialled for {@code peer} if the node behind it has no live link:
+   * the address is free for a new dial then, without waiting for the PONG timeout.
+   */
+  private static void closeDeadLink(LinksV24 links, Peer peer) {
+    LinkV24 link = peer.linkV24;
+    if (link != null && link.isEstablished() && !links.isLinkedTo(link.node())) {
+      link.close("no sign of life, dialled again");
+    }
+  }
+
+  /**
    * Whether this pass should stop offering peers to the dial logic.
    *
    * <p>{@link Settings#MIN_CONNECTIONS} is 20, which a network smaller than that can never reach.
@@ -438,7 +449,8 @@ public class OutboundHandler extends Thread {
       if (dialable) {
         dialableKnown++;
       }
-      if (peer.isConnected() || peer.hasEstablishedLinkV24() || linked) {
+      // a dialled link without a sign of life is none: it must not end the pass before its peer
+      if (peer.isConnected() || linked) {
         actCons++;
         if (dialable) {
           dialableCons++;
@@ -487,6 +499,10 @@ public class OutboundHandler extends Thread {
 
       if (peer.isConnected()) {
         continue;
+      }
+
+      if (links != null) {
+        closeDeadLink(links, peer);
       }
 
       if (isAddressAlreadyInUse(peers, peer)) {
