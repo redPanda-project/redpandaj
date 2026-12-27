@@ -758,6 +758,87 @@ class PolicyServiceTest {
   }
 
   @Test
+  void aStoredPolicyThatReplacesAPendingOneOfItsEpochProvesTwoPoliciesOfIt() {
+    PolicyService service = start(1);
+    byte[] pending = policies.signed(5);
+    byte[] stored = policies.signed(5, 1);
+    store.failSave = true;
+    service.accept(pending);
+    assertThat(service.equivocation()).isEmpty();
+
+    store.content = stored.clone();
+    store.failSave = false;
+    assertThat(service.retryPending()).contains(PolicyDecision.APPLIED);
+    assertThat(service.signedPolicy()).containsExactly(stored);
+    assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
+
+    // the proof is held in memory: after a restart the other policy shows it again
+    PolicyService restarted = start(1);
+    assertThat(restarted.equivocation()).isEmpty();
+    assertThat(restarted.accept(pending).decision()).isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(restarted.provenEquivocation()).contains(new Equivocation(5, true));
+  }
+
+  @Test
+  void thePendingPolicyInAnotherStoredEnvelopeIsNoEquivocation() throws Exception {
+    PolicyService service = start(1);
+    byte[] five = policies.signed(5);
+    store.failSave = true;
+    service.accept(five);
+
+    store.content =
+        SignedPolicy.parseFrom(five).toBuilder().setUnknownFields(padding(4)).build().toByteArray();
+    store.failSave = false;
+    assertThat(service.retryPending()).contains(PolicyDecision.APPLIED);
+    assertThat(service.equivocation()).isEmpty();
+  }
+
+  @Test
+  void anUnsupportedStoredPolicyOfThePendingEpochProvesTwoPoliciesOfIt() {
+    PolicyService service = start(1);
+    store.failSave = true;
+    service.accept(policies.signed(5));
+
+    store.content = withoutSignatureSets(5);
+    service.retryPending();
+    assertThat(service.storedPolicy()).isEqualTo(StoredPolicy.UNSUPPORTED);
+    assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
+  }
+
+  @Test
+  void anUnsupportedStoredPolicyFoundAfterTheVerificationProvesTwoPoliciesOfItsEpoch() {
+    PolicyService service = start(1);
+    byte[] unsupported = withoutSignatureSets(5);
+    policies.counting.duringNextVerify =
+        () -> {
+          store.failSave = true;
+          service.accept(policies.signed(3));
+          store.content = unsupported.clone();
+        };
+
+    assertThat(service.accept(policies.signed(5)).decision())
+        .isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
+  }
+
+  @Test
+  void aSecondPolicyOfTheEffectiveEpochIsProvenWhileAHigherOneIsPending() {
+    PolicyService service = start(1);
+    byte[] five = policies.signed(5);
+    policies.counting.duringNextVerify =
+        () -> {
+          service.accept(five);
+          store.failSave = true;
+          service.accept(policies.signed(6));
+        };
+
+    assertThat(service.accept(policies.signed(5, 1)).decision())
+        .isEqualTo(PolicyDecision.EQUIVOCATION);
+    assertThat(service.provenEquivocation()).contains(new Equivocation(5, true));
+    assertThat(service.epoch()).isEqualTo(5);
+  }
+
+  @Test
   void twoPoliciesOfOneEpochAtOnceEndWithTheFirstStored() {
     PolicyService service = start(1);
     byte[] first = policies.signed(5);
