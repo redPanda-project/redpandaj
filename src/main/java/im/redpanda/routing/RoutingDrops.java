@@ -8,15 +8,18 @@ import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * What a node with protocol 24 drops for want of a way, counted since start. The counts are in the
- * console status and, with the next drop after the interval, in one log line.
+ * What a node with protocol 24 drops for want of a way or of room on it, counted since start. The
+ * counts are in the console status and, with the next drop after the interval, in one log line.
  */
 @Slf4j
 public enum RoutingDrops {
   GARLIC_NOT_CONNECTED("garlic target not connected"),
   FORWARD_NO_ROUTE("deposit without next hop"),
   FORWARD_HOP_LIMIT("deposit at hop limit"),
-  ONION_NO_ROUTE("onion without next hop");
+  ONION_NO_ROUTE("onion without next hop"),
+  FORWARD_NOT_QUEUED("deposit not queued"),
+  ONION_NOT_QUEUED("onion not queued"),
+  FORWARD_HOST_UNKNOWN("deposit host not found");
 
   private static final long LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(10);
 

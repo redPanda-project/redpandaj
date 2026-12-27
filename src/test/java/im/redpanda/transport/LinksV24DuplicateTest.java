@@ -501,21 +501,21 @@ class LinksV24DuplicateTest {
 
   /**
    * Lets time pass while the established links of a node stay alive. Each step is longer than a
-   * link takes to count as dead, and waits until every link has answered after it.
+   * link takes to count as dead. The next one is taken only when every link has opened a frame
+   * after it: bytes merely taken up from the socket do not keep a link from being closed.
    */
   private void pass(Node node, Duration time) {
-    // a step is less than half of the PONG timeout: a worker may note a frame it has read only
-    // after the next one
-    for (long left = time.toSeconds(); left > 0; left -= 30) {
-      nodes.advance(Duration.ofSeconds(Math.min(30, left)));
+    for (long left = time.toSeconds(); left > 0; left -= 40) {
+      List<LinkV24> links = node.established();
+      assertThat(links).isNotEmpty();
+      nodes.advance(Duration.ofSeconds(Math.min(40, left)));
+      long stepped = node.links.nanoTime();
       node.links.tick();
       await(
           () ->
-              node.established().stream()
-                  .allMatch(
-                      link ->
-                          node.links.nanoTime() - link.lastHeardNanos()
-                              < TimeUnit.SECONDS.toNanos(5)));
+              links.stream()
+                  .allMatch(link -> !link.isEstablished() || link.lastFrameNanos() - stepped >= 0));
+      assertThat(links).allMatch(LinkV24::isEstablished);
     }
   }
 

@@ -6,6 +6,7 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.mailbox.OhId;
 import im.redpanda.transport.Peer;
 import java.util.ArrayList;
 import org.junit.jupiter.api.Test;
@@ -56,6 +57,47 @@ class OhForwarderProtocol24Test {
     assertThat(OhForwarder.selectNextPeerForDeposit(serverContext, target, nearest.getKademliaId()))
         .isSameAs(second);
     assertThat(OhForwarder.selectNextPeerForDeposit(serverContext, target, null)).isSameAs(nearest);
+  }
+
+  @Test
+  void aDepositDoesNotGoBackToItsSenderThatIsAlsoItsTarget() {
+    KademliaId own = loadIdentity();
+    KademliaId target = flip(own, 0);
+    link(target);
+
+    assertThat(OhForwarder.selectNextPeerForDeposit(serverContext, target, target)).isNull();
+
+    Peer other = link(flip(target, 50));
+    assertThat(OhForwarder.selectNextPeerForDeposit(serverContext, target, target)).isSameAs(other);
+  }
+
+  @Test
+  void whatANodeDoesNotTakeAndAHostThatIsNotFoundAreCounted() {
+    KademliaId own = loadIdentity();
+    KademliaId target = flip(own, 0);
+    NodeId neighbour = new NodeId(target);
+    Peer closed =
+        new NodePeerV24(neighbour, new ArrayList<>()) {
+          @Override
+          public boolean enqueueFrame(byte command, byte[] payload) {
+            return false;
+          }
+        };
+    serverContext.getPeerList().add(closed);
+    long deposits = RoutingDrops.FORWARD_NOT_QUEUED.count();
+    long onions = RoutingDrops.ONION_NOT_QUEUED.count();
+    long hosts = RoutingDrops.FORWARD_HOST_UNKNOWN.count();
+    OhForwarder.PendingDeposit deposit =
+        new OhForwarder.PendingDeposit(
+            OhId.fromBytes(new KademliaId().getBytes()), new byte[1], 0, null, null, null);
+
+    OhForwarder.routeToNode(serverContext, target, deposit);
+    GarlicRouter.routeToNextHop(serverContext, target, new byte[2048], 0);
+    OhForwarder.onResolveFailed(serverContext, deposit, true);
+
+    assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count()).isEqualTo(deposits + 1);
+    assertThat(RoutingDrops.ONION_NOT_QUEUED.count()).isEqualTo(onions + 1);
+    assertThat(RoutingDrops.FORWARD_HOST_UNKNOWN.count()).isEqualTo(hosts + 1);
   }
 
   private KademliaId loadIdentity() {

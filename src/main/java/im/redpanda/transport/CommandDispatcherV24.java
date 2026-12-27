@@ -6,6 +6,8 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.MalformedCryptoMessageException;
 import im.redpanda.dht.KademliaCommandHandler;
+import im.redpanda.identity.KademliaId;
+import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundCommandHandler;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.FetchRequest;
@@ -21,6 +23,8 @@ import im.redpanda.routing.FlaschenpostCommandHandler;
 import im.redpanda.transport.v24.CommandV24;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -32,11 +36,17 @@ import org.apache.logging.log4j.Logger;
  *
  * <p>Handlers run as tasks of the link the command came on. A body that cannot be read, or has a
  * value a handler refuses with an {@link IllegalArgumentException} (an id of the wrong length), is
- * skipped; anything else a handler throws closes that link.
+ * skipped; anything else a handler throws closes that link. An {@link IllegalArgumentException}
+ * that does not come from reading an id may be a fault of this node and is logged as a warning, at
+ * most once per {@link #WARN_INTERVAL_NANOS}.
  */
 final class CommandDispatcherV24 {
 
   private static final Logger logger = LogManager.getLogger();
+
+  static final long WARN_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(10);
+
+  private final AtomicLong nextWarnNanos = new AtomicLong(System.nanoTime());
 
   /**
    * One received command.
@@ -153,9 +163,30 @@ final class CommandDispatcherV24 {
       logger.debug("malformed body of command {}, skipped", type & 0xFF, e);
       return false;
     } catch (IllegalArgumentException e) {
-      // no stack trace and not the message, which may hold the bytes of the other side
-      logger.debug("command {} with a value that is refused, skipped", type & 0xFF);
+      refused(type, e);
       return false;
     }
+  }
+
+  /** Never logs the message of {@code e}, which may hold the bytes of the other side. */
+  private void refused(byte type, IllegalArgumentException e) {
+    long now = System.nanoTime();
+    long next = nextWarnNanos.get();
+    if (!isFromReadingAnId(e)
+        && now - next >= 0
+        && nextWarnNanos.compareAndSet(next, now + WARN_INTERVAL_NANOS)) {
+      Throwable trace = new IllegalArgumentException("message left out");
+      trace.setStackTrace(e.getStackTrace());
+      logger.warn("command {} failed, skipped", type & 0xFF, trace);
+    } else {
+      logger.debug("command {} with a value that is refused, skipped", type & 0xFF);
+    }
+  }
+
+  private static boolean isFromReadingAnId(IllegalArgumentException e) {
+    StackTraceElement[] trace = e.getStackTrace();
+    return trace.length > 0
+        && (trace[0].getClassName().equals(KademliaId.class.getName())
+            || trace[0].getClassName().equals(OhId.class.getName()));
   }
 }

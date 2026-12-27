@@ -663,12 +663,15 @@ final class LinksV24 {
     if (link.isDialer()) {
       // such a link does not keep its address in the list
       link.markAtFault();
-      link.dialedPeer().forgetLinkedV24();
-      OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts());
+      OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts(), nanoTime());
     } else {
       failedHandshake(link);
     }
     link.close("delivered a policy that is at fault");
+    if (link.isDialer()) {
+      // the link may have ended before the fault was found
+      link.dialedPeer().forgetLinkedV24();
+    }
   }
 
   ServicePeersV24 servicePeers() {

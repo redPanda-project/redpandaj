@@ -116,8 +116,19 @@ public class Peer implements Comparable<Peer> {
    */
   private volatile Long linkedV24Nanos;
 
-  /** The attempts counted when a protocol-24 dial was last found at fault; 0 if never. */
+  /**
+   * The attempts counted when a protocol-24 dial was last found at fault; 0 if never or faded, see
+   * {@link #linkEndedV24} and {@link #fadeFaultsV24}.
+   */
   volatile int faultAttempts;
+
+  private volatile long faultNanos;
+
+  /** A link without a fault that lived this long lets the faults counted before it fade. */
+  private static final long FAULTS_FADE_AFTER_LINK_NANOS = TimeUnit.HOURS.toNanos(1);
+
+  /** How long after the last fault the faults fade without such a link. */
+  private static final long FAULTS_FADE_AFTER_NANOS = TimeUnit.HOURS.toNanos(24);
 
   long lastPinged = 0;
   double ping = 0;
@@ -328,6 +339,26 @@ public class Peer implements Comparable<Peer> {
   /** An established link of this peer ends now, or the node at this address has a live one. */
   void linkedV24(long now) {
     linkedV24Nanos = now;
+  }
+
+  /** A dial was found at fault with these attempts counted, on the clock of the links. */
+  void foundAtFaultV24(int attempts, long now) {
+    faultNanos = now;
+    faultAttempts = attempts;
+  }
+
+  /** An established link of this peer without a fault ends; another node may be here by now. */
+  void linkEndedV24(long lived) {
+    if (lived >= FAULTS_FADE_AFTER_LINK_NANOS) {
+      faultAttempts = 0;
+    }
+  }
+
+  /** Called before a dial. */
+  void fadeFaultsV24(long now) {
+    if (faultAttempts > 0 && now - faultNanos >= FAULTS_FADE_AFTER_NANOS) {
+      faultAttempts = 0;
+    }
   }
 
   /** Takes back what {@link #linkedV24} has noted. */
@@ -770,6 +801,16 @@ public class Peer implements Comparable<Peer> {
     }
     setWriteBufferFilled();
     return true;
+  }
+
+  /**
+   * For a frame this node passes on for somebody else. A protocol-24 link with much waiting refuses
+   * it, so that passed-on mail does not fill its queue, which would close the link.
+   *
+   * @return {@code false} if the frame was not queued
+   */
+  public boolean enqueueForwarded(byte command, byte[] payload) {
+    return enqueueFrame(command, payload);
   }
 
   /**

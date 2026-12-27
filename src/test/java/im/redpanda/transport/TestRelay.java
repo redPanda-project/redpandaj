@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.List;
@@ -27,6 +28,9 @@ final class TestRelay implements AutoCloseable {
 
   private volatile int target;
 
+  /** Bytes a second from the target to whoever dialled; 0 for no limit. */
+  private volatile int rateFromTarget;
+
   TestRelay(int target) throws IOException {
     this.target = target;
     listen(0);
@@ -48,7 +52,11 @@ final class TestRelay implements AutoCloseable {
                   }
                   Socket out;
                   try {
-                    out = new Socket("127.0.0.1", this.target);
+                    out = new Socket();
+                    if (rateFromTarget > 0) {
+                      out.setReceiveBufferSize(4096);
+                    }
+                    out.connect(new InetSocketAddress("127.0.0.1", this.target));
                   } catch (IOException e) {
                     // the node behind refuses: this connection ends, later ones are still taken
                     in.close();
@@ -58,8 +66,9 @@ final class TestRelay implements AutoCloseable {
                   sockets.add(out);
                   Forwarded connection = new Forwarded();
                   forwarded.add(connection);
-                  start(() -> pump(in, out, connection));
-                  start(() -> pump(out, in, connection));
+                  int rate = rateFromTarget;
+                  start(() -> pump(in, out, connection, 0));
+                  start(() -> pump(out, in, connection, rate));
                 } catch (IOException e) {
                   return;
                 }
@@ -69,6 +78,14 @@ final class TestRelay implements AutoCloseable {
 
   int port() {
     return server.getLocalPort();
+  }
+
+  /**
+   * Later connections take what the target sends no faster than this: a slow line, with little room
+   * on the way.
+   */
+  void slowFromTarget(int bytesPerSecond) {
+    rateFromTarget = bytesPerSecond;
   }
 
   /** Later connections go to another node: it has taken the address over. */
@@ -120,17 +137,22 @@ final class TestRelay implements AutoCloseable {
     return thread;
   }
 
-  private static void pump(Socket from, Socket to, Forwarded connection) {
-    byte[] buffer = new byte[4096];
+  private static void pump(Socket from, Socket to, Forwarded connection, int rate) {
+    byte[] buffer = new byte[2048];
     try {
       int read;
       while ((read = from.getInputStream().read(buffer)) >= 0) {
         if (!connection.frozen) {
           to.getOutputStream().write(buffer, 0, read);
         }
+        if (rate > 0) {
+          Thread.sleep(Math.max(1, read * 1000L / rate));
+        }
       }
     } catch (IOException e) {
       // one side has closed
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
     if (!connection.frozen) {
       try {

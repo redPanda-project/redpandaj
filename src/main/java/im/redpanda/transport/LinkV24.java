@@ -499,6 +499,9 @@ final class LinkV24 implements HalfOpenConnection {
       stalled.set(true);
       // what has drained before the flag was set is not told again
       resumeIfDrained();
+    } else if (!commands.isEmpty()) {
+      // they were held back and the queue has drained since: nothing else would run them
+      submit(this::processInput);
     } else {
       arm(SelectionKey.OP_READ);
     }
@@ -1023,8 +1026,13 @@ final class LinkV24 implements HalfOpenConnection {
     if (peer != null) {
       // before the peer is released, so that no new attempt is counted in between
       takeBackIfDuplicate();
-      if (wasEstablished && !atFault) {
-        peer.linkedV24(links.nanoTime());
+      if (atFault) {
+        // also what has been noted since the fault was found, while the link still stood
+        peer.forgetLinkedV24();
+      } else if (wasEstablished) {
+        long now = links.nanoTime();
+        peer.linkedV24(now);
+        peer.linkEndedV24(now - createdNanos);
       }
       peer.writeBufferLock.lock();
       try {
@@ -1096,6 +1104,11 @@ final class LinkV24 implements HalfOpenConnection {
     long frame = lastFrameNanos;
     long read = lastReadNanos;
     return read - frame > 0 ? read : frame;
+  }
+
+  /** When the last frame was opened, or the link was established. */
+  long lastFrameNanos() {
+    return lastFrameNanos;
   }
 
   long createdNanos() {
