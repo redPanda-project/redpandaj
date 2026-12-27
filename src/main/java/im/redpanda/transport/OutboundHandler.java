@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
@@ -12,7 +13,9 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class OutboundHandler extends Thread {
 
@@ -192,6 +195,17 @@ public class OutboundHandler extends Thread {
   }
 
   /**
+   * Closes the link this node has dialled for {@code peer} if the node behind it has no live link:
+   * the address is free for a new dial then, without waiting for the PONG timeout.
+   */
+  private static void closeDeadLink(LinksV24 links, Peer peer) {
+    LinkV24 link = peer.linkV24;
+    if (link != null && link.isEstablished() && !links.isLinkedTo(link.node())) {
+      link.close("no sign of life, dialled again");
+    }
+  }
+
+  /**
    * Whether this pass should stop offering peers to the dial logic.
    *
    * <p>{@link Settings#MIN_CONNECTIONS} is 20, which a network smaller than that can never reach.
@@ -238,7 +252,7 @@ public class OutboundHandler extends Thread {
 
     lastAddedKnownNodes = System.currentTimeMillis();
 
-    if (!addKnownNodes(peerList, Settings.knownNodes, DNS)) {
+    if (!addKnownNodes(peerList, Settings.knownNodes, DNS, serverContext.isProtocol24())) {
       lastAddedKnownNodes -= RESEED_INTERVAL_MS - RESEED_RETRY_AFTER_DNS_FAILURE_MS;
     }
   }
@@ -278,16 +292,29 @@ public class OutboundHandler extends Thread {
    * @return {@code false} if at least one seed could not be resolved
    */
   static boolean addKnownNodes(PeerList peerList, String[] knownNodes, HostResolver resolver) {
+    return addKnownNodes(peerList, knownNodes, resolver, false);
+  }
+
+  /**
+   * @param ipv6Port whether the port behind a bracketed IPv6 address counts, as protocol 24 reads
+   *     it; without it such a seed has the default port
+   */
+  static boolean addKnownNodes(
+      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean ipv6Port) {
     boolean allResolved = true;
     // No lock around the loop (T115): PeerList.add() takes the write lock itself and is atomic
     // per peer, which is all this needs — the seeds are independent and a concurrent add of the
     // same address is handled by add()'s own duplicate check.
     for (String hostport : knownNodes) {
       if (hostport.contains("[")) {
-        // todo add port
+        // todo add port with the protocol 24 switch off
         String[] split = hostport.split("]");
         String ipv6 = split[0].substring(1);
-        peerList.add(new Peer(ipv6, 59558));
+        int port =
+            ipv6Port && split.length > 1
+                ? Integer.parseInt(split[1].substring(1))
+                : SeedPins.DEFAULT_IPV6_SEED_PORT;
+        peerList.add(new Peer(ipv6, port));
         continue;
       }
 
@@ -405,12 +432,29 @@ public class OutboundHandler extends Thread {
     // true without a single one of those three being connected.
     int dialableKnown = 0;
     int dialableCons = 0;
+    // null with the protocol 24 switch off
+    LinksV24 links =
+        serverContext.isProtocol24()
+            ? serverContext.getConnectionHandler().startedLinksV24()
+            : null;
+    Set<Fingerprint> countedNodes = new HashSet<>();
     for (Peer peer : peers) {
+      // over protocol 24 connections count by node: its further addresses are no further ones
+      Fingerprint node = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
+      boolean linked = node != null && links.isAliveTo(node);
+      if (linked) {
+        // whichever side has dialled that link
+        peer.linkedV24(links.nanoTime());
+        if (!countedNodes.add(node)) {
+          continue;
+        }
+      }
       boolean dialable = peer.isDialable();
       if (dialable) {
         dialableKnown++;
       }
-      if (peer.isConnected() || peer.hasEstablishedLinkV24()) {
+      // a dialled link without a sign of life is none: it must not end the pass before its peer
+      if (peer.isConnected() || linked) {
         actCons++;
         if (dialable) {
           dialableCons++;
@@ -461,7 +505,17 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
+      if (links != null) {
+        closeDeadLink(links, peer);
+      }
+
       if (isAddressAlreadyInUse(peers, peer)) {
+        continue;
+      }
+
+      // the node at this address has a link already, whichever side has dialled it
+      Fingerprint atAddress = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
+      if (atAddress != null && links.isLinkedTo(atAddress)) {
         continue;
       }
 
@@ -498,8 +552,11 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
+      // over protocol 24 an outage closes the links within seconds and every dial in it fails
+      boolean keptForItsLink = links != null && peer.wasLinkedV24Recently(links.nanoTime());
       if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
-          && peer.ping != -1) {
+          && peer.ping != -1
+          && !keptForItsLink) {
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {

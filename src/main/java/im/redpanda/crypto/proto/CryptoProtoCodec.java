@@ -55,6 +55,34 @@ public final class CryptoProtoCodec {
     return fromProto(parse(SignatureBlock.parser(), SignatureBlock.getDescriptor(), bytes));
   }
 
+  public static ClientHello parseClientHello(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(ClientHello.parser(), ClientHello.getDescriptor(), bytes);
+  }
+
+  public static ServerHello parseServerHello(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(ServerHello.parser(), ServerHello.getDescriptor(), bytes);
+  }
+
+  public static PolicyOffer parsePolicyOffer(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(PolicyOffer.parser(), PolicyOffer.getDescriptor(), bytes);
+  }
+
+  public static Alert parseAlert(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Alert.parser(), Alert.getDescriptor(), bytes);
+  }
+
+  public static Identity parseIdentity(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Identity.parser(), Identity.getDescriptor(), bytes);
+  }
+
+  public static Verify parseVerify(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Verify.parser(), Verify.getDescriptor(), bytes);
+  }
+
+  public static Finished parseFinished(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Finished.parser(), Finished.getDescriptor(), bytes);
+  }
+
   /** The id of a {@code uint32} field (negative as a Java {@code int} means above 2^31). */
   public static AlgId algId(int wire) throws MalformedCryptoMessageException {
     return AlgId.readFrom(idBytes(wire));

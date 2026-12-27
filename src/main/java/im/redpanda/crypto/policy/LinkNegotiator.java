@@ -80,6 +80,16 @@ public final class LinkNegotiator {
     return SuiteSelector.stillAcceptable(selected.suite().id(), current, Layer.LINK);
   }
 
+  /** The registry name of the suite, for the log. */
+  public String name(NegotiatedSuite selected) {
+    return selected.suite().name();
+  }
+
+  /** Whether the suite is on its way out: still accepted, to be logged. */
+  public boolean isSunset(NegotiatedSuite selected, PolicyView current) {
+    return current.stateOf(selected.suite().id()).equals(SuiteState.SUNSET);
+  }
+
   private Optional<LinkSuite> overKem(SuiteId id) {
     return registry.link(id).filter(LinkSuite::usesKem);
   }
