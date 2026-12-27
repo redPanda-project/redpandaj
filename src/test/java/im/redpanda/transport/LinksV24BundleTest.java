@@ -240,6 +240,7 @@ class LinksV24BundleTest {
 
   @Test
   void aConnectionGets256BundlesADayAndAnAddress256AtOnceAndThenOneASecond() throws Exception {
+    nodes.freezeClock();
     Side node = nodes.side();
     LightClientV24 first = node.lightClient();
     Fingerprint own = node.fingerprint();

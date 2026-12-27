@@ -174,6 +174,11 @@ final class BundleNodesV24 implements AutoCloseable {
     return new Side();
   }
 
+  /** See {@link LinkTestNodes#freezeClock}. */
+  void freezeClock() {
+    nodes.freezeClock();
+  }
+
   void advance(Duration time) {
     nodes.advance(time);
   }

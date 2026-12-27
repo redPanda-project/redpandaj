@@ -70,6 +70,7 @@ class LinksV24UpdateTest {
   @BeforeEach
   void setUp() {
     fixture = new UpdateV24Fixture(directory);
+    nodes.freezeClock();
   }
 
   @AfterEach
