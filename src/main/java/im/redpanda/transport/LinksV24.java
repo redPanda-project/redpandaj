@@ -190,7 +190,7 @@ final class LinksV24 {
     BundleVerifier bundles =
         serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
-    this.addresses = new AddressBookV24(serverContext, nanoClock);
+    this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo);
     this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));

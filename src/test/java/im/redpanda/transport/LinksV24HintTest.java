@@ -189,6 +189,133 @@ class LinksV24HintTest {
   }
 
   @Test
+  void hintsTheSenderDoesNotAnswerInTimeDoNotCountAgainstIt() throws Exception {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    Side holder = nodes.side();
+    Side[] wanted = {nodes.side(), nodes.side(), nodes.side(), nodes.side()};
+    node.connect(holder);
+    for (Side one : wanted) {
+      one.connect(holder);
+    }
+    learn(node, wanted);
+    node.connect(sender);
+    List<Fingerprint> asked = answering(sender, any -> null);
+    // what others answer says nothing about the sender
+    List<Fingerprint> atHolder = answering(holder, any -> NONE);
+    List<PeerInfoProto> three = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      three.addAll(lie(wanted[i]));
+    }
+    deliver(sender, node, three);
+    await(() -> asked.size() == 3);
+    nodes.advance(BundleExchangeV24.ANSWER_DEADLINE);
+    exchange(node).tick(node.node.links.nanoTime());
+    settle(node, sender);
+    assertThat(atHolder).hasSize(3);
+
+    deliver(sender, node, lie(wanted[3]));
+
+    await(() -> asked.size() == 4);
+  }
+
+  @Test
+  void olderBundlesCountAgainstTheSenderUntilTheNextDay() throws Exception {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    Side[] wanted = {nodes.side(), nodes.side(), nodes.side(), nodes.side()};
+    for (Side one : wanted) {
+      node.connect(one);
+    }
+    learn(node, wanted);
+    for (Side one : wanted) {
+      node.linkTo(one).close("test");
+    }
+    await(() -> node.node.established().isEmpty());
+    node.connect(sender);
+    List<Fingerprint> asked =
+        answering(
+            sender,
+            any -> {
+              for (Side one : wanted) {
+                if (one.fingerprint().equals(any)) {
+                  return bundleOf(one);
+                }
+              }
+              return NONE;
+            });
+    for (Side one : wanted) {
+      deliver(sender, node, lie(one));
+      settle(node, sender);
+    }
+    assertThat(asked).hasSize(BundleExchangeV24.MAX_UNCONFIRMED);
+
+    nodes.advance(Duration.ofDays(1));
+    deliver(sender, node, lie(wanted[3]));
+    await(() -> asked.size() == BundleExchangeV24.MAX_UNCONFIRMED + 1);
+  }
+
+  @Test
+  void aSourceHasSixteenHintsADayThatNothingBearsOutOverAllItsConnections() throws Exception {
+    Side node = nodes.side();
+    Side wanted = nodes.side();
+    node.connect(wanted);
+    learn(node, wanted);
+    node.linkTo(wanted).close("test");
+    await(() -> node.node.established().isEmpty());
+    Side[] liars = new Side[6];
+    for (int i = 0; i < liars.length; i++) {
+      liars[i] = nodes.side();
+      node.connect(liars[i]);
+      answering(liars[i], any -> NONE);
+    }
+
+    for (Side liar : liars) {
+      for (int i = 0; i < BundleExchangeV24.MAX_UNCONFIRMED; i++) {
+        nodes.advance(BundleExchangeV24.REFETCH);
+        deliver(liar, node, lie(wanted));
+        settle(node, liar);
+      }
+    }
+
+    // every search asks its sender, whose empty answer counts on its link; 18 hints have been sent
+    int searched = 0;
+    for (Side liar : liars) {
+      searched += node.linkTo(liar).bundleState().unconfirmed;
+    }
+    assertThat(searched).isEqualTo(BundleExchangeV24.UNBORNE_PER_SOURCE);
+
+    nodes.advance(Duration.ofDays(1));
+    deliver(liars[5], node, lie(wanted));
+    settle(node, liars[5]);
+    assertThat(node.linkTo(liars[5]).bundleState().unconfirmed).isOne();
+  }
+
+  @Test
+  void aFalseHintDoesNotHoldBackTheTrueOneOfAnotherSender() throws Exception {
+    Side node = nodes.side();
+    Side liar = nodes.side();
+    Side honest = nodes.side();
+    Side wanted = nodes.side();
+    wanted.connect(honest);
+    node.connect(honest);
+    learn(node, wanted);
+    node.connect(liar);
+    answering(liar, any -> NONE);
+    AtomicReference<byte[]> held = new AtomicReference<>(NONE);
+    answering(honest, any -> held.get());
+    deliver(liar, node, lie(wanted));
+    settle(node, liar);
+
+    wanted.renew();
+    held.set(bundleOf(wanted));
+    deliver(
+        honest, node, List.of(entry("192.0.2.1", 1, wanted.fingerprint(), wanted.seq()).build()));
+
+    await(() -> node.heldSeq(wanted) == wanted.seq());
+  }
+
+  @Test
   void hintsSetOffSixtyFourRequestsOnAConnectionADay() throws Exception {
     Side node = nodes.side();
     Side sender = nodes.side();

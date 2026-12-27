@@ -96,6 +96,10 @@ class LinksV24PeerListTest {
     return side.node.context.getPeerList().getByAddress("127.0.0.1", port);
   }
 
+  private static long addresses(PeerList list) {
+    return list.snapshot().stream().filter(peer -> !(peer instanceof ServicePeerV24)).count();
+  }
+
   private static int closedPort() throws IOException {
     try (ServerSocket socket = new ServerSocket(0)) {
       return socket.getLocalPort();
@@ -219,7 +223,10 @@ class LinksV24PeerListTest {
             self(known.fingerprint(), Long.MAX_VALUE).build()));
 
     assertThat(exchange.openFetches()).isZero();
-    assertThat(node.node.context.getPeerList().getByAddress("192.0.2.1", 1)).isNotNull();
+    // the list has been read: four of the named addresses of one ip are taken
+    assertThat(node.node.context.getPeerList().snapshot())
+        .filteredOn(peer -> peer.ip.equals("192.0.2.1"))
+        .hasSize(AddressBookV24.NAMED_PER_SOURCE);
   }
 
   @Test
@@ -266,6 +273,29 @@ class LinksV24PeerListTest {
     deliver(liar, node, thousands);
     // two of them stand already: the address on a foreign port and 192.0.2.4
     assertThat(list.size()).isEqualTo(before + AddressBookV24.NAMED_PER_SENDER);
+  }
+
+  @Test
+  void deadAddressesAtTheStartOfAListDoNotHideTheOneBehindThem() {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    sender.connect(node);
+    PeerList list = node.node.context.getPeerList();
+    List<PeerInfoProto> entries = new ArrayList<>();
+    for (int i = 1; i <= 25; i++) {
+      entries.add(entry("192.0.2." + i, 9).build());
+    }
+    entries.add(entry("198.51.100.1", 9).build());
+
+    for (int round = 0; round < 50 && list.getByAddress("198.51.100.1", 9) == null; round++) {
+      deliver(sender, node, entries);
+      // as after their dials have failed
+      list.snapshot().stream()
+          .filter(peer -> peer.ip.startsWith("192."))
+          .forEach(list::removeExact);
+    }
+
+    assertThat(list.getByAddress("198.51.100.1", 9)).isNotNull();
   }
 
   @Test
@@ -316,7 +346,7 @@ class LinksV24PeerListTest {
     Side sender = nodes.side();
     sender.connect(node);
     PeerList list = node.node.context.getPeerList();
-    for (int i = 0; list.size() < Settings.MAX_PEERLIST_SIZE; i++) {
+    for (int i = 0; addresses(list) < Settings.MAX_PEERLIST_SIZE; i++) {
       list.add(new Peer("192.0.2.1", 1000 + i));
     }
     Peer exhausted = list.getByAddress("192.0.2.1", 1000);
@@ -324,10 +354,9 @@ class LinksV24PeerListTest {
 
     deliver(sender, node, List.of(entry("192.0.2.9", 1).build(), entry("192.0.2.9", 2).build()));
 
-    assertThat(list.getByAddress("192.0.2.9", 1)).isNotNull();
-    assertThat(list.getByAddress("192.0.2.9", 2)).isNull();
+    assertThat(list.snapshot()).filteredOn(peer -> peer.ip.equals("192.0.2.9")).hasSize(1);
     assertThat(list.snapshot()).doesNotContain(exhausted);
-    assertThat(list.size()).isEqualTo(Settings.MAX_PEERLIST_SIZE);
+    assertThat(addresses(list)).isEqualTo(Settings.MAX_PEERLIST_SIZE);
   }
 
   @Test

@@ -46,9 +46,12 @@ import org.apache.logging.log4j.Logger;
  * <p><b>Hints.</b> A peer list that names a higher {@code seq} than the highest one known of an
  * identity makes the node ask for it ({@link #hinted}). The identity itself is asked at once, and
  * nobody else, at most once in {@link #SELF_REFETCH} per connection; on the word of others it is
- * once in {@link #REFETCH} per identity. A hint no answer bears out counts against its sender:
- * after {@link #MAX_UNCONFIRMED} in a row its hints are ignored on that connection. A connection
- * carries at most {@link #HINT_REQUESTS} requests a day that hints have set off.
+ * once in {@link #REFETCH} per identity and sender of the hint. A timely answer of the sender
+ * itself that contradicts its hint, empty or older, counts against it: after {@link
+ * #MAX_UNCONFIRMED} in a row within a day its hints are ignored on that connection. A source
+ * address has at most {@link #UNBORNE_PER_SOURCE} searches a day on hints that no bundle bears out,
+ * over all its connections. A connection carries at most {@link #HINT_REQUESTS} requests a day that
+ * hints have set off.
  *
  * <p>All times come from the clock of the links. The state is guarded by this object; nothing is
  * sent, verified or completed under it.
@@ -73,8 +76,11 @@ final class BundleExchangeV24 {
   /** How long until a connection is asked again on the word of the node itself. */
   static final Duration SELF_REFETCH = Duration.ofMinutes(1);
 
-  /** Hints of one sender in a row that nothing has borne out; also its hints open at once. */
+  /** Hints of one sender in a row that it has contradicted; also its hints open at once. */
   static final int MAX_UNCONFIRMED = 3;
+
+  /** Searches within a day on hints of one source that no bundle bears out, open ones too. */
+  static final int UNBORNE_PER_SOURCE = 16;
 
   /** Requests on one connection within a day that hints have set off. */
   static final int HINT_REQUESTS = 64;
@@ -116,6 +122,11 @@ final class BundleExchangeV24 {
     /** Only hints have asked for it so far. */
     private boolean hint;
 
+    /** The link whose hint has started the search, or null, and the {@code seq} it has named. */
+    private LinkV24 hinter;
+
+    private long hinted;
+
     /** A verified bundle that does not end the search. */
     private volatile VerifiedBundle seen;
 
@@ -140,11 +151,29 @@ final class BundleExchangeV24 {
   private final Map<Fingerprint, Fetch> fetches = new HashMap<>();
   private boolean stopped;
 
-  /** The last fetch on the word of others per identity, the oldest first out. */
-  private final Map<Fingerprint, Long> hintedNanos =
+  /** A hint of one node about another. */
+  private record Hint(Fingerprint identity, Fingerprint sender) {}
+
+  /** The searches of one source that count, since when. Guarded by the exchange. */
+  private static final class Unborne {
+    private long sinceNanos;
+    private int count;
+  }
+
+  /** Per source of hints, the oldest first out. */
+  private final Map<InetAddress, Unborne> unborne =
       new LinkedHashMap<>() {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Fingerprint, Long> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<InetAddress, Unborne> eldest) {
+          return size() > SOURCES;
+        }
+      };
+
+  /** The last fetch on the word of others per identity and sender, the oldest first out. */
+  private final Map<Hint, Long> hintedNanos =
+      new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Hint, Long> eldest) {
           return size() > REMEMBERED;
         }
       };
@@ -192,10 +221,13 @@ final class BundleExchangeV24 {
         .orElse(NONE);
   }
 
+  private static InetAddress addressOf(LinkV24 link) {
+    return link.address() != null ? link.address() : link.channel().socket().getInetAddress();
+  }
+
   /** Counts one delivered bundle, unless the link or its source has had its share. */
   private boolean allowed(LinkV24 link) {
-    InetAddress source =
-        link.address() != null ? link.address() : link.channel().socket().getInetAddress();
+    InetAddress source = addressOf(link);
     State state = link.bundleState();
     synchronized (this) {
       roll(state);
@@ -217,6 +249,7 @@ final class BundleExchangeV24 {
       state.delivered = 0;
       state.hintRequests = 0;
       state.failed = 0;
+      state.unconfirmed = 0;
     }
   }
 
@@ -271,11 +304,22 @@ final class BundleExchangeV24 {
     boolean itself = fingerprint.equals(from.node());
     List<LinkV24> candidates = itself ? List.of(from) : candidates(fingerprint, from);
     State sender = from.bundleState();
+    InetAddress address = addressOf(from);
+    if (address == null) {
+      return;
+    }
+    Hint hint = new Hint(fingerprint, from.node());
     Fetch fetch;
     LinkV24 first;
+    Unborne source;
+    long window;
     synchronized (this) {
       long now = links.nanoTime();
+      roll(sender);
+      source = unborneOf(AddressBookV24.sourceOf(address), now);
+      window = source.sinceNanos;
       if (stopped
+          || source.count >= UNBORNE_PER_SOURCE
           || sender.unconfirmed + sender.pending >= MAX_UNCONFIRMED
           || fetches.containsKey(fingerprint)) {
         return;
@@ -285,12 +329,14 @@ final class BundleExchangeV24 {
           return;
         }
       } else {
-        Long last = hintedNanos.get(fingerprint);
+        Long last = hintedNanos.get(hint);
         if (last != null && now - last < REFETCH.toNanos()) {
           return;
         }
       }
       fetch = new Fetch(fingerprint, known, true, candidates);
+      fetch.hinter = from;
+      fetch.hinted = seq;
       fetches.put(fingerprint, fetch);
       first = advance(fetch);
       // only a request that is sent counts: without a link to ask, the next list tries again
@@ -298,25 +344,47 @@ final class BundleExchangeV24 {
         return;
       }
       sender.pending++;
+      source.count++;
       if (itself) {
         sender.selfAsked = true;
         sender.selfAskedNanos = now;
       } else {
         // removed first, so that it becomes the youngest
-        hintedNanos.remove(fingerprint);
-        hintedNanos.put(fingerprint, now);
+        hintedNanos.remove(hint);
+        hintedNanos.put(hint, now);
       }
     }
-    fetch.result.thenAccept(found -> judge(sender, found, seq));
+    fetch.result.thenAccept(found -> judge(sender, source, window, found, seq));
     proceed(fetch, first);
   }
 
-  private synchronized void judge(State sender, Optional<VerifiedBundle> found, long hinted) {
+  /** Holds the lock of this object. */
+  private Unborne unborneOf(InetAddress address, long now) {
+    Unborne source = unborne.get(address);
+    if (source == null || now - source.sinceNanos >= DAY_NANOS) {
+      source = new Unborne();
+      source.sinceNanos = now;
+      unborne.put(address, source);
+    }
+    return source;
+  }
+
+  /** A search on a hint has ended: one that is borne out costs its sender nothing. */
+  private synchronized void judge(
+      State sender, Unborne source, long window, Optional<VerifiedBundle> found, long hinted) {
     sender.pending--;
     if (found.filter(bundle -> bundle.content().seq() >= hinted).isPresent()) {
       sender.unconfirmed = 0;
-    } else {
-      sender.unconfirmed++;
+      if (source.sinceNanos == window) {
+        source.count--;
+      }
+    }
+  }
+
+  /** The node on this link has answered that it has no bundle, or an older one. */
+  private synchronized void contradicted(Fetch fetch, LinkV24 link) {
+    if (link == fetch.hinter) {
+      link.bundleState().unconfirmed++;
     }
   }
 
@@ -427,16 +495,23 @@ final class BundleExchangeV24 {
 
   private Optional<VerifiedBundle> verified(Fetch fetch, LinkV24 link, byte[] signedBundle) {
     if (signedBundle.length == 0) {
+      contradicted(fetch, link);
       return Optional.empty();
     }
     try {
       VerifiedBundle bundle = bundles.verify(signedBundle, fetch.fingerprint);
+      if (bundle.content().seq() < fetch.hinted) {
+        contradicted(fetch, link);
+      }
       if (bundle.content().seq() > fetch.above) {
         return Optional.of(bundle);
       }
       fetch.seen = bundle;
       return Optional.empty();
     } catch (BundleException e) {
+      if (e.reason() == BundleException.Reason.SEQ_NOT_HIGHER) {
+        contradicted(fetch, link);
+      }
       // the one rejection that has cost a full verification
       if (e.reason() == BundleException.Reason.ANCHOR_SIGNATURE) {
         synchronized (this) {
