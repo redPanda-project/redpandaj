@@ -477,49 +477,44 @@ public class ConnectionReaderThread implements Runnable {
         return read;
       }
 
-      if (peer.readBuffer == null) {
-        peer.readBuffer = ByteBufferPool.borrowObject(myReaderBuffer.position());
-        if (peer.readBuffer == null) {
-          // TD186 (same class as the guarded sites in ConnectionHandler): without a plaintext
-          // buffer decryptInputData() below NPEs on readBuffer.remaining(). The ciphertext in
-          // myReaderBuffer has to go: leaving it would prefix it onto the bytes of the next peer
-          // this reader thread services (see assertReaderBufferReadyForNextRead), and dropping it
-          // silently desyncs the GCM receive counter of this connection -- so disconnect.
-          myReaderBuffer.clear();
-          peer.disconnect("no plaintext buffer available from the ByteBufferPool");
-          return read;
-        }
-      }
-
-      // Decrypt all bytes from myReaderBuffer (ciphertext) to peer.readBuffer (plaintext).
-      // decryptInputData() takes the same lock (reentrant) and may grow the buffer: it returns
-      // the old, too-small instance to the ByteBufferPool and stores a larger one in
-      // peer.readBuffer, so the field must only be read AFTER decrypting (REDPANDAJ-2DT/2DV).
-      long decryptStartNanos = System.nanoTime();
       try {
+        if (peer.readBuffer == null) {
+          peer.readBuffer = ByteBufferPool.borrowObject(myReaderBuffer.position());
+          if (peer.readBuffer == null) {
+            // TD186 (same class as the guarded sites in ConnectionHandler): without a plaintext
+            // buffer decryptInputData() below NPEs on readBuffer.remaining(). The ciphertext in
+            // myReaderBuffer has to go: leaving it would prefix it onto the bytes of the next peer
+            // this reader thread services (see assertReaderBufferReadyForNextRead), and dropping
+            // it silently desyncs the GCM receive counter of this connection -- so disconnect.
+            myReaderBuffer.clear();
+            peer.disconnect("no plaintext buffer available from the ByteBufferPool");
+            return read;
+          }
+        }
+
+        // Decrypt all bytes from myReaderBuffer (ciphertext) to peer.readBuffer (plaintext).
+        // decryptInputData() takes the same lock (reentrant) and may grow the buffer: it returns
+        // the old, too-small instance to the ByteBufferPool and stores a larger one in
+        // peer.readBuffer, so the field must only be read AFTER decrypting (REDPANDAJ-2DT/2DV).
+        long decryptStartNanos = System.nanoTime();
         try {
           peer.decryptInputData(myReaderBuffer);
         } finally {
           // stopped before the error handling below, which closes the connection
           lastDecryptNanos = System.nanoTime() - decryptStartNanos;
         }
-      } catch (PeerProtocolException e) {
-        // decryptInputData() only compact()s myReaderBuffer (position -> 0) on success. A thrown
-        // PeerProtocolException (bad GCM frame length/nonce/tag, see GcmFramedStreams#decrypt)
-        // still leaves it dirty: the framed cipher drains myReaderBuffer completely into its own
-        // internal frame-reassembly buffer (appendToInbound) *before* it can ever throw, so what
-        // is left behind is position == limit (remaining() == 0, but position != 0), not a clean
-        // "ready for the next read" state. myReaderBuffer is a per-reader-thread scratch field
-        // this ConnectionReaderThread reuses across every future Peer it services (see run()'s poll
-        // loop), so left uncleared it would starve every subsequent read on this thread
-        // (remaining() == 0 forever, channel.read() always returns 0) and, combined with the
-        // tightened invariant guard below, could disconnect a later, unrelated peer for THIS
-        // peer's corruption. Clear it here, at the actual source of the dirty state, instead of
-        // relying on the invariant guard further down to notice (TD009 / T53 review follow-up).
+      } catch (Throwable e) {
+        // decryptInputData() only compact()s myReaderBuffer (position -> 0) on success. After a
+        // throw it is dirty: the framed cipher drains it into its own frame-reassembly buffer
+        // (appendToInbound) before it can fail, leaving position == limit, and an earlier failure
+        // leaves it flipped. It is a per-reader-thread scratch field reused for every peer this
+        // thread services (see run()), so left uncleared it would starve or shorten the following
+        // reads. Clear it here, at the source (TD009 / T53).
         myReaderBuffer.clear();
-        // Only the connection the bytes were read from: still under writeBufferLock, so no other
-        // connection can be swapped in between this check and the disconnect.
-        peer.disconnectIfCurrent(channel, "PeerProtocolException");
+        // The bytes are lost, so the connection cannot be used any further. Only the one they were
+        // read from: still under writeBufferLock, so no other connection can be swapped in between
+        // this check and the disconnect. disconnect() returns peer.readBuffer to the pool.
+        peer.disconnectIfCurrent(channel, e.getClass().getSimpleName());
         throw e;
       }
 
@@ -586,8 +581,7 @@ public class ConnectionReaderThread implements Runnable {
    * {@link Peer#decryptInputData} ends in {@code ByteBuffer.compact()}, which always resets
    * position to 0 ({@link GcmFramedStreams#decrypt} drains {@code myReaderBuffer} into its own
    * {@code inbound} reassembly buffer unconditionally, before it can ever throw — see {@code
-   * appendToInbound}). The one path that used to leave it dirty (a thrown {@link
-   * PeerProtocolException} from a bad frame/tag) is now cleared at the throw site in {@link
+   * appendToInbound}). A decrypt that throws is cleared at the throw site in {@link
    * #readConnection}. No live path is known to reach this branch any more; it is kept as a
    * defensive invariant guard against future decrypt paths, not because one currently exists.
    *
