@@ -1883,6 +1883,12 @@ class PolicyVectorsTest {
         PolicyDecision.TOO_LARGE,
         "40961 bytes that do not parse",
         next.append(filled(c.maxSize() + 1 - next.bytes().length, 0x7f)));
+    c.early(
+        "envelope-varint-tenth-byte-continued",
+        PolicyDecision.MALFORMED,
+        "the unknown field 15 with a varint whose tenth byte has the continuation bit and nothing"
+            + " behind it",
+        next.append(HEX.parseHex("78" + "80".repeat(9) + "81")));
   }
 
   private static byte[] filled(int length, int value) {
