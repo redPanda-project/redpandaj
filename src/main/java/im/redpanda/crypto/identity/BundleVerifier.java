@@ -263,6 +263,33 @@ public final class BundleVerifier {
     return Optional.of(cached);
   }
 
+  /**
+   * {@link #find} without counting as a use: it changes neither which bundle is evicted next nor
+   * what is kept of an identity.
+   */
+  public Optional<VerifiedBundle> peek(Fingerprint fingerprint) {
+    VerifiedBundle cached = null;
+    synchronized (this) {
+      // a get() would reorder this access-ordered map, a walk over its values does not
+      for (VerifiedBundle verified : cache.values()) {
+        if (verified.fingerprint().equals(fingerprint)) {
+          cached = verified;
+          break;
+        }
+      }
+    }
+    return Optional.ofNullable(cached).filter(this::isAcceptable);
+  }
+
+  /**
+   * The highest {@code seq} still remembered of this identity, whether or not its bundle is
+   * acceptable now or its bytes are cached; 0 if nothing is remembered.
+   */
+  public synchronized long knownSeq(Fingerprint fingerprint) {
+    Known entry = known.get(fingerprint);
+    return entry == null ? 0 : entry.seq;
+  }
+
   /** What is known about other identities now, for a {@link BundleCacheStore}. */
   public synchronized BundleCacheSnapshot snapshot() {
     List<BundleCacheSnapshot.Entry> entries = new ArrayList<>();

@@ -53,7 +53,7 @@ public class OutboundHandler extends Thread {
   static boolean claimForDial(final Peer peer) {
     peer.getWriteBufferLock().lock();
     try {
-      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null) {
+      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null || peer.droppedV24) {
         return false;
       }
       peer.retries++;
@@ -93,11 +93,11 @@ public class OutboundHandler extends Thread {
    *
    * @param attempts what the counter stood at when the dial succeeded
    */
-  static void countFailedDial(Peer peer, int attempts) {
+  static void countFailedDial(Peer peer, int attempts, long now) {
     peer.getWriteBufferLock().lock();
     try {
       peer.retries = Math.max(peer.retries, Math.max(1, attempts));
-      peer.faultAttempts = peer.retries;
+      peer.foundAtFaultV24(peer.retries, now);
     } finally {
       peer.getWriteBufferLock().unlock();
     }
@@ -128,6 +128,9 @@ public class OutboundHandler extends Thread {
       }
       // the known node's count starts anew with every dial that connects, also one that was at
       // fault afterwards
+      if (links != null) {
+        peer.fadeFaultsV24(links.nanoTime());
+      }
       if (peer.faultAttempts > 0) {
         peer.retries = Math.max(peer.retries, peer.faultAttempts + 1);
       }
@@ -321,11 +324,12 @@ public class OutboundHandler extends Thread {
   }
 
   /**
-   * @param ipv6Port whether the port behind a bracketed IPv6 address counts, as protocol 24 reads
-   *     it; without it such a seed has the default port
+   * @param protocol24 whether the port behind a bracketed IPv6 address counts, which without it
+   *     such a seed does not have, and whether an address is stored in the form of {@link
+   *     AddressBookV24#normalize}
    */
   static boolean addKnownNodes(
-      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean ipv6Port) {
+      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean protocol24) {
     boolean allResolved = true;
     // No lock around the loop (T115): PeerList.add() takes the write lock itself and is atomic
     // per peer, which is all this needs — the seeds are independent and a concurrent add of the
@@ -336,10 +340,10 @@ public class OutboundHandler extends Thread {
         String[] split = hostport.split("]");
         String ipv6 = split[0].substring(1);
         int port =
-            ipv6Port && split.length > 1
+            protocol24 && split.length > 1
                 ? Integer.parseInt(split[1].substring(1))
                 : SeedPins.DEFAULT_IPV6_SEED_PORT;
-        peerList.add(new Peer(ipv6, port));
+        peerList.add(new Peer(protocol24 ? AddressBookV24.normalize(ipv6) : ipv6, port));
         continue;
       }
 
@@ -358,7 +362,7 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
-      peerList.add(new Peer(ip, port));
+      peerList.add(new Peer(protocol24 ? AddressBookV24.normalize(ip) : ip, port));
     }
     return allResolved;
   }
@@ -563,6 +567,12 @@ public class OutboundHandler extends Thread {
       }
 
       if (peer.isConnected()) {
+        continue;
+      }
+
+      // an address found to be this node's own, configured again meanwhile
+      if (links != null && links.addresses().isOwn(peer.ip, peer.port)) {
+        peersToRemove.add(peer);
         continue;
       }
 

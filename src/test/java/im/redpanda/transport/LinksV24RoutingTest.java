@@ -61,7 +61,10 @@ class LinksV24RoutingTest {
   }
 
   private Node node(TestSpeakers.Node identity) {
-    Settings24 settings = new Settings24();
+    return node(identity, new Settings24());
+  }
+
+  private Node node(TestSpeakers.Node identity, Settings24 settings) {
     settings.own = identity;
     Node node = nodes.node(settings);
     OutboundService mailboxes = new OutboundService(OutboundStore.inMemory());
@@ -378,6 +381,80 @@ class LinksV24RoutingTest {
       assertThat(answers.getItemsCount()).isOne();
       assertThat(RoutingAck.parseFrom(answers.getItems(0).getPayload()).getStatus())
           .isEqualTo(RoutingAckSender.STATUS_HANDLE_EXPIRED);
+    }
+  }
+
+  /** Faster than the line to the other node takes them: what has no room is dropped and told. */
+  @Test
+  void depositsForASlowNeighbourAreStoredOrAnsweredAndTheLinkStays() throws Exception {
+    Settings24 narrow = new Settings24();
+    narrow.sendBuffer = 4096;
+    Node a = node(nodes.speakers.node(), narrow);
+    Node b = node(nodes.speakers.node());
+    try (TestRelay relay = new TestRelay(a.port)) {
+      relay.slowFromTarget(1_000_000);
+      Peer toA = new Peer("127.0.0.1", relay.port());
+      b.context.getPeerList().add(toA);
+      b.redial(toA);
+      b.awaitDialed(toA);
+      integrate(a, b);
+      integrate(b, a);
+      LinkV24 link = a.awaitLink();
+      try (LightClientV24 receiver = client(b);
+          LightClientV24 acks = client(a);
+          LightClientV24 sender = client(a)) {
+        assertThat(receiver.register()).isEqualTo(Status.OK);
+        assertThat(acks.register()).isEqualTo(Status.OK);
+        awaitAnnouncement(a, receiver.ohId());
+        awaitAnnouncement(b, acks.ohId());
+        ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+        long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count();
+        int deposits = 12;
+
+        for (int i = 0; i < deposits; i++) {
+          sender.send(
+              CommandV24.FLASCHENPOST_PUT,
+              FlaschenpostPut.newBuilder()
+                  .setOhId(receiver.ohId().toByteString())
+                  .setContent(ByteString.copyFrom(new byte[60_000]))
+                  .setReturnPath(ByteString.copyFrom(returnPath.serialize()))
+                  .build()
+                  .toByteArray());
+        }
+
+        List<MailItem> answers = new ArrayList<>();
+        await(
+            () -> {
+              try {
+                answers.clear();
+                answers.addAll(acks.fetch(250, 0).getItemsList());
+              } catch (Exception e) {
+                throw new AssertionError(e);
+              }
+              return answers.size() >= deposits || !link.isEstablished();
+            });
+        assertThat(link.isEstablished()).isTrue();
+        assertThat(answers).hasSize(deposits);
+        List<Integer> statuses = new ArrayList<>();
+        for (MailItem answer : answers) {
+          statuses.add(RoutingAck.parseFrom(answer.getPayload()).getStatus());
+        }
+        long stored = statuses.stream().filter(s -> s == RoutingAckSender.STATUS_STORED).count();
+        long expired =
+            statuses.stream().filter(s -> s == RoutingAckSender.STATUS_HANDLE_EXPIRED).count();
+        assertThat(stored).isPositive();
+        assertThat(expired).isPositive();
+        assertThat(stored + expired).isEqualTo(deposits);
+        assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count() - dropped).isEqualTo(expired);
+        int fetched = 0;
+        long cursor = 0;
+        FetchResponse page;
+        while ((page = receiver.fetch(250, cursor)).getItemsCount() > 0) {
+          fetched += page.getItemsCount();
+          cursor = page.getNextCursor();
+        }
+        assertThat(fetched).isEqualTo((int) stored);
+      }
     }
   }
 

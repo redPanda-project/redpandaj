@@ -14,11 +14,15 @@ import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.identity.NodeId;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.Settings24;
+import im.redpanda.transport.v24.BundleCodecV24;
+import im.redpanda.transport.v24.CommandV24;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 
 /**
  * Nodes wired as in operation, with a crypto policy, a bundle verifier and an identity of their
@@ -140,6 +144,30 @@ final class BundleNodesV24 implements AutoCloseable {
                   && node.established().stream().allMatch(link -> link.answerPeer() != null));
       return client;
     }
+  }
+
+  /** The key bundle requests a node gets, answered with what {@code answers} gives, if anything. */
+  static List<Fingerprint> answering(Side side, Function<Fingerprint, byte[]> answers) {
+    List<Fingerprint> requests = new CopyOnWriteArrayList<>();
+    side.node
+        .links
+        .commands()
+        .register(
+            CommandV24.KEY_BUNDLE_REQUEST,
+            null,
+            request -> {
+              Fingerprint wanted = BundleCodecV24.decodeRequest(request.body());
+              requests.add(wanted);
+              byte[] answer = answers.apply(wanted);
+              if (answer != null) {
+                request
+                    .link()
+                    .send(
+                        CommandV24.KEY_BUNDLE_ANSWER.type(),
+                        BundleCodecV24.encodeAnswer(wanted, answer));
+              }
+            });
+    return requests;
   }
 
   Side side() {

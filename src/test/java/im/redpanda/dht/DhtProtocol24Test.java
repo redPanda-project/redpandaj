@@ -9,9 +9,11 @@ import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.transport.Peer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 /** The DHT of a node with protocol 24. */
@@ -53,6 +55,15 @@ class DhtProtocol24Test {
 
   /** A node with a link: a new {@link Peer} for every link of the same node. */
   private static Peer linked(NodeId id, boolean integrated, List<Byte> sent) {
+    return linked(id, integrated, null, sent);
+  }
+
+  /** An integrated one that takes no frame for the jobs while {@code busy}. */
+  private static Peer linked(NodeId id, AtomicBoolean busy, List<Byte> sent) {
+    return linked(id, true, busy, sent);
+  }
+
+  private static Peer linked(NodeId id, boolean integrated, AtomicBoolean busy, List<Byte> sent) {
     Peer peer =
         new Peer("127.0.0.1", 1, id) {
           @Override
@@ -67,7 +78,7 @@ class DhtProtocol24Test {
 
           @Override
           public boolean tryEnqueueFrame(byte command, byte[] payload, long time, TimeUnit unit) {
-            return sent.add(command);
+            return (busy == null || !busy.get()) && sent.add(command);
           }
         };
     peer.setConnected(true);
@@ -99,6 +110,83 @@ class DhtProtocol24Test {
 
     assertThat(first).isEmpty();
     assertThat(second).containsExactly(Command.KADEMLIA_STORE);
+  }
+
+  @Test
+  void aNodeThatHasTheRecordIsNotSentItAgainOverItsNewLink() {
+    ServerContext serverContext = ServerContext.buildDefaultServerContext();
+    serverContext.setProtocol24(true);
+    NodeId node = NodeId.generateWithSimpleKey();
+    List<Byte> first = new CopyOnWriteArrayList<>();
+    List<Byte> second = new CopyOnWriteArrayList<>();
+    Peer before = linked(node, true, first);
+    serverContext.getPeerList().add(before);
+    KademliaInsertJob insert = new KademliaInsertJob(serverContext, record());
+    insert.init();
+    insert.work();
+    insert.ack(before);
+
+    serverContext.getPeerList().removeExact(before);
+    before.setConnected(false);
+    serverContext.getPeerList().add(linked(node, true, second));
+    insert.work();
+
+    assertThat(first).containsExactly(Command.KADEMLIA_STORE);
+    assertThat(second).isEmpty();
+  }
+
+  @Test
+  void aStoreWaitsForABusyNearestNodeAndDoesNotGoToFartherOnesInstead() {
+    ServerContext serverContext = ServerContext.buildDefaultServerContext();
+    serverContext.setProtocol24(true);
+    KadContent content = record();
+    AtomicBoolean busy = new AtomicBoolean(true);
+    List<List<Byte>> sent = new ArrayList<>();
+    List<Peer> ranked = new ArrayList<>();
+    for (int rank = 0; rank < 3; rank++) {
+      List<Byte> frames = new CopyOnWriteArrayList<>();
+      sent.add(frames);
+      // the id of the record with the last byte changed: the nearer, the smaller the change
+      byte[] id = content.getId().getBytes().clone();
+      id[id.length - 1] ^= (byte) (rank + 1);
+      ranked.add(linked(new NodeId(new KademliaId(id)), rank == 0 ? busy : null, frames));
+      serverContext.getPeerList().add(ranked.get(rank));
+    }
+    AtomicBoolean ended = new AtomicBoolean();
+    KademliaInsertJob insert =
+        new KademliaInsertJob(serverContext, content) {
+          @Override
+          public void done() {
+            ended.set(true);
+          }
+        };
+    insert.init();
+
+    insert.work();
+    insert.work();
+
+    assertThat(sent.get(0)).isEmpty();
+    assertThat(sent.get(1)).hasSize(1);
+    assertThat(sent.get(2)).isEmpty();
+
+    // also with two confirmations of others it does not end without the nearest
+    insert.ack(ranked.get(1));
+    insert.ack(ranked.get(2));
+    insert.work();
+    assertThat(ended).isFalse();
+    busy.set(false);
+    insert.work();
+
+    assertThat(sent.get(0)).hasSize(1);
+    assertThat(sent.get(2)).isEmpty();
+    assertThat(ended).isTrue();
+  }
+
+  private static KadContent record() {
+    NodeId author = NodeId.generateWithSimpleKey();
+    KadContent content = new KadContent(author.exportPublic(), new byte[1]);
+    content.signWith(author);
+    return content;
   }
 
   @Test

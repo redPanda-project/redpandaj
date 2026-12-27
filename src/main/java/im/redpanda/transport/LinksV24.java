@@ -125,6 +125,8 @@ final class LinksV24 {
   private final PeerListExchangeV24 peerLists;
   private final UpdateExchangeV24 updates;
 
+  private final AddressBookV24 addresses;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -191,7 +193,8 @@ final class LinksV24 {
     BundleVerifier bundles =
         serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
-    this.peerLists = new PeerListExchangeV24(serverContext, this, bundles, bundleExchange);
+    this.addresses = new AddressBookV24(serverContext, nanoClock);
+    this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
     this.updates = new UpdateExchangeV24(serverContext, this::nanoTime);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
@@ -558,6 +561,10 @@ final class LinksV24 {
       timer.shutdownNow();
     }
     links.forEach(link -> link.close("node stops"));
+    // without the timer nothing moves an open search on
+    if (bundleExchange != null) {
+      bundleExchange.stop();
+    }
     workers.shutdown();
     ownWorkers.shutdown();
     clientWorkers.shutdown();
@@ -665,6 +672,10 @@ final class LinksV24 {
     return peerLists;
   }
 
+  AddressBookV24 addresses() {
+    return addresses;
+  }
+
   /** Null without a crypto policy. */
   BundleExchangeV24 bundleExchange() {
     return bundleExchange;
@@ -688,12 +699,15 @@ final class LinksV24 {
     if (link.isDialer()) {
       // such a link does not keep its address in the list
       link.markAtFault();
-      link.dialedPeer().forgetLinkedV24();
-      OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts());
+      OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts(), nanoTime());
     } else {
       failedHandshake(link);
     }
     link.close("delivered a policy that is at fault");
+    if (link.isDialer()) {
+      // the link may have ended before the fault was found
+      link.dialedPeer().forgetLinkedV24();
+    }
   }
 
   ServicePeersV24 servicePeers() {
@@ -868,6 +882,7 @@ final class LinksV24 {
 
   /** Drops a peer whose address led back to this node. */
   void forget(Peer peer) {
+    addresses.ownAddress(peer.ip, peer.port);
     serverContext.getPeerList().removeExact(peer);
   }
 

@@ -183,6 +183,7 @@ public final class OhForwarder {
       return;
     }
     log.debug("OH host resolution failed, dropping forwarded deposit");
+    RoutingDrops.FORWARD_HOST_UNKNOWN.record(serverContext);
     if (deposit.ackPath() != null) {
       RoutingAckSender.send(
           serverContext, deposit.ackPath(), RoutingAckSender.STATUS_HANDLE_EXPIRED);
@@ -269,17 +270,23 @@ public final class OhForwarder {
     }
     Peer nextPeer = selectNextPeerForDeposit(serverContext, targetNodeId, deposit.from());
     if (nextPeer != null) {
-      GMParser.sendFpToPeer(
-          nextPeer,
-          deposit.content(),
-          deposit.ohId(),
-          deposit.hopCount() + 1,
-          deposit.sessionTag(),
-          deposit.returnPath());
-      return;
+      boolean queued =
+          GMParser.sendFpToPeer(
+              nextPeer,
+              deposit.content(),
+              deposit.ohId(),
+              deposit.hopCount() + 1,
+              deposit.sessionTag(),
+              deposit.returnPath());
+      // protocol 23 drops without an answer
+      if (queued || !serverContext.isProtocol24()) {
+        return;
+      }
+      RoutingDrops.FORWARD_NOT_QUEUED.record(serverContext);
+    } else {
+      RoutingDrops.FORWARD_NO_ROUTE.record(serverContext);
     }
-    RoutingDrops.FORWARD_NO_ROUTE.record(serverContext);
-    // Resolved the host node but found no usable next hop: another async drop after the caller
+    // Resolved the host node but could not pass the deposit on: another async drop after the caller
     // already answered OK. Ack HANDLE_EXPIRED (best available status) so the sender does not wait
     // out its timeout. This runs only on the resolve-SUCCESS branch, mutually exclusive with the
     // resolve-failure ack in onResolveFailed, so still exactly one ack per packet.
@@ -354,7 +361,8 @@ public final class OhForwarder {
     PeerList peerList = serverContext.getPeerList();
 
     Peer direct = peerList.get(targetNodeId);
-    if (direct != null && direct.isConnected()) {
+    // a deposit of protocol 24 does not go back to where it came from, not even to its target
+    if (direct != null && direct.isConnected() && !(boundedByHops && targetNodeId.equals(from))) {
       return direct;
     }
 
