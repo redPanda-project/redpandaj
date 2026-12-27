@@ -197,6 +197,10 @@ public final class OwnIdentity {
   private Optional<String> refreshLocked() throws GeneralSecurityException {
     OwnBundlePolicy.Demand demand = policy == null ? null : policy.current();
     IdentityState read = state != null ? state : store.load().orElse(null);
+    if (published == null && read != null) {
+      // before any key is created, so that a failing write does not leave the node without it
+      publishStored(read);
+    }
     BundleContent present = present(read);
     SignatureSet set = signatureSet(demand, present);
     if (keys == null || !keys.set().equals(set)) {
@@ -206,9 +210,6 @@ public final class OwnIdentity {
 
     IdentitySpeaker speaking = published;
     VerifiedBundle stored = speaking == null ? null : speaking.bundle();
-    if (stored == null) {
-      stored = publishStored().orElse(null);
-    }
     long now = clock.unixSeconds();
     boolean newPolicy = demand != null && demand.policy() != followedPolicy;
     if (!newPolicy && stored != null && !isDue(stored.content(), keys, suites, now)) {
@@ -316,29 +317,34 @@ public final class OwnIdentity {
    * Publishes the stored bundle if it verifies and is made of keys of this state, also if it is not
    * what would be signed now.
    */
-  private Optional<VerifiedBundle> publishStored() throws StoreException {
-    VerifiedBundle bundle = verified(state.signedBundle()).orElse(null);
+  private void publishStored(IdentityState from) throws StoreException {
+    VerifiedBundle bundle = verified(from.signedBundle()).orElse(null);
     if (bundle == null) {
-      return Optional.empty();
+      return;
     }
     BundleContent content = bundle.content();
     Optional<SignatureSet> set = setOf(content.sigKeys());
     if (set.isEmpty()) {
-      return Optional.empty();
+      return;
     }
     for (SignatureSet.Member member : set.get().members()) {
-      if (find(state.sigKeys(), member.algId()) == null) {
-        return Optional.empty();
+      if (find(from.sigKeys(), member.algId()) == null) {
+        return;
       }
     }
-    Keys own = set.get().equals(keys.set()) ? keys : keys(state, set.get());
+    for (DiffieHellman port : kemPorts()) {
+      // such a bundle lacks a key of this build and is replaced
+      if (find(from.kemKeys(), port.algId()) == null) {
+        return;
+      }
+    }
+    Keys own = keys(from, set.get());
     if (!content.anchor().fingerprint().equals(own.anchor().fingerprint())
         || !content.sigKeys().equals(own.sigKeys())
         || !content.kemKeys().equals(own.kemKeys())) {
-      return Optional.empty();
+      return;
     }
     publish(bundle, own);
-    return Optional.of(bundle);
   }
 
   /**
