@@ -466,7 +466,7 @@ class OwnIdentityStartupTest {
             new BundleCacheStore() {
               @Override
               public BundleCacheSnapshot load() {
-                throw new OutOfMemoryError("too much");
+                throw new StackOverflowError("too deep");
               }
 
               @Override
