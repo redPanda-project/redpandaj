@@ -37,13 +37,20 @@ fi
 cp=$(<.t/cp)
 jvm=(-Xmx384m -XX:+UseSerialGC -XX:TieredStopAtLevel=1)
 rm -f .t/selected .t/result
-java "${jvm[@]}" -cp "$root/.t/tool:$cp" FastTest build "$@" 9>&-
+# Both JVMs inherit the lock (fd 9): should one outlive this script, the next run waits for it.
+child=
+trap '[[ -z $child ]] || kill "$child" 2>/dev/null; exit 143' TERM INT HUP
+java "${jvm[@]}" -cp "$root/.t/tool:$cp" FastTest build "$@" &
+child=$!
+wait "$child"
 [[ -f .t/selected ]] || exit 0
 
 rc=0
 timeout -k 10 "${T_TIMEOUT:-600}" java -ea "${jvm[@]}" -Dredpanda.hashcash.skip=true \
   -Dredpanda.android.update.file="$root/.t/android-1.apk" -Dbasedir="$root" \
-  -cp "$root/.t/test-classes:$root/.t/classes:$cp:$root/.t/tool" FastTest run </dev/null >>.t/test.log 2>&1 9>&- || rc=$?
+  -cp "$root/.t/target/test-classes:$root/.t/target/classes:$cp:$root/.t/tool" FastTest run </dev/null >>.t/test.log 2>&1 &
+child=$!
+wait "$child" || rc=$?
 touch .t/result
 cat .t/result
 if ! tail -n 1 .t/result | grep -qE '^(OK|FAILED) '; then

@@ -17,10 +17,12 @@ import org.junit.platform.launcher.core.*;
 /** The two JVM steps behind {@code tool/t} (T252): "build" (incremental compile) and "run". */
 public class FastTest {
   static final Path T = Path.of(".t"), TXN = T.resolve("txn"), GEN = T.resolve("gen");
-  static final Path MAIN = T.resolve("classes"), TEST = T.resolve("test-classes");
+  static final Path MAIN = T.resolve("target/classes"), TEST = T.resolve("target/test-classes");
+  // ^ ArchUnit tells tests from product code by "/target/test-classes/" in the path
   static final String TESTS = "src/test/java";
   static final Map<String, String> state = new TreeMap<>(); // source -> content hash
   static final Set<String> stashed = new HashSet<>(); // sources whose old classes are in TXN
+  static boolean rewired; // a type got other supertypes: compile all that follows
 
   static class Failed extends RuntimeException { // expected failure: message only
     Failed(String message) {
@@ -103,6 +105,11 @@ public class FastTest {
       if (path.matches("src/(main|test)/java/.*\\.java")) {
         words.add(file.substring(0, file.length() - 5));
         if (path.startsWith("src/main")) prefixes.add(file.substring(0, file.length() - 5));
+      } else if (path.endsWith(".proto")) {
+        String text = Files.exists(Path.of(path)) ? Files.readString(Path.of(path)) : String.join("\n", git("show", base + ":" + path));
+        PROTO_NAMES.matcher(text).results().forEach(m -> words.add(m.group(1) != null ? m.group(1) : m.group(2)));
+      } else if (path.equals("pom.xml")) {
+        System.out.println("note: pom.xml changed; this selection does not cover it, Maven/CI does");
       } else if (path.matches("src/(main|test)/resources/.*")) {
         fileNames.add(file);
       }
@@ -124,6 +131,9 @@ public class FastTest {
     System.out.println("--changed: " + result.size() + " test classes selected");
     return result;
   }
+
+  static final Pattern PROTO_NAMES =
+      Pattern.compile("(?m)^(?:message|enum)\\s+(\\w+)|^option\\s+java_outer_classname\\s*=\\s*\"(\\w+)\"");
 
   static List<String> git(String... args) throws Exception {
     List<String> command = new ArrayList<>(List.of("git"));
@@ -192,6 +202,7 @@ public class FastTest {
     for (String s : state.keySet()) {
       if (roots.stream().anyMatch(r -> s.startsWith(r + "/")) && !sources.containsKey(s)) stash(s, before);
     }
+    if (rewired) todo.addAll(sources.keySet());
     Set<String> affected = new HashSet<>(carried);
     if (todo.isEmpty() && before.isEmpty() && carried.isEmpty()) return affected;
     while (true) {
@@ -208,6 +219,10 @@ public class FastTest {
         for (String n : names) if (!Arrays.equals(before.get(n), after.get(n))) affected.add(n);
       }
       if (affected.isEmpty()) return affected;
+      // Callers can depend on a supertype they never name (throws clauses, type arguments).
+      rewired |= before.keySet().stream()
+          .anyMatch(n -> after.containsKey(n) && !supertypes(before.get(n)).equals(supertypes(after.get(n))));
+      if (rewired && todo.addAll(sources.keySet())) continue;
       Set<String> dependents = dependents(affected, sources.keySet(), roots, out);
       if (todo.containsAll(dependents)) return affected;
       todo.addAll(dependents);
@@ -294,6 +309,23 @@ public class FastTest {
       public void visitOuterClass(String owner, String n, String d) {}
     }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
     into.put(name, writer.toByteArray());
+  }
+
+  /** Superclass, interfaces, their type arguments and permitted subclasses. */
+  static List<String> supertypes(byte[] bytes) {
+    List<String> result = new ArrayList<>();
+    new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9) {
+      @Override
+      public void visit(int version, int access, String n, String signature, String parent, String[] interfaces) {
+        result.add(signature + " " + parent + " " + Arrays.toString(interfaces));
+      }
+
+      @Override
+      public void visitPermittedSubclass(String subclass) {
+        result.add(subclass);
+      }
+    }, ClassReader.SKIP_CODE);
+    return result;
   }
 
   static String sourceFile(ClassReader c) {
