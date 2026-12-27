@@ -234,19 +234,26 @@ message Alert {
 //
 // Values are read by the rules above ClientHello; a varint of more than 10 bytes makes a message
 // malformed. A body that is not valid protobuf or breaks one of the rules below is skipped and
-// counted; it does not close the connection.
+// counted; it does not close the connection. The one exception is a delivered policy that is at
+// fault, see PolicyAnswer.
+//
+// All times and counts below are per connection and per direction.
 
 // Asks for the key bundle of one identity. A node sends it to a node, a light client to a node.
-// Every request is answered with one KeyBundleAnswer.
+// A request is open until its answer arrives, for 10 s at most. A requester has at most 4 requests
+// open on a connection, and one per fingerprint. The receiver answers every well-formed request
+// with one KeyBundleAnswer; a malformed one is skipped and gets none.
 message KeyBundleRequest {
   bytes fingerprint = 1;  // 32 bytes
 }
 
 // A node sends it in answer to a KeyBundleRequest. It is valid only to an open request on the same
-// connection and only with exactly the fingerprint of that request; any other answer is skipped.
-// The receiver verifies the bundle like any other (SPEC §3.2): the sender only carries it. A node
-// hands out at most bundleFetchesPerConnectionAndDay (crypto registry) bundles per connection and
-// day and answers empty above that.
+// connection and only with exactly the fingerprint of that request; any other answer, one after the
+// 10 s included, is skipped. The receiver verifies the bundle like any other (SPEC §3.2): the
+// sender only carries it. A node hands out at most bundleFetchesPerConnectionAndDay (crypto
+// registry) bundles on a connection within a day and answers empty above that. A day is a period of
+// 24 h counted from the establishment of the connection; the count starts again with each period.
+// An empty answer does not count.
 message KeyBundleAnswer {
   bytes fingerprint = 1;  // 32 bytes, as in the request
   // A serialized SignedKeyBundle of this fingerprint. Empty: the sender does not have it or does
@@ -255,20 +262,37 @@ message KeyBundleAnswer {
 }
 
 // Either side sends it, light clients included, when its policy changes to an epoch above the one
-// it knows of the other side, and after the handshake if it changed during it. It is a claim and
-// changes nothing by itself. A receiver with a lower epoch sends POLICY_REQUEST, as does one that
-// got no PolicyOffer from a side whose hello named a higher epoch (SPEC §4.3). At most one request
-// is open per connection.
+// it knows of the other side, and after the handshake if it changed during it, once per epoch. It is
+// a claim and changes nothing by itself. A receiver with a lower epoch sends POLICY_REQUEST, as does
+// one that got no PolicyOffer from a side whose hello named a higher epoch (SPEC §4.3).
+//
+// At most one request is open on a connection. It is made for the highest epoch the other side has
+// named when it is sent (hello or PolicyAnnounce) and is open until its answer arrives, for 15 s at
+// most. A try is unsuccessful if no answer arrives in that time, or if the delivered policy is for
+// another root profile, exceeds a size limit or cannot be stored. After an unsuccessful try the
+// requester waits 65 s before it asks again on this connection, and then asks while the other side's
+// epoch is above its own. After any other answer it compares the epochs again at once: a higher one
+// may have been announced meanwhile.
 message PolicyAnnounce {
   uint64 epoch = 1;  // 1 .. 2^63-1
 }
 
 // Either side sends it in answer to POLICY_REQUEST, only if its epoch is above the policy_epoch of
-// the requester's hello; it need not answer otherwise, nor deliver one epoch again at once. It is
-// valid only to an open request on the same connection; any other answer is skipped. The receiver
-// applies it like any policy (SPEC §6.2). A policy with an epoch below the one the request was made
-// for is penalized in memory only (SPEC §4.3, §6.3): an honest sender's epoch never falls within a
-// connection.
+// the requester's hello, and does not answer otherwise. It delivers a higher epoch than its last
+// PolicyAnswer on the connection at once; the same epoch again no sooner than 60 s after the last
+// delivery of it and at most 5 times in all on a connection (a PolicyOffer of the handshake does not
+// count). A request it does not answer for these reasons is ignored.
+//
+// It is valid only to an open request on the same connection; a late or unrequested answer is
+// skipped. The receiver applies it like any policy (SPEC §6.2). Exception to the rule above on
+// skipping: the receiver closes the connection and penalizes the sender, in memory only (SPEC §4.3,
+// §6.3), if
+//   - the delivered policy's epoch is below the one the request was made for, also if the receiver
+//     has that policy already: an honest sender's epoch never falls within a connection; or
+//   - signed_policy is malformed, or its signatures are wrong or do not have the shape of the root
+//     profile, as judged for a PolicyOffer.
+// Neither applies, whatever epoch the policy states, if it is for another root profile, exceeds a
+// size limit, cannot be stored or is superseded by a policy the receiver took meanwhile.
 message PolicyAnswer {
   bytes signed_policy = 1;  // a serialized SignedPolicy
 }

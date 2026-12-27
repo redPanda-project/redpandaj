@@ -148,7 +148,18 @@ public final class WireRegistry {
         CommandV24.NOT_ON_PROTOCOL_24.stream()
             .map(String::valueOf)
             .collect(Collectors.joining(", ")));
-    sb.append(".\n\n");
+    sb.append(". They count as unknown types.\n");
+    sb.append("A sender does not send a frame above the limit of its type.\n\n");
+    sb.append("Types 32 to 39 are the handshake messages: after the handshake they close the\n");
+    sb.append(
+        "connection and are not skipped (except the one `NEED_BUNDLE` a dialer may still get\n");
+    sb.append("before the first traffic frame). `PING`, `PONG`, `REQUEST_PEERLIST` and\n");
+    sb.append("`POLICY_REQUEST` have an empty body: a `PING` or `PONG` with a body closes the\n");
+    sb.append("connection, the other two are then skipped and counted. Type ")
+        .append(CommandV24.NEVER_ASSIGNED)
+        .append(String.format(Locale.ROOT, " (`0x%02X`)", CommandV24.NEVER_ASSIGNED))
+        .append(" is\n");
+    sb.append("never assigned.\n\n");
     sb.append("| Name | Byte | Limit | Directions |\n");
     sb.append("| --- | --- | ---: | --- |\n");
     for (CommandV24 command : CommandV24.values()) {
