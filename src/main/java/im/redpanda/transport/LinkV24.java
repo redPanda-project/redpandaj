@@ -479,6 +479,9 @@ final class LinkV24 implements HalfOpenConnection {
       stalled.set(true);
       // what has drained before the flag was set is not told again
       resumeIfDrained();
+    } else if (!commands.isEmpty()) {
+      // they were held back and the queue has drained since: nothing else would run them
+      submit(this::processInput);
     } else {
       arm(SelectionKey.OP_READ);
     }
