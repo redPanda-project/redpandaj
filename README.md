@@ -124,6 +124,8 @@ There is also an integration/E2E profile:
 mvn -Pe2e verify
 ```
 
+Mutation tests (PIT, Maven profile `mutation`) run nightly in `.github/workflows/nightly-mutation.yml`, only for the production classes changed since the last successful run (without one: in the last 24 hours), with the tests that name the class. Surviving mutants are listed in the run summary and do not fail the run; tool errors do. Start it by hand with **Actions → Nightly mutation tests → Run workflow** (optional `base` commit), or locally with `python3 tool/nightly_mutation.py --base <sha> [--budget-minutes N]`; reports are written to `target/nightly-mutation/`.
+
 Protocol/test notes live under [`docs/protocol/`](docs/protocol/).
 
 A test fork that runs longer than `surefire.timeout` (unit tests) or `failsafe.timeout` (E2E) seconds is killed and the build fails with `There was a timeout in the fork`. Surefire writes a thread dump of the killed fork to `target/surefire-reports/*.dump` (`target/failsafe-reports/` for E2E); CI prints these files when a test step fails.

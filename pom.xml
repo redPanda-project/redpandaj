@@ -582,5 +582,41 @@
                 </plugins>
             </build>
         </profile>
+        <profile>
+            <!-- Mutation tests, only run by tool/nightly_mutation.py (nightly workflow). -->
+            <id>mutation</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.pitest</groupId>
+                        <artifactId>pitest-maven</artifactId>
+                        <version>1.31.1</version>
+                        <dependencies>
+                            <dependency>
+                                <groupId>org.pitest</groupId>
+                                <artifactId>pitest-junit5-plugin</artifactId>
+                                <version>1.2.3</version>
+                            </dependency>
+                        </dependencies>
+                        <configuration>
+                            <!-- Surefire's argLine holds the late-bound @{argLine} of JaCoCo, so
+                                 the settings the tests need are repeated here. -->
+                            <parseSurefireConfig>false</parseSurefireConfig>
+                            <jvmArgs>
+                                <jvmArg>-Dredpanda.hashcash.skip=true</jvmArg>
+                                <jvmArg>-Dredpanda.android.update.file=${project.build.directory}/android-pit.apk</jvmArg>
+                            </jvmArgs>
+                            <outputFormats>
+                                <outputFormat>XML</outputFormat>
+                                <outputFormat>HTML</outputFormat>
+                            </outputFormats>
+                            <timestampedReports>false</timestampedReports>
+                            <!-- an interface or constant holder has nothing to mutate -->
+                            <failWhenNoMutations>false</failWhenNoMutations>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>
