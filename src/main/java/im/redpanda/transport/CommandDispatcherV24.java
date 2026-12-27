@@ -30,8 +30,9 @@ import org.apache.logging.log4j.Logger;
  * without a handler is skipped; a later feature adds its own with {@link #register}. {@code
  * REQUEST_PEERLIST} and {@code POLICY_REQUEST} with a body are skipped before their handler.
  *
- * <p>Handlers run as tasks of the link the command came on. A handler that throws closes that link;
- * a body it cannot read is skipped.
+ * <p>Handlers run as tasks of the link the command came on. A body that cannot be read, or has a
+ * value a handler refuses with an {@link IllegalArgumentException} (an id of the wrong length), is
+ * skipped; anything else a handler throws closes that link.
  */
 final class CommandDispatcherV24 {
 
@@ -133,7 +134,8 @@ final class CommandDispatcherV24 {
   /**
    * Runs the handler of one command.
    *
-   * @return false if the command was skipped: no handler, or a body that cannot be read
+   * @return false if the command was skipped: no handler, a body that cannot be read or a value
+   *     that is refused
    */
   boolean dispatch(LinkV24 link, byte type, Peer peer, Peer answer, byte[] body) {
     Row row = CommandV24.of(type).map(rows::get).orElse(null);
@@ -149,6 +151,10 @@ final class CommandDispatcherV24 {
       return true;
     } catch (InvalidProtocolBufferException | MalformedCryptoMessageException e) {
       logger.debug("malformed body of command {}, skipped", type & 0xFF, e);
+      return false;
+    } catch (IllegalArgumentException e) {
+      // no stack trace and not the message, which may hold the bytes of the other side
+      logger.debug("command {} with a value that is refused, skipped", type & 0xFF);
       return false;
     }
   }

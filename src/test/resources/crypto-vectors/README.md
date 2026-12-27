@@ -1163,8 +1163,8 @@ closes (`MALFORMED_MESSAGE`); another code closes (`BAD_ALERT`) and the policy i
 the dialer hands the policy to its store and then closes with `NO_COMMON_SUITE`, whatever the
 outcome: applied, malformed, wrongly signed, of another root, or of the epoch of the dialer's own
 hello (never `POLICY_REJECTED`). The one exception: the node is behind, that is the outcome is
-`LOWER_EPOCH` or `BELOW_FLOOR` (or `NOT_STORED`) and the delivered epoch is below that of the
-dialer's hello. Then the dialer sends its `PolicyOffer` and waits (`ALERTED`). The node takes it if
+`LOWER_EPOCH` or `BELOW_FLOOR` (or `NOT_STORED` with a read epoch > 0) and the delivered epoch is
+below that of the dialer's hello. Then the dialer sends its `PolicyOffer` and waits (`ALERTED`). The node takes it if
 the `ClientHello` epoch is higher than its own, judges it as above and closes; otherwise it takes
 nothing after its `Alert` and the dialer or the deadline ends the connection (`ALERTED`).
 

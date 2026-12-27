@@ -484,7 +484,7 @@ class LinksV24DuplicateTest {
               node.established().stream()
                   .allMatch(
                       link ->
-                          node.links.nanoTime() - link.lastPongNanos()
+                          node.links.nanoTime() - link.lastHeardNanos()
                               < TimeUnit.SECONDS.toNanos(5)));
     }
   }
@@ -541,7 +541,7 @@ class LinksV24DuplicateTest {
                 && node.links.links().size() == 1
                 && node.established().size() == 1
                 && !before.contains(node.established().get(0))
-                // no PONG under way that would make this link fresh after a move of the clock
+                // no frame under way that would make this link fresh after a move of the clock
                 && node.established().get(0).pongsReceived() > 0);
   }
 
