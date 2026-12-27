@@ -383,22 +383,21 @@ class LinksV24DuplicateTest {
     assertThat(toC.retries).isZero();
   }
 
-  /** Lets time pass while the established links of a node stay alive. */
+  /**
+   * Lets time pass while the established links of a node stay alive. Each step is longer than a
+   * link takes to count as dead, and waits until every link has answered after it.
+   */
   private void pass(Node node, Duration time) {
     for (long left = time.toSeconds(); left > 0; left -= 40) {
       nodes.advance(Duration.ofSeconds(Math.min(40, left)));
-      List<LinkV24> links = node.established();
-      List<Long> pongs = links.stream().map(LinkV24::pongsReceived).toList();
       node.links.tick();
       await(
-          () -> {
-            for (int i = 0; i < links.size(); i++) {
-              if (links.get(i).pongsReceived() <= pongs.get(i)) {
-                return false;
-              }
-            }
-            return true;
-          });
+          () ->
+              node.established().stream()
+                  .allMatch(
+                      link ->
+                          node.links.nanoTime() - link.lastPongNanos()
+                              < TimeUnit.SECONDS.toNanos(5)));
     }
   }
 
@@ -453,7 +452,9 @@ class LinksV24DuplicateTest {
                 && previous.linkV24 == null
                 && node.links.links().size() == 1
                 && node.established().size() == 1
-                && !before.contains(node.established().get(0)));
+                && !before.contains(node.established().get(0))
+                // no PONG under way that would make this link fresh after a move of the clock
+                && node.established().get(0).pongsReceived() > 0);
   }
 
   @Test
@@ -507,7 +508,11 @@ class LinksV24DuplicateTest {
     Node one = node(larger);
     Node two = node(larger);
     Peer first = one.dial(node);
-    await(() -> settled(first) && node.established().size() == 1);
+    await(
+        () ->
+            settled(first)
+                && node.established().size() == 1
+                && node.established().get(0).pongsReceived() > 0);
     Peer second = peerAt(two, node.port);
     try (Logged log = new Logged(Level.WARN, LinksV24.class)) {
       for (int i = 0; i < 2; i++) {
