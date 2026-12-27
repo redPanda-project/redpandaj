@@ -761,6 +761,16 @@ public class Peer implements Comparable<Peer> {
   }
 
   /**
+   * For a frame this node passes on for somebody else. A protocol-24 link with much waiting refuses
+   * it, so that passed-on mail does not fill its queue, which would close the link.
+   *
+   * @return {@code false} if the frame was not queued
+   */
+  public boolean enqueueForwarded(byte command, byte[] payload) {
+    return enqueueFrame(command, payload);
+  }
+
+  /**
    * Appends an already built frame, growing the write buffer if the frame does not fit.
    *
    * <p>This is the only path that <em>replaces</em> {@code writeBuffer}. It used to live in {@code
