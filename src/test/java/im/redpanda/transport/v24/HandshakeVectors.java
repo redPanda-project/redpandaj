@@ -145,11 +145,11 @@ final class HandshakeVectors {
 
   private static final JsonObject BUNDLES = parse(BUNDLE_FILE);
 
-  private static JsonObject bundleEntry(int index) {
+  static JsonObject bundleEntry(int index) {
     return BUNDLES.getAsJsonArray("bundles").get(index).getAsJsonObject();
   }
 
-  private static VerifiedBundle verified(BundleVerifier bundles, int index) {
+  static VerifiedBundle verified(BundleVerifier bundles, int index) {
     try {
       return bundles.verify(hex(bundleEntry(index), "signedBundle"));
     } catch (GeneralSecurityException e) {
@@ -157,7 +157,7 @@ final class HandshakeVectors {
     }
   }
 
-  private static IdentitySpeaker speaker(int index) {
+  static IdentitySpeaker speaker(int index) {
     SignatureSet set = DeterministicCrypto.signatureSetSh();
     Map<AlgId, PrivateKey> keys = new LinkedHashMap<>();
     int member = 0;
@@ -1388,7 +1388,7 @@ final class HandshakeVectors {
   }
 
   /** Ascending, non-overlapping edits; offsets refer to {@code from}. */
-  private static JsonArray edits(byte[] from, byte[] to) {
+  static JsonArray edits(byte[] from, byte[] to) {
     JsonArray edits = new JsonArray();
     int i = 0;
     int j = 0;

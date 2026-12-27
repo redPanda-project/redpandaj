@@ -525,7 +525,7 @@ class LinksV24PolicyTest {
   }
 
   /** Forwards every connection to a node, frame by frame. */
-  private static final class Relay implements AutoCloseable {
+  static final class Relay implements AutoCloseable {
 
     /** What goes on instead of a frame; {@code back} writes to where the frame came from. */
     interface Change {

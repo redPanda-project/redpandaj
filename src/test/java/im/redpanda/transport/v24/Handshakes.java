@@ -246,7 +246,7 @@ final class Handshakes {
         while (true) {
           var next =
               link == null
-                  ? reader.next(handshake::accepts, handshake::minimumLength)
+                  ? reader.next(handshake::accepts, handshake::minimumLength, handshake::holds)
                   : reader.next(link::accepts, link.minimumLength());
           if (next.isEmpty()) {
             return;
