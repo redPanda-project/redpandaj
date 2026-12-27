@@ -45,18 +45,12 @@ class ListeningSocketV24Test {
     TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
     NodePolicy policy = TestNodePolicies.of(policies.service(1, new MemoryPolicyStore()));
     ServerContext context = ServerContext.buildDefaultServerContext();
-    context.setProtocol24(true);
-    context.setSuiteRegistry(nodes.speakers.linkRegistry());
     context.setNodePolicy(policy);
     // the node built here reads the system clock
     nodes.speakers.now = System.currentTimeMillis() / 1000;
     TestSpeakers.Node own = nodes.speakers.node();
     TestSpeakers.Node caller = nodes.speakers.node();
-    handler = new ConnectionHandler(context, false);
-    context.setConnectionHandler(handler);
-    int port = handler.bind();
-    context.setPort(port);
-    handler.start();
+    int port = start(context);
 
     try (LinkTestNodes.RawClient early = new LinkTestNodes.RawClient(port)) {
       // several ticks of the links without an identity: neither served nor closed
@@ -71,6 +65,32 @@ class ListeningSocketV24Test {
       early.socket.setSoTimeout(20_000);
       assertThat(handshakes(early, caller)).isTrue();
     }
+  }
+
+  @Test
+  void aNodeWithoutACryptoPolicyServesItsSocketToo() throws Exception {
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    nodes.speakers.now = System.currentTimeMillis() / 1000;
+    context.setOwnIdentity(nodes.speakers.node().identity());
+    int port = start(context);
+
+    handler.whenServing().get(10, TimeUnit.SECONDS);
+    try (LinkTestNodes.RawClient client = new LinkTestNodes.RawClient(port)) {
+      client.socket.setSoTimeout(20_000);
+      // without a policy it takes no link: the connection is accepted and closed
+      assertThat(client.closedByNode()).isTrue();
+    }
+  }
+
+  private int start(ServerContext context) throws IOException {
+    context.setProtocol24(true);
+    context.setSuiteRegistry(nodes.speakers.linkRegistry());
+    handler = new ConnectionHandler(context, false);
+    context.setConnectionHandler(handler);
+    int port = handler.bind();
+    context.setPort(port);
+    handler.start();
+    return port;
   }
 
   private boolean handshakes(LinkTestNodes.RawClient client, TestSpeakers.Node caller)

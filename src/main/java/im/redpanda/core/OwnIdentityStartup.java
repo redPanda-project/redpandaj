@@ -44,6 +44,9 @@ public final class OwnIdentityStartup {
   /** How long apart such a run is repeated after that, until it succeeds. */
   private static final long LATE_RETRY_DELAY_MILLIS = 10L * 60L * 1000L;
 
+  /** The same while the node has no key bundle. */
+  private static final long NO_BUNDLE_RETRY_DELAY_MILLIS = 5L * 60L * 1000L;
+
   private OwnIdentityStartup() {}
 
   public static void start(ServerContext serverContext) {
@@ -59,6 +62,16 @@ public final class OwnIdentityStartup {
    */
   static void start(
       ServerContext serverContext, File directory, UnixClock clock, Consumer<Job> executor) {
+    start(serverContext, directory, clock, executor, JobScheduler::runLater);
+  }
+
+  /** As above, with what runs the refresh job later replaced in the tests. */
+  static void start(
+      ServerContext serverContext,
+      File directory,
+      UnixClock clock,
+      Consumer<Job> executor,
+      Later later) {
     if (!serverContext.isProtocol24()) {
       return;
     }
@@ -81,8 +94,7 @@ public final class OwnIdentityStartup {
     serverContext.setBundleCache(cache);
     // the node speaks, and so connects, only after the first run: the cache is in place by then
     Runnable restore = cache == null ? () -> {} : cache::restore;
-    RefreshJob job =
-        new RefreshJob(serverContext, reporting(identity), restore, JobScheduler::runLater);
+    RefreshJob job = new RefreshJob(serverContext, reporting(identity), restore, later);
     if (policy != null) {
       policy.addListener(applied -> job.wake());
     }
@@ -146,9 +158,11 @@ public final class OwnIdentityStartup {
   /**
    * Signs off the selector thread. Looks at once and then every minute whether a bundle is due, so
    * that a corrected clock is followed soon; such a look costs next to nothing. A failed run is
-   * retried by the next one and, if that fails too, hourly. A clock that keeps jumping would make a
-   * bundle due on every tick, so after {@value #SIGNATURE_BURST} signatures only one more is made
-   * per hour. Both are counted in ticks, not with that clock.
+   * retried by the next one and, if that fails too, hourly. While the node has no bundle at all, a
+   * failed run is instead repeated after 5, 30 and 120 seconds and then every five minutes, and the
+   * ticks leave it to that. A clock that keeps jumping would make a bundle due on every tick, so
+   * after {@value #SIGNATURE_BURST} signatures only one more is made per hour. Both are counted in
+   * ticks, not with that clock.
    *
    * <p>A policy change wakes the job: it runs at once, whatever the ticks have used up, and repeats
    * a failed run after 5, 30 and 120 seconds and then every ten minutes until a run succeeds. Only
@@ -171,6 +185,7 @@ public final class OwnIdentityStartup {
     private int wakes;
     private int failuresInARow;
     private int ticksToSkip;
+    private boolean retryScheduled;
     private int signaturesLeft = SIGNATURE_BURST;
     private int ticksTowardsNextSignature;
 
@@ -206,6 +221,9 @@ public final class OwnIdentityStartup {
 
     private void tick() {
       earnSignature();
+      if (retryScheduled && lacksBundle()) {
+        return;
+      }
       if (ticksToSkip > 0) {
         ticksToSkip--;
         return;
@@ -218,22 +236,32 @@ public final class OwnIdentityStartup {
           signaturesLeft--;
         }
       } catch (GeneralSecurityException e) {
-        backOff();
+        afterFailedTick();
         log.error(
             "could not refresh the identity key bundle{}: {}", consequence(), e.getMessage(), e);
       } catch (RuntimeException e) {
-        backOff();
+        afterFailedTick();
         // reported by Job
         throw e;
       }
     }
 
+    private void afterFailedTick() {
+      if (lacksBundle()) {
+        retryLater(++wakes, 0);
+      } else {
+        backOff();
+      }
+    }
+
+    private boolean lacksBundle() {
+      OwnIdentity identity = serverContext.getOwnIdentity();
+      return identity != null && identity.speaker().isEmpty();
+    }
+
     /** What a failed run means while the node has no key bundle. */
     private String consequence() {
-      OwnIdentity identity = serverContext.getOwnIdentity();
-      return identity != null && identity.speaker().isEmpty()
-          ? " (no connections are accepted or dialled without one)"
-          : "";
+      return lacksBundle() ? " (no connections are accepted or dialled without one)" : "";
     }
 
     private void wokenRun() {
@@ -269,13 +297,16 @@ public final class OwnIdentityStartup {
       } catch (GeneralSecurityException | RuntimeException | Error e) {
         // an Error too: what a scheduled task throws is seen by nobody
         log.error(
-            "could not renew the identity key bundle after a policy change: {}", e.getMessage(), e);
-        long delay =
-            failed < RETRY_DELAYS_MILLIS.length
-                ? RETRY_DELAYS_MILLIS[failed]
-                : LATE_RETRY_DELAY_MILLIS;
-        later.run(() -> retry(wake, Math.min(failed + 1, RETRY_DELAYS_MILLIS.length)), delay);
+            "could not renew the identity key bundle{}: {}", consequence(), e.getMessage(), e);
+        retryLater(wake, failed);
       }
+    }
+
+    private void retryLater(int wake, int failed) {
+      long late = lacksBundle() ? NO_BUNDLE_RETRY_DELAY_MILLIS : LATE_RETRY_DELAY_MILLIS;
+      long delay = failed < RETRY_DELAYS_MILLIS.length ? RETRY_DELAYS_MILLIS[failed] : late;
+      retryScheduled = true;
+      later.run(() -> retry(wake, Math.min(failed + 1, RETRY_DELAYS_MILLIS.length)), delay);
     }
 
     /**
@@ -288,6 +319,7 @@ public final class OwnIdentityStartup {
       }
       Optional<String> signed = refresh.run();
       failuresInARow = 0;
+      retryScheduled = false;
       signed.ifPresent(bundle -> log.info("new key bundle: {}", bundle));
       return signed.isPresent();
     }

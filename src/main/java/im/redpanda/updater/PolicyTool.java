@@ -86,7 +86,9 @@ public final class PolicyTool {
       load hands a signed policy to a running node with protocol 24 and confirms it by reading
       back the policy of that node. It needs no private key. --node takes an IP address, no name.
       With --fingerprint, 0, 3 and 4 rest on a finished handshake with that node, which proves its
-      epoch. Without it the answer is not authenticated, and the output says so. Exit codes of load:
+      epoch, not the bytes of its policy: those tell two policies of one epoch apart only if nobody
+      altered them on the way. Without it the answer is not authenticated, and the output says so.
+      Exit codes of load:
         0  the node holds exactly this policy
         1  the policy, a file or a value is not usable; nothing was sent
         2  wrong call

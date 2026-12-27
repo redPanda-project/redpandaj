@@ -12,6 +12,7 @@ import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.BundleException;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentityState;
+import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
@@ -187,27 +188,49 @@ class OwnIdentityStartupTest {
     }
   }
 
+  /** The context has no identity here, so nothing says that the node lacks a bundle. */
   @Test
-  void aFailureIsRetriedOnTheNextTickAndThenHourly() throws Exception {
-    File file = new IdentityAnchorFile(directory, PORT).file();
-    Files.writeString(file.toPath(), "not an identity");
-    List<Job> jobs = new ArrayList<>();
-    OwnIdentityStartup.start(context(true), directory, () -> NOW, jobs::add);
-    Job job = jobs.get(0);
-    try (LogCapture log = new LogCapture()) {
-      job.run();
-      job.run();
-      assertThat(log.messages).hasSize(2);
+  void aFailureIsRetriedOnTheNextTickAndThenHourly() {
+    AtomicInteger runs = new AtomicInteger();
+    Job job = OwnIdentityStartup.refreshJob(context(true), counting(runs, new AtomicBoolean(true)));
+    run(job, 2);
+    assertThat(runs).hasValue(2);
 
-      // the next attempt is an hour after the second failure; signing is left to other tests
-      for (int tick = 1; tick < 60; tick++) {
-        job.run();
-      }
-      assertThat(log.messages).hasSize(2);
+    // the next attempt is an hour after the second failure
+    run(job, 59);
+    assertThat(runs).hasValue(2);
 
-      job.run();
-      assertThat(log.messages).hasSize(3);
+    job.run();
+    assertThat(runs).hasValue(3);
+  }
+
+  @Test
+  void withoutABundleAFailedRunIsRepeatedAfterSecondsAndThenEveryFiveMinutes() {
+    ServerContext context = context(true);
+    // never refreshed here, so it has no bundle
+    context.setOwnIdentity(
+        OwnIdentity.forNode(() -> 1_000_000L, new IdentityAnchorFile(directory, PORT), null));
+    AtomicInteger runs = new AtomicInteger();
+    AtomicBoolean failing = new AtomicBoolean(true);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context, counting(runs, failing), later);
+
+    // the ticks leave a failed run to its repetitions
+    run(job, 200);
+    assertThat(runs).hasValue(1);
+    for (int i = 0; i < 5; i++) {
+      later.runNext();
     }
+    assertThat(runs).hasValue(6);
+    assertThat(later.delays)
+        .containsExactly(5_000L, 30_000L, 120_000L, 300_000L, 300_000L, 300_000L);
+
+    failing.set(false);
+    later.runNext();
+    assertThat(later.tasks).isEmpty();
+    job.run();
+    assertThat(runs).hasValue(8);
   }
 
   @Test
@@ -690,13 +713,14 @@ class OwnIdentityStartupTest {
                     TestPolicies.baselineRules(),
                     List.of(List.of(TestPolicies.ED25519, TestPolicies.SLH_DSA)))));
     List<Job> jobs = new ArrayList<>();
-    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add, later);
 
     try (LogCapture log = new LogCapture()) {
       jobs.get(0).run();
-      jobs.get(0).run();
+      later.runNext();
 
-      assertThat(log.messages).filteredOn(line -> line.contains("could not refresh")).hasSize(2);
+      assertThat(log.messages).filteredOn(line -> line.contains("could not re")).hasSize(2);
       assertThat(log.messages)
           .filteredOn(line -> line.contains("epoch 2 accepts no signature set"))
           .hasSize(1);

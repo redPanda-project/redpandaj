@@ -524,8 +524,12 @@ final class LinksV24 {
   void tick() {
     long now = nanoClock.getAsLong();
     // the bundle alone: a node without a crypto policy serves its socket too, and closes on accept
-    if (!connectionHandler.whenServing().isDone() && speaker.get().isPresent()) {
-      connectionHandler.serveListeningSocket();
+    try {
+      if (!connectionHandler.whenServing().isDone() && speaker.get().isPresent()) {
+        connectionHandler.serveListeningSocket();
+      }
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the listening socket", e);
     }
     for (LinkV24 link : links) {
       try {
