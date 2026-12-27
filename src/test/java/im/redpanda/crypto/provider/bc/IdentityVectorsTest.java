@@ -222,7 +222,7 @@ class IdentityVectorsTest {
       }
     }
     assertThat(accepted).isEqualTo(14);
-    assertThat(rejected).isEqualTo(45);
+    assertThat(rejected).isEqualTo(46);
   }
 
   @Test
@@ -782,6 +782,14 @@ class IdentityVectorsTest {
             "one byte over the size limit, through an unknown field 15 behind anchor_sigs",
             change(
                 wire.length, 0, concat(HEX.parseHex("7a"), varint(padding), new byte[padding]))));
+    cases.add(
+        reject(
+            "outer-varint-tenth-byte-continued",
+            NOW,
+            "MALFORMED",
+            "the unknown field 15 behind anchor_sigs with a varint whose tenth byte has the"
+                + " continuation bit and nothing behind it",
+            change(wire.length, 0, HEX.parseHex("78" + "80".repeat(9) + "81"))));
     return cases;
   }
 

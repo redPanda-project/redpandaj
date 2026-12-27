@@ -3252,6 +3252,28 @@
         "deliveredAnnounced": false
       },
       "description": "40961 bytes that do not parse"
+    },
+    {
+      "name": "envelope-varint-tenth-byte-continued",
+      "root": 0,
+      "floor": 1,
+      "effective": 0,
+      "policy": 1,
+      "edits": [
+        {
+          "offset": 29931,
+          "delete": 0,
+          "insert": "7880808080808080808081"
+        }
+      ],
+      "expect": "reject",
+      "reason": "MALFORMED",
+      "verified": [],
+      "countsAgainstSender": {
+        "higherAnnounced": true,
+        "deliveredAnnounced": true
+      },
+      "description": "the unknown field 15 with a varint whose tenth byte has the continuation bit and nothing behind it"
     }
   ]
 }

@@ -341,7 +341,8 @@ may report a different one for the same input.
   bits are dropped, not refused (`outer-tag-high-bits`, `outer-length-high-bits`,
   `outer-id-high-bits`, `suite-duplicate-high-bits`). The limits apply to what is left: an id above
   `0xFFFF` is malformed, and so is a length of 2^31 or more (negative as an `int32`). A varint of
-  more than 10 bytes is malformed (`outer-varint-11-bytes`).
+  more than 10 bytes is malformed (`outer-varint-11-bytes`): the tenth byte must not have the
+  continuation bit (`outer-varint-tenth-byte-continued`).
 - A field whose wire type is not that of its declared type is an unknown field, not a value of the
   field (`outer-wire-type-mismatch`, `unknown-kem-key`); a length-delimited value is never read into
   a numeric field. The one exception is `suites`, a repeated number: both the packed form (wire type
