@@ -473,6 +473,7 @@ public final class GarlicRouter {
     Peer peer = OhForwarder.selectNextPeer(serverContext, nextHop);
     if (peer == null) {
       log.debug("no route toward flaschenpost v2 next hop {}, dropping", nextHop);
+      RoutingDrops.ONION_NO_ROUTE.record(serverContext);
       return;
     }
     sendToPeer(peer, packet);

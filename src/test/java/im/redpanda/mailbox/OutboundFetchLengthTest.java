@@ -65,6 +65,21 @@ class OutboundFetchLengthTest {
     }
   }
 
+  @Test
+  void theStoreReadsNoFurtherThanTheFirstItemAboveTheLength() {
+    OutboundStore store = OutboundStore.inMemory();
+    OutboundService deposits = new OutboundService(store);
+    store
+        .handles()
+        .put(ohId, new OutboundHandleStore.HandleRecord(new byte[32], 0, Long.MAX_VALUE));
+    for (int i = 0; i < 10; i++) {
+      deposits.depositMessage(ohId, new byte[1_000]);
+    }
+
+    assertThat(store.mailbox().fetchMessages(ohId, 100, 0, 2_500)).hasSize(3);
+    assertThat(store.mailbox().fetchMessages(ohId, 100, 0, Integer.MAX_VALUE)).hasSize(10);
+  }
+
   private void fill(int items, int length) {
     long now = System.currentTimeMillis();
     byte[] nonce = new byte[16];

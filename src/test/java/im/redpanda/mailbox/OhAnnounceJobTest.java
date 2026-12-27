@@ -1,6 +1,7 @@
 package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
@@ -77,5 +78,18 @@ class OhAnnounceJobTest {
     } finally {
       job.done();
     }
+  }
+
+  @Test
+  void withoutAnIdentityASingleAnnounceInsertsNothing() {
+    serverContext.setProtocol24(true);
+    SingleAnnounceJob job = new SingleAnnounceJob(serverContext, ohId, 0, 0);
+
+    assertThatCode(job::work).doesNotThrowAnyException();
+    assertThat(
+            serverContext
+                .getKadStoreManager()
+                .get(OhDht.announceKademliaId(ohId, System.currentTimeMillis())))
+        .isNull();
   }
 }

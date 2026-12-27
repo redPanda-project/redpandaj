@@ -19,7 +19,6 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import lombok.extern.slf4j.Slf4j;
 import org.jgrapht.GraphPath;
@@ -123,13 +122,6 @@ public class GMParser {
     }
 
     return new RouteSelection(bestPeer, bestPeer == null ? maxWeight : bestWeight);
-  }
-
-  /** Messages dropped on protocol 24 because their target has no link. */
-  private static final AtomicLong droppedNotConnected = new AtomicLong();
-
-  public static long droppedNotConnected() {
-    return droppedNotConnected.get();
   }
 
   public static GMContent parse(ServerContext serverContext, byte[] content) {
@@ -271,7 +263,7 @@ public class GMParser {
 
       // protocol 24 has no graph and no entry points yet: only direct targets are served
       if (serverContext.isProtocol24()) {
-        droppedNotConnected.incrementAndGet();
+        RoutingDrops.GARLIC_NOT_CONNECTED.record(serverContext);
         log.debug("target of a garlic message is not connected, dropped");
         return;
       }

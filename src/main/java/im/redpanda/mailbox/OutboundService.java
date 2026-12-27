@@ -388,9 +388,10 @@ public class OutboundService {
     int limit = Math.min(req.getLimit(), MailboxLimits.MAX_FETCH_LIMIT);
 
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
-    List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor);
+    int maxBytes = peer.maxFetchResponseBytes();
+    List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor, maxBytes);
     // cut by length like by a smaller limit, so before next_cursor is taken
-    items = fitting(items, peer.maxFetchResponseBytes());
+    items = fitting(items, maxBytes);
     // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never the
     // raw request cursor — echoing the stale high value would defeat the heal above).
     long nextCursor = items.isEmpty() ? cursor : items.get(items.size() - 1).getSequenceId();

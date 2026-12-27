@@ -21,6 +21,7 @@ public class KademliaInsertJob extends Job {
   private static final int NONE = 0;
   private static final int ASKED = 2;
   private static final int SUCCESS = 1;
+  private static final int TOO_LARGE = 3;
 
   private final KadContent kadContent;
 
@@ -60,8 +61,32 @@ public class KademliaInsertJob extends Job {
     }
   }
 
+  /**
+   * On protocol 24 a node that links up is a new {@link Peer}: it is added, or takes the place of
+   * the one of its earlier link, unless that one has the content already.
+   */
+  private void addNewLinks() {
+    for (Peer p : serverContext.getPeerList().snapshot()) {
+      if (!p.isAttachedNodeV24()) {
+        continue;
+      }
+      Peer known = peers.ceilingKey(p);
+      if (known != null && peers.comparator().compare(known, p) == 0) {
+        if (known == p || peers.get(known) == SUCCESS) {
+          continue;
+        }
+        peers.remove(known);
+      }
+      peers.put(p, NONE);
+    }
+  }
+
   @Override
   public void work() {
+
+    if (serverContext.isProtocol24()) {
+      addNewLinks();
+    }
 
     int askedPeers = 0;
     int successfullPeers = 0;
@@ -72,7 +97,7 @@ public class KademliaInsertJob extends Job {
         successfullPeers++;
         askedPeers++;
         continue;
-      } else if (status == ASKED) {
+      } else if (status == ASKED || status == TOO_LARGE) {
         continue;
       }
 
@@ -102,7 +127,7 @@ public class KademliaInsertJob extends Job {
               "KADEMLIA_STORE of {} bytes is above the frame limit, not sent to {}",
               body.length,
               p);
-          peers.remove(p);
+          peers.put(p, TOO_LARGE);
           continue;
         }
 
