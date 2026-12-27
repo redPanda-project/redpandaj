@@ -476,6 +476,46 @@ class LinksV24CommandsTest {
     assertThat(fromB.isEstablished()).isTrue();
   }
 
+  /** The link closes while one command runs and others are held back behind it. */
+  @Test
+  void theLinkOfAClientThatLeavesWhileCommandsAreHeldBackComesToRest() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.sendBuffer = 4096;
+    Node a = node(settings);
+    AtomicInteger run = new AtomicInteger();
+    a.links
+        .commands()
+        .register(
+            CommandV24.OUTBOUND_FETCH_REQ,
+            null,
+            request -> {
+              if (run.incrementAndGet() == 2) {
+                block();
+              }
+              request.answer().enqueueFrame(FETCH_RES, new byte[120 * 1024]);
+            });
+    LinkV24 link;
+    try (RawClient client = new RawClient(a.port, 4096)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      link = a.awaitLink();
+      ByteArrayOutputStream requests = new ByteArrayOutputStream();
+      for (int i = 0; i < 6; i++) {
+        requests.writeBytes(session.seal(FETCH_REQ, new byte[0]));
+      }
+      client.send(requests.toByteArray());
+      // the queue drains by one answer, and the next command runs
+      assertThat(nextCommand(client, session).type()).isEqualTo(FETCH_RES);
+      await(() -> run.get() == 2);
+    }
+
+    link.close("the client has left");
+    release.countDown();
+
+    await(() -> LinkTestNodes.idle(link));
+    assertThat(run).hasValue(2);
+    assertThat(LinkTestNodes.heldCommands(link)).isEmpty();
+  }
+
   /**
    * The next command of a client waits while the answer to the one before is queued. The queue can
    * drain between the two looks at it, the one that holds the command back and the one that decides
