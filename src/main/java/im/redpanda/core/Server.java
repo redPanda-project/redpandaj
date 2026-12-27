@@ -100,9 +100,19 @@ public class Server {
     serverContext.getPeerList().setRestorePending(false);
     log.info("Restored {} peers from disk", peers.size());
 
-    new PeerPerformanceTestSchedulerJob(serverContext).start();
+    startNetworkJobs(serverContext);
+  }
+
+  static void startNetworkJobs(ServerContext serverContext) {
+    // the performance tests and the node graph need node ids with keys, which protocol 24 lacks
+    boolean graph = !serverContext.isProtocol24();
+    if (graph) {
+      new PeerPerformanceTestSchedulerJob(serverContext).start();
+    }
     new RequestPeerListJob(serverContext).start();
-    new NodeStoreMaintainJob(serverContext).start();
+    if (graph) {
+      new NodeStoreMaintainJob(serverContext).start();
+    }
   }
 
   /**

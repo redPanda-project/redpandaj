@@ -1,5 +1,6 @@
 package im.redpanda.transport;
 
+import im.redpanda.core.Command;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
@@ -20,12 +21,24 @@ final class ServicePeerV24 extends Peer {
 
   private static final byte[] NO_BODY = new byte[0];
 
+  /** A passed-on frame is queued only while, with it, no more than this waits on the link. */
+  private static final int FORWARD_BACKLOG_BYTES = 128 * 1024;
+
+  /** Items go into a FETCH_RES up to this length; the frame limit leaves room above it. */
+  private static final int FETCH_RESPONSE_BYTES = 128 * 1024;
+
   /** Null for a light client. */
   private final Fingerprint fingerprint;
 
   private final Consumer<String> closer;
 
   private volatile LinkV24 link;
+
+  /**
+   * Makes the look at what waits and the queueing one step, for {@link #tryEnqueueFrame} and {@link
+   * #enqueueForwarded}.
+   */
+  private final Object bulkLock = new Object();
 
   /**
    * @param fingerprint of the node, or null for a light client
@@ -70,10 +83,30 @@ final class ServicePeerV24 extends Peer {
     return send(command, payload);
   }
 
-  /** Queueing on a link never waits, so the timeout plays no part. */
+  /**
+   * For the Kademlia jobs, which queue many frames at once and try again: nothing is queued while
+   * much waits already, so that they do not fill the queue of the link, which would close it. A
+   * {@code KADEMLIA_GET} is too small for that and is always queued: a search has only a few
+   * seconds. Queueing never waits, so the timeout plays no part.
+   */
   @Override
   public boolean tryEnqueueFrame(byte command, byte[] payload, long timeout, TimeUnit unit) {
-    return send(command, payload);
+    synchronized (bulkLock) {
+      LinkV24 current = link;
+      return current != null
+          && (command == Command.KADEMLIA_GET || current.backlog() <= LinkV24.BACKPRESSURE_BYTES)
+          && current.send(command, payload);
+    }
+  }
+
+  @Override
+  public boolean enqueueForwarded(byte command, byte[] payload) {
+    synchronized (bulkLock) {
+      LinkV24 current = link;
+      return current != null
+          && current.backlog() + payload.length <= FORWARD_BACKLOG_BYTES
+          && current.send(command, payload);
+    }
   }
 
   /** Protocol 24 has no command of this shape. */
@@ -103,6 +136,17 @@ final class ServicePeerV24 extends Peer {
   @Override
   public void disconnect(String reason) {
     closer.accept(reason);
+  }
+
+  @Override
+  public boolean fitsFrame(byte command, int bodyLength) {
+    LinkV24 current = link;
+    return current == null || current.fits(command, bodyLength);
+  }
+
+  @Override
+  public int maxFetchResponseBytes() {
+    return FETCH_RESPONSE_BYTES;
   }
 
   /** The links ping on their own. */

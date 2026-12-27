@@ -14,6 +14,7 @@ import im.redpanda.routing.graph.NodeEdge;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerList;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,7 +64,20 @@ public final class OhForwarder {
       int hopCount,
       byte[] sessionTag,
       byte[] returnPath,
-      ReturnPath ackPath) {}
+      ReturnPath ackPath,
+      KademliaId from) {
+
+    /** A deposit that no node passed to us. */
+    PendingDeposit(
+        OhId ohId,
+        byte[] content,
+        int hopCount,
+        byte[] sessionTag,
+        byte[] returnPath,
+        ReturnPath ackPath) {
+      this(ohId, content, hopCount, sessionTag, returnPath, ackPath, null);
+    }
+  }
 
   private OhForwarder() {}
 
@@ -98,6 +112,21 @@ public final class OhForwarder {
       int hopCount,
       byte[] sessionTag,
       byte[] returnPath) {
+    return forward(serverContext, ohId, content, hopCount, sessionTag, returnPath, null);
+  }
+
+  /**
+   * As {@link #forward(ServerContext, OhId, byte[], int, byte[], byte[])}, for a packet that came
+   * from the node {@code from} (or {@code null}); on protocol 24 it is not passed back there.
+   */
+  public static boolean forward(
+      ServerContext serverContext,
+      OhId ohId,
+      byte[] content,
+      int hopCount,
+      byte[] sessionTag,
+      byte[] returnPath,
+      KademliaId from) {
     if (hopCount >= MAX_HOPS) {
       // Hop-limit drop. This is the ONLY drop point that returns false, i.e. reports the drop
       // back to the synchronous caller. The caller (MailboxDepositPolicy#handlePut)
@@ -106,6 +135,7 @@ public final class OhForwarder {
       // asynchronous resolve callbacks below (resolve failure, no route) are the opposite case: the
       // caller has already answered OK and can no longer ack, so those paths ack here instead.
       log.debug("dropping FlaschenpostPut for unknown OH at hop limit {}", hopCount);
+      RoutingDrops.FORWARD_HOP_LIMIT.record(serverContext);
       return false;
     }
     // Parse the MS06 return path once for the R-ACK. The raw bytes are still forwarded verbatim on
@@ -113,7 +143,7 @@ public final class OhForwarder {
     // A malformed/absent block yields null → keep the pre-MS06 silent-drop behavior.
     ReturnPath ackPath = parseAckPath(returnPath);
     PendingDeposit deposit =
-        new PendingDeposit(ohId, content, hopCount, sessionTag, returnPath, ackPath);
+        new PendingDeposit(ohId, content, hopCount, sessionTag, returnPath, ackPath, from);
     OhResolveJob.resolve(
         serverContext,
         ohId,
@@ -153,6 +183,7 @@ public final class OhForwarder {
       return;
     }
     log.debug("OH host resolution failed, dropping forwarded deposit");
+    RoutingDrops.FORWARD_HOST_UNKNOWN.record(serverContext);
     if (deposit.ackPath() != null) {
       RoutingAckSender.send(
           serverContext, deposit.ackPath(), RoutingAckSender.STATUS_HANDLE_EXPIRED);
@@ -237,18 +268,25 @@ public final class OhForwarder {
       }
       return;
     }
-    Peer nextPeer = selectNextPeer(serverContext, targetNodeId);
+    Peer nextPeer = selectNextPeerForDeposit(serverContext, targetNodeId, deposit.from());
     if (nextPeer != null) {
-      GMParser.sendFpToPeer(
-          nextPeer,
-          deposit.content(),
-          deposit.ohId(),
-          deposit.hopCount() + 1,
-          deposit.sessionTag(),
-          deposit.returnPath());
-      return;
+      boolean queued =
+          GMParser.sendFpToPeer(
+              nextPeer,
+              deposit.content(),
+              deposit.ohId(),
+              deposit.hopCount() + 1,
+              deposit.sessionTag(),
+              deposit.returnPath());
+      // protocol 23 drops without an answer
+      if (queued || !serverContext.isProtocol24()) {
+        return;
+      }
+      RoutingDrops.FORWARD_NOT_QUEUED.record(serverContext);
+    } else {
+      RoutingDrops.FORWARD_NO_ROUTE.record(serverContext);
     }
-    // Resolved the host node but found no usable next hop: another async drop after the caller
+    // Resolved the host node but could not pass the deposit on: another async drop after the caller
     // already answered OK. Ack HANDLE_EXPIRED (best available status) so the sender does not wait
     // out its timeout. This runs only on the resolve-SUCCESS branch, mutually exclusive with the
     // resolve-failure ack in onResolveFailed, so still exactly one ack per packet.
@@ -286,18 +324,45 @@ public final class OhForwarder {
   }
 
   /**
+   * Whether a packet can go through this peer: on protocol 23 a peer with a node in the graph, on
+   * protocol 24 a node with a link.
+   */
+  static boolean isForwardable(ServerContext serverContext, Peer peer) {
+    return serverContext.isProtocol24() ? peer.isAttachedNodeV24() : peer.hasNode();
+  }
+
+  /**
    * Selects the next peer toward {@code targetNodeId}: the target itself if directly connected,
    * otherwise the cheapest next hop in the weighted node graph, otherwise the greedy Kademlia step
-   * (only if it makes strict forward progress). Shared by the MS02b OH forwarding and the MS04
-   * Flaschenpost v2 relay routing.
+   * (only if it makes strict forward progress; on protocol 24 measured by the full XOR distance).
+   * Used by the MS04 Flaschenpost v2 relay routing.
    *
    * @return the selected peer or {@code null} if no usable route exists (best-effort drop)
    */
   static Peer selectNextPeer(ServerContext serverContext, KademliaId targetNodeId) {
+    return selectNextPeer(serverContext, targetNodeId, false, null);
+  }
+
+  /**
+   * As {@link #selectNextPeer(ServerContext, KademliaId)} for a deposit, whose way {@link
+   * #MAX_HOPS} bounds: on protocol 24, which has no node graph, it goes to the node nearest to the
+   * target other than {@code from}, also if that one is not closer than we are.
+   */
+  static Peer selectNextPeerForDeposit(
+      ServerContext serverContext, KademliaId targetNodeId, KademliaId from) {
+    return selectNextPeer(serverContext, targetNodeId, serverContext.isProtocol24(), from);
+  }
+
+  private static Peer selectNextPeer(
+      ServerContext serverContext,
+      KademliaId targetNodeId,
+      boolean boundedByHops,
+      KademliaId from) {
     PeerList peerList = serverContext.getPeerList();
 
     Peer direct = peerList.get(targetNodeId);
-    if (direct != null && direct.isConnected()) {
+    // a deposit of protocol 24 does not go back to where it came from, not even to its target
+    if (direct != null && direct.isConnected() && !(boundedByHops && targetNodeId.equals(from))) {
       return direct;
     }
 
@@ -317,7 +382,10 @@ public final class OhForwarder {
                 .thenComparing(peer -> peer.getKademliaId().getBytes(), Arrays::compareUnsigned));
     for (Peer p : peerList.snapshot()) {
       // same candidate filter as garlic routing: connected full nodes with known node id
-      if (p.getNodeId() == null || !p.isConnected() || !p.hasNode() || p.isLightClient()) {
+      if (p.getNodeId() == null
+          || !p.isConnected()
+          || !isForwardable(serverContext, p)
+          || p.isLightClient()) {
         continue;
       }
       candidates.add(p);
@@ -366,13 +434,49 @@ public final class OhForwarder {
     // No graph route — greedy Kademlia fallback: next hop must be strictly closer to the target
     // than we are (forward progress). Loop protection is the caller's job: the hop limit for the
     // MS02b OH forwarding, the packet_id dedup for Flaschenpost v2 routing.
+    KademliaId own = serverContext.getOwnNodeId();
+    if (own == null) {
+      return null; // no identity yet: nothing can be closer than we are
+    }
+    if (serverContext.isProtocol24()) {
+      return kademliaStepV24(candidates, targetNodeId, own, boundedByHops, from);
+    }
     Peer nearest = candidates.first();
-    int ourDistance = targetNodeId.getDistance(serverContext.getOwnNodeId());
+    int ourDistance = targetNodeId.getDistance(own);
     int nearestDistance = targetNodeId.getDistance(nearest.getKademliaId());
     if (nearestDistance < ourDistance) {
       return nearest;
     }
     log.debug("no peer closer to {} than ourselves, dropping", targetNodeId);
     return null;
+  }
+
+  /**
+   * The Kademlia step of protocol 24. Without a node graph it is the only way through another node.
+   *
+   * @param candidates sorted by their XOR distance to the target
+   */
+  private static Peer kademliaStepV24(
+      TreeSet<Peer> candidates,
+      KademliaId targetNodeId,
+      KademliaId own,
+      boolean boundedByHops,
+      KademliaId from) {
+    for (Peer p : candidates) {
+      if (boundedByHops) {
+        if (!p.getKademliaId().equals(from)) {
+          return p;
+        }
+      } else if (distance(p.getKademliaId(), targetNodeId).compareTo(distance(own, targetNodeId))
+          < 0) {
+        return p;
+      }
+    }
+    log.debug("no peer to forward toward {}, dropping", targetNodeId);
+    return null;
+  }
+
+  private static BigInteger distance(KademliaId one, KademliaId other) {
+    return one.getInt().xor(other.getInt());
   }
 }

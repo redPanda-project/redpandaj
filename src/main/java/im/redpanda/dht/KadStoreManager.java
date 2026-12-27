@@ -3,6 +3,7 @@ package im.redpanda.dht;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.Base58;
+import im.redpanda.ops.JobScheduler;
 import im.redpanda.ops.Log;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -33,6 +34,9 @@ public class KadStoreManager {
    * entries past this age even below {@link #MIN_SIZE}, and {@code get()} never returns them.
    */
   private static final long MAX_KEEP_TIME = 1000L * 60L * 60L * 24L * 14L;
+
+  /** The time between the starts of two insert jobs of {@link #maintain()} on protocol 24. */
+  private static final long MAINTAIN_SPACING_MS = 2;
 
   /**
    * The DHT store of <b>this</b> node. Instance state since T118: {@code entries}, its {@code
@@ -99,12 +103,14 @@ public class KadStoreManager {
 
         // pass 2: distance-based shortening, only if the post-expiry store is still above
         // MIN_SIZE
-        if (size > MIN_SIZE) {
+        // without an own id, as before the identity is loaded, only the hard expiry applies
+        KademliaId own = serverContext.getOwnNodeId();
+        if (size > MIN_SIZE && own != null) {
           ArrayList<KademliaId> kademliaIds = new ArrayList<>();
 
           for (KadContent c : entries.values()) {
 
-            int distance = serverContext.getOwnNodeId().getDistance(c.getId());
+            int distance = own.getDistance(c.getId());
 
             long keepTime = (long) Math.ceil(1000L * 60L * 60L * 24L * (long) (160 - distance));
 
@@ -186,8 +192,16 @@ public class KadStoreManager {
       // expire instead of re-spreading entries every other node's put() would reject as too
       // old (T67) — maintain() may be the only caller on a node that receives no puts
       expireEntriesOlderThan(System.currentTimeMillis() - MAX_KEEP_TIME);
+      long delay = 0;
       for (KadContent kc : entries.values()) {
-        new KademliaInsertJob(serverContext, kc).start();
+        KademliaInsertJob job = new KademliaInsertJob(serverContext, kc);
+        if (serverContext.isProtocol24()) {
+          // one after the other: the jobs all write to the same few nodes
+          JobScheduler.runLater(job::start, delay);
+          delay += MAINTAIN_SPACING_MS;
+        } else {
+          job.start();
+        }
       }
     } finally {
       lock.unlock();

@@ -21,6 +21,7 @@ public class KademliaInsertJob extends Job {
   private static final int NONE = 0;
   private static final int ASKED = 2;
   private static final int SUCCESS = 1;
+  private static final int TOO_LARGE = 3;
 
   private final KadContent kadContent;
 
@@ -52,6 +53,30 @@ public class KademliaInsertJob extends Job {
         continue;
       }
 
+      if (serverContext.isProtocol24() && !p.isAttachedNodeV24()) {
+        continue;
+      }
+
+      peers.put(p, NONE);
+    }
+  }
+
+  /**
+   * On protocol 24 a node that links up is a new {@link Peer}: it is added, or takes the place of
+   * the one of its earlier link, unless that one has the content already.
+   */
+  private void addNewLinks() {
+    for (Peer p : serverContext.getPeerList().snapshot()) {
+      if (!p.isAttachedNodeV24()) {
+        continue;
+      }
+      Peer known = peers.ceilingKey(p);
+      if (known != null && peers.comparator().compare(known, p) == 0) {
+        if (known == p || peers.get(known) == SUCCESS) {
+          continue;
+        }
+        peers.remove(known);
+      }
       peers.put(p, NONE);
     }
   }
@@ -59,8 +84,14 @@ public class KademliaInsertJob extends Job {
   @Override
   public void work() {
 
+    if (serverContext.isProtocol24()) {
+      addNewLinks();
+    }
+
     int askedPeers = 0;
     int successfullPeers = 0;
+    // protocol 24: a node on whose link much waits is waited for, up to the time limit of the job
+    boolean waiting = false;
     for (Peer p : peers.keySet()) {
 
       Integer status = peers.get(p);
@@ -68,12 +99,15 @@ public class KademliaInsertJob extends Job {
         successfullPeers++;
         askedPeers++;
         continue;
-      } else if (status == ASKED) {
+      } else if (status == ASKED || status == TOO_LARGE) {
+        // while a node is waited for, no further one is asked for one that has not answered yet
+        if (waiting && status == ASKED) {
+          askedPeers++;
+        }
         continue;
       }
 
       if (successfullPeers >= SEND_TO_NODES) {
-        done();
         break;
       }
 
@@ -92,11 +126,20 @@ public class KademliaInsertJob extends Job {
                 .setSignature(copyFrom(kadContent.getSignature()))
                 .build();
 
+        byte[] body = storeMsg.toByteArray();
+        if (!p.fitsFrame(Command.KADEMLIA_STORE, body.length)) {
+          logger.warn(
+              "KADEMLIA_STORE of {} bytes is above the frame limit, not sent to {}",
+              body.length,
+              p);
+          peers.put(p, TOO_LARGE);
+          continue;
+        }
+
         try {
           // lets not wait too long for a lock, since this job may timeout otherwise — a peer
           // whose write buffer stays busy (or that disconnected) is simply not counted as asked.
-          if (p.tryEnqueueFrame(
-              Command.KADEMLIA_STORE, storeMsg.toByteArray(), 50, TimeUnit.MILLISECONDS)) {
+          if (p.tryEnqueueFrame(Command.KADEMLIA_STORE, body, 50, TimeUnit.MILLISECONDS)) {
             peers.put(p, ASKED);
             askedPeers++;
 
@@ -107,6 +150,10 @@ public class KademliaInsertJob extends Job {
                 peers.size(),
                 kadContent.getId().getDistance(p.getKademliaId()),
                 kadContent.getId());
+          } else if (serverContext.isProtocol24()) {
+            // it keeps its place, a later run tries again
+            waiting = true;
+            askedPeers++;
           }
         } catch (InterruptedException e) {
           // Restore the flag: swallowing it left the job's thread looking uninterrupted.
@@ -118,7 +165,7 @@ public class KademliaInsertJob extends Job {
 
     // System.out.println("successfullPeers: " + successfullPeers + " askedPeers: "
     // + askedPeers);
-    if (successfullPeers >= SEND_TO_NODES) {
+    if (successfullPeers >= SEND_TO_NODES && !waiting) {
       done();
     }
   }

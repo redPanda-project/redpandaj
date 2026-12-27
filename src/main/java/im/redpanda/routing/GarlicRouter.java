@@ -473,18 +473,27 @@ public final class GarlicRouter {
     Peer peer = OhForwarder.selectNextPeer(serverContext, nextHop);
     if (peer == null) {
       log.debug("no route toward flaschenpost v2 next hop {}, dropping", nextHop);
+      RoutingDrops.ONION_NO_ROUTE.record(serverContext);
       return;
     }
-    sendToPeer(peer, packet);
+    if (!sendToPeer(peer, packet)) {
+      RoutingDrops.ONION_NOT_QUEUED.record(serverContext);
+    }
   }
 
-  /** Writes a FLASCHENPOST_V2 frame ([cmd][len:4][packet]) to the peer. */
-  public static void sendToPeer(Peer peer, byte[] packet) {
-    if (!peer.enqueueFrame(Command.FLASCHENPOST_V2, packet)) {
+  /**
+   * Writes a FLASCHENPOST_V2 frame ([cmd][len:4][packet]) to the peer.
+   *
+   * @return {@code false} if it was not queued, see {@link Peer#enqueueForwarded}
+   */
+  public static boolean sendToPeer(Peer peer, byte[] packet) {
+    boolean queued = peer.enqueueForwarded(Command.FLASCHENPOST_V2, packet);
+    if (!queued) {
       // The peer disconnected between the route selection and this write. Best-effort routing
       // drops the packet either way; before T115 this was an NPE in a swallowed catch, so log it
       // rather than let it become invisible.
-      log.debug("peer {} is gone, dropping flaschenpost v2 packet", peer);
+      log.debug("peer {} is gone or backed up, dropping flaschenpost v2 packet", peer);
     }
+    return queued;
   }
 }

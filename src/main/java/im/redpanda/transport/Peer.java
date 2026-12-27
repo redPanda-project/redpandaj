@@ -753,6 +753,16 @@ public class Peer implements Comparable<Peer> {
   }
 
   /**
+   * For a frame this node passes on for somebody else. A protocol-24 link with much waiting refuses
+   * it, so that passed-on mail does not fill its queue, which would close the link.
+   *
+   * @return {@code false} if the frame was not queued
+   */
+  public boolean enqueueForwarded(byte command, byte[] payload) {
+    return enqueueFrame(command, payload);
+  }
+
+  /**
    * Appends an already built frame, growing the write buffer if the frame does not fit.
    *
    * <p>This is the only path that <em>replaces</em> {@code writeBuffer}. It used to live in {@code
@@ -972,5 +982,23 @@ public class Peer implements Comparable<Peer> {
 
   public boolean hasNode() {
     return getNode() != null;
+  }
+
+  /** Whether this is a protocol-24 node with a link. */
+  public boolean isAttachedNodeV24() {
+    return fingerprintOfNodeV24() != null && isConnected();
+  }
+
+  /**
+   * Whether a frame of this command with a body of this length can be sent at all; protocol 23 has
+   * no limit per command.
+   */
+  public boolean fitsFrame(byte command, int bodyLength) {
+    return true;
+  }
+
+  /** How long a FETCH_RES to this peer is to be at most; protocol 23 has no such limit. */
+  public int maxFetchResponseBytes() {
+    return Integer.MAX_VALUE;
   }
 }

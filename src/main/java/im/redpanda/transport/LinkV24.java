@@ -749,6 +749,11 @@ final class LinkV24 implements HalfOpenConnection {
   // ---------------------------------------------------------------------------------------------
   // any thread
 
+  /** Whether a body of this length stays within the frame limit of the command. */
+  boolean fits(byte type, int bodyLength) {
+    return (long) bodyLength + tagLength <= CommandV24.maxLength(type);
+  }
+
   /**
    * Queues one command for the other side; a task of this link seals it.
    *

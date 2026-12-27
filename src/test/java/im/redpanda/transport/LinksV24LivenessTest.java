@@ -10,6 +10,7 @@ import im.redpanda.transport.v24.FrameTypeV24;
 import java.io.ByteArrayOutputStream;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -64,6 +65,44 @@ class LinksV24LivenessTest {
     b.links.tick();
     await(() -> atA.pingsReceived() > before);
     assertThat(a.links.isAliveTo(b.speaker.fingerprint())).isTrue();
+  }
+
+  @Test
+  void aNodeIsPingedAlsoWhileItSendsFramesItself() {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    b.dial(a);
+    LinkV24 atA = a.awaitLink();
+    LinkV24 atB = b.awaitLink();
+    await(() -> atA.pongsReceived() > 0 && atB.pongsReceived() > 0);
+    nodes.advance(Duration.ofSeconds(2));
+    long pings = atA.pingsReceived();
+    b.links.tick();
+    await(() -> atA.pingsReceived() > pings);
+
+    // a has just heard from b, but no PONG for a while
+    long before = atB.pingsReceived();
+    a.links.tick();
+
+    await(() -> atB.pingsReceived() > before);
+  }
+
+  @Test
+  void bytesOfAFrameThatIsStillArrivingAreASignOfLife() throws Exception {
+    Node a = nodes.node();
+    try (RawClient client = new RawClient(a.port)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+      nodes.advance(Duration.ofSeconds(6));
+      assertThat(a.links.nanoTime() - link.lastHeardNanos())
+          .isGreaterThanOrEqualTo(NodeLinksV24.DEAD_AFTER_NANOS);
+
+      byte[] frame = session.seal(FrameTypeV24.PING, new byte[0]);
+      client.send(Arrays.copyOf(frame, frame.length - 1));
+
+      await(() -> a.links.nanoTime() - link.lastHeardNanos() < NodeLinksV24.DEAD_AFTER_NANOS);
+      assertThat(link.pingsReceived()).isZero();
+    }
   }
 
   @Test

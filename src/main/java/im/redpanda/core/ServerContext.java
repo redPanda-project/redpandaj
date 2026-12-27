@@ -85,9 +85,17 @@ public class ServerContext {
   private Node node;
   private NodeId nodeId;
 
+  /** With {@link #protocol24}: the own id, once the identity has been loaded. */
+  @Setter(AccessLevel.NONE)
+  @Getter(AccessLevel.NONE)
+  private volatile KademliaId ownNodeIdV24;
+
   /**
    * This node's own Kademlia identity: the 20-byte id of {@link #nodeId}, i.e. the DHT address
    * other nodes route to and the value this node announces in the handshake.
+   *
+   * <p>With {@link #protocol24} it is the start of the fingerprint of {@link #ownIdentity} instead,
+   * and {@code null} until that identity is loaded: callers have to cope with "not yet".
    *
    * <p>This used to be called {@code nonce}, which was a misnomer -- it is a stable identity, not a
    * per-message random value. The rename (T113) is code-level only; nothing on the wire or in
@@ -104,7 +112,21 @@ public class ServerContext {
    * uninitialised field did.
    */
   public KademliaId getOwnNodeId() {
-    return nodeId == null ? null : nodeId.getKademliaId();
+    if (!protocol24) {
+      return nodeId == null ? null : nodeId.getKademliaId();
+    }
+    KademliaId own = ownNodeIdV24;
+    OwnIdentity identity = ownIdentity;
+    if (own == null && identity != null) {
+      // kept: the fingerprint does not change, also while there is no valid bundle
+      own =
+          identity
+              .speaker()
+              .map(speaker -> KademliaId.fromFingerprint(speaker.fingerprint()))
+              .orElse(null);
+      ownNodeIdV24 = own;
+    }
+    return own;
   }
 
   private ConnectionHandler connectionHandler;

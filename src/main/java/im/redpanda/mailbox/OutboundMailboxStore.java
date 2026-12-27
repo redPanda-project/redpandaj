@@ -209,6 +209,11 @@ public class OutboundMailboxStore {
    * @param afterSequence 0 = from start; otherwise the last acknowledged sequence_id
    */
   public List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence) {
+    return fetchMessages(ohId, limit, afterSequence, Integer.MAX_VALUE);
+  }
+
+  /** As above, but reads no further once the items read are longer than {@code maxBytes}. */
+  List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence, int maxBytes) {
     String ohKey = ohId.toHex();
     return owner.read(
         () -> {
@@ -217,8 +222,10 @@ public class OutboundMailboxStore {
               mailboxItems.subMap(fromKey, true, ohCeiling(ohKey), false);
 
           List<MailItem> result = new ArrayList<>();
+          long read = 0;
           for (byte[] bytes : sub.values()) {
-            if (result.size() >= limit) break;
+            if (result.size() >= limit || read > maxBytes) break;
+            read += bytes.length;
             try {
               result.add(MailItem.parseFrom(bytes));
             } catch (Exception e) {
