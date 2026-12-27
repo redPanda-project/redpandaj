@@ -45,10 +45,15 @@ import org.apache.logging.log4j.Logger;
  * looked at before the held frames are gone.
  *
  * <p><b>Commands.</b> Other frames than {@code PING} and {@code PONG} are commands, run one after
- * another as tasks of this link; the link is not read while one runs or waits. A light client's
- * link runs on a pool of its own and gives its thread back after each command. While more than
- * {@link #BACKPRESSURE_BYTES} wait to go out, no further command is started and nothing more is
- * read.
+ * another, each as a task of its own, so that what a command sends is sealed before the next one
+ * starts; the link is not read while one runs or waits. A light client's link runs on a pool of its
+ * own.
+ *
+ * <p><b>Back-pressure</b>, for light clients only: while more than {@link #BACKPRESSURE_BYTES} wait
+ * to go out, no further command is started and nothing more is read. As a PONG is not read then,
+ * the bytes the socket takes count as a sign of life in that time. Links between nodes are always
+ * read, as two nodes that both stop reading would never drain; a node that asks for large answers
+ * faster than its line takes them is closed for its full write queue.
  *
  * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}. A
  * link is established once the other side has authenticated this one too: the accepting side when
@@ -65,7 +70,10 @@ final class LinkV24 implements HalfOpenConnection {
   /** How much one read event takes from the socket. */
   static final int READ_CHUNK = 8 * 1024;
 
-  /** With more than this waiting to go out, the link starts no command and reads no more. */
+  /**
+   * With more than this waiting to go out, the link of a light client starts no command and reads
+   * no more.
+   */
   static final int BACKPRESSURE_BYTES = 64 * 1024;
 
   /** How much of the held frames one task takes before it gives its thread back. */
@@ -168,6 +176,10 @@ final class LinkV24 implements HalfOpenConnection {
 
   private volatile long lastPongNanos;
   private volatile long lastPingNanos;
+
+  /** When the socket last took bytes while the link was not read; see {@link #tick}. */
+  private volatile long lastDrainNanos;
+
   private final AtomicLong pingsReceived = new AtomicLong();
   private final AtomicLong pongsReceived = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
@@ -288,6 +300,10 @@ final class LinkV24 implements HalfOpenConnection {
         int written = channel.write(next);
         queuedBytes -= written;
         Server.addOutBytes(written);
+        // set for light clients only, see backedUp()
+        if (written > 0 && stalled.get()) {
+          lastDrainNanos = links.nanoTime();
+        }
         if (next.hasRemaining()) {
           return;
         }
@@ -404,7 +420,7 @@ final class LinkV24 implements HalfOpenConnection {
 
   /**
    * Processes what the reader has and runs its commands, then reads on; held frames come first.
-   * While too much waits to go out, the frames already read are opened but no command is run.
+   * While the link is backed up, the frames already read are opened but no command is run.
    */
   private void processInput() {
     try {
@@ -415,11 +431,9 @@ final class LinkV24 implements HalfOpenConnection {
             return;
           }
           run(commands.poll());
-          if (isLightClient()) {
-            // one command per task: the other light clients have their turn
-            submit(this::processInput);
-            return;
-          }
+          // one command per task: what it sends is sealed, and other links have their turn
+          submit(this::processInput);
+          return;
         } else if (!processNextFrame()) {
           // one frame at a time: the state decides about the next header
           break;
@@ -448,7 +462,7 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private boolean backedUp() {
-    return state.get() == State.ESTABLISHED && backlog() > BACKPRESSURE_BYTES;
+    return state.get() == State.ESTABLISHED && isLightClient() && backlog() > BACKPRESSURE_BYTES;
   }
 
   private void resumeIfDrained() {
@@ -597,6 +611,7 @@ final class LinkV24 implements HalfOpenConnection {
     // before the state: a tick that sees ESTABLISHED must not see a silent link
     lastPongNanos = links.nanoTime();
     lastPingNanos = lastPongNanos;
+    lastDrainNanos = lastPongNanos;
     if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
       return false;
     }
@@ -664,13 +679,17 @@ final class LinkV24 implements HalfOpenConnection {
       // before the count: whoever sees this PONG counted must also see its time
       lastPongNanos = links.nanoTime();
       pongsReceived.incrementAndGet();
+      ServicePeerV24 answered = servicePeer;
+      if (answered != null) {
+        answered.setLastPongReceived(System.currentTimeMillis());
+      }
     }
     if (result.kind() == EstablishedV24.Kind.COMMAND) {
       commands.add(result);
     }
     result.reply().forEach(this::write);
     // only now has the other side shown that it takes services: see the limit on early frames
-    if (!attached && state.get() == State.ESTABLISHED && established.trafficReceived()) {
+    if (!attached && state.get() == State.ESTABLISHED) {
       attached = true;
       links.attach(this);
     }
@@ -838,7 +857,8 @@ final class LinkV24 implements HalfOpenConnection {
     if (state.get() != State.ESTABLISHED) {
       return;
     }
-    if (now - lastPongNanos > links.pongTimeoutNanos()) {
+    // a light client that still takes what waits for it is alive: its PONG is not read meanwhile
+    if (Math.min(now - lastPongNanos, now - lastDrainNanos) > links.pongTimeoutNanos()) {
       close("no PONG");
     } else if (now - lastPongNanos >= links.pingAfterNanos()
         && now - lastPingNanos >= links.pingAfterNanos()
