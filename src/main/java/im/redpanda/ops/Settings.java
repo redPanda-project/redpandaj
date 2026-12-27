@@ -97,6 +97,39 @@ public class Settings {
     return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
   }
 
+  static final int DEFAULT_HTTP_PORT = 8081;
+
+  /**
+   * TCP port of the HTTP server that serves the signed {@code android.apk}.
+   *
+   * <p>Set via the system property {@code redpanda.httpPort} or the environment variable {@code
+   * REDPANDA_HTTP_PORT}, with the same precedence as {@link #knownNodes}; a blank or unusable value
+   * falls back to the default.
+   */
+  public static final int HTTP_PORT =
+      parseHttpPort(System.getProperty("redpanda.httpPort", System.getenv("REDPANDA_HTTP_PORT")));
+
+  /** A blank value counts as "not configured"; anything but a port number is reported. */
+  static int parseHttpPort(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_HTTP_PORT;
+    }
+    try {
+      int parsed = Integer.parseInt(configured.trim());
+      if (parsed >= 1 && parsed <= 65535) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with the out-of-range case
+    }
+    System.err.println(
+        "ignoring invalid HTTP port '"
+            + configured
+            + "' (-Dredpanda.httpPort / REDPANDA_HTTP_PORT, expected 1 to 65535), using "
+            + DEFAULT_HTTP_PORT);
+    return DEFAULT_HTTP_PORT;
+  }
+
   public static int MAX_CONNECTIONS = 50;
 
   /**
