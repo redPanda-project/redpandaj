@@ -2,6 +2,7 @@ package im.redpanda.crypto.identity;
 
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.Protocol24Suites;
@@ -9,9 +10,13 @@ import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
  * Node identities for tests of other packages, over a {@link CountingRegistry} (SLH-DSA faked), and
@@ -136,8 +141,8 @@ public final class TestSpeakers {
         speaker.bundle(), new SignatureSet("observed", members), keysOf(speaker));
   }
 
-  private static im.redpanda.crypto.Signer observing(SignatureSet.Member member, Runnable onSign) {
-    im.redpanda.crypto.Signer real = member.signer();
+  private static Signer observing(SignatureSet.Member member, Runnable onSign) {
+    Signer real = member.signer();
     return new ForwardingSigner(real) {
       @Override
       public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
@@ -175,6 +180,71 @@ public final class TestSpeakers {
     return new IdentitySpeaker(bundle, operationalSet, operationalKeys);
   }
 
+  /**
+   * The ref and the keys of {@code speaker}, signing with {@code set}, but other bytes as the
+   * answer to a NeedBundle.
+   */
+  public static IdentitySpeaker delivering(
+      IdentitySpeaker speaker, SignatureSet set, byte[] signedBundle) {
+    return new IdentitySpeaker(
+        new VerifiedBundle(speaker.bundle().content(), signedBundle), set, keysOf(speaker));
+  }
+
+  /** The same identity, whose signature of the member at {@code member} is changed. */
+  public static IdentitySpeaker tampering(
+      IdentitySpeaker speaker, SignatureSet set, int member, UnaryOperator<byte[]> change) {
+    List<SignatureSet.Member> members = new ArrayList<>(set.members());
+    SignatureSet.Member one = members.get(member);
+    Signer real = one.signer();
+    members.set(
+        member,
+        new SignatureSet.Member(
+            new ForwardingSigner(real) {
+              @Override
+              public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
+                return change.apply(real.sign(privateKey, message));
+              }
+            },
+            one.verifier()));
+    return new IdentitySpeaker(
+        speaker.bundle(), new SignatureSet("tampering", members), keysOf(speaker));
+  }
+
+  /** A member that signs with random bytes of the right length, and so costs its side nothing. */
+  public static SignatureSet.Member randomSignatures(SignatureSet.Member member) {
+    return new SignatureSet.Member(
+        new ForwardingSigner(member.signer()) {
+          @Override
+          public byte[] sign(PrivateKey privateKey, byte[] message) {
+            byte[] signature = new byte[member.signer().signatureLength()];
+            new SecureRandom().nextBytes(signature);
+            return signature;
+          }
+        },
+        member.verifier());
+  }
+
+  /**
+   * A speaker whose signature has, besides the members of {@code set}, one entry of {@code length}
+   * bytes per further algorithm, and whose answer to a NeedBundle is {@code signedBundle}.
+   */
+  public static IdentitySpeaker padded(
+      IdentitySpeaker speaker,
+      SignatureSet set,
+      List<SignatureSet.Member> further,
+      byte[] signedBundle) {
+    List<SignatureSet.Member> members = new ArrayList<>(set.members());
+    Map<AlgId, PrivateKey> keys = new LinkedHashMap<>(keysOf(speaker));
+    for (SignatureSet.Member member : further) {
+      members.add(member);
+      keys.put(member.algId(), member.signer().generateKeyPair().privateKey());
+    }
+    return new IdentitySpeaker(
+        new VerifiedBundle(speaker.bundle().content(), signedBundle),
+        new SignatureSet("padded", members),
+        keys);
+  }
+
   private SignatureSet operationalSet() {
     return counting.registry.signatureSet(operationalSetName()).orElseThrow();
   }
@@ -191,8 +261,8 @@ public final class TestSpeakers {
     }
   }
 
-  private static im.redpanda.crypto.Signer flipping(SignatureSet.Member member) {
-    im.redpanda.crypto.Signer real = member.signer();
+  private static Signer flipping(SignatureSet.Member member) {
+    Signer real = member.signer();
     return new ForwardingSigner(real) {
       @Override
       public byte[] sign(PrivateKey privateKey, byte[] message) throws InvalidKeyException {
