@@ -1242,7 +1242,10 @@ public class NodeStore {
 
   public void clearGraph() {
     nodeGraph = new DefaultDirectedWeightedGraph<>(NodeEdge.class);
-    nodeGraph.addVertex(serverContext.getNode());
+    // none with protocol 24
+    if (serverContext.getNode() != null) {
+      nodeGraph.addVertex(serverContext.getNode());
+    }
   }
 
   /** The node cache file of {@code port} (T117: explicit values, hence the new name). */

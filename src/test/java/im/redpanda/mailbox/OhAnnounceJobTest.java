@@ -59,4 +59,23 @@ class OhAnnounceJobTest {
       assertThat(job.getDelayMs()).isBetween(0L, OhAnnounceJob.ANNOUNCE_STAGGER_MS);
     }
   }
+
+  @Test
+  void withoutAnIdentityThePeriodicRunWaitsAndSchedulesNothing() {
+    serverContext.setProtocol24(true);
+    OutboundStore store = OutboundStore.inMemory();
+    store
+        .handles()
+        .put(ohId, new OutboundHandleStore.HandleRecord(new byte[32], 0, Long.MAX_VALUE));
+    serverContext.setOutboundStore(store);
+    OhAnnounceJob job = new OhAnnounceJob(serverContext);
+    job.start();
+    try {
+      job.work();
+
+      assertThat(job.getReRunDelay()).isLessThan(OhAnnounceJob.BASE_PERIOD_MS / 10);
+    } finally {
+      job.done();
+    }
+  }
 }

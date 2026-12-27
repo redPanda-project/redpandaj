@@ -99,12 +99,14 @@ public class KadStoreManager {
 
         // pass 2: distance-based shortening, only if the post-expiry store is still above
         // MIN_SIZE
-        if (size > MIN_SIZE) {
+        // without an own id, as before the identity is loaded, only the hard expiry applies
+        KademliaId own = serverContext.getOwnNodeId();
+        if (size > MIN_SIZE && own != null) {
           ArrayList<KademliaId> kademliaIds = new ArrayList<>();
 
           for (KadContent c : entries.values()) {
 
-            int distance = serverContext.getOwnNodeId().getDistance(c.getId());
+            int distance = own.getDistance(c.getId());
 
             long keepTime = (long) Math.ceil(1000L * 60L * 60L * 24L * (long) (160 - distance));
 

@@ -189,9 +189,10 @@ public class App {
     serverContext.setOutboundStore(outboundStore);
     serverContext.setOutboundService(new OutboundService(outboundStore));
 
+    // with protocol 24 the identity is not loaded yet
     logger.info(
         "started node with KademliaId: "
-            + serverContext.getOwnNodeId().toString()
+            + serverContext.getOwnNodeId()
             + " port: "
             + serverContext.getPort());
 
@@ -270,7 +271,11 @@ public class App {
             });
   }
 
-  private static void initServerNode(ServerContext serverContext) {
+  /** The own node of the graph. With protocol 24 there is none: the graph needs keys. */
+  static void initServerNode(ServerContext serverContext) {
+    if (serverContext.isProtocol24()) {
+      return;
+    }
     Node serverNode = serverContext.getNodeStore().get(serverContext.getNodeId().getKademliaId());
     if (serverNode == null) {
       serverNode = new Node(serverContext, serverContext.getNodeId());
@@ -287,7 +292,7 @@ public class App {
     // evicts expired entries from KademliaSearchJob's static search blacklist, which is fed
     // from inbound (peer-controlled) search requests and would otherwise grow unboundedly
     new KademliaSearchJobHousekeeper(serverContext).start();
-    new NodeInfoSetRefreshJob(serverContext).start();
+    startGraphJobs(serverContext);
     new NodeConnectionPointsSeenJob(serverContext).start();
     new UpTimeReporterJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
@@ -297,6 +302,13 @@ public class App {
         .getOutboundService()
         .setOhRegisteredListener(
             ohId -> OhAnnounceJob.announceNewRegistration(serverContext, ohId));
+  }
+
+  /** Signs the entry points of the own graph node with its key; protocol 24 has neither. */
+  static void startGraphJobs(ServerContext serverContext) {
+    if (!serverContext.isProtocol24()) {
+      new NodeInfoSetRefreshJob(serverContext).start();
+    }
   }
 
   private static void initLogger() {

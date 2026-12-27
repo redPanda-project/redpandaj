@@ -3,6 +3,7 @@ package im.redpanda.mailbox;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import java.time.Duration;
@@ -61,6 +62,11 @@ public class OhAnnounceJob extends Job {
 
   @Override
   public void work() {
+    if (serverContext.getOwnNodeId() == null) {
+      // the identity is not loaded yet: look again soon
+      setReRunDelay(INITIAL_DELAY_MS);
+      return;
+    }
     // symmetric jitter: 30 min ± 5 min
     setReRunDelay(
         BASE_PERIOD_MS - PERIOD_JITTER_MS + SecureRandoms.nextLong(2 * PERIOD_JITTER_MS + 1));
@@ -140,9 +146,11 @@ public class OhAnnounceJob extends Job {
     @Override
     public void work() {
       try {
-        KadContent content =
-            OhDht.buildAnnounceContent(
-                ohId, serverContext.getOwnNodeId(), System.currentTimeMillis());
+        KademliaId own = serverContext.getOwnNodeId();
+        if (own == null) {
+          return; // the periodic run announces it once the identity is loaded
+        }
+        KadContent content = OhDht.buildAnnounceContent(ohId, own, System.currentTimeMillis());
         new KademliaInsertJob(serverContext, content).start();
       } finally {
         done();
