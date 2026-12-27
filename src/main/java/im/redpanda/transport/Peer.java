@@ -110,6 +110,9 @@ public class Peer implements Comparable<Peer> {
    */
   private volatile Long linkedV24Nanos;
 
+  /** The attempts counted when a protocol-24 dial was last found at fault; 0 if never. */
+  volatile int faultAttempts;
+
   long lastPinged = 0;
   double ping = 0;
   private boolean authed = false;
@@ -319,6 +322,11 @@ public class Peer implements Comparable<Peer> {
   /** An established link of this peer ends now, or the node at this address has a live one. */
   void linkedV24(long now) {
     linkedV24Nanos = now;
+  }
+
+  /** Takes back what {@link #linkedV24} has noted. */
+  void forgetLinkedV24() {
+    linkedV24Nanos = null;
   }
 
   /**
