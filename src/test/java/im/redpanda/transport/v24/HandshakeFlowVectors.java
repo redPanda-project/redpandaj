@@ -964,7 +964,24 @@ final class HandshakeFlowVectors {
       entry.add("frames", list);
       entry.addProperty("state", state);
       entry.addProperty("expect", expect.name());
+      entry.addProperty("policyEpochAfter", epochAfter(base, atDialer, at, frames));
       all.add(entry);
+    }
+
+    /** The epoch the policy service of the receiver holds once it has taken the frames. */
+    private static long epochAfter(Built built, boolean atDialer, int at, JsonObject... frames) {
+      Side side = side(built.json, atDialer);
+      Handshakes.End end = new Handshakes.End(atDialer ? DIALER : ACCEPTOR, side.handshake);
+      end.start();
+      for (int i = 0; i < at; i++) {
+        if (built.frame(i).fromDialer != atDialer) {
+          end.feed(built.frame(i).wire);
+        }
+      }
+      for (JsonObject frame : frames) {
+        end.feed(wireOf(built.json, frame));
+      }
+      return side.policy.current().epoch();
     }
 
     /** Frames that are all taken: how the receiver stands afterwards. */

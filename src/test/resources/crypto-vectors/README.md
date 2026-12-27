@@ -17,7 +17,7 @@ app's repository (see [here](#kem-0x0120-dartjson) and [here](#ed25519-verify-bc
 | `policy.json` | Signed crypto policies (§6) under a test testnet root and a test root of profile 1, their effect on a receiver, and accept/reject cases |
 | `policy-root-testnet.json` | The test testnet root and its baseline in the format of the node's root file. **Test keys only** |
 | `update-v2.json` | Signed update statements (§7) under the test testnet root, and accept/reject cases |
-| `handshake-v24-flows.json` | The further flows of that handshake: retry, `NeedBundle` with early frames, `PolicyOffer`, `Alert`, and their must-fail cases |
+| `handshake-v24-flows.json` | The further flows of that handshake: retry, `NeedBundle` with early frames, `PolicyOffer`, `Alert`, their must-fail cases and changed frames that are taken (`goesOn`) |
 | `handshake-v24.json` | Transcripts of the protocol-24 handshake and the first traffic frames (L-H1 and L-H2, node and light client, with and without unknown protobuf fields), and 61 must-fail cases |
 | `ed25519-verify-bc.json` | Reference verdicts of Ed25519 signature verification, shared with the app; not generated here |
 
@@ -575,6 +575,9 @@ as usual.
 
 #### Judging the sender
 
+`NOT_STORED` is the outcome of a receiver that cannot read or write its policy store; no case here
+has it.
+
 A receiver that penalises the sender of a policy, in memory only, goes by the class of the
 outcome. The epoch of the delivered policy is 0 if it could not be read.
 
@@ -898,6 +901,8 @@ Further names, with no case in this file (some have one in `handshake-v24-flows.
 not valid), `BUNDLE_UNACCEPTABLE` (expired or valid too far ahead, superseded, of a signature set
 the policy does not accept or with an unknown signature algorithm),
 `SUITE_NOT_ACCEPTED` (the policy no longer accepts the suite at the end).
+`expect` and `state` are Java's names and do not bind; binding is that the last frame closes the
+connection. The order of the checks of the hellos is given under `handshake-v24-flows.json`.
 
 ### `handshake-v24-flows.json`
 
@@ -910,7 +915,8 @@ combiner and its label) and "`policy.json`" (signed bytes of a policy, root keys
 policy). This section adds what those do not say. The formats and the derivation are those of
 "Format"; the fields of the derivation are `client-nonce`, `server-nonce`, `retry-server-nonce`,
 `kem-seed`, `retry-kem-seed`, `encaps-m`, `encaps-sk-e` (32 bytes each) and `unknown-body`
-(16 bytes), the index is the case index, the file name `handshake-v24-flows.json`.
+(16 bytes), the index is the case index, the file name `handshake-v24-flows.json`. The one
+`slh-dsa-opt-rand` (index 0) is under "Must-fail cases".
 
 #### Sides, policies and suites
 
@@ -940,7 +946,7 @@ Some inputs have no effect in some cases:
 - The acceptor of a light client has `knowsPeer` = `false`: a light client has no bundle.
 - After an `Alert` nothing is encapsulated (there is no `encapsM`, `encapsSkE`), no bundle is named
   (neither `knowsPeer` has an effect, nor the acceptor's `bundle`) and the acceptor's `nonce` is
-  never sent.
+  never sent. `earlyFrames` has no effect either.
 
 #### Messages
 
@@ -963,6 +969,16 @@ byte string that is 0 or empty left out, so a retry has no field 5 and only a re
 
 `signed_policy` is `signedPolicy` of the policy in `policy.json`, `signed_key_bundle` is
 `signedBundle` of the bundle in `key-bundle.json`, byte for byte.
+
+#### What binds
+
+In all three lists (`cases`, `mustFail`, `goesOn`) these bind: every byte of the `frames` of `cases`,
+so also those a side sends itself; the epoch of the policy held afterwards (`policyEpochAfter`,
+`policyEpoch`); the authenticated peer (`authenticatedPeer`); and whether a side has finished
+(`DONE`), waits (a state, `ALERTED` included) or has closed (a failure). In `mustFail` the last
+frame, and no earlier one, closes the connection, and nothing more is sent. The names of failures
+and states (`end`, `expect`, `state`) are those of Java and do not bind; a verifier that checks in
+the orders given here reports the same failures.
 
 #### A case
 
@@ -1060,8 +1076,9 @@ The `kem_public` of a first hello that is answered with a retry or an `Alert` is
 receiver that holds a bundle of this fingerprint with a higher `seq` closes (`REF_OUTDATED`). One
 that does not hold the bundle goes on: it checks `Verify`'s shape and the `Finished` MAC, then sends
 `NeedBundle` (once) and takes one `Identity` with `signed_key_bundle`. That bundle must be the one
-of the ref (`BUNDLE_MISMATCH`; a `key_bundle_ref` instead is `BAD_IDENTITY`); then the signature of
-the stored `Verify` is verified with its keys. The other side answers a `NeedBundle` also when it
+of the ref (`BUNDLE_MISMATCH`; a `key_bundle_ref` instead is `BAD_IDENTITY`; a bundle that cannot
+be parsed is `BUNDLE_REFUSED` before the ref is compared, and the ref is compared before the anchor
+signatures are looked at); then the signature of the stored `Verify` is verified with its keys. The other side answers a `NeedBundle` also when it
 has finished (state `DONE`); a dialing node accepts it until it has opened its first traffic frame.
 
 `NeedBundle` and the `Identity` that answers it are sealed with the sender's **handshake** key and
@@ -1163,17 +1180,14 @@ header together with the limits.
 
 #### Must-fail cases
 
-The fields of `mustFail` are those of `handshake-v24.json`: the side `receiver` of `cases[case]`
+The fields of `mustFail` are those of `handshake-v24.json` without `message`, plus
+`policyEpochAfter`, the epoch of the policy the receiver holds afterwards: the side `receiver` of `cases[case]`
 takes, unchanged, the frames with index below `at` that go to it (and sends its own as in the case),
 then `frames` in order; only the last one fails, with `expect`, and `state` is the receiver's state
 when the last one arrives. A frame here is `{base, edits}` (the edits, as in `key-bundle.json`,
 applied to the whole frame `base` of the case, built first if it is referenced), `{wire}`, a
 plaintext one with `type` and `bodyPrefix`/`bodyRef`, or an encrypted one with `type`, `key`,
 `counter` (keys of the case) and `body` or `bodyPrefix`/`bodyRef` as above.
-
-Binding is that the last frame, and no earlier one, closes the connection and that nothing more is
-sent; the name in `expect` is that of the Java failure, which a verifier that checks in the orders
-given here reports too, and is not binding.
 
 - `injected-retry`: the retry was not the node's. A third party sent it and passed the dialer's
   second `ClientHello` to the node with `suites` = `[0112]`, a valid first hello. The node's
@@ -1199,10 +1213,9 @@ given here reports too, and is not binding.
 
 #### Changed frames that are taken (`goesOn`)
 
-The same fields and frames as in `mustFail`, without `expect`: every frame of `frames` is taken.
-Afterwards the receiver stands in `state` and holds a policy of epoch `policyEpoch`.
-`early-frames-at-the-limit` is only a
-header, of a frame that fills the limit exactly; the receiver waits for its body.
+The same fields and frames as in `mustFail`, without `expect` and `policyEpochAfter`: every frame
+of `frames` is taken. Afterwards the receiver stands in `state` and holds a policy of epoch
+`policyEpoch`. `early-frames-at-the-limit` is only a header, of a frame that fills the limit exactly; the receiver waits for its body.
 
 ### `kem-0x0120-dart.json`
 

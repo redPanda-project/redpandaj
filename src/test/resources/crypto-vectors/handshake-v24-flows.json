@@ -2706,7 +2706,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "retry-to-used-share",
@@ -2720,7 +2721,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_SELECTED_SUITE"
+      "expect": "BAD_SELECTED_SUITE",
+      "policyEpochAfter": 1
     },
     {
       "name": "retry-to-suite-not-offered",
@@ -2734,7 +2736,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_SELECTED_SUITE"
+      "expect": "BAD_SELECTED_SUITE",
+      "policyEpochAfter": 1
     },
     {
       "name": "retry-with-ciphertext",
@@ -2748,7 +2751,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "KEM_WRONG_LENGTH"
+      "expect": "KEM_WRONG_LENGTH",
+      "policyEpochAfter": 1
     },
     {
       "name": "final-hello-suites-differ",
@@ -2769,7 +2773,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "final-hello-epoch-differs",
@@ -2790,7 +2795,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "final-hello-selects-first-suite",
@@ -2811,7 +2817,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_SELECTED_SUITE"
+      "expect": "BAD_SELECTED_SUITE",
+      "policyEpochAfter": 1
     },
     {
       "name": "injected-retry",
@@ -2832,7 +2839,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "RECORD_FAILED"
+      "expect": "RECORD_FAILED",
+      "policyEpochAfter": 1
     },
     {
       "name": "finished-over-transcript-without-retry-hash",
@@ -2850,7 +2858,8 @@
         }
       ],
       "state": "WAIT_FINISHED",
-      "expect": "MAC_MISMATCH"
+      "expect": "MAC_MISMATCH",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-client-type",
@@ -2871,7 +2880,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-suites-reordered",
@@ -2892,7 +2902,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-suites-shortened",
@@ -2913,7 +2924,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-epoch",
@@ -2934,7 +2946,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-nonce",
@@ -2955,7 +2968,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-listen-port",
@@ -2976,7 +2990,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_RETRY"
+      "expect": "BAD_RETRY",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-share-suite",
@@ -2997,7 +3012,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "BAD_SHARE_SUITE"
+      "expect": "BAD_SHARE_SUITE",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-hello-kem-public-length",
@@ -3023,7 +3039,8 @@
         }
       ],
       "state": "WAIT_SECOND_HELLO",
-      "expect": "KEM_WRONG_LENGTH"
+      "expect": "KEM_WRONG_LENGTH",
+      "policyEpochAfter": 1
     },
     {
       "name": "third-client-hello",
@@ -3038,7 +3055,8 @@
         }
       ],
       "state": "WAIT_CLIENT",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "unknown-alert-code",
@@ -3059,7 +3077,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "BAD_ALERT"
+      "expect": "BAD_ALERT",
+      "policyEpochAfter": 1
     },
     {
       "name": "client-hello-after-alert",
@@ -3074,7 +3093,8 @@
         }
       ],
       "state": "ALERTED",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 2
     },
     {
       "name": "offer-after-alert-not-due",
@@ -3088,7 +3108,8 @@
         }
       ],
       "state": "ALERTED",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 2
     },
     {
       "name": "alert-after-retry",
@@ -3102,7 +3123,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "alert-after-server-hello",
@@ -3116,7 +3138,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-offer-at-dialer",
@@ -3131,7 +3154,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 7
     },
     {
       "name": "offer-with-wrong-signature",
@@ -3152,7 +3176,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "POLICY_REJECTED"
+      "expect": "POLICY_REJECTED",
+      "policyEpochAfter": 1
     },
     {
       "name": "second-offer-at-acceptor",
@@ -3167,7 +3192,8 @@
         }
       ],
       "state": "WAIT_CLIENT",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 7
     },
     {
       "name": "offer-not-due-at-dialer",
@@ -3181,7 +3207,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "offer-not-due-at-acceptor",
@@ -3195,7 +3222,8 @@
         }
       ],
       "state": "WAIT_CLIENT",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "offer-before-final-hello",
@@ -3209,7 +3237,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 1
     },
     {
       "name": "lower-seq-at-dialer",
@@ -3227,7 +3256,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "REF_OUTDATED"
+      "expect": "REF_OUTDATED",
+      "policyEpochAfter": 2
     },
     {
       "name": "lower-seq-at-acceptor",
@@ -3245,7 +3275,8 @@
         }
       ],
       "state": "WAIT_CLIENT",
-      "expect": "REF_OUTDATED"
+      "expect": "REF_OUTDATED",
+      "policyEpochAfter": 1
     },
     {
       "name": "delivered-bundle-of-another-identity",
@@ -3268,7 +3299,8 @@
         }
       ],
       "state": "WAIT_BUNDLE",
-      "expect": "BUNDLE_MISMATCH"
+      "expect": "BUNDLE_MISMATCH",
+      "policyEpochAfter": 1
     },
     {
       "name": "ref-instead-of-bundle",
@@ -3286,7 +3318,8 @@
         }
       ],
       "state": "WAIT_BUNDLE",
-      "expect": "BAD_IDENTITY"
+      "expect": "BAD_IDENTITY",
+      "policyEpochAfter": 1
     },
     {
       "name": "early-frames-over-the-limit",
@@ -3300,7 +3333,8 @@
         }
       ],
       "state": "WAIT_BUNDLE",
-      "expect": "EARLY_FRAMES_TOO_LONG"
+      "expect": "EARLY_FRAMES_TOO_LONG",
+      "policyEpochAfter": 2
     },
     {
       "name": "early-ping-before-finished",
@@ -3315,7 +3349,8 @@
         }
       ],
       "state": "WAIT_FINISHED",
-      "expect": "UNEXPECTED_TYPE"
+      "expect": "UNEXPECTED_TYPE",
+      "policyEpochAfter": 2
     },
     {
       "name": "offer-of-the-own-epoch-with-wrong-signature",
@@ -3336,7 +3371,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "POLICY_REJECTED"
+      "expect": "POLICY_REJECTED",
+      "policyEpochAfter": 1
     },
     {
       "name": "offer-of-a-lower-epoch-than-held-and-announced",
@@ -3357,7 +3393,8 @@
         }
       ],
       "state": "WAIT_IDENTITY",
-      "expect": "POLICY_REJECTED"
+      "expect": "POLICY_REJECTED",
+      "policyEpochAfter": 2
     },
     {
       "name": "offer-under-which-the-suite-is-forbidden",
@@ -3383,7 +3420,8 @@
         }
       ],
       "state": "WAIT_FINISHED",
-      "expect": "SUITE_NOT_ACCEPTED"
+      "expect": "SUITE_NOT_ACCEPTED",
+      "policyEpochAfter": 8
     },
     {
       "name": "alert-with-wrong-signature",
@@ -3404,7 +3442,8 @@
         }
       ],
       "state": "WAIT_SERVER_HELLO",
-      "expect": "NO_COMMON_SUITE"
+      "expect": "NO_COMMON_SUITE",
+      "policyEpochAfter": 1
     },
     {
       "name": "higher-seq-at-dialer",
@@ -3445,7 +3484,8 @@
         }
       ],
       "state": "WAIT_BUNDLE",
-      "expect": "BUNDLE_MISMATCH"
+      "expect": "BUNDLE_MISMATCH",
+      "policyEpochAfter": 2
     },
     {
       "name": "higher-seq-at-acceptor",
@@ -3486,7 +3526,8 @@
         }
       ],
       "state": "WAIT_BUNDLE",
-      "expect": "BUNDLE_MISMATCH"
+      "expect": "BUNDLE_MISMATCH",
+      "policyEpochAfter": 1
     }
   ],
   "goesOn": [
