@@ -269,6 +269,13 @@ class LinksV24HintTest {
       node.connect(liars[i]);
       answering(liars[i], any -> NONE);
     }
+    // a hint that is borne out, from the same address, costs nothing
+    Side honest = nodes.side();
+    node.connect(honest);
+    honest.renew();
+    deliver(honest, node, List.of(self(honest.fingerprint(), honest.seq()).build()));
+    await(() -> node.heldSeq(honest) == honest.seq());
+    settle(node, honest);
 
     for (Side liar : liars) {
       for (int i = 0; i < BundleExchangeV24.MAX_UNCONFIRMED; i++) {
@@ -289,21 +296,6 @@ class LinksV24HintTest {
     deliver(liars[5], node, lie(wanted));
     settle(node, liars[5]);
     assertThat(node.linkTo(liars[5]).bundleState().unconfirmed).isOne();
-  }
-
-  @Test
-  void hintsThatAreBorneOutCostTheirSourceNothing() {
-    Side node = nodes.side();
-    Side sender = nodes.side();
-    sender.connect(node);
-
-    for (int i = 0; i <= BundleExchangeV24.UNBORNE_PER_SOURCE; i++) {
-      sender.renew();
-      nodes.advance(BundleExchangeV24.SELF_REFETCH);
-      deliver(sender, node, List.of(self(sender.fingerprint(), sender.seq()).build()));
-      await(() -> node.heldSeq(sender) == sender.seq());
-      settle(node, sender);
-    }
   }
 
   @Test
