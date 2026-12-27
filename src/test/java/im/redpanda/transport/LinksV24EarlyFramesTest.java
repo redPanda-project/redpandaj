@@ -11,6 +11,7 @@ import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
+import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameTypeV24;
 import im.redpanda.transport.v24.HandshakeV24;
@@ -270,6 +271,34 @@ class LinksV24EarlyFramesTest {
       Object session = field(held.link, "established");
       await(() -> TestEnvironments.heldCapacity(session) == 0);
       assertThat(held.link.pongsReceived()).isEqualTo(withinAPortion ? 401 : 2 * 391);
+    }
+  }
+
+  @Test
+  void aNodeLinkThatClosesWithCommandsHeldBackComesToRest() throws Exception {
+    Node node = nodes.node();
+    AtomicInteger run = new AtomicInteger();
+    node.links
+        .commands()
+        .register(
+            CommandV24.KADEMLIA_GET,
+            null,
+            request -> {
+              run.incrementAndGet();
+              node.links.links().get(0).close("test");
+            });
+    try (HandDialer dialer = new HandDialer(node, nodes.speakers.node().speaker())) {
+      byte type = CommandV24.KADEMLIA_GET.type();
+      dialer.sendFlightWith(dialer.seal(type, 20), dialer.seal(type, 20), dialer.seal(type, 20));
+      byte[] bundle = dialer.takeNeedBundle();
+      LinkV24 link = node.links.links().get(0);
+
+      dialer.send(bundle);
+
+      await(() -> link.state() == LinkV24.State.CLOSED);
+      await(() -> LinkTestNodes.idle(link));
+      assertThat(run).hasValue(1);
+      assertThat(LinkTestNodes.heldCommands(link)).isEmpty();
     }
   }
 
