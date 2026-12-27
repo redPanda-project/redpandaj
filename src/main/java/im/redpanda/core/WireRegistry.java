@@ -1,6 +1,7 @@
 package im.redpanda.core;
 
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.FrameTypeV24;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -15,6 +16,7 @@ import java.util.Locale;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
@@ -22,10 +24,10 @@ import java.util.stream.Stream;
  *
  * <p>The protocol contract used to live only in the constants themselves: top-level command bytes
  * in {@link Command}, garlic layer commands in {@link FlaschenpostV2}, the protocol-24 handshake
- * types in {@link FrameTypeV24}, and the protobuf definitions in {@code src/main/proto}. This class
- * derives a deterministic Markdown table from exactly those four sources so that a human-readable
- * registry can be checked against the code instead of being maintained by hand (DDD review
- * 2026-08-31, §6 P0).
+ * types in {@link FrameTypeV24}, the frames after that handshake in {@link CommandV24}, and the
+ * protobuf definitions in {@code src/main/proto}. This class derives deterministic Markdown tables
+ * from exactly those five sources so that a human-readable registry can be checked against the code
+ * instead of being maintained by hand (DDD review 2026-08-31, §6 P0).
  *
  * <p>The rendered text is stored as {@code src/main/resources/wire-registry.md} and verified by
  * {@code WireRegistryTest}; the same block is mirrored into the {@code docs} repository ({@code
@@ -80,9 +82,9 @@ public final class WireRegistry {
     StringBuilder sb = new StringBuilder();
     sb.append("<!-- Redpanda wire registry - GENERATED FILE, do not edit by hand.\n");
     sb.append("     Sources: im.redpanda.core.Command, im.redpanda.routing.FlaschenpostV2,\n");
-    sb.append("     im.redpanda.transport.v24.FrameTypeV24, ")
-        .append(PROTO_DIR)
-        .append("/*.proto\n");
+    sb.append(
+        "     im.redpanda.transport.v24.FrameTypeV24, im.redpanda.transport.v24.CommandV24,\n");
+    sb.append("     ").append(PROTO_DIR).append("/*.proto\n");
     sb.append("     Regenerate: mvn -q compile && java -cp target/classes ")
         .append(WireRegistry.class.getName())
         .append("\n");
@@ -106,8 +108,12 @@ public final class WireRegistry {
         "the u8 space of the top-level commands. `PING` and `PONG` keep their command bytes.\n\n");
     appendCommandTable(
         sb,
-        byteConstants(
-            FrameTypeV24.class, f -> !f.getName().equals("PING") && !f.getName().equals("PONG")));
+        byteConstants(FrameTypeV24.class, f -> true).stream()
+            .filter(c -> FrameTypeV24.isHandshake((byte) c.value()))
+            .toList());
+
+    sb.append("\n## Protocol 24 commands (`im.redpanda.transport.v24.CommandV24`)\n\n");
+    appendCommandV24Table(sb);
 
     sb.append("\n## Protobuf definitions (`").append(PROTO_DIR).append("`)\n\n");
     appendProtoTable(sb, protoDir);
@@ -126,6 +132,48 @@ public final class WireRegistry {
           .append(String.format(Locale.ROOT, "0x%02X", c.value()))
           .append("` |\n");
     }
+  }
+
+  private static void appendCommandV24Table(StringBuilder sb) {
+    sb.append("Frames after the handshake. Limit: the largest `length` field, tag included; a\n");
+    sb.append(
+        "longer frame closes the connection. `N`: node to node, `C>`: light client to node,\n");
+    sb.append("`>C`: node to light client. A type from another direction is skipped like an\n");
+    sb.append(
+        "unknown one and gets the smaller of its limit and the unknown one. Unknown types are\n");
+    sb.append("skipped; their limit is ")
+        .append(CommandV24.UNKNOWN_MAX_LENGTH)
+        .append(". Not on protocol 24: command bytes\n");
+    sb.append(
+        CommandV24.NOT_ON_PROTOCOL_24.stream()
+            .map(String::valueOf)
+            .collect(Collectors.joining(", ")));
+    sb.append(".\n\n");
+    sb.append("| Name | Byte | Limit | Directions |\n");
+    sb.append("| --- | --- | ---: | --- |\n");
+    for (CommandV24 command : CommandV24.values()) {
+      sb.append("| `")
+          .append(command.name())
+          .append("` | ")
+          .append(Byte.toUnsignedInt(command.type()))
+          .append(String.format(Locale.ROOT, " (`0x%02X`)", Byte.toUnsignedInt(command.type())))
+          .append(" | ")
+          .append(command.maxLength())
+          .append(" | ")
+          .append(
+              command.directions().stream()
+                  .map(WireRegistry::symbol)
+                  .collect(Collectors.joining(", ")))
+          .append(" |\n");
+    }
+  }
+
+  private static String symbol(CommandV24.Direction direction) {
+    return switch (direction) {
+      case NODE -> "N";
+      case FROM_CLIENT -> "C>";
+      case TO_CLIENT -> ">C";
+    };
   }
 
   private static void appendProtoTable(StringBuilder sb, Path protoDir) throws IOException {

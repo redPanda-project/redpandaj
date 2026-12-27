@@ -165,7 +165,7 @@ class HandshakeV24Test {
     Wire wire = Wire.of(alice(), bob().knows(ALICE.speaker())).run();
 
     wire.acceptor.send((byte) 0x6B);
-    wire.acceptor.send((byte) 0x99);
+    wire.acceptor.send((byte) 0xFE);
     wire.acceptor.send(PING);
     wire.pump();
 

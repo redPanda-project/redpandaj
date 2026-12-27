@@ -227,3 +227,48 @@ message Alert {
   uint32 code = 1;
   bytes signed_policy = 2;
 }
+
+// Protocol 24 services (SPEC-crypto-agility §3.2, §4.3, §6.3), sent after the handshake. Each
+// message is the body of one frame of the type of the same name; type bytes, limits and directions
+// are in the wire registry. POLICY_REQUEST has an empty body and no message.
+//
+// Values are read by the rules above ClientHello; a varint of more than 10 bytes makes a message
+// malformed. A body that is not valid protobuf or breaks one of the rules below is skipped and
+// counted; it does not close the connection.
+
+// Asks for the key bundle of one identity. A node sends it to a node, a light client to a node.
+// Every request is answered with one KeyBundleAnswer.
+message KeyBundleRequest {
+  bytes fingerprint = 1;  // 32 bytes
+}
+
+// A node sends it in answer to a KeyBundleRequest. It is valid only to an open request on the same
+// connection and only with exactly the fingerprint of that request; any other answer is skipped.
+// The receiver verifies the bundle like any other (SPEC §3.2): the sender only carries it. A node
+// hands out at most bundleFetchesPerConnectionAndDay (crypto registry) bundles per connection and
+// day and answers empty above that.
+message KeyBundleAnswer {
+  bytes fingerprint = 1;  // 32 bytes, as in the request
+  // A serialized SignedKeyBundle of this fingerprint. Empty: the sender does not have it or does
+  // not hand it out now; the requester may ask elsewhere.
+  bytes signed_key_bundle = 2;
+}
+
+// Either side sends it, light clients included, when its policy changes to an epoch above the one
+// it knows of the other side, and after the handshake if it changed during it. It is a claim and
+// changes nothing by itself. A receiver with a lower epoch sends POLICY_REQUEST, as does one that
+// got no PolicyOffer from a side whose hello named a higher epoch (SPEC §4.3). At most one request
+// is open per connection.
+message PolicyAnnounce {
+  uint64 epoch = 1;  // 1 .. 2^63-1
+}
+
+// Either side sends it in answer to POLICY_REQUEST, only if its epoch is above the policy_epoch of
+// the requester's hello; it need not answer otherwise, nor deliver one epoch again at once. It is
+// valid only to an open request on the same connection; any other answer is skipped. The receiver
+// applies it like any policy (SPEC §6.2). A policy with an epoch below the one the request was made
+// for is penalized in memory only (SPEC §4.3, §6.3): an honest sender's epoch never falls within a
+// connection.
+message PolicyAnswer {
+  bytes signed_policy = 1;  // a serialized SignedPolicy
+}

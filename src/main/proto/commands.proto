@@ -21,6 +21,15 @@ message PeerInfoProto {
     // garlic hops without importing the full 64-byte node_id export (it duplicates
     // bytes 32..63 of node_id and is only set when node_id is known).
     bytes encryption_public_key = 4;
+    // Fields 5 and 6 exist on protocol 24 only; on protocol 23 they are neither set nor read.
+    // On protocol 24 node_id and encryption_public_key stay empty and are ignored, the KademliaId
+    // of an entry is the first 20 bytes of its fingerprint, and an entry without ip describes the
+    // sender itself. A fingerprint here is a hint and never a proof: only the handshake and a
+    // verified key bundle authenticate it.
+    bytes fingerprint = 5;  // 32 bytes; empty if not known
+    // The highest seq of the fingerprint's key bundle the sender knows, 1 .. 2^63-1; 0 if not
+    // known. A hint as well.
+    uint64 bundle_seq = 6;
 }
 
 message SendPeerList {

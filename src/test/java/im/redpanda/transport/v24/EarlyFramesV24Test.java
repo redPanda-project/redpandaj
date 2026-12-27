@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 class EarlyFramesV24Test {
 
   private static final SuiteId L_H1 = SuiteId.of(0x0111);
-  private static final byte UNKNOWN = (byte) 0x99;
+  private static final byte UNKNOWN = (byte) 0xFE;
 
   private static final TestSpeakers SPEAKERS = new TestSpeakers();
   private static final TestSpeakers.Node ALICE = SPEAKERS.node();

@@ -74,7 +74,7 @@ final class HandshakeVectors {
   private static final long NOW = 1_800_000_000L;
 
   private static final int LISTEN_PORT = 59558;
-  private static final byte UNKNOWN_TYPE = (byte) 0x99;
+  private static final byte UNKNOWN_TYPE = (byte) 0xFE;
 
   /** A protobuf field no message has: number 100, one byte. */
   private static final byte[] UNKNOWN_FIELD = HexFormat.of().parseHex("a20601aa");

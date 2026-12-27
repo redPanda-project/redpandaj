@@ -646,6 +646,9 @@ frame = u8(type) ‖ u32(length) ‖ body
 | `0x05` / `0x06` | `PING` / `PONG` | 64 |
 | not known | (after the handshake, skipped) | 65536 |
 
+The commands after the handshake have their own limits in the wire registry; `PING` and `PONG` are
+the only ones in this file.
+
 `0x22` `POLICY_OFFER` and `0x27` `ALERT` (both 49152) are reserved handshake types that are not used
 here. `CLIENT_HELLO` and `SERVER_HELLO` are plaintext: `body` is the protobuf message and `length` its
 length. Every later frame is encrypted: on the wire `body` is `AEAD ciphertext ‖ 16-byte tag` of the
@@ -834,7 +837,7 @@ top-level `now` (Unix seconds) is the clock of both sides.
 Each entry of `frames` has `direction` (`dialer-to-acceptor` or `acceptor-to-dialer`), `type`,
 `typeByte`, `body` (plaintext) and `wire` (the whole frame); an encrypted one also `key`, `counter`,
 `nonce` and `aad`; a traffic frame `received`, what the receiver makes of it (`PING`, `PONG`, or
-`SKIPPED` for the type `0x99` that no build knows).
+`SKIPPED` for the type `0xFE` that no build knows).
 
 A dialer, node or light client, may send traffic as soon as it is in `DONE`, right behind its
 `Finished`; a node sends one `PING` there. An acceptor that still waits for the dialer's bundle

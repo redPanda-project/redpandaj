@@ -309,25 +309,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "d5084cb99c30a39d712763c1",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "e973e0dd9ee5e1a90e185fbef47a18e9",
-          "wire": "99000000207b02ef1f4ca03a7c66e350254317571ef2dd8b184835f653e444e5b3f87305d5",
+          "wire": "fe000000207b02ef1f4ca03a7c66e350254317571ef131a082649f1490f357d44b362624d5",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "84a03b5c8ee3835714bfa84c",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "11e9af4178297a08cca8666e6046816d",
-          "wire": "99000000209b628fcf1a07eb637ed3d5183561a04d44562cec83edb33e648e886d67ead1b4",
+          "wire": "fe000000209b628fcf1a07eb637ed3d5183561a04dbaf4d3114e3d1177b0959c8d3e974b69",
           "received": "SKIPPED"
         },
         {
@@ -725,25 +725,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "51ae0bb5b5793dea967a255c",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "9d46876ac0ba5fad446ed28c0be88418",
-          "wire": "9900000020976baf2cb7449a78bca1ab45c3a856cd5742676800c822229e12fc8f6fbb7e7c",
+          "wire": "fe00000020976baf2cb7449a78bca1ab45c3a856cd23764389106889c3cf405d84b3ea2ab7",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "49de83dacea43ecd7fdcd556",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "5a3636a2634b3bcd605c4489c58244e6",
-          "wire": "99000000202d05fee68e8ce81d4f89055591ab69ee8594d8cf79f2380f14c1cdcbb4c02925",
+          "wire": "fe000000202d05fee68e8ce81d4f89055591ab69eef402fa019dd5c63e87a3f0cd93436032",
           "received": "SKIPPED"
         },
         {
@@ -1119,25 +1119,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "310eb84b3912c7a8f7409172",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "8c9284eae8fda393fa289c99cc3a2108",
-          "wire": "9900000020c06c82f14ad8ce58de0a4701e051c5a983846ff4275317c0a44000c83a11a583",
+          "wire": "fe00000020c06c82f14ad8ce58de0a4701e051c5a9f851b94ffe21560da5a3152e536b4402",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "53f265122bcc09333c3fbc0a",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "2a9f168bb24a0472dc592694bbbb279e",
-          "wire": "990000002077e372097dce3f5deb446f28f1f67f9a1fffad47f30a99c9c7b4da4bc81f0929",
+          "wire": "fe0000002077e372097dce3f5deb446f28f1f67f9a15063030a69239e141b1f2bfade4dbe1",
           "received": "SKIPPED"
         },
         {
@@ -1499,25 +1499,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "19b8fcc811d4820e3638157a",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "68b54585ef0292d6499b964f66b1e892",
-          "wire": "9900000020d3653e03eac12606999b48cfe09e8d4ac026f4e6904c171c832c1d95c653ef7b",
+          "wire": "fe00000020d3653e03eac12606999b48cfe09e8d4a995bbff961c5f4fa5f3fd3d3eb378da2",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "b0c33dc414893b3317ed04a1",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "b19bfb858254d8b48c3813f5600ab14b",
-          "wire": "9900000020608282ec5b747faab0a1a868bfa1d9c1873c5f42622b1e0a059884882811ae08",
+          "wire": "fe00000020608282ec5b747faab0a1a868bfa1d9c1edaaccc865f7f2ed95849a7c8b2dd025",
           "received": "SKIPPED"
         },
         {
@@ -1881,25 +1881,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "237e07dd0e33629125bb94e3",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "a28531a5287ab2d091537abc6c7d91f5",
-          "wire": "9900000020c5820525a8ffb4832a53f3df0bbc5e4ed3965be277dd0cc9f05eb83a240935f6",
+          "wire": "fe00000020c5820525a8ffb4832a53f3df0bbc5e4e14da8ee94dc9d6b60ba4b7c45ade0837",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "b803cd0f60aac2e64179da01",
-          "aad": "99000000200111",
+          "aad": "fe000000200111",
           "body": "f283ee60dab48601ff0ae51d6ca59d66",
-          "wire": "99000000202a623e50eb24288f800132bf8ae374f40f3a13a00945a24ada06fc5dd913302f",
+          "wire": "fe000000202a623e50eb24288f800132bf8ae374f497262ae066bddd314786a3993e1c64a9",
           "received": "SKIPPED"
         },
         {
@@ -2285,25 +2285,25 @@
         {
           "direction": "acceptor-to-dialer",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "serverTraffic",
           "counter": 2,
           "nonce": "54f6df141068eb5cdee92476",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "cf3f7802525c5b5b2c65dd120406380e",
-          "wire": "990000002094cd3103f09408dc0b5702b3707391f7bdae899f08b80d589f587b029a438725",
+          "wire": "fe0000002094cd3103f09408dc0b5702b3707391f706fce012553dd7692b77a3b70bbcac82",
           "received": "SKIPPED"
         },
         {
           "direction": "dialer-to-acceptor",
           "type": "UNKNOWN",
-          "typeByte": "99",
+          "typeByte": "fe",
           "key": "clientTraffic",
           "counter": 2,
           "nonce": "d9eb6ac5f83b49291836a31b",
-          "aad": "99000000200112",
+          "aad": "fe000000200112",
           "body": "e15e2fcfaf3e961bce97ec6aa2cd6cab",
-          "wire": "9900000020e78f80e010c8d34b48d874d9849ce2bc7dfe4f0bafcbe47bc2335dd3fa12ce7f",
+          "wire": "fe00000020e78f80e010c8d34b48d874d9849ce2bc605e79ae88421f51710b6cffcba30040",
           "received": "SKIPPED"
         },
         {
@@ -3168,7 +3168,7 @@
       "message": "UNKNOWN",
       "frames": [
         {
-          "wire": "9900010001"
+          "wire": "fe00010001"
         }
       ],
       "expect": "FRAME_TOO_LONG"
@@ -3348,7 +3348,7 @@
           "key": "serverHandshake",
           "counter": 2,
           "body": "00000000000000000000000000000000",
-          "wire": "9900000020c49d7068a724e78d93a3e4e5871f62f41a20fa5cd615781e76ebb8d2c1b01ddd"
+          "wire": "fe00000020c49d7068a724e78d93a3e4e5871f62f40b561d89967cfda888a1308135810cd0"
         }
       ],
       "expect": "UNEXPECTED_TYPE"

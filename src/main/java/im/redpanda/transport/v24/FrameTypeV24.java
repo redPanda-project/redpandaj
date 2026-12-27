@@ -5,11 +5,11 @@ import im.redpanda.crypto.suite.HandshakeLimits;
 /**
  * The type bytes of protocol-24 frames ({@code u8(type) ‖ u32(length) ‖ body}) and the largest
  * {@code length} each type may carry, counted as on the wire (with the tag, if encrypted). Types
- * share one u8 space with the commands of {@code core.Command}.
+ * share one u8 space with the commands of {@code core.Command}. The limits of the types after the
+ * handshake are those of {@link CommandV24}.
  *
- * <p>{@code 0x6B}, the first byte of a protocol-23 handshake, is never assigned. Every {@code byte}
- * constant here is rendered into the wire registry, except {@link #PING} and {@link #PONG}, which
- * keep the bytes of their commands.
+ * <p>{@code 0x6B}, the first byte of a protocol-23 handshake, is never assigned. The handshake
+ * types are rendered into the wire registry from here, all others from {@link CommandV24}.
  */
 public final class FrameTypeV24 {
 
@@ -25,8 +25,11 @@ public final class FrameTypeV24 {
   public static final byte PING = 5;
   public static final byte PONG = 6;
 
-  private static final int PING_OR_PONG_LIMIT = 64;
-  private static final int UNKNOWN_LIMIT = 64 * 1024;
+  public static final byte KEY_BUNDLE_REQUEST = 0x28;
+  public static final byte KEY_BUNDLE_ANSWER = 0x29;
+  public static final byte POLICY_ANNOUNCE = 0x2A;
+  public static final byte POLICY_REQUEST = 0x2B;
+  public static final byte POLICY_ANSWER = 0x2C;
 
   private FrameTypeV24() {}
 
@@ -48,8 +51,7 @@ public final class FrameTypeV24 {
       case ALERT -> HandshakeLimits.STANDARD.alertMaxBytes();
       case CLIENT_HELLO, SERVER_HELLO, NEED_BUNDLE, FINISHED ->
           HandshakeLimits.STANDARD.messageMaxBytes();
-      case PING, PONG -> PING_OR_PONG_LIMIT;
-      default -> UNKNOWN_LIMIT;
+      default -> CommandV24.maxLength(type);
     };
   }
 }
