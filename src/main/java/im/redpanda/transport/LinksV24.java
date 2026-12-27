@@ -50,6 +50,9 @@ final class LinksV24 {
 
   private static final Logger logger = LogManager.getLogger();
 
+  /** A light client is pinged only after this long without a frame from it. */
+  static final long CLIENT_PING_AFTER_NANOS = TimeUnit.SECONDS.toNanos(25);
+
   /** Length of the nonce of a hello. */
   private static final int NONCE_LENGTH = 32;
 
@@ -59,8 +62,9 @@ final class LinksV24 {
    * @param clientWorkers threads that do so for established light clients
    * @param writeQueueBytes bytes one link may have waiting for the socket
    * @param tickMillis period of the timer; 0 for no timer
-   * @param pingAfterMillis silence after which a PING is sent
-   * @param pongTimeoutMillis a link without a PONG for this long is closed
+   * @param pingAfterMillis time without a PONG after which a node is pinged
+   * @param pongTimeoutMillis a link without a frame from the other side for this long is closed
+   * @param pingBurst PINGs of one connection answered at once; after them one a second
    */
   record Config(
       int workers,
@@ -69,7 +73,8 @@ final class LinksV24 {
       int writeQueueBytes,
       long tickMillis,
       long pingAfterMillis,
-      long pongTimeoutMillis) {
+      long pongTimeoutMillis,
+      int pingBurst) {
 
     static Config standard() {
       return new Config(
@@ -79,7 +84,8 @@ final class LinksV24 {
           256 * 1024,
           250,
           1_000,
-          65_000);
+          65_000,
+          10);
     }
   }
 
@@ -736,6 +742,10 @@ final class LinksV24 {
 
   long pingAfterNanos() {
     return TimeUnit.MILLISECONDS.toNanos(config.pingAfterMillis());
+  }
+
+  int pingBurst() {
+    return config.pingBurst();
   }
 
   long pongTimeoutNanos() {

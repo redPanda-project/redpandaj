@@ -111,6 +111,8 @@ class LinksV24QueueTest {
   void aSlowReaderGetsEveryAnswerInOrder() throws Exception {
     Settings24 small = new Settings24();
     small.sendBuffer = 4096;
+    // the queue is filled with answers to PINGs
+    small.pingBurst = Integer.MAX_VALUE;
     Node a = nodes.node(small);
 
     try (RawClient client = new RawClient(a.port, 4096)) {
@@ -610,7 +612,8 @@ class LinksV24QueueTest {
             standard.writeQueueBytes(),
             0,
             standard.pingAfterMillis(),
-            standard.pongTimeoutMillis()),
+            standard.pongTimeoutMillis(),
+            standard.pingBurst()),
         nanoClock);
   }
 

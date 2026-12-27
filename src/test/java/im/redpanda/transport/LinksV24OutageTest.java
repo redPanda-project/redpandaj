@@ -127,6 +127,10 @@ class LinksV24OutageTest {
   /** One pass of the outbound thread, until its dial has succeeded or failed. */
   private static void pass(Node node, Peer seed) {
     new OutboundHandler(node.context).runOnce();
-    await(() -> !seed.isConnecting && (seed.linkV24 == null || seed.linkV24.isEstablished()));
+    await(
+        () -> {
+          LinkV24 link = seed.linkV24;
+          return !seed.isConnecting && (link == null || link.isEstablished());
+        });
   }
 }
