@@ -11,6 +11,7 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -1028,6 +1029,11 @@ public class Peer implements Comparable<Peer> {
    * an address to dial and a light client included.
    */
   public Fingerprint fingerprintOfNodeV24() {
+    return null;
+  }
+
+  /** The address (IPv4) or /64 (IPv6) of the other end of a connection of protocol 24, or null. */
+  public SourceRateLimiter.Source sourceV24() {
     return null;
   }
 

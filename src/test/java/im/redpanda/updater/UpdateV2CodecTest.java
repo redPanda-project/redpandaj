@@ -278,4 +278,13 @@ class UpdateV2CodecTest {
     assertThat(UpdateV2Codec.readPart(part)).isPresent();
     assertThat(UpdateV2Codec.readPart(Arrays.copyOf(part, part.length + 1))).isEmpty();
   }
+
+  @Test
+  void aPartOfAFileAboveTheLimitIsNone() {
+    byte[] part = UpdateV2Codec.part(1, 2, 3L, 1, 0, ByteBuffer.wrap(new byte[1]));
+    // u8 artifact, u16 profile, u64 ts, then the file length
+    ByteBuffer.wrap(part).putInt(11, UpdateStatement.MAX_FILE_BYTES + 1);
+
+    assertThat(UpdateV2Codec.readPart(part)).isEmpty();
+  }
 }

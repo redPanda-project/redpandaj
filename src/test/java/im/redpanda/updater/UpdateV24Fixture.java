@@ -48,9 +48,9 @@ public final class UpdateV24Fixture implements AutoCloseable {
     return UpdateV2Rig.record(artifact, timestamp, file);
   }
 
-  /** The files that downloads of the artifact by the node at this port are written to. */
-  public List<Path> temporary(Artifact artifact, int port) {
-    return UpdateExchangeV24.temporaryFiles(artifact, port);
+  /** The files that downloads of the artifact are written to. */
+  public List<Path> temporary(Artifact artifact) {
+    return UpdateExchangeV24.temporaryFiles(artifact);
   }
 
   /** Runs before each write of a downloaded part. */

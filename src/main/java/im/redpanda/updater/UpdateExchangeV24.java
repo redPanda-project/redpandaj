@@ -26,11 +26,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -42,28 +46,26 @@ import org.apache.logging.log4j.Logger;
  * <p>Offer and request are those of protocol 23. The file of an answer comes in parts ({@link
  * UpdateV2Codec#part}), so that no frame holds it and other commands pass in between.
  *
- * <p><b>Sending.</b> One upload at a time. A request that finds the slot taken waits in a queue,
- * one for each connection and artifact and one place for each node, and is answered at once with
- * the offer of the same version again: keep waiting. At its turn the node gets that offer once
- * more, and the slot is its own for {@link UploadsV24#TURN}; it asks again and the parts follow.
- * Afterwards it goes to the back of the queue. One connection gets a version at most {@link
- * UploadsV24#UPLOADS_PER_CONNECTION} times. The next part is read only when at most {@link
- * UploadsV24#SEND_BELOW_BYTES} wait on the connection.
+ * <p><b>Sending.</b> Up to {@link UploadsV24#MAX_UPLOADS} uploads at a time, one for each node and
+ * source (IPv4 address or IPv6 /64). If all slots are taken, a request displaces the oldest upload
+ * that has run longer than {@link UploadsV24#DISPLACEABLE_AFTER}. A request without a slot is
+ * skipped; the protocol has no answer for that. The next part is read only when at most {@link
+ * UploadsV24#SEND_BELOW_BYTES} wait on the connection. An upload ends after {@link
+ * TransferPace#STALL} without progress or {@link TransferPace#TOTAL} in all.
  *
- * <p><b>Receiving.</b> One download at a time, only for an open request, into a temporary file of
- * its own beside the target; all parts but the last are full ones. It ends with the installation,
- * with a deviation, which closes the connection, with the connection or with a time limit. Offers
- * that come meanwhile are kept, one per connection and artifact, and taken up oldest first. A
- * second offer of the version asked for, before the first part, is answered with the request again
- * and ends {@link TransferPace#STALL} for this download. The parts of a request this node has ended
- * itself are dropped. After a failed write nothing is asked for during {@link #WRITE_PAUSE}.
- *
- * <p><b>Time limits</b>, on both sides: {@link TransferPace#STALL} without a part, {@link
- * TransferPace#TOTAL} in all, and, while another node waits, {@link TransferPace#WINDOW_BYTES} of
- * the file in each {@link TransferPace#WINDOW}. A node whose download ran out of time after a part,
- * or during which the signature or file was wrong, or which left {@link #UNANSWERED_REQUESTS}
- * requests without any answer, gets no download during {@link #REFUSAL}, also over a new
- * connection.
+ * <p><b>Receiving.</b> One download at a time, only for an open request, into a new temporary file
+ * beside the target; the parts follow each other from offset 0, all full but the last. An offer is
+ * kept, one per connection and artifact, until a newer one replaces it, it is installed or the
+ * connection is closed. If no first part comes within {@link #NO_ANSWER}, the sender is busy: the
+ * offer asked for least recently comes next, and one node is asked at most once in {@link
+ * #ASK_AGAIN}. From the first part on the download ends after {@link TransferPace#STALL} without a
+ * part, after {@link TransferPace#TOTAL} in all, and, while the offer of another connection waits,
+ * if less than {@link TransferPace#WINDOW_BYTES} come in a {@link TransferPace#WINDOW}. That is no
+ * fault of the sender: it is paused for 1, 2, 4 … at most {@link #LONGEST_PAUSE_MINUTES} minutes.
+ * Only a wrong signature, a wrong file or a broken rule closes the connection and blocks the node
+ * for {@link #REFUSAL}, also over a new connection. The parts of a request this node has ended
+ * itself are dropped; a part at offset 0 that answers the open request starts the file anew. After
+ * the own file could not be written or installed, nothing is asked for during {@link #WRITE_PAUSE}.
  */
 public final class UpdateExchangeV24 {
 
@@ -71,12 +73,17 @@ public final class UpdateExchangeV24 {
 
   static final Duration REFUSAL = Duration.ofHours(1);
   static final Duration WRITE_PAUSE = Duration.ofMinutes(5);
-  static final int UNANSWERED_REQUESTS = 3;
+  static final Duration NO_ANSWER = Duration.ofSeconds(15);
+  static final Duration ASK_AGAIN = Duration.ofSeconds(60);
+  static final int LONGEST_PAUSE_MINUTES = 30;
 
-  /** The nodes whose failures are remembered; beyond them the one not seen longest is forgotten. */
-  private static final int REMEMBERED_NODES = 1024;
+  /** The nodes that are remembered; beyond them the one not seen longest is forgotten. */
+  static final int REMEMBERED_NODES = 1024;
 
   private static final String TEMPORARY_SUFFIX = ".part";
+
+  /** A temporary file of this age is what a run that was broken off has left. */
+  private static final Duration LEFTOVER_AGE = Duration.ofHours(24);
 
   /** Runs before each write of a part, inside the lock of its file. Tests only. */
   static volatile Consumer<Path> writeHookForTests = file -> {};
@@ -84,25 +91,43 @@ public final class UpdateExchangeV24 {
   /** A version of an artifact, as a request names it. */
   private record Version(Artifact artifact, int profile, long timestamp) {}
 
-  private record Kept(UpdateRecord offered, long order) {}
+  /** The offer of one artifact over one connection. */
+  private static final class Offer {
+    UpdateRecord offered;
+
+    /** Set when the offer comes and each time it is asked for: the lowest is asked next. */
+    long turn;
+
+    Offer(UpdateRecord offered, long turn) {
+      this.offered = offered;
+      this.turn = turn;
+    }
+  }
 
   /** What is kept of one connection to a node. */
   private static final class Connection {
-    /** Offers not yet taken up because a download ran. */
-    final Map<Artifact, Kept> offers = new EnumMap<>(Artifact.class);
+    final Map<Artifact, Offer> offers = new EnumMap<>(Artifact.class);
 
-    /**
-     * Requests this node has ended whose parts may still come; true once one of them has come, and
-     * then the version is not asked for again on this connection until the last one has.
-     */
-    final Map<Version, Boolean> ended = new HashMap<>();
+    /** Requests this node has ended, whose parts may still come. */
+    final Set<Version> ended = new HashSet<>();
   }
 
-  /** What a node has done, over all its connections. */
-  private static final class Failures {
-    int unanswered;
-    boolean refused;
-    long refusedNanos;
+  /** What is kept of a node, over all its connections. */
+  private static final class Sender {
+    boolean asked;
+    long askedNanos;
+    long blockedNanos;
+    long blockNanos;
+    int pauses;
+
+    void block(long now, Duration time) {
+      blockedNanos = now;
+      blockNanos = time.toNanos();
+    }
+
+    boolean blocked(long now) {
+      return now - blockedNanos < blockNanos;
+    }
   }
 
   /** The one download of this node, from the check of its offer to the installation. */
@@ -112,18 +137,19 @@ public final class UpdateExchangeV24 {
     final Peer peer;
 
     /** Held over every access to the file, never together with the lock of the exchange. */
-    final Object io = new Object();
+    final ReentrantLock io = new ReentrantLock();
 
-    /** Null until the request goes out, as are {@link #out} and {@link #pace}. */
+    /** Null until the request goes out, as is {@link #out}. */
     Path file;
 
     FileChannel out;
+    long askedNanos;
+
+    /** Null until the first part is there: a busy sender has no limit but {@link #NO_ANSWER}. */
     TransferPace pace;
+
     int length;
     int received;
-
-    /** The sender has said that it knows of the request: it is busy, or it is our turn. */
-    boolean queued;
 
     /** Set once all parts are there: no time limit and no part any more. */
     boolean complete;
@@ -150,21 +176,21 @@ public final class UpdateExchangeV24 {
    */
   private final Map<Peer, Connection> connections = new HashMap<>();
 
-  private final LinkedHashMap<Fingerprint, Failures> failures =
+  private final LinkedHashMap<Fingerprint, Sender> senders =
       new LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Fingerprint, Failures> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<Fingerprint, Sender> eldest) {
           return size() > REMEMBERED_NODES;
         }
       };
 
   private Download download;
-  private long offers;
+  private long turns;
   private boolean paused;
   private long pausedNanos;
 
   /**
-   * Removes what an earlier run of this node has left of a download.
+   * Removes what broken off runs have left of downloads long ago.
    *
    * @param nanoClock the clock of the time limits
    */
@@ -173,8 +199,11 @@ public final class UpdateExchangeV24 {
     this.updates = new UpdateV2Handler(serverContext);
     this.uploads = new UploadsV24(serverContext, updates, nanoClock);
     this.nanoClock = nanoClock;
+    long oldest = System.currentTimeMillis() - LEFTOVER_AGE.toMillis();
     for (Artifact artifact : Artifact.values()) {
-      temporaryFiles(artifact, serverContext.getPort()).forEach(UpdateExchangeV24::delete);
+      temporaryFiles(artifact).stream()
+          .filter(file -> file.toFile().lastModified() < oldest)
+          .forEach(UpdateExchangeV24::delete);
     }
   }
 
@@ -186,24 +215,16 @@ public final class UpdateExchangeV24 {
     return target.toAbsolutePath();
   }
 
-  /** The start of the names of this node's temporary files: nodes may share the directory. */
-  private static String temporaryPrefix(Artifact artifact, int port) {
-    return target(artifact).getFileName() + "." + port + "-";
-  }
-
-  static List<Path> temporaryFiles(Artifact artifact, int port) {
-    String prefix = temporaryPrefix(artifact, port);
-    Path directory = target(artifact).getParent();
-    try (Stream<Path> files = Files.list(directory)) {
-      return files
-          .filter(
-              file -> {
-                String name = file.getFileName().toString();
-                return name.startsWith(prefix) && name.endsWith(TEMPORARY_SUFFIX);
-              })
-          .toList();
+  /** The files named like the temporary ones of downloads of the artifact. */
+  static List<Path> temporaryFiles(Artifact artifact) {
+    Path target = target(artifact);
+    Pattern name =
+        Pattern.compile(
+            Pattern.quote(target.getFileName() + ".") + "\\d+" + Pattern.quote(TEMPORARY_SUFFIX));
+    try (Stream<Path> files = Files.list(target.getParent())) {
+      return files.filter(file -> name.matcher(file.getFileName().toString()).matches()).toList();
     } catch (IOException e) {
-      logger.warn("could not list {}", directory, e);
+      logger.warn("could not list {}", target.getParent(), e);
       return List.of();
     }
   }
@@ -237,7 +258,6 @@ public final class UpdateExchangeV24 {
         end(ended);
       }
     }
-    uploads.closed(peer);
     if (ended != null) {
       logger.info("{} download ended: the connection is closed", ended.artifact);
       takeUpNextOffer();
@@ -246,7 +266,6 @@ public final class UpdateExchangeV24 {
 
   /** The time limits. */
   public void tick() {
-    uploads.tick();
     expireDownload();
     takeUpNextOffer();
   }
@@ -256,23 +275,29 @@ public final class UpdateExchangeV24 {
     String reason;
     synchronized (this) {
       ended = download;
-      if (ended == null || ended.pace == null || ended.complete) {
+      if (ended == null || ended.file == null || ended.complete) {
         return;
       }
-      // queued at the sender, it may wait for the first part; once they come, they must not stop
-      boolean stalls = !ended.queued || ended.received > 0;
-      reason =
-          ended.pace.expired(nanoClock.getAsLong(), othersWait(ended.peer), stalls).orElse(null);
+      long now = nanoClock.getAsLong();
+      if (ended.pace == null) {
+        reason = now - ended.askedNanos < NO_ANSWER.toNanos() ? null : "no answer, it is busy";
+      } else {
+        reason = ended.pace.expired(now, othersWait(ended.peer, now)).orElse(null);
+        if (reason != null) {
+          Sender sender = sender(ended.peer);
+          sender.block(
+              now,
+              Duration.ofMinutes(
+                  Math.min(LONGEST_PAUSE_MINUTES, 1 << Math.min(sender.pauses++, 5))));
+        }
+      }
       if (reason == null) {
         return;
       }
-      Fingerprint node = ended.peer.fingerprintOfNodeV24();
-      if (ended.received > 0) {
-        refuseNode(node);
-      } else if (!ended.queued && ++failures(node).unanswered >= UNANSWERED_REQUESTS) {
-        refuseNode(node);
+      Connection connection = connections.get(ended.peer);
+      if (connection != null) {
+        connection.ended.add(ended.version());
       }
-      rememberEnded(ended, ended.received > 0);
       end(ended);
     }
     logger.info(
@@ -284,50 +309,19 @@ public final class UpdateExchangeV24 {
         reason);
   }
 
-  /** Whether another node's offer waits for the download. Holds the lock of this. */
-  private boolean othersWait(Peer current) {
-    Fingerprint node = current.fingerprintOfNodeV24();
+  /** Whether an offer of another connection waits for the download. Holds the lock of this. */
+  private boolean othersWait(Peer current, long now) {
     return connections.entrySet().stream()
-        .filter(entry -> !node.equals(entry.getKey().fingerprintOfNodeV24()))
-        .filter(entry -> !refused(entry.getKey().fingerprintOfNodeV24()))
         .anyMatch(
             entry ->
-                entry.getValue().offers.entrySet().stream()
-                    .anyMatch(kept -> mayBeAsked(entry.getValue(), kept)));
+                entry.getKey() != current
+                    && !entry.getValue().offers.isEmpty()
+                    && !sender(entry.getKey()).blocked(now));
   }
 
-  /** Not while parts of an ended request of this version still come. */
-  private static boolean mayBeAsked(Connection connection, Map.Entry<Artifact, Kept> kept) {
-    UpdateRecord offered = kept.getValue().offered();
-    Version version = new Version(kept.getKey(), offered.getRootProfile(), offered.getTimestamp());
-    return !Boolean.TRUE.equals(connection.ended.get(version));
-  }
-
-  private void rememberEnded(Download ended, boolean partsCame) {
-    Connection connection = connections.get(ended.peer);
-    if (connection != null) {
-      connection.ended.put(ended.version(), partsCame);
-    }
-  }
-
-  private Failures failures(Fingerprint node) {
-    return failures.computeIfAbsent(node, unused -> new Failures());
-  }
-
-  private void refuseNode(Fingerprint node) {
-    Failures of = failures(node);
-    of.refused = true;
-    of.refusedNanos = nanoClock.getAsLong();
-    of.unanswered = 0;
-  }
-
-  private boolean refused(Fingerprint node) {
-    Failures of = failures.get(node);
-    if (of == null || !of.refused) {
-      return false;
-    }
-    of.refused = nanoClock.getAsLong() - of.refusedNanos < REFUSAL.toNanos();
-    return of.refused;
+  /** Holds the lock of this. */
+  private Sender sender(Peer peer) {
+    return senders.computeIfAbsent(peer.fingerprintOfNodeV24(), unused -> new Sender());
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -359,25 +353,17 @@ public final class UpdateExchangeV24 {
     if (!wanted(artifact, offered)) {
       return true;
     }
-    Version version = new Version(artifact, offered.getRootProfile(), offered.getTimestamp());
-    boolean askAgain = false;
     synchronized (this) {
       Connection connection = connections.get(peer);
-      if (connection == null || refused(peer.fingerprintOfNodeV24())) {
+      if (connection == null) {
         return true;
       }
-      if (download != null && download.peer == peer && download.version().equals(version)) {
-        // of what we are asking for: the sender knows of the request and is busy or ready
-        askAgain = download.pace != null && download.received == 0;
-        download.queued |= askAgain;
-      } else {
-        Kept before = connection.offers.get(artifact);
-        connection.offers.put(
-            artifact, new Kept(offered, before == null ? offers++ : before.order()));
+      Offer kept = connection.offers.get(artifact);
+      if (kept == null) {
+        connection.offers.put(artifact, new Offer(offered, ++turns));
+      } else if (offered.getTimestamp() > kept.offered.getTimestamp()) {
+        kept.offered = offered;
       }
-    }
-    if (askAgain) {
-      sendRequest(peer, version);
     }
     takeUpNextOffer();
     return true;
@@ -398,17 +384,18 @@ public final class UpdateExchangeV24 {
         && (artifact != Artifact.NODE_JAR || Settings.isLoadUpdates());
   }
 
-  /** Takes up the oldest kept offer, if no download runs. Touches no file. */
+  /** Asks for the next offer, if no download runs. Touches no file. */
   private void takeUpNextOffer() {
     Download next;
     synchronized (this) {
-      if (paused && nanoClock.getAsLong() - pausedNanos >= WRITE_PAUSE.toNanos()) {
+      long now = nanoClock.getAsLong();
+      if (paused && now - pausedNanos >= WRITE_PAUSE.toNanos()) {
         paused = false;
       }
       if (download != null || paused) {
         return;
       }
-      next = pollOffer();
+      next = pollOffer(now);
       if (next == null) {
         return;
       }
@@ -417,28 +404,35 @@ public final class UpdateExchangeV24 {
     execute("update-v24-request", () -> request(next));
   }
 
-  /** Removes and returns the oldest kept offer; null if there is none. Holds the lock of this. */
-  private Download pollOffer() {
+  /**
+   * The offer asked for least recently, of the nodes that may be asked; null if there is none. It
+   * stays kept. Holds the lock of this.
+   */
+  private Download pollOffer(long now) {
     Peer from = null;
-    Artifact oldest = null;
-    long order = Long.MAX_VALUE;
+    Artifact artifact = null;
+    Offer next = null;
     for (Map.Entry<Peer, Connection> entry : connections.entrySet()) {
-      if (refused(entry.getKey().fingerprintOfNodeV24())) {
+      Sender sender = sender(entry.getKey());
+      if (sender.blocked(now) || sender.asked && now - sender.askedNanos < ASK_AGAIN.toNanos()) {
         continue;
       }
-      Connection connection = entry.getValue();
-      for (Map.Entry<Artifact, Kept> kept : connection.offers.entrySet()) {
-        if (kept.getValue().order() < order && mayBeAsked(connection, kept)) {
+      for (Map.Entry<Artifact, Offer> kept : entry.getValue().offers.entrySet()) {
+        if (next == null || kept.getValue().turn < next.turn) {
           from = entry.getKey();
-          oldest = kept.getKey();
-          order = kept.getValue().order();
+          artifact = kept.getKey();
+          next = kept.getValue();
         }
       }
     }
-    if (from == null) {
+    if (next == null) {
       return null;
     }
-    return new Download(oldest, connections.get(from).offers.remove(oldest).offered(), from);
+    next.turn = ++turns;
+    Sender sender = sender(from);
+    sender.asked = true;
+    sender.askedNanos = now;
+    return new Download(artifact, next.offered, from);
   }
 
   /** Verifies the signature of the offer before anything is downloaded, then asks for the file. */
@@ -455,9 +449,7 @@ public final class UpdateExchangeV24 {
               next.artifact, offered.getRootProfile(), offered.getTimestamp(), offered.getDigest());
       if (!serverContext.getUpdateVerifier().verify(statement, offered.getSignatureBlock())) {
         logger.warn("update offer {} from {} rejected: signature invalid", statement, next.peer);
-        synchronized (this) {
-          refuseNode(next.peer.fingerprintOfNodeV24());
-        }
+        refuse(next.peer, "update offer with an invalid signature");
         return;
       }
       if (!openTemporary(next)) {
@@ -491,7 +483,7 @@ public final class UpdateExchangeV24 {
     Path file =
         Files.createTempFile(
             target(next.artifact).getParent(),
-            temporaryPrefix(next.artifact, serverContext.getPort()),
+            target(next.artifact).getFileName() + ".",
             TEMPORARY_SUFFIX);
     FileChannel out;
     try {
@@ -504,12 +496,7 @@ public final class UpdateExchangeV24 {
       if (download == next) {
         next.file = file;
         next.out = out;
-        next.pace = new TransferPace(nanoClock.getAsLong());
-        // asked anew: what comes now answers this request
-        Connection connection = connections.get(next.peer);
-        if (connection != null) {
-          connection.ended.remove(next.version());
-        }
+        next.askedNanos = nanoClock.getAsLong();
         return true;
       }
     }
@@ -534,22 +521,30 @@ public final class UpdateExchangeV24 {
       return false;
     }
     UpdateV2Codec.Part part = UpdateV2Codec.readPart(body).orElse(null);
+    if (part == null) {
+      refuse(peer, "malformed update part");
+      return true;
+    }
     String deviation = null;
     Download current;
     synchronized (this) {
       current = download;
-      if (part == null) {
-        deviation = "malformed update part";
-      } else if (current == null || current.peer != peer || !awaits(current, part)) {
-        if (drop(peer, part)) {
+      boolean open = current != null && current.peer == peer && awaits(current, part);
+      boolean follows =
+          open
+              && (part.offset() == 0
+                  || current.received > 0
+                      && part.offset() == current.received
+                      && part.fileLength() == current.length);
+      if (!follows) {
+        // the rest of a request we have ended
+        if (ofEndedRequest(peer, part)) {
           return true;
         }
-        deviation = "unrequested update";
-      } else if (part.offset() != current.received
-          || (current.received > 0 && part.fileLength() != current.length)
-          || part.data().length
-              != Math.min(UpdateV2Codec.PART_BYTES, part.fileLength() - part.offset())) {
-        deviation = "update parts out of order or length";
+        deviation = "unrequested update or parts out of order";
+      } else if (part.data().length
+          != Math.min(UpdateV2Codec.PART_BYTES, part.fileLength() - part.offset())) {
+        deviation = "update part of a wrong length";
       } else {
         current.length = part.fileLength();
       }
@@ -559,25 +554,24 @@ public final class UpdateExchangeV24 {
       return true;
     }
     try {
-      write(current, part.data());
+      write(current, part);
     } catch (IOException | UncheckedIOException e) {
       logger.warn("could not write {}, download ended", current.file, e);
       Log.sentry(e);
-      writeFailed(current, part);
+      writeFailed(current);
       return true;
     }
     synchronized (this) {
       if (download != current) {
         return true;
       }
-      current.received += part.data().length;
-      current.pace.progress(nanoClock.getAsLong(), current.received);
-      failures(peer.fingerprintOfNodeV24()).unanswered = 0;
-      current.complete = current.received == current.length;
-      // asked more than once: the parts may come a second time
-      if (current.complete && current.queued) {
-        rememberEnded(current, false);
+      long now = nanoClock.getAsLong();
+      if (current.pace == null) {
+        current.pace = new TransferPace(now);
       }
+      current.received = part.offset() + part.data().length;
+      current.pace.progress(now, current.received);
+      current.complete = current.received == current.length;
     }
     if (current.complete) {
       Download finished = current;
@@ -586,46 +580,43 @@ public final class UpdateExchangeV24 {
     return true;
   }
 
-  private static void write(Download current, byte[] part) throws IOException {
-    synchronized (current.io) {
+  private static void write(Download current, UpdateV2Codec.Part part) throws IOException {
+    current.io.lock();
+    try {
       // a download that has ended meanwhile has its file closed, or is about to
       if (current.out.isOpen()) {
+        if (part.offset() == 0) {
+          current.out.truncate(0);
+        }
         writeHookForTests.accept(current.file);
-        ByteBuffer data = ByteBuffer.wrap(part);
+        ByteBuffer data = ByteBuffer.wrap(part.data());
         while (data.hasRemaining()) {
           current.out.write(data);
         }
       }
+    } finally {
+      current.io.unlock();
     }
   }
 
-  private void writeFailed(Download current, UpdateV2Codec.Part part) {
+  private void writeFailed(Download current) {
     pauseAfterWriteError();
     synchronized (this) {
-      if (download == current && part.offset() + part.data().length < part.fileLength()) {
-        rememberEnded(current, true);
+      Connection connection = connections.get(current.peer);
+      if (download == current && connection != null) {
+        connection.ended.add(current.version());
       }
     }
     finish(current);
   }
 
-  /** Whether the part belongs to a request this node has ended. Holds the lock of this. */
-  private boolean drop(Peer peer, UpdateV2Codec.Part part) {
+  /** Holds the lock of this. */
+  private boolean ofEndedRequest(Peer peer, UpdateV2Codec.Part part) {
     Connection connection = connections.get(peer);
     Artifact artifact = Artifact.of(part.artifact()).orElse(null);
-    if (connection == null || artifact == null) {
-      return false;
-    }
-    Version version = new Version(artifact, part.profile(), part.timestamp());
-    if (!connection.ended.containsKey(version)) {
-      return false;
-    }
-    if (part.offset() + part.data().length >= part.fileLength()) {
-      connection.ended.remove(version);
-    } else {
-      connection.ended.put(version, true);
-    }
-    return true;
+    return connection != null
+        && artifact != null
+        && connection.ended.contains(new Version(artifact, part.profile(), part.timestamp()));
   }
 
   private static boolean awaits(Download current, UpdateV2Codec.Part part) {
@@ -639,13 +630,17 @@ public final class UpdateExchangeV24 {
   /** Checks the digest of the whole file and installs it as protocol 23 does. */
   private void install(Download complete) {
     boolean installed = false;
+    boolean failed = true;
     try {
       byte[] data;
-      synchronized (complete.io) {
+      complete.io.lock();
+      try {
         complete.out.close();
         // another process may have written to it: no more is read than was received
         data =
             Files.size(complete.file) == complete.length ? Files.readAllBytes(complete.file) : null;
+      } finally {
+        complete.io.unlock();
       }
       if (data == null) {
         logger.warn("{} is not what was received, not installed", complete.file);
@@ -655,7 +650,9 @@ public final class UpdateExchangeV24 {
         updates.install(complete.artifact, complete.offered, data);
         UpdateRecord stored = updates.record(complete.artifact);
         installed = stored != null && stored.getTimestamp() == complete.offered.getTimestamp();
+        failed = !installed;
       } else {
+        failed = false;
         logger.warn(
             "{} update from {} rejected: not the signed file", complete.artifact, complete.peer);
         refuse(complete.peer, "update that is not the signed file");
@@ -664,6 +661,13 @@ public final class UpdateExchangeV24 {
       logger.warn("could not read {} to install it", complete.file, e);
       Log.sentry(e);
     } finally {
+      // our own disk, not the sender: it is not asked again at once
+      if (failed) {
+        pauseAfterWriteError();
+      }
+      if (installed) {
+        forgetOffers(complete.artifact, complete.offered.getTimestamp());
+      }
       finish(complete);
     }
     // a new jar restarts the node, whose connections then offer it
@@ -673,6 +677,16 @@ public final class UpdateExchangeV24 {
         peers = new ArrayList<>(connections.keySet());
       }
       peers.forEach(peer -> uploads.offer(Artifact.APK, peer));
+    }
+  }
+
+  /** The offers that are not newer than what is installed now. */
+  private synchronized void forgetOffers(Artifact artifact, long installed) {
+    for (Connection connection : connections.values()) {
+      Offer kept = connection.offers.get(artifact);
+      if (kept != null && kept.offered.getTimestamp() <= installed) {
+        connection.offers.remove(artifact);
+      }
     }
   }
 
@@ -696,13 +710,14 @@ public final class UpdateExchangeV24 {
       execute(
           "update-v24-discard",
           () -> {
-            synchronized (ended.io) {
-              try {
-                ended.out.close();
-              } catch (IOException e) {
-                logger.warn("could not close {}", ended.file, e);
-              }
+            ended.io.lock();
+            try {
+              ended.out.close();
+            } catch (IOException e) {
+              logger.warn("could not close {}", ended.file, e);
+            } finally {
               delete(ended.file);
+              ended.io.unlock();
             }
           });
     }
@@ -716,13 +731,11 @@ public final class UpdateExchangeV24 {
     }
   }
 
-  /** A deviation from the exchange closes the connection. */
+  /** A broken rule closes the connection and blocks the node. */
   private void refuse(Peer peer, String reason) {
     logger.warn("disconnecting {}: {}", peer, reason);
     synchronized (this) {
-      if (download != null && download.peer == peer) {
-        refuseNode(peer.fingerprintOfNodeV24());
-      }
+      sender(peer).block(nanoClock.getAsLong(), REFUSAL);
     }
     peer.disconnect(reason);
   }
