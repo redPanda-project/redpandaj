@@ -71,7 +71,10 @@ class LinksV24DuplicateTest {
           onNonce.run();
           return SecureRandoms.randomBytes(32);
         };
-    return nodes.node(settings);
+    Node node = nodes.node(settings);
+    // these tests give the nodes the addresses to dial themselves
+    node.links.peerLists().learnsInboundAddresses = false;
+    return node;
   }
 
   private TestRelay relayTo(Node node) throws IOException {

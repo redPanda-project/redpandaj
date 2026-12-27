@@ -168,6 +168,9 @@ public final class HandshakeV24 {
 
   private final int listenPort;
 
+  /** The listening port the hello of a dialer named; 0 on the dialing side. */
+  private int peerListenPort;
+
   /** The identity a dialer expects at the other end; null for any. */
   private final Fingerprint pinned;
 
@@ -415,6 +418,11 @@ public final class HandshakeV24 {
         environment.registry, negotiator, suite, peerBundle, peerEpoch, held.view().epoch());
   }
 
+  /** On the accepting side: the port the dialer says it listens on, a claim and no proof. */
+  public int peerListenPort() {
+    return peerListenPort;
+  }
+
   /**
    * Why the handshake failed; empty if it has not, or was given up by {@link #abort}. {@link
    * HandshakeFailureV24#INTERNAL_ERROR} stands for an unchecked exception that came out of {@link
@@ -538,6 +546,7 @@ public final class HandshakeV24 {
   /** The acceptor's flight for a hello with a key share of the selected suite. */
   private void answer(HandshakeCodecV24.Offer received, List<byte[]> send)
       throws HandshakeRejectedV24 {
+    peerListenPort = received.listenPort();
     Kem kem = suite.suite().kem();
     byte[] encoded = received.kemPublic();
     require(encoded.length == kem.publicKeyLength(), HandshakeFailureV24.KEM_WRONG_LENGTH);

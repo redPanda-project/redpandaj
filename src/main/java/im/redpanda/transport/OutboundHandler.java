@@ -296,6 +296,10 @@ public class OutboundHandler extends Thread {
    * gossiped: {@code Utils.isPlausibleAdvertisedAddress} only lets IP literals through, so light
    * clients and other nodes would never learn the seed from us. Resolving here avoids all of that.
    *
+   * <p>A reseed happens while fewer than five addresses are known. With protocol 24 an address that
+   * has used up its retries does not count, so that addresses kept for an earlier link do not hold
+   * the seeds back.
+   *
    * <p>Runs on the outbound thread, never the selector, and only once per reseed; the dial itself
    * resolved names on this thread already ({@code new InetSocketAddress(ip, port)}). The answer is
    * taken fresh on every reseed, so a re-pointed record yields a new placeholder then. It does not
@@ -399,12 +403,24 @@ public class OutboundHandler extends Thread {
     return sorted;
   }
 
-  /** The entries of the peer list, without the service peers of protocol 24. */
+  /**
+   * The entries of the peer list. With protocol 24 only the addresses that are still worth dialling
+   * count: not the service peers, and not an address that has used up its retries and is kept
+   * because it had a link a short while ago.
+   */
   private long addressPeers() {
     if (!serverContext.isProtocol24()) {
       return peerList.size();
     }
-    return peerList.snapshot().stream().filter(peer -> !(peer instanceof ServicePeerV24)).count();
+    return peerList.snapshot().stream()
+        .filter(peer -> !(peer instanceof ServicePeerV24) && !hasUsedUpRetries(peer))
+        .count();
+  }
+
+  /** Whether the dials of this address have failed often enough to remove it. */
+  static boolean hasUsedUpRetries(Peer peer) {
+    return (peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
+        && peer.ping != -1;
   }
 
   /**
@@ -593,9 +609,7 @@ public class OutboundHandler extends Thread {
 
       // over protocol 24 an outage closes the links within seconds and every dial in it fails
       boolean keptForItsLink = links != null && peer.wasLinkedV24Recently(links.nanoTime());
-      if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
-          && peer.ping != -1
-          && !keptForItsLink) {
+      if (hasUsedUpRetries(peer) && !keptForItsLink) {
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {

@@ -157,6 +157,12 @@ final class LinkV24 implements HalfOpenConnection {
   /** What the exchange of the crypto policy knows of this link; set with the handshake done. */
   private volatile PolicyExchangeV24.State policyState;
 
+  /** The port the hello of an accepted node named, 0 if none. */
+  private volatile int peerListenPort;
+
+  /** What the exchange of key bundles knows of this link. */
+  private final BundleExchangeV24.State bundleState = new BundleExchangeV24.State();
+
   /** Whether this dialer has shown the other side all it judges: identity or suite refusal. */
   private volatile boolean flightSent;
 
@@ -530,6 +536,7 @@ final class LinkV24 implements HalfOpenConnection {
     established = result;
     tagLength = result.minimumLength();
     policyState = new PolicyExchangeV24.State(handshake.terms());
+    peerListenPort = handshake.peerListenPort();
     handshake = null;
     if (dialer) {
       if (!reserve(result.peer().orElseThrow())) {
@@ -1045,6 +1052,14 @@ final class LinkV24 implements HalfOpenConnection {
   /** Null before the handshake is done. */
   PolicyExchangeV24.State policyState() {
     return policyState;
+  }
+
+  int peerListenPort() {
+    return peerListenPort;
+  }
+
+  BundleExchangeV24.State bundleState() {
+    return bundleState;
   }
 
   /** A command its handler has not taken, such as an answer nobody asked for. */

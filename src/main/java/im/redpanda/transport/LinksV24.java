@@ -110,6 +110,11 @@ final class LinksV24 {
   /** Null without a crypto policy. */
   private final PolicyExchangeV24 policyExchange;
 
+  /** Null without a crypto policy. */
+  private final BundleExchangeV24 bundleExchange;
+
+  private final PeerListExchangeV24 peerLists;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -173,6 +178,10 @@ final class LinksV24 {
     if (policyExchange != null) {
       policyExchange.start();
     }
+    BundleVerifier bundles =
+        serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
+    this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
+    this.peerLists = new PeerListExchangeV24(serverContext, this, bundles, bundleExchange);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -517,6 +526,13 @@ final class LinksV24 {
         logger.warn("protocol 24 timer failed for the crypto policy", e);
       }
     }
+    if (bundleExchange != null) {
+      try {
+        bundleExchange.tick(now);
+      } catch (Throwable e) {
+        logger.warn("protocol 24 timer failed for the key bundles", e);
+      }
+    }
   }
 
   /** Closes every link and ends the threads. */
@@ -575,6 +591,10 @@ final class LinksV24 {
           if (policyExchange != null) {
             policyExchange.register(built);
           }
+          if (bundleExchange != null) {
+            bundleExchange.register(built);
+          }
+          peerLists.register(built);
           commands = built;
         }
         current = commands;
@@ -585,10 +605,26 @@ final class LinksV24 {
 
   /** The link has shown that the other side takes services. */
   void attach(LinkV24 link) {
+    if (bundleExchange != null) {
+      bundleExchange.attached(link);
+    }
     servicePeers.attach(link);
-    if (policyExchange != null && !link.isDuplicate()) {
+    if (link.isDuplicate()) {
+      return;
+    }
+    if (policyExchange != null) {
       policyExchange.attached(link);
     }
+    peerLists.attached(link);
+  }
+
+  PeerListExchangeV24 peerLists() {
+    return peerLists;
+  }
+
+  /** Null without a crypto policy. */
+  BundleExchangeV24 bundleExchange() {
+    return bundleExchange;
   }
 
   /** Whether a dial refused for bundle, suite or policy does not count as failed now. */

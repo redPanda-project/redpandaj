@@ -28,6 +28,8 @@ import java.util.List;
  */
 public final class CryptoProtoCodec {
 
+  private static final int FINGERPRINT_LENGTH = 32;
+
   private CryptoProtoCodec() {}
 
   public static KeyBundle parseKeyBundle(byte[] bytes) throws MalformedCryptoMessageException {
@@ -81,6 +83,29 @@ public final class CryptoProtoCodec {
   public static PolicyAnswer parsePolicyAnswer(byte[] bytes)
       throws MalformedCryptoMessageException {
     return parse(PolicyAnswer.parser(), PolicyAnswer.getDescriptor(), bytes);
+  }
+
+  /** Unlike most methods also checks a value: a fingerprint has 32 bytes. */
+  public static KeyBundleRequest parseKeyBundleRequest(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    KeyBundleRequest request =
+        parse(KeyBundleRequest.parser(), KeyBundleRequest.getDescriptor(), bytes);
+    requireFingerprint(request.getFingerprint());
+    return request;
+  }
+
+  public static KeyBundleAnswer parseKeyBundleAnswer(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    KeyBundleAnswer answer =
+        parse(KeyBundleAnswer.parser(), KeyBundleAnswer.getDescriptor(), bytes);
+    requireFingerprint(answer.getFingerprint());
+    return answer;
+  }
+
+  private static void requireFingerprint(ByteString bytes) throws MalformedCryptoMessageException {
+    if (bytes.size() != FINGERPRINT_LENGTH) {
+      throw new MalformedCryptoMessageException("a fingerprint has 32 bytes");
+    }
   }
 
   public static Alert parseAlert(byte[] bytes) throws MalformedCryptoMessageException {

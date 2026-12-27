@@ -99,6 +99,15 @@ public final class BundleVerifier {
   }
 
   /**
+   * {@link #verify(byte[])} for a bundle that was asked for by fingerprint: the bundle of another
+   * identity is rejected right after decoding and is not cached.
+   */
+  public VerifiedBundle verify(byte[] signedBundle, Fingerprint expectedFingerprint)
+      throws BundleException {
+    return verifyAnnounced(signedBundle, Objects.requireNonNull(expectedFingerprint), 0, null);
+  }
+
+  /**
    * {@link #verify(byte[])} for a bundle that a ref announced, together with the signature its
    * sender has to prove itself with. Another fingerprint or {@code seq}, or {@code sig_keys} of
    * other algorithms than the entries of {@code signature}, are rejected right after decoding,
@@ -115,7 +124,10 @@ public final class BundleVerifier {
         Objects.requireNonNull(signature));
   }
 
-  /** Without a ref, {@code expected} and {@code signature} are null. */
+  /**
+   * {@code expected} is null if any identity will do; {@code signature} is null without a ref, and
+   * {@code seq} counts only with one.
+   */
   private VerifiedBundle verifyAnnounced(
       byte[] signedBundle, Fingerprint expected, long seq, SignatureBlock signature)
       throws BundleException {
@@ -129,7 +141,8 @@ public final class BundleVerifier {
     byte[] bundle = signed.bundle();
     BundleContent content = BundleContent.decode(registry, bundle);
     Fingerprint fingerprint = content.anchor().fingerprint();
-    if (expected != null && (!expected.equals(fingerprint) || content.seq() != seq)) {
+    if (expected != null
+        && (!expected.equals(fingerprint) || signature != null && content.seq() != seq)) {
       throw new BundleException(Reason.UNEXPECTED_REF);
     }
     if (signature != null

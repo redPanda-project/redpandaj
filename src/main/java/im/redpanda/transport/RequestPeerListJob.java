@@ -2,9 +2,11 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import java.util.List;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -25,7 +27,10 @@ public class RequestPeerListJob extends Job {
     // todo request and send peers over garlic messages...
 
     try {
-      Peer peer = serverContext.getPeerList().getGoodPeer(1.0f);
+      Peer peer =
+          serverContext.isProtocol24()
+              ? randomAttachedNode()
+              : serverContext.getPeerList().getGoodPeer(1.0f);
       if (peer == null) {
         // Empty peer list: nothing to ask this round. This used to NPE straight into the catch
         // below, where it was logged as "Error requesting peerlist" with no exception attached.
@@ -43,5 +48,12 @@ public class RequestPeerListJob extends Job {
       Log.put("Error requesting peerlist", 100);
       logger.debug("error requesting peerlist", e);
     }
+  }
+
+  /** A node with a protocol-24 link, or null; light clients are never in the peer list. */
+  private Peer randomAttachedNode() {
+    List<Peer> nodes =
+        serverContext.getPeerList().snapshot().stream().filter(Peer::isAttachedNodeV24).toList();
+    return nodes.isEmpty() ? null : nodes.get(SecureRandoms.nextInt(nodes.size()));
   }
 }
