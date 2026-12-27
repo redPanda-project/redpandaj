@@ -120,11 +120,17 @@ final class LinksV24 {
   /** Whether that warning was written yet; guarded by this. */
   private boolean noSuiteWarned;
 
-  /** When the last warning about a pin was written; guarded by this. */
-  private long pinWarnedNanos;
+  /**
+   * When the last warning about each pinned address was written; guarded by this. The pins are a
+   * fixed list, which bounds it.
+   */
+  private final Map<InetSocketAddress, Long> pinWarnedNanos = new HashMap<>();
+
+  /** When the last warning about a shared identity was written; guarded by this. */
+  private long sharedIdentityWarnedNanos;
 
   /** Whether that warning was written yet; guarded by this. */
-  private boolean pinWarned;
+  private boolean sharedIdentityWarned;
 
   LinksV24(
       ServerContext serverContext,
@@ -362,8 +368,13 @@ final class LinksV24 {
       int port = peer.port;
       InetSocketAddress address = new InetSocketAddress(ip, port);
       boolean connected = channel.connect(address);
-      Fingerprint pinned = serverContext.getSeedPins().at(address).orElse(null);
-      link = new LinkV24(this, channel, peer, ip, port, pinned);
+      SeedPins.Pin pin =
+          serverContext
+              .getSeedPins()
+              .at(address)
+              .map(expected -> new SeedPins.Pin(address, expected))
+              .orElse(null);
+      link = new LinkV24(this, channel, peer, ip, port, pin);
       links.add(link);
       // after the add: stop() closes what it sees, this sees that it has stopped
       if (stopped) {
@@ -508,12 +519,15 @@ final class LinksV24 {
   void authenticated(LinkV24 link, Fingerprint own) {
     connectionHandler.releaseHalfOpen(link);
     if (!link.isLightClient()) {
-      List<LinkV24> losers = nodeLinks.establish(link, own, link.node(), nanoTime());
+      NodeLinksV24.Decision decision = nodeLinks.establish(link, own, link.node(), nanoTime());
       // closed meanwhile: its removal may have passed and would not come again
       if (link.state() == LinkV24.State.CLOSED) {
         nodeLinks.remove(link, link.node());
       }
-      losers.forEach(loser -> loser.close("another link to this node"));
+      decision.losers().forEach(loser -> loser.close("another link to this node"));
+      if (decision.replacedOften()) {
+        reportSharedIdentity(link.node());
+      }
       return;
     }
     if (link.isDialer()) {
@@ -542,9 +556,14 @@ final class LinksV24 {
     }
   }
 
-  /** Whether there is a reserved or established link to this node; such a node is not dialled. */
+  /** See {@link NodeLinksV24#isLinked}; such a node is not dialled. */
   boolean isLinkedTo(Fingerprint node) {
-    return nodeLinks.isLinked(node);
+    return nodeLinks.isLinked(node, nanoTime());
+  }
+
+  /** See {@link NodeLinksV24#isAlive}; such a node counts as a connection. */
+  boolean isAliveTo(Fingerprint node) {
+    return nodeLinks.isAlive(node, nanoTime());
   }
 
   /** Whether there is an established link to this node, other than {@code except}. */
@@ -586,22 +605,41 @@ final class LinksV24 {
             + " came of it; the connection is closed");
   }
 
-  /** A peer whose address led back to this node. */
-  /** A node at a pinned address has named another identity: one warning a minute at most. */
-  synchronized void reportPinMismatch(String ip, int port, Fingerprint pinned) {
+  /**
+   * A node at a pinned address has named another identity: one warning a minute at most for each
+   * pinned address.
+   */
+  synchronized void reportPinMismatch(String ip, int port, SeedPins.Pin pin, Fingerprint found) {
     long now = nanoTime();
-    if (pinWarned && now - pinWarnedNanos < TimeUnit.MINUTES.toNanos(1)) {
+    Long warned = pinWarnedNanos.get(pin.address());
+    if (warned != null && now - warned < TimeUnit.MINUTES.toNanos(1)) {
       return;
     }
-    pinWarned = true;
-    pinWarnedNanos = now;
+    pinWarnedNanos.put(pin.address(), now);
     logger.warn(
-        "protocol 24: the node at {}:{} is not the pinned one ({}); the connection is closed",
+        "protocol 24: the node at {}:{} is not the pinned one (pinned {}, found {}); the connection"
+            + " is closed",
         ip,
         port,
-        pinned);
+        pin.fingerprint(),
+        found);
   }
 
+  /** Connections of one identity keep replacing each other: one warning a minute at most. */
+  private synchronized void reportSharedIdentity(Fingerprint node) {
+    long now = nanoTime();
+    if (sharedIdentityWarned && now - sharedIdentityWarnedNanos < TimeUnit.MINUTES.toNanos(1)) {
+      return;
+    }
+    sharedIdentityWarned = true;
+    sharedIdentityWarnedNanos = now;
+    logger.warn(
+        "protocol 24: connections of the node {} keep replacing each other; two running nodes may"
+            + " use one identity",
+        node);
+  }
+
+  /** Drops a peer whose address led back to this node. */
   void forget(Peer peer) {
     serverContext.getPeerList().removeExact(peer);
   }

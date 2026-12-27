@@ -429,8 +429,8 @@ public class OutboundHandler extends Thread {
     Set<Fingerprint> countedNodes = new HashSet<>();
     for (Peer peer : peers) {
       // over protocol 24 connections count by node: its further addresses are no further ones
-      Fingerprint node = links == null ? null : peer.fingerprintV24;
-      boolean linked = node != null && links.isEstablishedTo(node, null);
+      Fingerprint node = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
+      boolean linked = node != null && links.isAliveTo(node);
       if (linked && !countedNodes.add(node)) {
         continue;
       }
@@ -494,7 +494,8 @@ public class OutboundHandler extends Thread {
       }
 
       // the node at this address has a link already, whichever side has dialled it
-      if (links != null && peer.fingerprintV24 != null && links.isLinkedTo(peer.fingerprintV24)) {
+      Fingerprint atAddress = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
+      if (atAddress != null && links.isLinkedTo(atAddress)) {
         continue;
       }
 

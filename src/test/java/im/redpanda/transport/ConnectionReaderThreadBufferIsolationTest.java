@@ -183,7 +183,10 @@ class ConnectionReaderThreadBufferIsolationTest {
         .as("the corner case the old check tolerated: limit == capacity despite pos != 0")
         .isEqualTo(readerThread.myReaderBuffer.capacity());
 
-    assertThatThrownBy(() -> readerThread.assertReaderBufferReadyForNextRead(peer1.peer))
+    assertThatThrownBy(
+            () ->
+                readerThread.assertReaderBufferReadyForNextRead(
+                    peer1.peer, peer1.peer.getSocketChannel()))
         .as("(a) the error path must fire")
         .isInstanceOf(PeerProtocolException.class)
         .hasMessageContaining("cleared buffer and disconnected peer");
