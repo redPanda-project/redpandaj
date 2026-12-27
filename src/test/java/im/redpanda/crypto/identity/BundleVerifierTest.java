@@ -366,6 +366,25 @@ class BundleVerifierTest {
   }
 
   @Test
+  void peekDoesNotCountAsAUseAndAnExpiredBundleKeepsItsSeq() throws Exception {
+    limits(2, 8, 8);
+    Identity a = new Identity(1);
+    Identity b = new Identity(2);
+    verifier.verify(a.bundle(5));
+    verifier.verify(b.bundle(1));
+
+    assertThat(verifier.peek(a.fingerprint())).isPresent();
+    verifier.verify(new Identity(3).bundle(1));
+    // a was peeked at and is still the one to go first
+    assertThat(verifier.peek(a.fingerprint())).isEmpty();
+    assertThat(verifier.knownSeq(a.fingerprint())).isEqualTo(5);
+
+    now = NOT_AFTER;
+    assertThat(verifier.peek(b.fingerprint())).isEmpty();
+    assertThat(verifier.knownSeq(b.fingerprint())).isEqualTo(1);
+  }
+
+  @Test
   void anEvictedBundleIsAcceptedAgainAndCachedAgain() throws Exception {
     limits(1, 8, 8);
     Identity a = new Identity(1);

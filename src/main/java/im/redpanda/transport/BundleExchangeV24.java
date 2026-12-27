@@ -18,9 +18,12 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -30,14 +33,22 @@ import org.apache.logging.log4j.Logger;
  * {@code KeyBundleRequest} and {@code KeyBundleAnswer} in {@code crypto.proto}).
  *
  * <p><b>Answering.</b> Every well-formed request gets one answer, with the node's own bundle or the
- * one {@link BundleVerifier#find} has. A connection gets at most the registry's number of bundles a
+ * one {@link BundleVerifier#peek} has. A connection gets at most the registry's number of bundles a
  * day, and a source address {@link #SOURCE_BURST} at once and then one a second; above that the
  * answer is empty.
  *
  * <p><b>Asking.</b> {@link #fetch} asks the node itself if it has a link, then up to {@link
  * #OTHERS} other nodes, one after the other. One request is open per fingerprint and at most {@link
  * #MAX_OPEN} per link. An answer counts only on the link that was asked, and is verified on a task
- * of that link.
+ * of that link. A link that has delivered {@link #MAX_FAILED} bundles with a bad signature within a
+ * day is not asked any more.
+ *
+ * <p><b>Hints.</b> A peer list that names a higher {@code seq} than the highest one known of an
+ * identity makes the node ask for it ({@link #hinted}). The identity itself is asked at once, and
+ * nobody else, at most once in {@link #SELF_REFETCH} per connection; on the word of others it is
+ * once in {@link #REFETCH} per identity. A hint no answer bears out counts against its sender:
+ * after {@link #MAX_UNCONFIRMED} in a row its hints are ignored on that connection. A connection
+ * carries at most {@link #HINT_REQUESTS} requests a day that hints have set off.
  *
  * <p>All times come from the clock of the links. The state is guarded by this object; nothing is
  * sent, verified or completed under it.
@@ -56,17 +67,40 @@ final class BundleExchangeV24 {
 
   static final int SOURCE_BURST = 256;
 
+  /** How long until the bundle of one identity is fetched again on the word of others. */
+  static final Duration REFETCH = Duration.ofMinutes(10);
+
+  /** How long until a connection is asked again on the word of the node itself. */
+  static final Duration SELF_REFETCH = Duration.ofMinutes(1);
+
+  /** Hints of one sender in a row that nothing has borne out; also its hints open at once. */
+  static final int MAX_UNCONFIRMED = 3;
+
+  /** Requests on one connection within a day that hints have set off. */
+  static final int HINT_REQUESTS = 64;
+
+  /** Bundles with a bad signature one connection may deliver within a day. */
+  static final int MAX_FAILED = 3;
+
+  private static final int REMEMBERED = 1024;
+
   private static final int SOURCES = 4096;
 
   private static final long DAY_NANOS = Duration.ofDays(1).toNanos();
 
   private static final byte[] NONE = new byte[0];
 
-  /** What one link has been handed and has been asked. Guarded by the exchange. */
+  /** What one link has been handed, has been asked and has hinted. Guarded by the exchange. */
   static final class State {
-    private long establishedNanos;
-    private long day;
-    private int delivered;
+    long establishedNanos;
+    long day;
+    int delivered;
+    int hintRequests;
+    int failed;
+    int unconfirmed;
+    int pending;
+    boolean selfAsked;
+    long selfAskedNanos;
     private final Map<Fingerprint, Fetch> open = new HashMap<>();
   }
 
@@ -77,19 +111,25 @@ final class BundleExchangeV24 {
     private final long above;
 
     private final ArrayDeque<LinkV24> next;
-    private final CompletableFuture<Optional<VerifiedBundle>> result = new CompletableFuture<>();
+    private final Set<LinkV24> tried = new HashSet<>();
 
-    /** Whether there was a link to send the first request on. */
-    private boolean sent;
+    /** Only hints have asked for it so far. */
+    private boolean hint;
+
+    /** A verified bundle that does not end the search. */
+    private volatile VerifiedBundle seen;
+
+    private final CompletableFuture<Optional<VerifiedBundle>> result = new CompletableFuture<>();
 
     /** The link the open request is on. */
     private LinkV24 asked;
 
     private long askedNanos;
 
-    Fetch(Fingerprint fingerprint, long above, List<LinkV24> candidates) {
+    Fetch(Fingerprint fingerprint, long above, boolean hint, List<LinkV24> candidates) {
       this.fingerprint = fingerprint;
       this.above = above;
+      this.hint = hint;
       this.next = new ArrayDeque<>(candidates);
     }
   }
@@ -98,6 +138,16 @@ final class BundleExchangeV24 {
   private final BundleVerifier bundles;
   private final SourceRateLimiter sources;
   private final Map<Fingerprint, Fetch> fetches = new HashMap<>();
+  private boolean stopped;
+
+  /** The last fetch on the word of others per identity, the oldest first out. */
+  private final Map<Fingerprint, Long> hintedNanos =
+      new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Fingerprint, Long> eldest) {
+          return size() > REMEMBERED;
+        }
+      };
 
   BundleExchangeV24(LinksV24 links, BundleVerifier bundles) {
     this.links = links;
@@ -137,7 +187,7 @@ final class BundleExchangeV24 {
     Optional<IdentitySpeaker> own =
         links.speaker().filter(speaker -> speaker.fingerprint().equals(fingerprint));
     return own.map(IdentitySpeaker::bundle)
-        .or(() -> bundles.find(fingerprint))
+        .or(() -> bundles.peek(fingerprint))
         .map(VerifiedBundle::signedBundle)
         .orElse(NONE);
   }
@@ -148,11 +198,7 @@ final class BundleExchangeV24 {
         link.address() != null ? link.address() : link.channel().socket().getInetAddress();
     State state = link.bundleState();
     synchronized (this) {
-      long day = (links.nanoTime() - state.establishedNanos) / DAY_NANOS;
-      if (day != state.day) {
-        state.day = day;
-        state.delivered = 0;
-      }
+      roll(state);
       if (state.delivered >= BundleFetchLimits.STANDARD.bundlesPerConnectionAndDay()
           || source == null
           || !sources.tryAcquire(source)) {
@@ -163,52 +209,121 @@ final class BundleExchangeV24 {
     }
   }
 
+  /** Starts the next day of a link's limits. Holds the lock of this object. */
+  private void roll(State state) {
+    long day = (links.nanoTime() - state.establishedNanos) / DAY_NANOS;
+    if (day != state.day) {
+      state.day = day;
+      state.delivered = 0;
+      state.hintRequests = 0;
+      state.failed = 0;
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------
   // asking
+
+  /** The {@code seq} of the bundle this node can hand out for this identity. */
+  Optional<Long> heldSeq(Fingerprint fingerprint) {
+    return bundles.peek(fingerprint).map(bundle -> bundle.content().seq());
+  }
 
   /**
    * Asks the linked nodes for the bundle of this identity. A second call while the first one is
    * open gets the same result. Empty if nobody had it.
    */
   CompletableFuture<Optional<VerifiedBundle>> fetch(Fingerprint fingerprint) {
-    return start(fingerprint, 0).result;
-  }
-
-  /**
-   * Asks for a bundle of this identity with a {@code seq} above the one held.
-   *
-   * @return false if no request was sent: one is open already or there is nobody to ask
-   */
-  boolean refresh(Fingerprint fingerprint, long above) {
-    synchronized (this) {
-      if (fetches.containsKey(fingerprint)) {
-        return false;
-      }
-    }
-    // not whether it is still open: the answer may have arrived already
-    return start(fingerprint, above).sent;
-  }
-
-  private Fetch start(Fingerprint fingerprint, long above) {
-    List<LinkV24> candidates = candidates(fingerprint);
+    List<LinkV24> candidates = candidates(fingerprint, null);
     Fetch fetch;
     LinkV24 first;
     synchronized (this) {
+      if (stopped) {
+        return CompletableFuture.completedFuture(Optional.empty());
+      }
       Fetch open = fetches.get(fingerprint);
       if (open != null) {
-        return open;
+        if (open.hint) {
+          // a search on a hint may have left nodes out
+          open.hint = false;
+          candidates.stream()
+              .filter(link -> !open.tried.contains(link) && !open.next.contains(link))
+              .forEach(open.next::add);
+        }
+        return open.result;
       }
-      fetch = new Fetch(fingerprint, above, candidates);
+      fetch = new Fetch(fingerprint, 0, false, candidates);
       fetches.put(fingerprint, fetch);
       first = advance(fetch);
-      fetch.sent = first != null;
     }
     proceed(fetch, first);
-    return fetch;
+    return fetch.result;
   }
 
-  /** The node itself if it has a link, then some others. */
-  private List<LinkV24> candidates(Fingerprint fingerprint) {
+  /**
+   * A peer list on the link {@code from} has named this {@code seq} for an identity. Identities of
+   * which nothing is known are left alone.
+   */
+  void hinted(LinkV24 from, Fingerprint fingerprint, long seq) {
+    long known = bundles.knownSeq(fingerprint);
+    if (known == 0 || seq <= known) {
+      return;
+    }
+    boolean itself = fingerprint.equals(from.node());
+    List<LinkV24> candidates = itself ? List.of(from) : candidates(fingerprint, from);
+    State sender = from.bundleState();
+    Fetch fetch;
+    LinkV24 first;
+    synchronized (this) {
+      long now = links.nanoTime();
+      if (stopped
+          || sender.unconfirmed + sender.pending >= MAX_UNCONFIRMED
+          || fetches.containsKey(fingerprint)) {
+        return;
+      }
+      if (itself) {
+        if (sender.selfAsked && now - sender.selfAskedNanos < SELF_REFETCH.toNanos()) {
+          return;
+        }
+      } else {
+        Long last = hintedNanos.get(fingerprint);
+        if (last != null && now - last < REFETCH.toNanos()) {
+          return;
+        }
+      }
+      fetch = new Fetch(fingerprint, known, true, candidates);
+      fetches.put(fingerprint, fetch);
+      first = advance(fetch);
+      // only a request that is sent counts: without a link to ask, the next list tries again
+      if (first == null) {
+        return;
+      }
+      sender.pending++;
+      if (itself) {
+        sender.selfAsked = true;
+        sender.selfAskedNanos = now;
+      } else {
+        // removed first, so that it becomes the youngest
+        hintedNanos.remove(fingerprint);
+        hintedNanos.put(fingerprint, now);
+      }
+    }
+    fetch.result.thenAccept(found -> judge(sender, found, seq));
+    proceed(fetch, first);
+  }
+
+  private synchronized void judge(State sender, Optional<VerifiedBundle> found, long hinted) {
+    sender.pending--;
+    if (found.filter(bundle -> bundle.content().seq() >= hinted).isPresent()) {
+      sender.unconfirmed = 0;
+    } else {
+      sender.unconfirmed++;
+    }
+  }
+
+  /**
+   * The node itself if it has a link, then {@code preferred} and others, {@link #OTHERS} in all.
+   */
+  private List<LinkV24> candidates(Fingerprint fingerprint, LinkV24 preferred) {
     Map<Fingerprint, LinkV24> nodes = new HashMap<>();
     for (LinkV24 link : links.links()) {
       if (link.isEstablished() && !link.isDuplicate() && !link.isLightClient()) {
@@ -224,8 +339,13 @@ final class BundleExchangeV24 {
     if (itself != null) {
       candidates.add(itself);
     }
+    int wanted = candidates.size() + OTHERS;
+    if (preferred != null && !fingerprint.equals(preferred.node())) {
+      nodes.remove(preferred.node());
+      candidates.add(preferred);
+    }
     List<LinkV24> others = new ArrayList<>(nodes.values());
-    for (int i = 0; i < OTHERS && !others.isEmpty(); i++) {
+    while (candidates.size() < wanted && !others.isEmpty()) {
       candidates.add(others.remove(SecureRandoms.nextInt(others.size())));
     }
     return candidates;
@@ -239,9 +359,15 @@ final class BundleExchangeV24 {
   private LinkV24 advance(Fetch fetch) {
     while (!fetch.next.isEmpty()) {
       LinkV24 link = fetch.next.poll();
-      Map<Fingerprint, Fetch> open = link.bundleState().open;
-      if (link.isEstablished() && open.size() < MAX_OPEN) {
-        open.put(fetch.fingerprint, fetch);
+      State state = link.bundleState();
+      roll(state);
+      if (link.isEstablished()
+          && state.open.size() < MAX_OPEN
+          && state.failed < MAX_FAILED
+          && !(fetch.hint && state.hintRequests >= HINT_REQUESTS)) {
+        state.hintRequests += fetch.hint ? 1 : 0;
+        state.open.put(fetch.fingerprint, fetch);
+        fetch.tried.add(link);
         fetch.asked = link;
         fetch.askedNanos = links.nanoTime();
         return link;
@@ -254,7 +380,7 @@ final class BundleExchangeV24 {
 
   private static void proceed(Fetch fetch, LinkV24 link) {
     if (link == null) {
-      fetch.result.complete(Optional.empty());
+      fetch.result.complete(Optional.ofNullable(fetch.seen));
     } else {
       // a link that does not take it closes, and the timer moves on
       link.send(
@@ -271,7 +397,10 @@ final class BundleExchangeV24 {
     BundleCodecV24.Answer answer = BundleCodecV24.decodeAnswer(command.body());
     LinkV24 link = command.link();
     Fetch fetch;
+    boolean trusted;
     synchronized (this) {
+      roll(link.bundleState());
+      trusted = link.bundleState().failed < MAX_FAILED;
       fetch = link.bundleState().open.get(answer.fingerprint());
       if (fetch != null && isPastDeadline(fetch, links.nanoTime())) {
         fetch = null;
@@ -288,20 +417,32 @@ final class BundleExchangeV24 {
     }
     Optional<VerifiedBundle> found = Optional.empty();
     try {
-      found = verified(fetch, answer.signedBundle());
+      if (trusted) {
+        found = verified(fetch, link, answer.signedBundle());
+      }
     } finally {
       conclude(fetch, found);
     }
   }
 
-  private Optional<VerifiedBundle> verified(Fetch fetch, byte[] signedBundle) {
+  private Optional<VerifiedBundle> verified(Fetch fetch, LinkV24 link, byte[] signedBundle) {
     if (signedBundle.length == 0) {
       return Optional.empty();
     }
     try {
       VerifiedBundle bundle = bundles.verify(signedBundle, fetch.fingerprint);
-      return bundle.content().seq() > fetch.above ? Optional.of(bundle) : Optional.empty();
+      if (bundle.content().seq() > fetch.above) {
+        return Optional.of(bundle);
+      }
+      fetch.seen = bundle;
+      return Optional.empty();
     } catch (BundleException e) {
+      // the one rejection that has cost a full verification
+      if (e.reason() == BundleException.Reason.ANCHOR_SIGNATURE) {
+        synchronized (this) {
+          link.bundleState().failed++;
+        }
+      }
       logger.debug("bundle of {} not taken: {}", fetch.fingerprint, e.reason());
       return Optional.empty();
     }
@@ -336,6 +477,17 @@ final class BundleExchangeV24 {
       }
     }
     moved.forEach(BundleExchangeV24::proceed);
+  }
+
+  /** Ends every open search; later ones find nothing. */
+  void stop() {
+    List<Fetch> open;
+    synchronized (this) {
+      stopped = true;
+      open = List.copyOf(fetches.values());
+      fetches.clear();
+    }
+    open.forEach(fetch -> fetch.result.complete(Optional.ofNullable(fetch.seen)));
   }
 
   /** Searches that are open. */

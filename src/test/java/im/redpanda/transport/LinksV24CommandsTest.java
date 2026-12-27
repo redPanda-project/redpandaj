@@ -15,6 +15,7 @@ import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaIdProto;
 import im.redpanda.proto.KademliaStore;
+import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
@@ -22,16 +23,20 @@ import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.EstablishedV24;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -471,6 +476,91 @@ class LinksV24CommandsTest {
     assertThat(fromB.isEstablished()).isTrue();
   }
 
+  /**
+   * The next command of a client waits while the answer to the one before is queued. The queue can
+   * drain between the two looks at it, the one that holds the command back and the one that decides
+   * whether to read on; the command runs then without waiting for further bytes.
+   */
+  @Test
+  void aHeldBackCommandRunsWhenTheQueueDrainsBeforeTheLinkReadsOn() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.sendBuffer = 4096;
+    Node a = node(settings);
+    CountDownLatch readingOn = new CountDownLatch(1);
+    CountDownLatch drained = new CountDownLatch(1);
+    AtomicInteger run = new AtomicInteger();
+    a.links
+        .commands()
+        .register(
+            CommandV24.OUTBOUND_FETCH_REQ,
+            null,
+            request -> {
+              if (run.incrementAndGet() == 1) {
+                beforeReadingOn(
+                    a.established().get(0),
+                    () -> {
+                      readingOn.countDown();
+                      awaitLatch(drained);
+                    });
+              }
+              request.answer().enqueueFrame(FETCH_RES, new byte[120 * 1024]);
+            });
+    try (RawClient client = new RawClient(a.port, 4096)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+      ByteArrayOutputStream both = new ByteArrayOutputStream();
+      both.writeBytes(session.seal(FETCH_REQ, new byte[0]));
+      both.writeBytes(session.seal(FETCH_REQ, new byte[0]));
+      client.send(both.toByteArray());
+      assertThat(readingOn.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(run).hasValue(1);
+
+      assertThat(nextCommand(client, session).type()).isEqualTo(FETCH_RES);
+      await(() -> link.backlog() == 0);
+      drained.countDown();
+
+      assertThat(nextCommand(client, session).type()).isEqualTo(FETCH_RES);
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /**
+   * Runs {@code hook} once on the thread of the link when it next looks at its write queue on its
+   * way back to reading while a command waits. To be called on that thread.
+   */
+  private static void beforeReadingOn(LinkV24 link, Runnable hook) {
+    try {
+      Field held = LinkV24.class.getDeclaredField("commands");
+      held.setAccessible(true);
+      Collection<?> commands = (Collection<?>) held.get(link);
+      Field lock = LinkV24.class.getDeclaredField("writeLock");
+      lock.setAccessible(true);
+      lock.set(
+          link,
+          new ReentrantLock() {
+            private boolean done;
+
+            @Override
+            public void lock() {
+              if (!done && LinkTestNodes.inLinkMethod("readOn") && !commands.isEmpty()) {
+                done = true;
+                hook.run();
+              }
+              super.lock();
+            }
+          });
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   @Test
   void theWriteQueueOfANodeHasALimit() {
     Settings24 settings = new Settings24();
@@ -583,10 +673,48 @@ class LinksV24CommandsTest {
             .build()
             .toByteArray();
 
-    assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
+    try (Logged logged = new Logged(Level.WARN, CommandDispatcherV24.class)) {
+      assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
 
-    await(() -> link.commandsSkipped() == 1 || !link.isEstablished());
-    assertThat(link.isEstablished()).isTrue();
+      await(() -> link.commandsSkipped() == 1 || !link.isEstablished());
+      assertThat(link.isEstablished()).isTrue();
+      assertThat(logged.messages).isEmpty();
+    }
+  }
+
+  @Test
+  void anotherRefusedValueIsWarnedAboutOnceWithItsTraceAndWithoutItsMessage() throws Exception {
+    Node a = node();
+    Node b = node();
+    a.links
+        .commands()
+        .register(
+            ANSWER,
+            null,
+            request -> {
+              throw new IllegalArgumentException("secret bytes");
+            });
+    LinkV24 fromB = b.awaitDialed(b.dial(a));
+    LinkV24 link = a.awaitLink();
+    await(() -> fromB.servicePeer() != null && link.servicePeer() != null);
+
+    try (Logged logged = new Logged(Level.WARN, CommandDispatcherV24.class)) {
+      for (int i = 0; i < 2; i++) {
+        assertThat(fromB.send(ANSWER.type(), new byte[1])).isTrue();
+      }
+
+      await(() -> link.commandsSkipped() == 2);
+      assertThat(logged.messages).singleElement().asString().doesNotContain("secret");
+      assertThat(logged.thrown)
+          .singleElement()
+          .satisfies(
+              e -> {
+                assertThat(e.getMessage()).doesNotContain("secret");
+                assertThat(e.getStackTrace()[0].getClassName())
+                    .contains(LinksV24CommandsTest.class.getSimpleName());
+              });
+      assertThat(link.isEstablished()).isTrue();
+    }
   }
 
   @Test

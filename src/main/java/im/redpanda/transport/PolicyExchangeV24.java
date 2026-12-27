@@ -12,7 +12,8 @@ import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.LinkTermsV24;
 import im.redpanda.transport.v24.ServiceCodecV24;
 import java.time.Duration;
-import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.LogManager;
@@ -28,11 +29,12 @@ import org.apache.logging.log4j.Logger;
  * delivered policy that is at fault closes the link.
  *
  * <p><b>Applying.</b> After a change, links whose suite or whose bundle signature set the policy
- * refuses are closed, once the node's own new bundle is out; for a refused signature set the other
- * side also gets time to sign anew. A link with a hello epoch below the one in effect, on either
- * side, whose suite is not the first one both sides can use is closed by its dialer, which then
- * dials again: {@link #MAX_RENEWALS} times at most per node and epoch. For {@link #GRACE} after the
- * start and after a change a dial refused for bundle, suite or policy does not count as failed.
+ * refuses are closed, once the node's own new bundle is out or {@link #PUBLISH_WAIT} is over; for a
+ * refused signature set the other side also gets time to sign anew. A link with a hello epoch below
+ * the one in effect, on either side, whose suite is not the first one both sides can use is closed
+ * by its dialer, which then dials again: {@link #MAX_RENEWALS} times at most per node and epoch,
+ * counted for the latest {@link #MAX_RENEWED_NODES} nodes. For {@link #GRACE} after the start and
+ * after a change a dial refused for bundle, suite or policy does not count as failed.
  *
  * <p>All times come from the clock of the links. The state of a link is guarded by itself; nothing
  * is sent or closed under it.
@@ -61,7 +63,7 @@ final class PolicyExchangeV24 {
   /** Renewals of links to one node for one epoch. */
   static final int MAX_RENEWALS = 2;
 
-  /** Nodes whose renewals are counted for one epoch; no further one is renewed. */
+  /** Nodes whose renewals are counted for one epoch; a further one replaces the oldest. */
   static final int MAX_RENEWED_NODES = 1024;
 
   static final Duration CLOSE_EARLIEST = Duration.ofSeconds(5);
@@ -71,7 +73,9 @@ final class PolicyExchangeV24 {
 
   /**
    * How long after a change the close of a link with a refused signature set waits for the other
-   * side to name the new epoch; it is closed {@link #PUBLISH_WAIT} after the change at the latest.
+   * side to name the new epoch. The close follows {@link #CLOSE_EARLIEST} to {@link #CLOSE_LATEST}
+   * after that wait and the one for the own bundle are over, so up to {@link #PUBLISH_WAIT} plus
+   * {@link #CLOSE_LATEST} after the change, and a round of the timer.
    */
   static final Duration PEER_WAIT = PUBLISH_WAIT.minus(CLOSE_LATEST);
 
@@ -105,7 +109,9 @@ final class PolicyExchangeV24 {
     private boolean paused;
     private long pausedUntilNanos;
 
-    private boolean refused;
+    /** The epoch {@link #closeAtNanos} was drawn for, 0 while the link is not refused. */
+    private long refusedEpoch;
+
     private long closeAtNanos;
 
     /** The epoch {@link #renewAtNanos} was drawn for. */
@@ -144,8 +150,9 @@ final class PolicyExchangeV24 {
   /** When the node started or the policy last changed. */
   private volatile long graceFromNanos;
 
-  // guarded by itself: renewals per node, all for the epoch renewalsEpoch
-  private final Map<Fingerprint, Integer> renewals = new HashMap<>();
+  // guarded by itself: renewals per node in the order they were first counted, all for the epoch
+  // renewalsEpoch
+  private final Map<Fingerprint, Integer> renewals = new LinkedHashMap<>();
   private long renewalsEpoch;
 
   PolicyExchangeV24(
@@ -227,7 +234,7 @@ final class PolicyExchangeV24 {
       synchronized (state) {
         // also to a side that is known to have this epoch: it cannot know that this one has it,
         // and renews its link only then
-        if (!state.attached || state.announced >= epoch || state.peerEpoch > epoch) {
+        if (!state.attached || state.announced >= epoch) {
           continue;
         }
         state.announced = epoch;
@@ -412,14 +419,15 @@ final class PolicyExchangeV24 {
     synchronized (state) {
       request = requestDue(state, current.epoch(), now);
       if (accepted) {
-        state.refused = false;
+        state.refusedEpoch = 0;
       } else if (mayClose
           // only the signature set: the other side may still be signing its new bundle
           && !(suiteAccepted
               && state.peerEpoch < current.epoch()
               && now - last.nanos() < PEER_WAIT.toNanos())) {
-        if (!state.refused) {
-          state.refused = true;
+        // a further change that refuses the link spreads the closes anew
+        if (state.refusedEpoch != current.epoch()) {
+          state.refusedEpoch = current.epoch();
           state.closeAtNanos = now + between(CLOSE_EARLIEST, CLOSE_LATEST);
         } else if (now - state.closeAtNanos >= 0) {
           closing = "not accepted by the crypto policy";
@@ -472,15 +480,21 @@ final class PolicyExchangeV24 {
    * Counts one renewal of a link to this node, unless it has had {@link #MAX_RENEWALS} for this
    * epoch: a node whose hello keeps naming an old one must not have its links made anew for ever.
    */
-  private boolean countRenewal(Fingerprint node, long epoch) {
+  boolean countRenewal(Fingerprint node, long epoch) {
     synchronized (renewals) {
       if (renewalsEpoch != epoch) {
         renewalsEpoch = epoch;
         renewals.clear();
       }
       int done = renewals.getOrDefault(node, 0);
-      if (done >= MAX_RENEWALS || (done == 0 && renewals.size() >= MAX_RENEWED_NODES)) {
+      if (done >= MAX_RENEWALS) {
         return false;
+      }
+      // identities cost nothing: whoever shows new ones must not end the renewals of all others
+      if (done == 0 && renewals.size() >= MAX_RENEWED_NODES) {
+        Iterator<Fingerprint> oldest = renewals.keySet().iterator();
+        oldest.next();
+        oldest.remove();
       }
       renewals.put(node, done + 1);
       return true;

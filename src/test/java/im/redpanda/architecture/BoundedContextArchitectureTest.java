@@ -4809,7 +4809,12 @@ class BoundedContextArchitectureTest {
               members(PolicyAnswer.Builder.class, "setSignedPolicy(ByteString)", "build()"),
               // T223: key bundles are asked for and handed out over links, and a peer list names
               // the seq of the bundle held
-              members(BundleVerifier.class, "find(Fingerprint)", "verify(byte[], Fingerprint)"),
+              members(
+                  BundleVerifier.class,
+                  "peek(Fingerprint)",
+                  "knownSeq(Fingerprint)",
+                  "verify(byte[], Fingerprint)"),
+              members(BundleException.Reason.class, "ANCHOR_SIGNATURE"),
               members(VerifiedBundle.class, "content()"),
               members(BundleContent.class, "seq()"),
               members(BundleFetchLimits.class, "STANDARD", "bundlesPerConnectionAndDay()"),

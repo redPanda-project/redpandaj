@@ -7,8 +7,10 @@ import im.redpanda.ops.Settings;
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.Consumer;
 
 /**
  * What tests of the links need of the updater: the files of this JVM's nodes in one directory, test
@@ -46,9 +48,14 @@ public final class UpdateV24Fixture implements AutoCloseable {
     return UpdateV2Rig.record(artifact, timestamp, file);
   }
 
-  /** Where a download of the artifact is written to. */
-  public Path temporary(Artifact artifact) {
-    return UpdateExchangeV24.temporaryFile(artifact);
+  /** The files that downloads of the artifact by the node at this port are written to. */
+  public List<Path> temporary(Artifact artifact, int port) {
+    return UpdateExchangeV24.temporaryFiles(artifact, port);
+  }
+
+  /** Runs before each write of a downloaded part. */
+  public void onWrite(Consumer<Path> hook) {
+    UpdateExchangeV24.writeHookForTests = hook;
   }
 
   public static byte[] offer(Artifact artifact, UpdateRecord record) {
@@ -85,5 +92,6 @@ public final class UpdateV24Fixture implements AutoCloseable {
     // never System.exit: a straggling restart must not end the test JVM
     UpdateTransfer.restartAction = () -> {};
     Settings.loadUpdates = loadUpdatesBefore;
+    UpdateExchangeV24.writeHookForTests = file -> {};
   }
 }

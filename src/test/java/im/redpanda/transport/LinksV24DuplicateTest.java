@@ -450,6 +450,34 @@ class LinksV24DuplicateTest {
     assertThat(peer.retries).isZero();
   }
 
+  /** The only address the other side has of a node is the one it learned from its connection. */
+  @Test
+  void aDeadLinkIsReplacedOverALearnedAddress() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    b.links.peerLists().learnsInboundAddresses = true;
+    TestRelay relay = relayTo(b);
+    Peer peer = peerAt(a, relay.port());
+    a.redial(peer);
+    await(() -> settled(peer) && oneLinkEach(a, b));
+    await(() -> b.context.getPeerList().getByAddress("127.0.0.1", a.port) != null);
+    Peer learned = b.context.getPeerList().getByAddress("127.0.0.1", a.port);
+    LinkV24 stale = a.established().get(0);
+    // both ends, so that nothing under way makes one of them fresh again
+    freeze(relay, stale, b.established().get(0));
+    nodes.advance(Duration.ofSeconds(6));
+
+    new OutboundHandler(b.context).runOnce();
+
+    await(() -> settled(learned) && learned.linkV24 != null);
+    await(
+        () -> a.links.isAliveTo(larger.fingerprint()) && b.links.isAliveTo(smaller.fingerprint()));
+    assertThat(stale.state()).isEqualTo(LinkV24.State.CLOSED);
+    assertThat(learned.fingerprintV24).isEqualTo(smaller.fingerprint());
+    assertNothingToDial(a, peer);
+    assertNothingToDial(b, learned);
+  }
+
   @Test
   void aNodeLinkedByItsOwnDialCountsAsAConnection() {
     Node a = node(smaller);
@@ -473,19 +501,21 @@ class LinksV24DuplicateTest {
 
   /**
    * Lets time pass while the established links of a node stay alive. Each step is longer than a
-   * link takes to count as dead, and waits until every link has answered after it.
+   * link takes to count as dead. The next one is taken only when every link has opened a frame
+   * after it: bytes merely taken up from the socket do not keep a link from being closed.
    */
   private void pass(Node node, Duration time) {
     for (long left = time.toSeconds(); left > 0; left -= 40) {
+      List<LinkV24> links = node.established();
+      assertThat(links).isNotEmpty();
       nodes.advance(Duration.ofSeconds(Math.min(40, left)));
+      long stepped = node.links.nanoTime();
       node.links.tick();
       await(
           () ->
-              node.established().stream()
-                  .allMatch(
-                      link ->
-                          node.links.nanoTime() - link.lastHeardNanos()
-                              < TimeUnit.SECONDS.toNanos(5)));
+              links.stream()
+                  .allMatch(link -> !link.isEstablished() || link.lastFrameNanos() - stepped >= 0));
+      assertThat(links).allMatch(LinkV24::isEstablished);
     }
   }
 
@@ -792,7 +822,8 @@ class LinksV24DuplicateTest {
     Peer peer = a.dial(b);
     await(() -> closed.get() && a.links.links().isEmpty() && b.links.links().isEmpty());
 
-    assertThat(watched.links.bookedNodeLinks()).isZero();
+    // the worker may still be on its way out of the books
+    await(() -> watched.links.bookedNodeLinks() == 0);
     assertThat(peer.linkV24).isNull();
     a.redial(peer);
     await(() -> settled(peer) && oneLinkEach(a, b));
