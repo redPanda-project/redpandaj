@@ -131,6 +131,25 @@ class LinksV24CommandsTest {
   }
 
   @Test
+  void aRequestWithoutABodyThatHasOneIsSkipped() throws Exception {
+    Node a = node();
+    AtomicInteger run = new AtomicInteger();
+    a.links
+        .commands()
+        .register(CommandV24.REQUEST_PEERLIST, null, request -> run.incrementAndGet());
+    try (RawClient client = new RawClient(a.port)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+
+      client.send(session.seal(CommandV24.REQUEST_PEERLIST.type(), new byte[1]));
+      client.send(session.seal(CommandV24.REQUEST_PEERLIST.type(), new byte[0]));
+
+      await(() -> run.get() == 1);
+      assertThat(link.commandsSkipped()).isOne();
+    }
+  }
+
+  @Test
   void aLightClientGetsNowhereWithTheCommandsOfNodes() throws Exception {
     Node a = node();
     AtomicInteger run = new AtomicInteger();

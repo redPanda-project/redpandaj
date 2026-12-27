@@ -27,7 +27,8 @@ import org.apache.logging.log4j.Logger;
 /**
  * What the commands of protocol 24 do: a table from type to handler, with the handler methods of
  * {@link InboundCommandProcessor}. {@code PING} and {@code PONG} are the link's own. A command
- * without a handler is skipped; a later feature adds its own with {@link #register}.
+ * without a handler is skipped; a later feature adds its own with {@link #register}. {@code
+ * REQUEST_PEERLIST} and {@code POLICY_REQUEST} with a body are skipped before their handler.
  *
  * <p>Handlers run as tasks of the link the command came on. A handler that throws closes that link;
  * a body it cannot read is skipped.
@@ -125,6 +126,10 @@ final class CommandDispatcherV24 {
     rows.put(command, new Row(body, handler));
   }
 
+  private static boolean hasNoBody(byte type) {
+    return type == CommandV24.REQUEST_PEERLIST.type() || type == CommandV24.POLICY_REQUEST.type();
+  }
+
   /**
    * Runs the handler of one command.
    *
@@ -132,8 +137,8 @@ final class CommandDispatcherV24 {
    */
   boolean dispatch(LinkV24 link, byte type, Peer peer, Peer answer, byte[] body) {
     Row row = CommandV24.of(type).map(rows::get).orElse(null);
-    if (row == null) {
-      logger.debug("no handler for command {}, skipped", type & 0xFF);
+    if (row == null || (body.length > 0 && hasNoBody(type))) {
+      logger.debug("no handler for command {} with this body, skipped", type & 0xFF);
       return false;
     }
     try {
