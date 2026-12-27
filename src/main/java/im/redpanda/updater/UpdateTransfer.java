@@ -125,13 +125,24 @@ public final class UpdateTransfer {
   /** At most one install of format v2 at a time: the floor is read and moved under it. */
   static final ReentrantLock updateInstallLock = new ReentrantLock();
 
+  /**
+   * The delay of {@link #restartSoon()}. Production never writes it; tests set 0, which applies the
+   * update on the calling thread, so that "no restart" can be asserted without waiting.
+   */
+  static long restartDelayMillis = 2_000L;
+
   /** Restarts the node in two seconds, time for the caller to return and for its log line. */
   static void restartSoon() {
+    long delay = restartDelayMillis;
+    if (delay == 0) {
+      restartAction.run();
+      return;
+    }
     Thread.ofVirtual()
         .start(
             () -> {
               try {
-                Thread.sleep(2000);
+                Thread.sleep(delay);
               } catch (InterruptedException e) {
                 // Preserve the interrupt status and skip the restart instead of silently
                 // continuing as if the delay had completed normally (e.g. on shutdown).

@@ -457,6 +457,8 @@ class UpdateV2RejectionTest {
 
       nothingInstalled(node);
       UpdateTransfer.updateTaskPool = UpdateTransfer.SAME_THREAD_TASK_POOL;
+      // the requests below run on this thread and are never answered: do not sit out their hold
+      UpdateTransfer.downloadHoldMillis = 0;
       assertThat(take(node, peer, offer(JAR))).isEmpty();
       // another connection does get it
       assertThat(take(node, node.connect(), offer(JAR))).isEqualTo(requestOfJar());
