@@ -9,9 +9,14 @@
 | Format         | `mvn spotless:apply`             |
 | Build          | `mvn clean package`              |
 | Unit Tests     | `mvn test`                       |
+| Fast tests     | `tool/t SomeTest`, `tool/t --changed` |
 | E2E Tests      | `mvn -Pe2e verify`               |
 | Run            | `java -jar target/redpanda.jar`  |
 
+- **Fast test loop** (T252): `tool/t SomeTest [Other#method]` compiles what changed since the last run and runs only these
+  tests without Maven (seconds; x86_64 and arm64); `tool/t --changed [ref]` picks the test classes of your changes plus the
+  architecture tests; run `tool/t --compile` (from scratch) before a push. Full log: `.t/test.log`; timeout: `T_TIMEOUT` seconds.
+  No formatting check, coverage or `*IT` tests: Maven and CI stay authoritative.
 - **Protobuf**: Run `mvn compile` to generate sources into `target/generated-sources/protobuf`. Never edit generated files.
 - **Lombok**: `@Getter`, `@Setter`, `@Slf4j` are used extensively — be aware of generated methods.
 

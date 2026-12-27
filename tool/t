@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Fast test loop without Maven (T252). Usage: see below; work files and the full log live in .t/
+set -euo pipefail
+case "${1-}" in
+  --compile | --changed | [!-]*) ;;
+  *) echo "usage: tool/t Class [Class#method ...] | --changed [ref] | --compile" >&2; exit 2 ;;
+esac
+export T_START=$(date +%s%3N)
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+mkdir -p .t target
+echo '*' >.t/.gitignore
+exec 9>.t/lock
+flock 9
+: >.t/test.log
+mvnq() { mvn -q "$@" >>.t/test.log 2>&1 || { tail -n 20 .t/test.log; echo "FAILED mvn $* (log .t/test.log)"; exit 1; }; }
+
+# Dependency class path and compiled tool, renewed when pom.xml, the tool or the JDK change.
+key=$({ cat pom.xml tool/FastTest.java; java -version 2>&1; } | sha256sum)
+cached() {
+  [[ -f .t/key && $(<.t/key) == "$key" ]] || return 1
+  local jar
+  while read -r -d: jar; do [[ -e $jar ]] || return 1; done <<<"$(<.t/cp):"
+}
+if ! cached; then
+  rm -rf .t/key .t/state .t/tool
+  mvnq dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile="$root/.t/cp"
+  engine=$(tr : '\n' <.t/cp | grep '/junit-platform-engine/')
+  launcher=${engine//junit-platform-engine/junit-platform-launcher}
+  [[ -f $launcher ]] ||
+    mvnq dependency:get -Dartifact="org.junit.platform:junit-platform-launcher:$(basename "${engine%/*}")"
+  printf '%s:%s' "$(<.t/cp)" "$launcher" >.t/cp.new && mv .t/cp.new .t/cp
+  javac -J-XX:+UseSerialGC -proc:none -d .t/tool -cp "$(<.t/cp)" tool/FastTest.java
+  echo "$key" >.t/key
+fi
+
+cp=$(<.t/cp)
+jvm=(-Xmx384m -XX:+UseSerialGC -XX:TieredStopAtLevel=1)
+rm -f .t/selected .t/result
+# Both JVMs inherit the lock (fd 9): should one outlive this script, the next run waits for it.
+child=
+trap '[[ -z $child ]] || kill "$child" 2>/dev/null; exit 143' TERM INT HUP
+java "${jvm[@]}" -cp "$root/.t/tool:$cp" FastTest build "$@" &
+child=$!
+wait "$child"
+[[ -f .t/selected ]] || exit 0
+
+rc=0
+timeout -k 10 "${T_TIMEOUT:-600}" java -ea "${jvm[@]}" -Dredpanda.hashcash.skip=true \
+  -Dredpanda.android.update.file="$root/.t/android-1.apk" -Dbasedir="$root" \
+  -cp "$root/.t/target/test-classes:$root/.t/target/classes:$cp:$root/.t/tool" FastTest run </dev/null >>.t/test.log 2>&1 &
+child=$!
+wait "$child" || rc=$?
+touch .t/result
+cat .t/result
+if ! tail -n 1 .t/result | grep -qE '^(OK|FAILED) '; then
+  echo "FAILED test JVM ended without a summary (exit $rc: System.exit, crash or timeout ${T_TIMEOUT:-600}s; log .t/test.log)"
+  exit 1
+fi
+[[ $(tail -n 1 .t/result) == OK* ]]
