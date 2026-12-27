@@ -123,8 +123,8 @@ class HandshakeFlowVectorsTest {
       JsonObject vector =
           file.getAsJsonArray("cases").get(failing.get("case").getAsInt()).getAsJsonObject();
       boolean dialer = failing.get("receiver").getAsString().equals("dialer");
-      Handshakes.End end =
-          new Handshakes.End(name, HandshakeFlowVectors.side(vector, dialer).handshake);
+      HandshakeFlowVectors.Side side = HandshakeFlowVectors.side(vector, dialer);
+      Handshakes.End end = new Handshakes.End(name, side.handshake);
       end.start();
       JsonArray frames = vector.getAsJsonArray("frames");
       for (int i = 0; i < failing.get("at").getAsInt(); i++) {
@@ -153,6 +153,9 @@ class HandshakeFlowVectorsTest {
           .isEqualTo(HandshakeFailureV24.valueOf(failing.get("expect").getAsString()));
       // nothing more is sent: the failing frame added nothing to what was waiting
       assertThat(end.unsent).as(name).containsExactlyElementsOf(before);
+      assertThat(side.policy.current().epoch())
+          .as(name)
+          .isEqualTo(failing.get("policyEpochAfter").getAsLong());
     }
   }
 
