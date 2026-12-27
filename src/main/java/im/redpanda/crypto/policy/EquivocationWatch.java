@@ -3,8 +3,9 @@ package im.redpanda.crypto.policy;
 import java.util.Optional;
 
 /**
- * What is known about other policies of an effective epoch: the highest epoch one was seen of,
- * whose full verifications it bounds, and the highest epoch with a proof. Thread safe.
+ * What is known about second policies of one epoch: the highest epoch one was seen of, whose full
+ * verifications it bounds, and the highest epoch with a proof; a lower epoch is not kept beside it.
+ * Thread safe.
  */
 final class EquivocationWatch {
 

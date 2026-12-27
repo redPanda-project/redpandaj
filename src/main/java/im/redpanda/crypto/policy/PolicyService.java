@@ -24,9 +24,22 @@ import java.util.Optional;
  *   <li>The epoch of an <i>unsupported</i> stored policy, which only a higher one replaces.
  * </ul>
  *
- * <p>Two different, fully verified policies of one epoch are the proof of an equivocation, whether
- * the other one is in effect, pending or stored. The proof is held in memory; after a restart it is
- * found again once a policy differs from the one then held.
+ * <p>Two different, fully verified policies of one epoch are the proof of an equivocation. It is
+ * recorded in these cases:
+ *
+ * <ul>
+ *   <li>A stored policy that is read differs from the one of its epoch that is in effect or
+ *       pending.
+ *   <li>A policy handed in differs from the effective one of its epoch and {@link
+ *       EquivocationWatch} lets it be verified in full.
+ *   <li>A policy of a higher epoch is handed in and verified, and by then another one of its epoch
+ *       has been taken: in effect, pending, or stored in a form this build cannot use.
+ * </ul>
+ *
+ * <p>Not every pair is found. A policy handed in with the epoch of an unsupported stored one above
+ * the effective epoch is answered {@code SUPERSEDED} without a check, and while a pending policy
+ * cannot be stored nothing handed in is verified. The proof is held in memory only: after a restart
+ * it is gone until one of the cases occurs again.
  *
  * <p>A policy is stored before it takes effect and the stored epoch never decreases. Within one run
  * the effective epoch never decreases; a restart starts from what the store then holds. A baseline
