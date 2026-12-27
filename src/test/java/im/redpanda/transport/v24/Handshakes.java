@@ -55,10 +55,15 @@ final class Handshakes {
   }
 
   static PolicyView view(List<SuiteId> suites, long epoch) {
+    return view(suites, epoch, SuiteState.ACTIVE);
+  }
+
+  /** The same, with the accepted suites in the given state. */
+  static PolicyView view(List<SuiteId> suites, long epoch, SuiteState state) {
     return new PolicyView() {
       @Override
       public SuiteState stateOf(SuiteId suite) {
-        return suites.contains(suite) ? SuiteState.ACTIVE : SuiteState.FORBIDDEN;
+        return suites.contains(suite) ? state : SuiteState.FORBIDDEN;
       }
 
       @Override

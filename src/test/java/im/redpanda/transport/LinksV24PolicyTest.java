@@ -392,6 +392,25 @@ class LinksV24PolicyTest {
   }
 
   @Test
+  void aDialWithTwoReasonsNotToCountIsTakenBackOnce() {
+    Side from = new Side(1, H1_FIRST);
+    Side to = new Side(1, H1_FIRST);
+    awaitConnected(from, dial(from, to.node.port));
+    // the next handshake brings a newer policy and then finds the node linked already
+    to.service.accept(policies.signed(3, H1_FIRST));
+    NodeId id = new NodeId();
+    var known = new im.redpanda.routing.graph.Node(from.node.context, id);
+    relayTo(to);
+
+    Peer peer = dialAfterFourFailures(from, relay.port(), id, known);
+    await(() -> !peer.isConnecting && peer.linkV24 == null && from.node.links.links().size() == 1);
+
+    assertThat(from.service.epoch()).isEqualTo(3);
+    assertThat(peer.retries).isEqualTo(4);
+    assertThat(known.incrRetry("127.0.0.1", relay.port())).isEqualTo(5);
+  }
+
+  @Test
   void aDialThatOnlySentTheOwnPolicyCounts() {
     Side from = new Side(3, H1_ONLY);
     Side to = new Side(1, H2_ONLY);

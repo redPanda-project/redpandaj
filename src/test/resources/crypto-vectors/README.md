@@ -667,6 +667,9 @@ The protobuf messages are in `src/main/proto/crypto.proto`. A sender serializes 
 field number, omits a number or byte string that is 0 or empty (so a node's `ClientHello` has no
 `client_type` field) and packs `suites`. A receiver ignores unknown fields. How a receiver reads
 protobuf (repeated occurrences, wire types) is the comment above `ClientHello` in `crypto.proto`.
+The rule on varints of more than 10 bytes under "Reading the protobuf" of `key-bundle.json` holds
+for every handshake message too, at any nesting level and in unknown fields: such a body is
+malformed (`MALFORMED_MESSAGE`).
 
 | Message | Fields (number: type) |
 | --- | --- |
@@ -889,7 +892,7 @@ After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISH
 `BAD_SIGNATURE_BLOCK` (content); `MAC_MISMATCH`, `SIGNATURE_INVALID`. They are the names of
 `HandshakeFailureV24` in Java.
 
-Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
+Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf, or a varint of more than 10 bytes), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
 `EARLY_FRAMES_TOO_LONG` (above), `BAD_RETRY`, `BAD_ALERT`, `POLICY_REJECTED`, `NO_COMMON_SUITE`,
 `REF_OUTDATED` (the ref is older than the stored bundle),

@@ -27,6 +27,7 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerJobs;
+import im.redpanda.transport.SeedPins;
 import io.sentry.Sentry;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -177,6 +178,7 @@ public class App {
     serverContext.setProtocol24(Settings.PROTOCOL_24);
     // before any thread starts, so that an unusable test root stops the node as a whole
     PolicyStartup.start(serverContext);
+    SeedPins.start(serverContext);
     UpdateStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
