@@ -28,6 +28,7 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.routing.graph.NodeStoreMaintainJob;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.ConnectionHandler;
+import im.redpanda.transport.LinkStatusProbe;
 import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.PeerJobs;
 import im.redpanda.transport.RequestPeerListJob;
@@ -38,6 +39,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Security;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -105,7 +107,8 @@ public final class TestNodeLauncher {
 
     System.out.println("NODE_READY port=" + port + " kad=" + serverContext.getOwnNodeId());
 
-    waitForStopSignal(serverContext);
+    waitForStopSignal(
+        serverContext, serverContext.isProtocol24() ? LinkStatusProbe.start(serverContext) : null);
     shutdown(serverContext, connectionHandler);
     System.exit(0);
   }
@@ -194,8 +197,12 @@ public final class TestNodeLauncher {
     }
   }
 
-  /** Reads commands until {@code stop}; {@code peers} prints the connected peers. */
-  private static void waitForStopSignal(ServerContext serverContext) throws IOException {
+  /**
+   * Reads commands until {@code stop}; {@code peers} prints the connected peers, {@code links} the
+   * state of protocol 24.
+   */
+  private static void waitForStopSignal(ServerContext serverContext, LinkStatusProbe probe)
+      throws IOException {
     BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
     String line;
     while ((line = reader.readLine()) != null) {
@@ -205,7 +212,23 @@ public final class TestNodeLauncher {
       if ("peers".equalsIgnoreCase(line.trim())) {
         System.out.println(connectedPeers(serverContext));
       }
+      if ("links".equalsIgnoreCase(line.trim()) && probe != null) {
+        System.out.println(linkStatus(serverContext, probe));
+      }
     }
+  }
+
+  /** {@code NODE_LINKS}, the policy epoch, the own bundle and the links of {@code probe}. */
+  private static String linkStatus(ServerContext serverContext, LinkStatusProbe probe) {
+    var bundle = Optional.ofNullable(serverContext.getOwnIdentity()).flatMap(i -> i.current());
+    return "NODE_LINKS epoch="
+        + serverContext.getNodePolicy().current().epoch()
+        + " seq="
+        + bundle.map(b -> b.content().seq()).orElse(0L)
+        + " own="
+        + bundle.map(b -> HexFormat.of().formatHex(b.fingerprint().bytes())).orElse("none")
+        + " "
+        + probe.describe();
   }
 
   /** {@code NODE_PEERS} and, per connected peer, its id and an identity of the connection. */
