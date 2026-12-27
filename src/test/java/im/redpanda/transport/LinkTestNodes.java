@@ -29,6 +29,7 @@ import java.nio.channels.SocketChannel;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -411,6 +412,29 @@ final class LinkTestNodes implements AutoCloseable {
       throw new IllegalStateException(e);
     } finally {
       ConnectionReaderThread.threadLock.unlock();
+    }
+  }
+
+  /** Whether no task of the link runs or waits for a worker. */
+  static boolean idle(LinkV24 link) {
+    Object tasks = field(link, "tasks");
+    synchronized (tasks) {
+      return !(boolean) field(link, "running");
+    }
+  }
+
+  /** The commands the link holds back. To be looked at only while {@link #idle}. */
+  static Collection<?> heldCommands(LinkV24 link) {
+    return (Collection<?>) field(link, "commands");
+  }
+
+  private static Object field(LinkV24 link, String name) {
+    try {
+      Field field = LinkV24.class.getDeclaredField(name);
+      field.setAccessible(true);
+      return field.get(link);
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(e);
     }
   }
 
