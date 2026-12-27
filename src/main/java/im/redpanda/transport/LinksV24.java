@@ -193,7 +193,7 @@ final class LinksV24 {
     BundleVerifier bundles =
         serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
-    this.addresses = new AddressBookV24(serverContext, nanoClock);
+    this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo);
     this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
     this.updates = new UpdateExchangeV24(serverContext, this::nanoTime);
     if (config.tickMillis() > 0) {

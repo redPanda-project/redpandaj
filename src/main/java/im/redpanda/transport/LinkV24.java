@@ -210,7 +210,7 @@ final class LinkV24 implements HalfOpenConnection {
   /** When the last frame was opened, or the link was established. */
   private volatile long lastFrameNanos;
 
-  /** When bytes of the other side were last taken up; a long frame takes many reads. */
+  /** When bytes of the other side were last read from the socket; a long frame takes many reads. */
   private volatile long lastReadNanos;
 
   /** When the socket last took bytes while the link was not read; see {@link #tick}. */
@@ -328,6 +328,8 @@ final class LinkV24 implements HalfOpenConnection {
       return;
     }
     Server.addInBytes(read);
+    // here and not in the task: a wait for a worker is not silence of the other side
+    lastReadNanos = links.nanoTime();
     selected.interestOpsAnd(~SelectionKey.OP_READ);
     byte[] bytes = new byte[read];
     buffer.flip().get(bytes);
@@ -403,6 +405,8 @@ final class LinkV24 implements HalfOpenConnection {
       logger.warn("protocol 24 link with {}:{} failed", ip, port, e);
     } finally {
       if (state.get() == State.CLOSED) {
+        // what is still held back will not run
+        commands.clear();
         eraseKeys();
       }
       boolean more;
@@ -456,7 +460,6 @@ final class LinkV24 implements HalfOpenConnection {
         || (handshake == null && established == null && !createHandshake())) {
       return;
     }
-    lastReadNanos = links.nanoTime();
     reader.feed(bytes);
     processInput();
   }
@@ -499,7 +502,7 @@ final class LinkV24 implements HalfOpenConnection {
       stalled.set(true);
       // what has drained before the flag was set is not told again
       resumeIfDrained();
-    } else if (!commands.isEmpty()) {
+    } else if (state.get() != State.CLOSED && !commands.isEmpty()) {
       // they were held back and the queue has drained since: nothing else would run them
       submit(this::processInput);
     } else {

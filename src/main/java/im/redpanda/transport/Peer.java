@@ -102,6 +102,9 @@ public class Peer implements Comparable<Peer> {
    */
   volatile Fingerprint claimedFingerprintV24;
 
+  /** When the claim of an inbound node made this an address, as a running number; 0 if none did. */
+  volatile long claimOrderV24;
+
   /** The node whose peer list this address was read from, or null. */
   volatile Fingerprint namedByV24;
 

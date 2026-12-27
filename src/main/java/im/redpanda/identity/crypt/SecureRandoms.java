@@ -1,6 +1,8 @@
 package im.redpanda.identity.crypt;
 
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 
 /**
@@ -20,6 +22,11 @@ public final class SecureRandoms {
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private SecureRandoms() {}
+
+  /** Puts the list into a random order. */
+  public static void shuffle(List<?> list) {
+    Collections.shuffle(list, RANDOM);
+  }
 
   /** Fills the array with random bytes, like {@link SecureRandom#nextBytes(byte[])}. */
   public static void nextBytes(byte[] bytes) {

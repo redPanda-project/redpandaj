@@ -6,7 +6,9 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.ops.Settings;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -15,10 +17,13 @@ class AddressBookV24Test {
 
   private static final String PUBLIC = "203.0.113.7";
 
+  private static final int MAX = Settings.MAX_PEERLIST_SIZE;
+
   private final ServerContext context = ServerContext.buildDefaultServerContext();
   private final PeerList list = context.getPeerList();
   private final AtomicLong now = new AtomicLong(Duration.ofDays(1).toNanos());
-  private final AddressBookV24 book = new AddressBookV24(context, now::get);
+  private final Set<Fingerprint> linked = new HashSet<>();
+  private final AddressBookV24 book = new AddressBookV24(context, now::get, linked::contains);
 
   private static Fingerprint node(int n) {
     byte[] bytes = new byte[Fingerprint.LENGTH];
@@ -126,7 +131,7 @@ class AddressBookV24Test {
       name(node(i), "192.0.2.1", 1000 + i);
     }
 
-    assertThat(list.size()).isEqualTo(AddressBookV24.NAMED_PER_IP);
+    assertThat(list.size()).isEqualTo(AddressBookV24.NAMED_PER_SOURCE);
   }
 
   @Test
@@ -228,10 +233,156 @@ class AddressBookV24Test {
 
     assertThat(book.shareable(PUBLIC, 200))
         .extracting(AddressBookV24.Address::port)
-        .containsExactly(1, 2);
+        .containsExactlyInAnyOrder(1, 2);
     assertThat(book.shareable("10.0.0.1", 200))
         .extracting(AddressBookV24.Address::port)
-        .containsExactly(1, 2, 5, 6);
+        .containsExactlyInAnyOrder(1, 2, 5, 6);
     assertThat(book.shareable("10.0.0.1", 3)).hasSize(3);
+  }
+
+  private void claim(int n, String ip, int port) {
+    book.inbound(node(n), ip, port);
+  }
+
+  private List<Integer> ports() {
+    return list.snapshot().stream().map(peer -> peer.port).toList();
+  }
+
+  @Test
+  void aSourceHasFourClaimedAddressesAtMostAndTheOldestWithoutALinkGivesWay() {
+    linked.add(node(1));
+    for (int n = 1; n <= 300; n++) {
+      claim(n, "192.0.2.1", n);
+    }
+
+    assertThat(ports()).containsExactlyInAnyOrder(1, 298, 299, 300);
+
+    for (int n = 298; n <= 300; n++) {
+      linked.add(node(n));
+    }
+    claim(301, "192.0.2.1", 301);
+    assertThat(ports()).containsExactlyInAnyOrder(1, 298, 299, 300);
+  }
+
+  @Test
+  void theAddressesOfOneIpv6NetworkCountAsOneSource() {
+    for (int n = 1; n <= 10; n++) {
+      claim(n, "2001:db8:0:1::" + n, 9);
+      name(node(100 + n), "2001:db8:0:2::" + n, 9);
+    }
+    assertThat(list.size())
+        .isEqualTo(AddressBookV24.CLAIMS_PER_SOURCE + AddressBookV24.NAMED_PER_SOURCE);
+
+    claim(11, "2001:db8:0:3::1", 9);
+    name(node(111), "2001:db8:0:4::1", 9);
+    assertThat(list.size())
+        .isEqualTo(AddressBookV24.CLAIMS_PER_SOURCE + AddressBookV24.NAMED_PER_SOURCE + 2);
+  }
+
+  @Test
+  void aNamedAddressThatIsClaimedCountsTowardsTheClaimsOfItsSource() {
+    for (int n = 1; n <= AddressBookV24.CLAIMS_PER_SOURCE; n++) {
+      linked.add(node(n));
+      claim(n, "192.0.2.1", n);
+    }
+    name(node(50), "192.0.2.1", 50);
+
+    claim(5, "192.0.2.1", 50);
+
+    assertThat(list.getByAddress("192.0.2.1", 50).claimedFingerprintV24).isNull();
+  }
+
+  @Test
+  void inAFullListTheOldestClaimWithoutALinkGivesWayFirst() {
+    linked.add(node(1));
+    for (int n = 1; n <= MAX; n++) {
+      claim(n, "198.18." + n / 250 + "." + n % 250, n);
+    }
+    assertThat(list.size()).isEqualTo(MAX);
+
+    claim(1000, "192.0.2.1", 1000);
+    name(node(1001), "192.0.2.2", 1001);
+
+    assertThat(ports()).hasSize(MAX).contains(1, 1000, 1001).doesNotContain(2, 3).contains(4);
+  }
+
+  @Test
+  void aClaimWithALinkGivesWayToAnInboundNodeOnly() {
+    for (int n = 1; n <= MAX; n++) {
+      linked.add(node(n));
+      claim(n, "198.18." + n / 250 + "." + n % 250, n);
+    }
+
+    name(node(1001), "192.0.2.2", 1001);
+    assertThat(ports()).doesNotContain(1001).contains(1);
+
+    claim(1000, "192.0.2.1", 1000);
+    assertThat(ports()).hasSize(MAX).contains(1000, 2).doesNotContain(1);
+  }
+
+  @Test
+  void servicePeersDoNotCountTowardsTheSizeOfTheList() {
+    fill(MAX - 1);
+    for (int i = 0; i < 5; i++) {
+      list.add(new ServicePeerV24("192.0.2.9", node(2000 + i), reason -> {}));
+    }
+
+    name(node(1), "192.0.2.1", 1);
+
+    assertThat(list.getByAddress("192.0.2.1", 1)).isNotNull();
+  }
+
+  @Test
+  void addressesAreePassedOnShuffledWithReachedAndLinkedOnesFirst() {
+    for (int n = 1; n <= 25; n++) {
+      claim(n, "192.0.2." + n, n);
+    }
+    claim(30, "198.51.100.30", 30);
+    Set<Integer> seen = new HashSet<>();
+    for (int i = 0; i < 200; i++) {
+      book.shareable(PUBLIC, 20).forEach(address -> seen.add(address.port()));
+    }
+    assertThat(seen).hasSize(26);
+
+    claim(31, "198.51.100.31", 31);
+    linked.add(node(31));
+    reached("198.51.100.32", 32, node(32));
+    for (int i = 0; i < 20; i++) {
+      assertThat(book.shareable(PUBLIC, 2))
+          .extracting(AddressBookV24.Address::port)
+          .containsExactlyInAnyOrder(31, 32);
+    }
+  }
+
+  @Test
+  void aCurrentAuthenticationCountsMoreThanTheClaimOfAnotherNode() {
+    Peer peer = reached("192.0.2.1", 1, node(1));
+
+    claim(2, "192.0.2.1", 1);
+    assertThat(book.shareable(PUBLIC, 9))
+        .extracting(AddressBookV24.Address::node)
+        .containsExactly(node(1));
+
+    now.addAndGet(Duration.ofHours(2).toNanos());
+    claim(1, "192.0.2.1", 1);
+    assertThat(peer.fingerprintV24).isEqualTo(node(1));
+
+    claim(2, "192.0.2.1", 1);
+    assertThat(peer.fingerprintV24).isNull();
+    assertThat(book.shareable(PUBLIC, 9))
+        .extracting(AddressBookV24.Address::node)
+        .containsExactly(node(2));
+  }
+
+  @Test
+  void anOwnAddressIsForgottenAfterADay() {
+    book.ownAddress("192.0.2.1", 9);
+    now.addAndGet(AddressBookV24.OWN_FOR.toNanos() - 1);
+    assertThat(book.isOwn("192.0.2.1", 9)).isTrue();
+
+    now.addAndGet(1);
+    name(node(1), "192.0.2.1", 9);
+
+    assertThat(list.size()).isOne();
   }
 }
