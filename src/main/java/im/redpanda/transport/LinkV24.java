@@ -718,6 +718,9 @@ final class LinkV24 implements HalfOpenConnection {
     if (peer != null) {
       // before the peer is released, so that no new attempt is counted in between
       takeBackIfDuplicate();
+      if (wasEstablished) {
+        peer.linkedV24(links.nanoTime());
+      }
       peer.writeBufferLock.lock();
       try {
         if (peer.linkV24 == this) {

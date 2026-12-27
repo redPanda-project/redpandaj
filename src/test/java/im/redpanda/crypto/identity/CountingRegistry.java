@@ -17,6 +17,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -30,10 +31,10 @@ public final class CountingRegistry {
   private static final SuiteRegistry REAL = Protocol24Suites.registry();
 
   /** The algorithm of every executed {@code Verifier.verify}, in order. */
-  public final List<AlgId> verified = new ArrayList<>();
+  public final List<AlgId> verified = Collections.synchronizedList(new ArrayList<>());
 
   /** The bytes of every signature the fake member made. */
-  final List<byte[]> signedByFake = new ArrayList<>();
+  final List<byte[]> signedByFake = Collections.synchronizedList(new ArrayList<>());
 
   /** The number of times the fake member rebuilt a key pair from its private key. */
   final AtomicInteger rebuiltByFake = new AtomicInteger();
@@ -44,7 +45,7 @@ public final class CountingRegistry {
   public final SuiteRegistry registry;
 
   /** The algorithm of every signature an operational member made. */
-  public final List<AlgId> signedOperational = new ArrayList<>();
+  public final List<AlgId> signedOperational = Collections.synchronizedList(new ArrayList<>());
 
   private final boolean fakeSlhDsa;
 

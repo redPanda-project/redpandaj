@@ -95,6 +95,15 @@ public class Peer implements Comparable<Peer> {
   /** When that was, on the clock of the links; written before {@link #fingerprintV24}. */
   private volatile long fingerprintV24Nanos;
 
+  /** How long after its last established link a peer is not removed for its retries. */
+  private static final long KEPT_AFTER_LINK_V24_NANOS = TimeUnit.HOURS.toNanos(1);
+
+  /**
+   * When an established protocol-24 link of this peer last ended or was last seen alive, on the
+   * clock of the links, or null if never. In memory only.
+   */
+  private volatile Long linkedV24Nanos;
+
   long lastPinged = 0;
   double ping = 0;
   private boolean authed = false;
@@ -299,6 +308,20 @@ public class Peer implements Comparable<Peer> {
       return node;
     }
     return null;
+  }
+
+  /** An established link of this peer ends now, or the node at this address has a live one. */
+  void linkedV24(long now) {
+    linkedV24Nanos = now;
+  }
+
+  /**
+   * Whether {@link #linkedV24} was called less than an hour ago: an outage of the network must not
+   * remove a peer from the list.
+   */
+  boolean wasLinkedV24Recently(long now) {
+    Long last = linkedV24Nanos;
+    return last != null && now - last < KEPT_AFTER_LINK_V24_NANOS;
   }
 
   boolean hasEstablishedLinkV24() {

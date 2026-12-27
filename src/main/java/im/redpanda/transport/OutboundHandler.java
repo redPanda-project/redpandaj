@@ -442,8 +442,12 @@ public class OutboundHandler extends Thread {
       // over protocol 24 connections count by node: its further addresses are no further ones
       Fingerprint node = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
       boolean linked = node != null && links.isAliveTo(node);
-      if (linked && !countedNodes.add(node)) {
-        continue;
+      if (linked) {
+        // whichever side has dialled that link
+        peer.linkedV24(links.nanoTime());
+        if (!countedNodes.add(node)) {
+          continue;
+        }
       }
       boolean dialable = peer.isDialable();
       if (dialable) {
@@ -548,8 +552,11 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
+      // over protocol 24 an outage closes the links within seconds and every dial in it fails
+      boolean keptForItsLink = links != null && peer.wasLinkedV24Recently(links.nanoTime());
       if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
-          && peer.ping != -1) {
+          && peer.ping != -1
+          && !keptForItsLink) {
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {
