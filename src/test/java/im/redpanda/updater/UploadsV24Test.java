@@ -102,15 +102,21 @@ class UploadsV24Test {
     uploads.requested(line, Artifact.NODE_JAR, record);
   }
 
-  /** So many parts in so many seconds. */
+  /**
+   * So many parts in so many seconds, unless the upload ends first and {@code next} hears of it.
+   */
   private void send(Line line, int parts, int seconds) {
+    send(line, parts, seconds, () -> false);
+  }
+
+  private void send(Line line, int parts, int seconds, BooleanSupplier over) {
     int target = line.parts.get() + parts;
     line.room.release(parts);
-    await(() -> line.parts.get() == target);
+    await(() -> line.parts.get() == target || over.getAsBoolean());
     // the upload has asked the clock for the last part before the time moves on
-    pause(5);
+    pause(10);
     clock.addAndGet(Duration.ofSeconds(seconds).toNanos());
-    pause(5);
+    pause(10);
   }
 
   @Test
@@ -126,10 +132,7 @@ class UploadsV24Test {
     await(() -> next.offers.get() == 1);
 
     for (int round = 0; round < 4; round++) {
-      send(slow, 4, 20);
-      if (next.offers.get() > 1) {
-        break;
-      }
+      send(slow, 4, 20, () -> next.offers.get() > 1);
     }
 
     await(() -> next.offers.get() == 2);
