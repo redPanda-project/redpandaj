@@ -7,9 +7,14 @@ import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.PolicyView;
 import im.redpanda.crypto.policy.StoredPolicy;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -30,6 +35,12 @@ public final class NodePolicy {
   private long reportedProof;
   private boolean storeFailureReported;
   private final Set<StoredPolicy> reportedStored = EnumSet.noneOf(StoredPolicy.class);
+  private final List<Consumer<AppliedPolicy>> listeners = new ArrayList<>();
+  private final Queue<Notice> notices = new ArrayDeque<>();
+  private boolean delivering;
+
+  /** One change and who listened when it was noticed. */
+  private record Notice(AppliedPolicy policy, List<Consumer<AppliedPolicy>> listeners) {}
 
   NodePolicy(PolicyService service) {
     this.service = service;
@@ -76,16 +87,62 @@ public final class NodePolicy {
     }
   }
 
+  /**
+   * Registers a listener for every later change of {@link #current()}, whatever causes it. Each is
+   * told once, in the order of the changes, with no lock of this object held; changes that follow
+   * one another before they are noticed are told as the last of them. A listener runs on a thread
+   * that hands a policy in, so it must only queue work. What it throws is logged and ignored.
+   *
+   * @return the policy the listener starts from: it is told of every change after this one
+   */
+  public synchronized AppliedPolicy addListener(Consumer<AppliedPolicy> listener) {
+    listeners.add(listener);
+    return reported;
+  }
+
+  /** Tells the listeners; only one thread at a time, so that the order is kept. */
+  private void deliver() {
+    while (true) {
+      Notice notice;
+      synchronized (this) {
+        if (delivering || notices.isEmpty()) {
+          return;
+        }
+        notice = notices.remove();
+        delivering = true;
+      }
+      try {
+        for (Consumer<AppliedPolicy> listener : notice.listeners()) {
+          tell(listener, notice.policy());
+        }
+      } finally {
+        synchronized (this) {
+          delivering = false;
+        }
+      }
+    }
+  }
+
+  private static void tell(Consumer<AppliedPolicy> listener, AppliedPolicy policy) {
+    try {
+      listener.accept(policy);
+    } catch (RuntimeException | Error e) {
+      log.warn("a listener of the crypto policy failed", e);
+    }
+  }
+
   /** See {@link PolicyService#accept}. */
   public PolicyResult accept(byte[] signedPolicy) {
     PolicyResult result = service.accept(signedPolicy);
     report(result.decision());
+    deliver();
     return result;
   }
 
   /** See {@link PolicyService#retryPending}. */
   public void retryPending() {
     service.retryPending().ifPresent(this::report);
+    deliver();
   }
 
   private synchronized void report(PolicyDecision decision) {
@@ -93,6 +150,7 @@ public final class NodePolicy {
     AppliedPolicy current = service.current();
     if (current != reported) {
       reported = current;
+      notices.add(new Notice(current, List.copyOf(listeners)));
       reportedStored.clear();
       log.info("crypto policy epoch {} applied", current.epoch());
       reportUnusableLayers();
