@@ -36,7 +36,10 @@ final class UploadsV24 {
 
   static final int MAX_UPLOADS = 8;
 
-  /** An upload that runs longer than this gives way to a request that finds no slot. */
+  /**
+   * An upload that runs longer than this gives way to a request that finds no slot; no other one
+   * does so within this time after it.
+   */
   static final Duration DISPLACEABLE_AFTER = Duration.ofMinutes(10);
 
   /** How often a waiting upload looks at its connection. */
@@ -63,6 +66,9 @@ final class UploadsV24 {
 
   /** The running uploads, the oldest first. Guarded by this. */
   private final List<Upload> running = new ArrayList<>();
+
+  /** When an upload was displaced last, null before the first time. Guarded by this. */
+  private Long displacedNanos;
 
   UploadsV24(ServerContext serverContext, UpdateV2Handler updates, LongSupplier nanoClock) {
     this.serverContext = serverContext;
@@ -137,10 +143,13 @@ final class UploadsV24 {
       }
     }
     if (running.size() == MAX_UPLOADS) {
-      if (upload.sinceNanos - running.get(0).sinceNanos <= DISPLACEABLE_AFTER.toNanos()) {
+      if (upload.sinceNanos - running.get(0).sinceNanos <= DISPLACEABLE_AFTER.toNanos()
+          || displacedNanos != null
+              && upload.sinceNanos - displacedNanos < DISPLACEABLE_AFTER.toNanos()) {
         return null;
       }
       running.remove(0).displaced = true;
+      displacedNanos = upload.sinceNanos;
     }
     running.add(upload);
     return upload;

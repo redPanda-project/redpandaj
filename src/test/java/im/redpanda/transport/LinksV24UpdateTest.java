@@ -446,6 +446,59 @@ class LinksV24UpdateTest {
   }
 
   @Test
+  void onlyTheAskedConnectionDeliversTheDownload() throws Exception {
+    Node receiver = receiver();
+    Scripted sender = requested(receiver);
+    sender.send(ANSWER, firstPart());
+    sender.settle();
+    Scripted other = new Scripted(receiver);
+
+    other.send(ANSWER, part(SMALL.length, PART, PART));
+
+    await(other::isClosed);
+    assertThat(written(receiver)).isEqualTo(PART);
+    sendRest(sender);
+    assertThat(fixture.restart.await(20, TimeUnit.SECONDS)).isTrue();
+    assertThat(fixture.install).hasBinaryContent(SMALL);
+  }
+
+  @Test
+  void aRequestForAnotherVersionIsSkipped() throws Exception {
+    Node publisher = publisher(new Settings24(), SMALL);
+    Scripted receiver = new Scripted(publisher);
+    await(() -> receiver.offers.size() == 1);
+    UpdateRecord own = small();
+
+    receiver.send(
+        REQUEST,
+        UpdateV24Fixture.request(
+            Artifact.NODE_JAR, UpdateV24Fixture.record(Artifact.NODE_JAR, TS + 1, SMALL)));
+    receiver.send(
+        REQUEST,
+        UpdateV24Fixture.request(
+            Artifact.NODE_JAR,
+            new UpdateRecord(
+                own.getRootProfile() + 1, TS, own.getDigest(), own.getSignatureBlock())));
+    receiver.settle();
+    Thread.sleep(200);
+
+    assertThat(receiver.parts).isEmpty();
+    assertThat(receiver.isClosed()).isFalse();
+  }
+
+  @Test
+  void aRequestOfAWrongLengthClosesTheConnection() throws Exception {
+    Node publisher = publisher(new Settings24(), SMALL);
+    Scripted receiver = new Scripted(publisher);
+    byte[] request = UpdateV24Fixture.request(Artifact.NODE_JAR, small());
+
+    receiver.send(REQUEST, Arrays.copyOf(request, request.length + 1));
+
+    await(receiver::isClosed);
+    assertThat(receiver.parts).isEmpty();
+  }
+
+  @Test
   void anOfferWithBytesBehindItsSignatureClosesTheConnection() throws Exception {
     Scripted sender = new Scripted(receiver());
 
