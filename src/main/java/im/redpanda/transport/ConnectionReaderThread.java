@@ -497,7 +497,12 @@ public class ConnectionReaderThread implements Runnable {
       // peer.readBuffer, so the field must only be read AFTER decrypting (REDPANDAJ-2DT/2DV).
       long decryptStartNanos = System.nanoTime();
       try {
-        peer.decryptInputData(myReaderBuffer);
+        try {
+          peer.decryptInputData(myReaderBuffer);
+        } finally {
+          // stopped before the error handling below, which closes the connection
+          lastDecryptNanos = System.nanoTime() - decryptStartNanos;
+        }
       } catch (PeerProtocolException e) {
         // decryptInputData() only compact()s myReaderBuffer (position -> 0) on success. A thrown
         // PeerProtocolException (bad GCM frame length/nonce/tag, see GcmFramedStreams#decrypt)
@@ -512,9 +517,10 @@ public class ConnectionReaderThread implements Runnable {
         // peer's corruption. Clear it here, at the actual source of the dirty state, instead of
         // relying on the invariant guard further down to notice (TD009 / T53 review follow-up).
         myReaderBuffer.clear();
+        // Only the connection the bytes were read from: still under writeBufferLock, so no other
+        // connection can be swapped in between this check and the disconnect.
+        peer.disconnectIfCurrent(channel, "PeerProtocolException");
         throw e;
-      } finally {
-        lastDecryptNanos = System.nanoTime() - decryptStartNanos;
       }
 
       claimedReadBuffer = peer.readBuffer;
@@ -560,7 +566,7 @@ public class ConnectionReaderThread implements Runnable {
       }
     }
 
-    assertReaderBufferReadyForNextRead(peer);
+    assertReaderBufferReadyForNextRead(peer, channel);
 
     return read;
   }
@@ -585,21 +591,23 @@ public class ConnectionReaderThread implements Runnable {
    * #readConnection}. No live path is known to reach this branch any more; it is kept as a
    * defensive invariant guard against future decrypt paths, not because one currently exists.
    *
-   * <p>Unlike a bare throw, this clears the buffer and disconnects {@code peer} itself: {@code
-   * run()}'s generic {@code catch (Throwable e)} only logs to Sentry, it does not touch {@code
-   * myReaderBuffer} or the peer — relying on the caller to "handle" the exception would leave the
-   * dirty bytes in place for whichever peer this thread services next, exactly the leak this guard
-   * exists to prevent. Package-private so {@code ConnectionReaderThreadBufferIsolationTest} can
-   * drive it directly with a manually-prepared buffer, without depending on a live decrypt failure
-   * to reach it.
+   * <p>Unlike a bare throw, this clears the buffer and disconnects the connection of {@code peer}
+   * that was read ({@code channel}) itself: {@code run()}'s generic {@code catch (Throwable e)}
+   * only logs to Sentry, it does not touch {@code myReaderBuffer} or the peer — relying on the
+   * caller to "handle" the exception would leave the dirty bytes in place for whichever peer this
+   * thread services next, exactly the leak this guard exists to prevent. Package-private so {@code
+   * ConnectionReaderThreadBufferIsolationTest} can drive it directly with a manually-prepared
+   * buffer, without depending on a live decrypt failure to reach it.
    */
-  void assertReaderBufferReadyForNextRead(Peer peer) throws PeerProtocolException {
+  void assertReaderBufferReadyForNextRead(Peer peer, SocketChannel channel)
+      throws PeerProtocolException {
     if (myReaderBuffer.position() == 0) {
       return;
     }
     String staleState = myReaderBuffer.toString();
     myReaderBuffer.clear();
-    peer.disconnect("myReaderBuffer left dirty after read (TD009 invariant guard)");
+    peer.disconnectIfCurrent(
+        channel, "myReaderBuffer left dirty after read (TD009 invariant guard)");
     throw new PeerProtocolException(
         "myReaderBuffer was not ready for the next read, cleared buffer and disconnected peer: "
             + staleState);
@@ -786,8 +794,8 @@ public class ConnectionReaderThread implements Runnable {
       try {
         readConnection(peer);
       } catch (PeerProtocolException e) {
+        // readConnection() has already disconnected the connection it read from
         Log.sentry(e);
-        peer.disconnect("PeerProtocolException");
       } catch (Throwable e) {
         Log.sentry(e);
       }
@@ -848,9 +856,9 @@ public class ConnectionReaderThread implements Runnable {
    *
    * <p>The four numbers do not have to add up to the total. The remainder is what is deliberately
    * not measured: the buffer borrow from the pool, the invariant check, the backoff of a zero-byte
-   * read, and the error handling of the caller ({@code peer.disconnect()} plus {@code Log.sentry}
-   * after a {@code PeerProtocolException}, which can itself block on a lock). A total with four
-   * small phases therefore means "the time went somewhere on those paths", not "nowhere".
+   * read, and the error handling of the caller ({@code Log.sentry} after a {@code
+   * PeerProtocolException}, which can itself block). A total with four small phases therefore means
+   * "the time went somewhere on those paths", not "nowhere".
    *
    * <p>Static and string-typed so the format can be pinned by a unit test without a live socket.
    */

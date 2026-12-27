@@ -1,6 +1,7 @@
 package im.redpanda.transport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
@@ -11,6 +12,10 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -66,16 +71,28 @@ class ReadConnectionOwnershipHandoffTest {
   }
 
   private Peer newConnectedPeer() {
-    Peer peer = new Peer("127.0.0.1", 0, new NodeId());
+    return connect(new Peer("127.0.0.1", 0, new NodeId()));
+  }
+
+  private Peer connect(Peer peer) {
     peer.setSocketChannel(peerSide);
     peer.setConnected(true);
     peer.writeBuffer = ByteBuffer.allocate(1024 * 100);
     peer.writeBufferCrypted = ByteBuffer.allocate(1024 * 100);
+    peer.setPeerChiperStreams(newStreams());
+    return peer;
+  }
+
+  private PeerChiperStreams newStreams() {
     // Same 32-byte key for both directions so the peer's receive stream decrypts frames encrypted
     // by its own send stream (loopback test trick, see PeerTest).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
-    return peer;
+    return new GcmFramedStreams(Protocol23Suites.link().aead(), key, key);
+  }
+
+  private ConnectionReaderThread newUnstartedReaderThread() {
+    return ConnectionReaderThread.newUnstartedForTest(
+        new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
   }
 
   private ConnectionReaderThread newReaderThread() {
@@ -206,6 +223,103 @@ class ReadConnectionOwnershipHandoffTest {
     assertThat(read).isGreaterThan(0);
     assertThat(peer.readBuffer).as("no buffer may be borrowed for dropped stale bytes").isNull();
     assertThat(peer.lastCommand).as("stale bytes must not be parsed").isEqualTo((byte) 0);
+  }
+
+  /** A frame that fails to decrypt closes the connection it was read from. */
+  @Test
+  void protocolErrorDisconnectsTheConnectionThatWasRead() throws Exception {
+    Peer peer = newConnectedPeer();
+    // long enough for a whole frame, with a length header no frame may have
+    ByteBuffer garbage = ByteBuffer.allocate(64);
+    garbage.putInt(-1).position(0);
+    while (garbage.hasRemaining()) {
+      remoteSide.write(garbage);
+    }
+    ConnectionReaderThread reader = newUnstartedReaderThread();
+
+    assertThatThrownBy(() -> reader.readConnection(peer)).isInstanceOf(PeerProtocolException.class);
+
+    assertThat(peer.isConnected()).isFalse();
+    assertThat(peerSide.isOpen()).isFalse();
+  }
+
+  /**
+   * A connection swapped in after the failed decrypt, before the reader loop sees the error, is not
+   * affected by it.
+   */
+  @Test
+  void protocolErrorLeavesConnectionSwappedInBeforeItIsHandledAlone() throws Exception {
+    SwapOnReleaseLock lock = new SwapOnReleaseLock();
+    Peer peer =
+        connect(
+            new Peer("127.0.0.1", 0, new NodeId()) {
+              @Override
+              ReentrantLock getWriteBufferLock() {
+                return lock;
+              }
+            });
+    PeerChiperStreams freshStreams = newStreams();
+    try (SocketChannel fresh = SocketChannel.open()) {
+      peer.setPeerChiperStreams(
+          new PeerChiperStreams() {
+            @Override
+            public void encrypt(ByteBuffer input, ByteBuffer output) {
+              throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void decrypt(ByteBuffer input, ByteBuffer output) throws PeerProtocolException {
+              lock.onRelease =
+                  () -> {
+                    peer.setSocketChannel(fresh);
+                    peer.setPeerChiperStreams(freshStreams);
+                    peer.setConnected(true);
+                  };
+              throw new PeerProtocolException("test");
+            }
+          });
+      remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
+
+      runReaderLoopOnce(peer);
+
+      assertThat(lock.onRelease).as("the swap has run").isNull();
+      assertThat(peer.isConnected()).isTrue();
+      assertThat(fresh.isOpen()).isTrue();
+      assertThat(peer.getPeerChiperStreams()).isSameAs(freshStreams);
+    }
+  }
+
+  /**
+   * Runs {@link ConnectionReaderThread#run()} on this thread for one queued peer. With a timeout of
+   * zero the loop ends as soon as the queue is empty.
+   */
+  private void runReaderLoopOnce(Peer peer) {
+    BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
+    String threadName = Thread.currentThread().getName();
+    // a queue of its own, so that no other reader thread can take the peer
+    ConnectionHandler.peersToReadAndParse = new LinkedBlockingQueue<>(List.of(peer));
+    try {
+      ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0).run();
+    } finally {
+      ConnectionHandler.peersToReadAndParse = originalQueue;
+      ConnectionHandler.doneRead.remove(peer);
+      Thread.currentThread().setName(threadName);
+    }
+  }
+
+  /** Runs {@link #onRelease} once, as soon as the current holder has let go of the lock. */
+  private static final class SwapOnReleaseLock extends ReentrantLock {
+    transient Runnable onRelease;
+
+    @Override
+    public void unlock() {
+      super.unlock();
+      Runnable action = onRelease;
+      if (action != null && !isHeldByCurrentThread()) {
+        onRelease = null;
+        action.run();
+      }
+    }
   }
 
   /**
