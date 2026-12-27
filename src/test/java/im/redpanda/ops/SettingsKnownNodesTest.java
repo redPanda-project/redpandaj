@@ -128,4 +128,23 @@ class SettingsKnownNodesTest {
     assertEquals(Settings.DEFAULT_MIN_CONNECTIONS, Settings.parseMinConnections("-3"));
     assertEquals(3, Settings.parseMinConnections(" 3 "));
   }
+
+  @Test
+  void anIpv6SeedMayNameItsPortWithProtocol24Only() {
+    assertArrayEquals(
+        new String[] {"[2001:db8::1]:4000", "[::1]"},
+        Settings.parseKnownNodes("[2001:db8::1]:4000,[::1],[::2]:70000", true));
+    assertArrayEquals(
+        new String[] {"[::1]"}, Settings.parseKnownNodes("[2001:db8::1]:4000,[::1]", false));
+  }
+
+  @Test
+  void httpPortFallsBackToTheDefaultForAnythingUnusable() {
+    assertEquals(8081, Settings.parseHttpPort(null));
+    assertEquals(8081, Settings.parseHttpPort("  "));
+    assertEquals(8081, Settings.parseHttpPort("http"));
+    assertEquals(8081, Settings.parseHttpPort("0"));
+    assertEquals(8081, Settings.parseHttpPort("65536"));
+    assertEquals(8090, Settings.parseHttpPort(" 8090 "));
+  }
 }

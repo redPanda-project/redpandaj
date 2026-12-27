@@ -1,0 +1,237 @@
+{
+  "formatVersion": 1,
+  "set": "S-C",
+  "encoding": "rp-sig-v1",
+  "algIds": [
+    "0201"
+  ],
+  "derivation": "SHAKE256(ASCII(\"rp-crypto-vectors-v1/<file>/<field>/<index>\"), <length>)",
+  "signing": "Ed25519 RFC 8032 (deterministic)",
+  "cases": [
+    {
+      "name": "valid-empty",
+      "valid": true,
+      "expect": "valid",
+      "reason": "every member signed the signed bytes",
+      "context": "",
+      "message": "",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "5750b60560d8b0d3d36f610f71ad53b7dd64d691928e042fb512a13b0a8aee3e",
+          "publicKey": "3140a161082ecb5141e8f6a9e97d10d53dba790b203db0ee8fb87186fc833b32"
+        }
+      ],
+      "signedBytes": "72702d7369672d76310000010201",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "aa6f7dd18d12c7def44303ca6e97ad31de455cf8d99fb2560f2d5966dad7ffffbd9e6d695a6885ed358436e0bf2d6d6d2fb66aebda3e174708d0f1fbc9b9f907"
+        }
+      ]
+    },
+    {
+      "name": "valid-context-and-message",
+      "valid": true,
+      "expect": "valid",
+      "reason": "every member signed the signed bytes",
+      "context": "a54e7f3e6474570b89858968c66a9829",
+      "message": "3936514acd6b1d0527484b2f9fb9b68ff447ab632ad2f5bc74d94d5b159c1cf205ec7467e10b321db18431e54299d6d4e12fa159167cdbd0695045668666fc975d378314e6bcc69ba3213749b90e4c0f8f3a3789d18b18fd96e8b1e0acb81951ecaffb48",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "f535c54e19dbfe486546d3eb72a929f00c353e44cc0b2dae4c68d804faa048c2",
+          "publicKey": "8f594638b53438c985e8f2f2e1cda5e129e20330054dd857a951df581177356b"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110a54e7f3e6474570b89858968c66a9829000102013936514acd6b1d0527484b2f9fb9b68ff447ab632ad2f5bc74d94d5b159c1cf205ec7467e10b321db18431e54299d6d4e12fa159167cdbd0695045668666fc975d378314e6bcc69ba3213749b90e4c0f8f3a3789d18b18fd96e8b1e0acb81951ecaffb48",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "bdc4679a28ba40d9d2cec24a79b754b8a0de7809f122e727b402651f1d08e6fa52b232ab016eb169739f46dd0c45ad2d8e3789a316586bbab0687597b7c76407"
+        }
+      ]
+    },
+    {
+      "name": "valid-max-context",
+      "valid": true,
+      "expect": "valid",
+      "reason": "every member signed the signed bytes",
+      "context": "a281fe1f028d44f12dafac22272add72cb199379550f2a4fbb3df8a1e40eb45667f7c87a60be235e00de231ecb230917cab420eb8dc477f4d51d671d0d6a3bb64c667ba78885acada4b75cc662fcb4cf1e9d2ca80008d07a78013a7dcf8a1d2fe8156166024185d32067249d8bab1ddb06b1763defc0126b8e7b5dfff7c4a281076fc76c96fc85c709c8fa3d1b4c353e5372ad5bbd204febbef7515f685ffb3bacf7038ce6a4289143a0980290b60b57e3de41284262c529f1658062ae133df60e7680613f1bcf24a958c42f06e44cfa5671ee27230ff6e4a00332c39f30500f93982b0ca9b40c954e62235a8ca9da3e9c53e3059862d5c853d372e7b2cfa5",
+      "message": "be12909060d55b7d1debd569854fc0c07fe94fb57f801d9471e9ed396a606e185e",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "7281058f0ee286435a715bea987e57b3e79c53f584fa0b14f7f2d22f1f943492",
+          "publicKey": "13b011a9b8fe17247555bb727c7fbfb395d3620741396e71a364270efed1b232"
+        }
+      ],
+      "signedBytes": "72702d7369672d7631ffa281fe1f028d44f12dafac22272add72cb199379550f2a4fbb3df8a1e40eb45667f7c87a60be235e00de231ecb230917cab420eb8dc477f4d51d671d0d6a3bb64c667ba78885acada4b75cc662fcb4cf1e9d2ca80008d07a78013a7dcf8a1d2fe8156166024185d32067249d8bab1ddb06b1763defc0126b8e7b5dfff7c4a281076fc76c96fc85c709c8fa3d1b4c353e5372ad5bbd204febbef7515f685ffb3bacf7038ce6a4289143a0980290b60b57e3de41284262c529f1658062ae133df60e7680613f1bcf24a958c42f06e44cfa5671ee27230ff6e4a00332c39f30500f93982b0ca9b40c954e62235a8ca9da3e9c53e3059862d5c853d372e7b2cfa500010201be12909060d55b7d1debd569854fc0c07fe94fb57f801d9471e9ed396a606e185e",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "dec715c80edc3da8d82e5b8030a0fb67c89e0849bfdad0579c9b6dbeded25de69d28a91b1ba17f00a603c3e2cdbc2719718b1d8e3b0c2bce6a4938818129a809"
+        }
+      ]
+    },
+    {
+      "name": "missing-entry",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "the entry of the highest member AlgId is missing; every remaining entry is valid over signedBytes",
+      "context": "dab3ce342e735c437e1fd3bf79afdd13",
+      "message": "850c58eedd88591ac0f4a816ef7faadbcd65a2770a1e139fb8919756ef54820a9def5ed8d059c3918a1ab5795484b2f8b1dad9eb47c000b028b8394960473068",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "311a48f50e4795eb89520257c88ec9f1a8f0a2d934e1445a1a4af214ec226f7d",
+          "publicKey": "a7d6002430dfe279765a81f83c6aa58df12046daf2b512c35f991bb648d04023"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110dab3ce342e735c437e1fd3bf79afdd1300010201850c58eedd88591ac0f4a816ef7faadbcd65a2770a1e139fb8919756ef54820a9def5ed8d059c3918a1ab5795484b2f8b1dad9eb47c000b028b8394960473068",
+      "block": []
+    },
+    {
+      "name": "extra-foreign-entry",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "all members signed validly, plus an entry for AlgId 0203 outside the set (64 derived bytes)",
+      "context": "d33fc5e75ed9e1b7d69684fb44c4a025",
+      "message": "cc21b6a0717b59cfa505c2504e57d5eacc2d31ada7b512551d6f9cf2157f57e8da8b3b9f590b2c22d47d8529cd35531691fba647ccfeb02f489a158c999ae977",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "383b50b198d49406cfc38665e67deab185b63fc04efc6d4f523cd63e2ae04902",
+          "publicKey": "6d5baf91e8160f863a8cf390322162a9c3a5e0ece1f9b4dffb7f234e552d1bbd"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110d33fc5e75ed9e1b7d69684fb44c4a02500010201cc21b6a0717b59cfa505c2504e57d5eacc2d31ada7b512551d6f9cf2157f57e8da8b3b9f590b2c22d47d8529cd35531691fba647ccfeb02f489a158c999ae977",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "ceb7640c4a77d0e9b572b9496decd2e389c64cc6f097944ed17c479cbd5889fa57c7b4997380a9dbbf4f2844840526bfa58546671005540a38ea31d6901e4605"
+        },
+        {
+          "algId": "0203",
+          "signature": "d97baffe657dfb172a28f59d9ab681eb4d1cd59f6b2395ae2ff6ac06730bbca06e417de450818dfba73a371610bcd592ca9879f70b331e0b20aaf8750f11c2e4"
+        }
+      ]
+    },
+    {
+      "name": "swapped-context",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "every entry is valid over the signed bytes for signedContext, not over those for the presented context",
+      "context": "a7efa7e2a1f7325f68a0dd28974d3428",
+      "message": "8888704d3c6313db006365a569efa5ef854cd9c487c679ca8d32c726a9d11ec0974603055d179f19620c934397e2f1d07fea0fdd845edd58bdd57adf11bb4df4",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "9ddec71525bd3289c0fd4a64f7d7acadeac6c099162f823c66f3befef3b606a6",
+          "publicKey": "afd44b3563cad21f04ae2a9cddf04fa7e025c66b194ddc1f9bd965be523d7589"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110a7efa7e2a1f7325f68a0dd28974d3428000102018888704d3c6313db006365a569efa5ef854cd9c487c679ca8d32c726a9d11ec0974603055d179f19620c934397e2f1d07fea0fdd845edd58bdd57adf11bb4df4",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "80d006f565317150c83f2d956b892835baa732f636ff74095ccd1c736ef873ac27efe923a1e8d29b2c61545df4b1836cfcc95a40376480046a3de37cc459fd0c"
+        }
+      ],
+      "signedContext": "9592ff936ae5d491854d38e7cc273ea6"
+    },
+    {
+      "name": "tampered-0201",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "byte 0 of the 0201 signature XOR 01; every other entry is valid over signedBytes",
+      "context": "b64fbb83c02a7bd6d229f686475f9345",
+      "message": "094e591bac8a94bbcc3a2b1a1c8853bf36f51e822d3786e0404c69c1a063e0221b8dc409fc99003783da3de2265b4864cb312fce7095f476f260d2d3526b510d",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "f15d733d050698821e08123c4db117a7519c6f806fa8061ba2d48555d7e8e45d",
+          "publicKey": "2c8ab07c883d9f2d02a08af849289e12063d0ef2e201f94f94101058caf1c241"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110b64fbb83c02a7bd6d229f686475f934500010201094e591bac8a94bbcc3a2b1a1c8853bf36f51e822d3786e0404c69c1a063e0221b8dc409fc99003783da3de2265b4864cb312fce7095f476f260d2d3526b510d",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "694cccdec791f92c59847e466f351a37997a15526c92df7eb451cf92b609065d400c11246c5469712cabf2a96dbdeb3f2a20307d0388a03ad0fab75534aca50e"
+        }
+      ]
+    },
+    {
+      "name": "cross-set-component",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "the 0201 entry is a valid Ed25519 signature by the same key over otherSignedBytes (same context and message, the S-H id list), not over signedBytes",
+      "context": "5645a3862b210b9d814223ab7bae5e1c",
+      "message": "3dfb318de362eeef4fce1d8d5aa4e431cfcc1354073f7ad15eb0933b6c42a2a4f80c8d97f2d3a9dbadc60fda5ada1888126edc0e4b38587a04b3add72ffcfae3",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "a75b437188e62942430e2de23ea6cd1a04f10c83e5700c8867b885e155fc38cd",
+          "publicKey": "6b25cc3679e3d50e36d13c1c34f43bf3966ffcbbf5cc00ce2469081c91d3730b"
+        }
+      ],
+      "signedBytes": "72702d7369672d7631105645a3862b210b9d814223ab7bae5e1c000102013dfb318de362eeef4fce1d8d5aa4e431cfcc1354073f7ad15eb0933b6c42a2a4f80c8d97f2d3a9dbadc60fda5ada1888126edc0e4b38587a04b3add72ffcfae3",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "7aa863eb11ba6d1f061a7a7ad800e961341e4ce374c10e776af91e82a0c5cbb6b73a9be5f06eab762fafadbd535a55a6ad8a90ae0c0d9a3ca968e2bb1a27f90d"
+        }
+      ],
+      "otherSignedBytes": "72702d7369672d7631105645a3862b210b9d814223ab7bae5e1c0002020102033dfb318de362eeef4fce1d8d5aa4e431cfcc1354073f7ad15eb0933b6c42a2a4f80c8d97f2d3a9dbadc60fda5ada1888126edc0e4b38587a04b3add72ffcfae3"
+    },
+    {
+      "name": "duplicate-entry",
+      "valid": false,
+      "expect": "malformed",
+      "reason": "two entries for AlgId 0201, both the same valid signature over signedBytes; a block must name each AlgId at most once",
+      "context": "f3acba8f42a1097e528720551659e288",
+      "message": "73d2599c7a85cb3c64c5459da509170e619863f77d0734b245e788fdca1d15eea99c0b13818781497c690493a52db642ed3538c601514b530b7767f26b0cfd7f",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "384580b6c60ab1239e23fa2632ba9f7da180f454fee2714d829ade9fe97f50b4",
+          "publicKey": "580c84fc0d994dc85957ca08868a8b1fa9f9a7eb70ade84d64018b7b8c343b14"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110f3acba8f42a1097e528720551659e2880001020173d2599c7a85cb3c64c5459da509170e619863f77d0734b245e788fdca1d15eea99c0b13818781497c690493a52db642ed3538c601514b530b7767f26b0cfd7f",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "7138201e4b548f50dc6fb9b4306137a3395f917e75138dfbbb10697b1df981928a2a9e31ff60c76071672ef84f8d908e1e51cf3c789d20a84a7a26d9f12f4009"
+        },
+        {
+          "algId": "0201",
+          "signature": "7138201e4b548f50dc6fb9b4306137a3395f917e75138dfbbb10697b1df981928a2a9e31ff60c76071672ef84f8d908e1e51cf3c789d20a84a7a26d9f12f4009"
+        }
+      ]
+    },
+    {
+      "name": "wrong-length-0201",
+      "valid": false,
+      "expect": "invalid",
+      "reason": "the 0201 signature is 65 bytes, not 64: the valid signature followed by one 00 byte; every other entry is valid over signedBytes",
+      "context": "e80b9dc14ba3c60e39e0527ee3a1e5db",
+      "message": "fde37fdd31523fb070a85acc0b893928b0ebdb66f519cfbbeb2a5ddc9a6aec974269d9c1149c1541db9f307affe51efbee0c58c514faa2b26c30f9c52dd2bfab",
+      "members": [
+        {
+          "algId": "0201",
+          "seed": "10ffab4433becd145cc0224da824104af2a1c3f1c8ef4981b842ee2443b9e428",
+          "publicKey": "bed65dbee6c827678b2d4e49d815a570d13c9c44b80a442f23e3951d08420ed5"
+        }
+      ],
+      "signedBytes": "72702d7369672d763110e80b9dc14ba3c60e39e0527ee3a1e5db00010201fde37fdd31523fb070a85acc0b893928b0ebdb66f519cfbbeb2a5ddc9a6aec974269d9c1149c1541db9f307affe51efbee0c58c514faa2b26c30f9c52dd2bfab",
+      "block": [
+        {
+          "algId": "0201",
+          "signature": "298d2e2e40d8825d012da4ba78ae824e0d3c8fb32ce5b38c63d71a80f1b093864f00c5ab986df36c543eafaf22fe64e5fb635a0555b78913ba4c6861ac29410200"
+        }
+      ]
+    }
+  ]
+}

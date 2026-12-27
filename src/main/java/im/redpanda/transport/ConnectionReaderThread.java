@@ -396,9 +396,7 @@ public class ConnectionReaderThread implements Runnable {
       key.cancel();
       // After a concurrent re-handshake the IOException stems from the old, already closed
       // channel — tearing the peer down then would kill the freshly established connection.
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect("could not read peer...");
-      }
+      peer.disconnectIfCurrent(channel, "could not read peer...");
       return 0;
     } catch (Throwable e) {
       lastReadNanos = System.nanoTime() - readStartNanos;
@@ -412,9 +410,7 @@ public class ConnectionReaderThread implements Runnable {
       Log.sentry(
           "Could not read in ConnectionReaderThread, buffer before read was: " + debugStringRead);
       key.cancel();
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect("could not read...");
-      }
+      peer.disconnectIfCurrent(channel, "could not read...");
       return 0;
     }
 
@@ -451,9 +447,7 @@ public class ConnectionReaderThread implements Runnable {
       return 0;
     } else if (read == -1) {
       Log.put("closing connection " + peer.ip + ": not readable! ", 100);
-      if (peer.getSocketChannel() == channel) {
-        peer.disconnect(" read == -1 ");
-      }
+      peer.disconnectIfCurrent(channel, " read == -1 ");
       key.cancel();
     } else {
 
@@ -483,44 +477,45 @@ public class ConnectionReaderThread implements Runnable {
         return read;
       }
 
-      if (peer.readBuffer == null) {
-        peer.readBuffer = ByteBufferPool.borrowObject(myReaderBuffer.position());
-        if (peer.readBuffer == null) {
-          // TD186 (same class as the guarded sites in ConnectionHandler): without a plaintext
-          // buffer decryptInputData() below NPEs on readBuffer.remaining(). The ciphertext in
-          // myReaderBuffer has to go: leaving it would prefix it onto the bytes of the next peer
-          // this reader thread services (see assertReaderBufferReadyForNextRead), and dropping it
-          // silently desyncs the GCM receive counter of this connection -- so disconnect.
-          myReaderBuffer.clear();
-          peer.disconnect("no plaintext buffer available from the ByteBufferPool");
-          return read;
-        }
-      }
-
-      // Decrypt all bytes from myReaderBuffer (ciphertext) to peer.readBuffer (plaintext).
-      // decryptInputData() takes the same lock (reentrant) and may grow the buffer: it returns
-      // the old, too-small instance to the ByteBufferPool and stores a larger one in
-      // peer.readBuffer, so the field must only be read AFTER decrypting (REDPANDAJ-2DT/2DV).
-      long decryptStartNanos = System.nanoTime();
       try {
-        peer.decryptInputData(myReaderBuffer);
-      } catch (PeerProtocolException e) {
-        // decryptInputData() only compact()s myReaderBuffer (position -> 0) on success. A thrown
-        // PeerProtocolException (bad GCM frame length/nonce/tag, see GcmFramedStreams#decrypt)
-        // still leaves it dirty: the framed cipher drains myReaderBuffer completely into its own
-        // internal frame-reassembly buffer (appendToInbound) *before* it can ever throw, so what
-        // is left behind is position == limit (remaining() == 0, but position != 0), not a clean
-        // "ready for the next read" state. myReaderBuffer is a per-reader-thread scratch field
-        // this ConnectionReaderThread reuses across every future Peer it services (see run()'s poll
-        // loop), so left uncleared it would starve every subsequent read on this thread
-        // (remaining() == 0 forever, channel.read() always returns 0) and, combined with the
-        // tightened invariant guard below, could disconnect a later, unrelated peer for THIS
-        // peer's corruption. Clear it here, at the actual source of the dirty state, instead of
-        // relying on the invariant guard further down to notice (TD009 / T53 review follow-up).
+        if (peer.readBuffer == null) {
+          peer.readBuffer = ByteBufferPool.borrowObject(myReaderBuffer.position());
+          if (peer.readBuffer == null) {
+            // TD186 (same class as the guarded sites in ConnectionHandler): without a plaintext
+            // buffer decryptInputData() below NPEs on readBuffer.remaining(). The ciphertext in
+            // myReaderBuffer has to go: leaving it would prefix it onto the bytes of the next peer
+            // this reader thread services (see assertReaderBufferReadyForNextRead), and dropping
+            // it silently desyncs the GCM receive counter of this connection -- so disconnect.
+            myReaderBuffer.clear();
+            peer.disconnect("no plaintext buffer available from the ByteBufferPool");
+            return read;
+          }
+        }
+
+        // Decrypt all bytes from myReaderBuffer (ciphertext) to peer.readBuffer (plaintext).
+        // decryptInputData() takes the same lock (reentrant) and may grow the buffer: it returns
+        // the old, too-small instance to the ByteBufferPool and stores a larger one in
+        // peer.readBuffer, so the field must only be read AFTER decrypting (REDPANDAJ-2DT/2DV).
+        long decryptStartNanos = System.nanoTime();
+        try {
+          peer.decryptInputData(myReaderBuffer);
+        } finally {
+          // stopped before the error handling below, which closes the connection
+          lastDecryptNanos = System.nanoTime() - decryptStartNanos;
+        }
+      } catch (Throwable e) {
+        // decryptInputData() only compact()s myReaderBuffer (position -> 0) on success. After a
+        // throw it is dirty: the framed cipher drains it into its own frame-reassembly buffer
+        // (appendToInbound) before it can fail, leaving position == limit, and an earlier failure
+        // leaves it flipped. It is a per-reader-thread scratch field reused for every peer this
+        // thread services (see run()), so left uncleared it would starve or shorten the following
+        // reads. Clear it here, at the source (TD009 / T53).
         myReaderBuffer.clear();
+        // The bytes are lost, so the connection cannot be used any further. Only the one they were
+        // read from: still under writeBufferLock, so no other connection can be swapped in between
+        // this check and the disconnect. disconnect() returns peer.readBuffer to the pool.
+        peer.disconnectIfCurrent(channel, e.getClass().getSimpleName());
         throw e;
-      } finally {
-        lastDecryptNanos = System.nanoTime() - decryptStartNanos;
       }
 
       claimedReadBuffer = peer.readBuffer;
@@ -535,7 +530,7 @@ public class ConnectionReaderThread implements Runnable {
       // handlers take the lock themselves (writeBuffer replies) or call disconnect(); holding
       // the lock across it would risk deadlocks and starve the outbound path. The claimed
       // buffer is exclusively ours, so no lock is needed for it.
-      inboundProcessor.loopCommands(peer, claimedReadBuffer, true);
+      inboundProcessor.loopCommands(peer, claimedReadBuffer, true, channel);
     } finally {
       lastDispatchNanos = System.nanoTime() - dispatchStartNanos;
       // Return or restore the claimed buffer under the lock (pairs with the claim above and
@@ -566,7 +561,7 @@ public class ConnectionReaderThread implements Runnable {
       }
     }
 
-    assertReaderBufferReadyForNextRead(peer);
+    assertReaderBufferReadyForNextRead(peer, channel);
 
     return read;
   }
@@ -586,26 +581,27 @@ public class ConnectionReaderThread implements Runnable {
    * {@link Peer#decryptInputData} ends in {@code ByteBuffer.compact()}, which always resets
    * position to 0 ({@link GcmFramedStreams#decrypt} drains {@code myReaderBuffer} into its own
    * {@code inbound} reassembly buffer unconditionally, before it can ever throw — see {@code
-   * appendToInbound}). The one path that used to leave it dirty (a thrown {@link
-   * PeerProtocolException} from a bad frame/tag) is now cleared at the throw site in {@link
+   * appendToInbound}). A decrypt that throws is cleared at the throw site in {@link
    * #readConnection}. No live path is known to reach this branch any more; it is kept as a
    * defensive invariant guard against future decrypt paths, not because one currently exists.
    *
-   * <p>Unlike a bare throw, this clears the buffer and disconnects {@code peer} itself: {@code
-   * run()}'s generic {@code catch (Throwable e)} only logs to Sentry, it does not touch {@code
-   * myReaderBuffer} or the peer — relying on the caller to "handle" the exception would leave the
-   * dirty bytes in place for whichever peer this thread services next, exactly the leak this guard
-   * exists to prevent. Package-private so {@code ConnectionReaderThreadBufferIsolationTest} can
-   * drive it directly with a manually-prepared buffer, without depending on a live decrypt failure
-   * to reach it.
+   * <p>Unlike a bare throw, this clears the buffer and disconnects the connection of {@code peer}
+   * that was read ({@code channel}) itself: {@code run()}'s generic {@code catch (Throwable e)}
+   * only logs to Sentry, it does not touch {@code myReaderBuffer} or the peer — relying on the
+   * caller to "handle" the exception would leave the dirty bytes in place for whichever peer this
+   * thread services next, exactly the leak this guard exists to prevent. Package-private so {@code
+   * ConnectionReaderThreadBufferIsolationTest} can drive it directly with a manually-prepared
+   * buffer, without depending on a live decrypt failure to reach it.
    */
-  void assertReaderBufferReadyForNextRead(Peer peer) throws PeerProtocolException {
+  void assertReaderBufferReadyForNextRead(Peer peer, SocketChannel channel)
+      throws PeerProtocolException {
     if (myReaderBuffer.position() == 0) {
       return;
     }
     String staleState = myReaderBuffer.toString();
     myReaderBuffer.clear();
-    peer.disconnect("myReaderBuffer left dirty after read (TD009 invariant guard)");
+    peer.disconnectIfCurrent(
+        channel, "myReaderBuffer left dirty after read (TD009 invariant guard)");
     throw new PeerProtocolException(
         "myReaderBuffer was not ready for the next read, cleared buffer and disconnected peer: "
             + staleState);
@@ -676,10 +672,6 @@ public class ConnectionReaderThread implements Runnable {
     }
   }
 
-  public void loopCommands(Peer peer, ByteBuffer readBuffer) {
-    inboundProcessor.loopCommands(peer, readBuffer);
-  }
-
   private static void requestPublicKey(PeerInHandshake peerInHandshake) {
     peerInHandshake.setStatus(1);
     ByteBuffer writeBuffer = ByteBuffer.allocate(1);
@@ -693,10 +685,6 @@ public class ConnectionReaderThread implements Runnable {
     } catch (IOException e) {
       logger.debug("could not request the peer's public key", e);
     }
-  }
-
-  public int parseCommand(byte command, ByteBuffer readBuffer, Peer peer) {
-    return inboundProcessor.parseCommand(command, readBuffer, peer);
   }
 
   @Override
@@ -800,8 +788,8 @@ public class ConnectionReaderThread implements Runnable {
       try {
         readConnection(peer);
       } catch (PeerProtocolException e) {
+        // readConnection() has already disconnected the connection it read from
         Log.sentry(e);
-        peer.disconnect("PeerProtocolException");
       } catch (Throwable e) {
         Log.sentry(e);
       }
@@ -862,9 +850,9 @@ public class ConnectionReaderThread implements Runnable {
    *
    * <p>The four numbers do not have to add up to the total. The remainder is what is deliberately
    * not measured: the buffer borrow from the pool, the invariant check, the backoff of a zero-byte
-   * read, and the error handling of the caller ({@code peer.disconnect()} plus {@code Log.sentry}
-   * after a {@code PeerProtocolException}, which can itself block on a lock). A total with four
-   * small phases therefore means "the time went somewhere on those paths", not "nowhere".
+   * read, and the error handling of the caller ({@code Log.sentry} after a {@code
+   * PeerProtocolException}, which can itself block). A total with four small phases therefore means
+   * "the time went somewhere on those paths", not "nowhere".
    *
    * <p>Static and string-typed so the format can be pinned by a unit test without a live socket.
    */

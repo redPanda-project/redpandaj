@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
 import java.io.IOException;
@@ -19,6 +20,7 @@ public class PeerJobs extends Thread {
 
   private final ServerContext serverContext;
   private final PeerList peerList;
+  private final RepeatedFailureReport failures = new RepeatedFailureReport();
 
   public PeerJobs(ServerContext serverContext) {
     this.serverContext = serverContext;
@@ -43,13 +45,29 @@ public class PeerJobs extends Thread {
     while (!Server.isShuttingDown()) {
 
       try {
-        sleep(1000 + Server.secureRandom.nextInt(4000));
+        pauseBetweenRounds();
       } catch (InterruptedException ex) {
         logger.debug("interrupted between two peer maintenance rounds", ex);
       }
 
-      runOnce();
+      maintenanceRound();
     }
+  }
+
+  /** The wait before each round; package-private so tests can run the loop without it. */
+  void pauseBetweenRounds() throws InterruptedException {
+    sleep(1000 + SecureRandoms.nextInt(4000));
+  }
+
+  /** One round that survives errors; package-private for tests. */
+  void maintenanceRound() {
+    try {
+      runOnce();
+    } catch (Throwable e) {
+      // an error must not end the thread: no deadline, ping or cleanup would run again
+      failures.failed("peer maintenance round", e);
+    }
+    failures.endRound();
   }
 
   /**
@@ -61,7 +79,12 @@ public class PeerJobs extends Thread {
     // completes is not in the peer list yet, so gating this on `peerList.size() != 0` left
     // those channels open forever whenever the node had no established peers (fresh start,
     // total connection loss) — exactly the situation in which handshakes pile up.
-    reapStaleHandshakes();
+    try {
+      reapStaleHandshakes();
+    } catch (Throwable e) {
+      // the peers below still need their deadline and ping
+      failures.failed("reaping of stale handshakes", e);
+    }
 
     if (peerList.size() == 0) {
       return;
@@ -87,9 +110,18 @@ public class PeerJobs extends Thread {
     // touches the peer list itself, only the Peer objects, which the peer list lock never guarded.
     List<Peer> peers = peerList.snapshot();
 
-    evictUndialableDisconnectedPeers(peers);
+    try {
+      evictUndialableDisconnectedPeers(peers);
+    } catch (Throwable e) {
+      failures.failed("eviction of undialable peers", e);
+    }
 
     for (Peer peer : peers) {
+
+      // a protocol-24 link, dialing or established, has its deadline and liveness in LinksV24
+      if (peer.linkV24 != null) {
+        continue;
+      }
 
       try {
         Thread.sleep(20);
@@ -97,39 +129,44 @@ public class PeerJobs extends Thread {
         logger.debug("interrupted while pacing the per-peer maintenance loop", e);
       }
 
-      Log.put("running over peer: " + peer, 120);
+      try {
+        Log.put("running over peer: " + peer, 120);
 
-      if ((peer.isConnecting && peer.getLastAnswered() > 10000)
-          || (!peer.isConnecting && peer.getLastAnswered() > Settings.pingTimeout)) {
+        if ((peer.isConnecting && peer.getLastAnswered() > 10000)
+            || (!peer.isConnecting && peer.getLastAnswered() > Settings.pingTimeout)) {
 
-        if (peer.isConnected() || peer.isConnecting) {
+          if (peer.isConnected() || peer.isConnecting) {
 
-          peer.disconnect("timeout");
-          if (peer.getNodeId() == null) {
-            Log.put(
-                "removed peer from peerList, tried once and peer never connected before: "
-                    + peer.ip
-                    + ":"
-                    + peer.port,
-                120);
+            peer.disconnect("timeout");
+            if (peer.getNodeId() == null) {
+              Log.put(
+                  "removed peer from peerList, tried once and peer never connected before: "
+                      + peer.ip
+                      + ":"
+                      + peer.port,
+                  120);
+            }
+
+            // todo: interrupt outbound thread?
+          } else if (peer.getLastAnswered() > Settings.pingTimeout * 2) {
+            releaseWriteBuffers(peer);
           }
 
-          // todo: interrupt outbound thread?
-        } else if (peer.getLastAnswered() > Settings.pingTimeout * 2) {
-          releaseWriteBuffers(peer);
-        }
+        } else if (peer.isConnected()) {
 
-      } else if (peer.isConnected()) {
-
-        peer.cnt++;
-        if (peer.cnt > Settings.peerListRequestDelay * 1000 / (Settings.pingDelay)) {
-          peer.sendPing();
-          peer.cnt = 0;
-        } else {
-          if (peer.isConnected() && peer.getLastAnswered() > Settings.pingDelay) {
+          peer.cnt++;
+          if (peer.cnt > Settings.peerListRequestDelay * 1000 / (Settings.pingDelay)) {
             peer.sendPing();
+            peer.cnt = 0;
+          } else {
+            if (peer.isConnected() && peer.getLastAnswered() > Settings.pingDelay) {
+              peer.sendPing();
+            }
           }
         }
+      } catch (Throwable e) {
+        // one bad peer must not keep the ones behind it from their deadline and ping
+        failures.failed("maintenance of " + peer.ip + ":" + peer.port, e);
       }
     }
   }
@@ -171,7 +208,10 @@ public class PeerJobs extends Thread {
    */
   private void evictUndialableDisconnectedPeers(List<Peer> peers) {
     for (Peer peer : peers) {
-      if (peer.isDialable() || peer.isConnected() || peer.isConnecting) {
+      if (peer.isDialable()
+          || peer.isConnected()
+          || peer.isConnecting
+          || peer.hasEstablishedLinkV24()) {
         continue;
       }
       if (peerList.remove(peer)) {
@@ -182,11 +222,13 @@ public class PeerJobs extends Thread {
 
   /**
    * Closes and drops every {@link PeerInHandshake} that has not completed within {@link
-   * #HANDSHAKE_TIMEOUT_MS}. Package-private so the timeout behaviour is testable without starting
-   * the thread.
+   * #HANDSHAKE_TIMEOUT_MS}, through {@link ConnectionHandler#removePeerInHandshake} so that it also
+   * gives its slot in the cap on half-open handshakes back. Package-private so the timeout
+   * behaviour is testable without starting the thread.
    */
   void reapStaleHandshakes() {
-    serverContext.getConnectionHandler().getPeerInHandshakesLock().lock();
+    ConnectionHandler connectionHandler = serverContext.getConnectionHandler();
+    connectionHandler.getPeerInHandshakesLock().lock();
     try {
       long currentTimeMillis = System.currentTimeMillis();
       ArrayList<PeerInHandshake> toRemove = new ArrayList<>();
@@ -200,9 +242,17 @@ public class PeerJobs extends Thread {
           toRemove.add(peerInHandshake);
         }
       }
-      ConnectionHandler.peerInHandshakes.removeAll(toRemove);
+      for (PeerInHandshake peerInHandshake : toRemove) {
+        connectionHandler.removePeerInHandshake(peerInHandshake);
+      }
     } finally {
-      serverContext.getConnectionHandler().getPeerInHandshakesLock().unlock();
+      connectionHandler.getPeerInHandshakesLock().unlock();
+    }
+
+    // protocol-24 links compete with their worker on one value, so no list lock is held for them
+    LinksV24 links = connectionHandler.startedLinksV24();
+    if (links != null) {
+      links.expireStale();
     }
   }
 }

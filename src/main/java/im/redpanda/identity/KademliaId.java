@@ -5,11 +5,11 @@
  */
 package im.redpanda.identity;
 
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.crypt.Base58;
-import im.redpanda.identity.crypt.Utils;
+import im.redpanda.identity.crypt.SecureRandoms;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
-import java.security.SecureRandom;
 import java.util.Arrays;
 
 public class KademliaId {
@@ -37,7 +37,7 @@ public class KademliaId {
   /** Generate a random key */
   public KademliaId() {
     keyBytes = new byte[ID_LENGTH / 8];
-    new SecureRandom().nextBytes(keyBytes);
+    SecureRandoms.nextBytes(keyBytes);
   }
 
   /**
@@ -66,6 +66,11 @@ public class KademliaId {
     wrap.get(bytesToUse);
 
     return new KademliaId(bytesToUse);
+  }
+
+  /** The routing id of an identity: the first 20 bytes of its fingerprint. */
+  public static KademliaId fromFingerprint(Fingerprint fingerprint) {
+    return new KademliaId(Arrays.copyOf(fingerprint.bytes(), ID_LENGTH_BYTES));
   }
 
   public byte[] getBytes() {
@@ -200,11 +205,6 @@ public class KademliaId {
      * NodeId The distance between them is ID_LENGTH - i
      */
     return ID_LENGTH - this.xor(to).getFirstSetBitIndex();
-  }
-
-  public String hexRepresentation() {
-    /* Returns the hex format of this NodeId */
-    return Utils.bytesToHexString(keyBytes);
   }
 
   @Override

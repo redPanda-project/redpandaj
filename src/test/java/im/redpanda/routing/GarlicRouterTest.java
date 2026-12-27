@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
@@ -30,6 +32,8 @@ import org.junit.jupiter.api.Test;
  * malformed packets.
  */
 class GarlicRouterTest {
+
+  private static final OnionSuite SUITE = Protocol23Suites.onion();
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -122,7 +126,7 @@ class GarlicRouterTest {
     deliver.put(payload);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            last.getNodeId().getEncryptionPubKey(), last.getOwnNodeId(), deliver.array());
+            SUITE, last.getNodeId().encryptionPublicKey(), last.getOwnNodeId(), deliver.array());
 
     for (int i = hops.length - 2; i >= 0; i--) {
       ByteBuffer forward = ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + body.length);
@@ -131,9 +135,12 @@ class GarlicRouterTest {
       forward.put(body);
       body =
           FlaschenpostV2.encryptLayer(
-              hops[i].getNodeId().getEncryptionPubKey(), hops[i].getOwnNodeId(), forward.array());
+              SUITE,
+              hops[i].getNodeId().encryptionPublicKey(),
+              hops[i].getOwnNodeId(),
+              forward.array());
     }
-    return FlaschenpostV2.buildPacket(RANDOM.nextInt(), hops[0].getOwnNodeId(), body);
+    return FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hops[0].getOwnNodeId(), body);
   }
 
   @Test
@@ -143,13 +150,13 @@ class GarlicRouterTest {
 
     byte[] payload = "multi hop garlic message".getBytes(StandardCharsets.UTF_8);
     byte[] packet = buildLayeredPacket(payload, node1, node2, node3);
-    int originalPacketId = FlaschenpostV2.parse(packet).getPacketId();
+    int originalPacketId = FlaschenpostV2.parse(SUITE, packet).getPacketId();
 
     // relay 1 peels its layer and forwards a rebuilt 2048-byte packet to node 2
     processor1.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(node1, 9400));
     byte[] toNode2 = readV2Frame(peer1To2);
     assertThat(toNode2).hasSize(FlaschenpostV2.PACKET_SIZE);
-    FlaschenpostV2 parsed2 = FlaschenpostV2.parse(toNode2);
+    FlaschenpostV2 parsed2 = FlaschenpostV2.parse(SUITE, toNode2);
     assertThat(parsed2.getNextHop()).isEqualTo(node2.getOwnNodeId());
     assertThat(parsed2.getPacketId())
         .as("relays must assign a fresh packet_id")
@@ -159,7 +166,7 @@ class GarlicRouterTest {
     processor2.parseCommand(Command.FLASCHENPOST_V2, buildFrame(toNode2), sender(node2, 9403));
     byte[] toNode3 = readV2Frame(peer2To3);
     assertThat(toNode3).hasSize(FlaschenpostV2.PACKET_SIZE);
-    assertThat(FlaschenpostV2.parse(toNode3).getNextHop()).isEqualTo(node3.getOwnNodeId());
+    assertThat(FlaschenpostV2.parse(SUITE, toNode3).getNextHop()).isEqualTo(node3.getOwnNodeId());
 
     // relay 3 peels the CMD_DELIVER layer and deposits into the OH mailbox
     processor3.parseCommand(Command.FLASCHENPOST_V2, buildFrame(toNode3), sender(node3, 9404));
@@ -194,8 +201,8 @@ class GarlicRouterTest {
     byte[] deliver = ByteBuffer.allocate(1 + 20 + 4).put(FlaschenpostV2.CMD_DELIVER).array();
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            node2.getNodeId().getEncryptionPubKey(), node2.getOwnNodeId(), deliver);
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), node1.getOwnNodeId(), body);
+            SUITE, node2.getNodeId().encryptionPublicKey(), node2.getOwnNodeId(), deliver);
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), node1.getOwnNodeId(), body);
 
     processor1.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(node1, 9420));
 
@@ -251,8 +258,8 @@ class GarlicRouterTest {
     deliver.put(payload);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            node1.getNodeId().getEncryptionPubKey(), node1.getOwnNodeId(), deliver.array());
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), node1.getOwnNodeId(), body);
+            SUITE, node1.getNodeId().encryptionPublicKey(), node1.getOwnNodeId(), deliver.array());
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), node1.getOwnNodeId(), body);
 
     processor1.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(node1, 9450));
 

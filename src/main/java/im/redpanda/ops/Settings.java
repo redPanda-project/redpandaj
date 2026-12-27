@@ -3,11 +3,12 @@ package im.redpanda.ops;
 import im.redpanda.core.ServerContext;
 import java.io.File;
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Settings {
 
   public static final int DEFAULT_PORT = 59558;
-  public static boolean DEBUG = true;
   public static boolean NAT_OPEN = false;
   public static int STD_PORT = 59558;
 
@@ -63,7 +64,127 @@ public class Settings {
     return DEFAULT_MIN_CONNECTIONS;
   }
 
+  static final long DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS = 30_000L;
+
+  private static final String PEER_LIST_REQUEST_INTERVAL_PROPERTY =
+      "redpanda.peerListRequestIntervalMillis";
+
+  /**
+   * How often a node asks one of its peers for that peer's peer list ({@code RequestPeerListJob}).
+   * Overridable without rebuilding via the system property {@code
+   * redpanda.peerListRequestIntervalMillis}, given in milliseconds and meant for tests, so that a
+   * local test network connects up quickly; a blank, unparsable or non-positive value falls back to
+   * the default.
+   */
+  public static long readPeerListRequestIntervalMillis() {
+    String configured = System.getProperty(PEER_LIST_REQUEST_INTERVAL_PROPERTY);
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
+    }
+    try {
+      long parsed = Long.parseLong(configured.trim());
+      if (parsed > 0) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with the non-positive case
+    }
+    System.err.println(
+        "ignoring invalid peer list request interval '"
+            + configured
+            + "' (-D"
+            + PEER_LIST_REQUEST_INTERVAL_PROPERTY
+            + ", expected a positive number of milliseconds), using "
+            + DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS);
+    return DEFAULT_PEER_LIST_REQUEST_INTERVAL_MILLIS;
+  }
+
+  static final int DEFAULT_HTTP_PORT = 8081;
+
+  /**
+   * TCP port of the HTTP server that serves the signed {@code android.apk}.
+   *
+   * <p>Set via the system property {@code redpanda.httpPort} or the environment variable {@code
+   * REDPANDA_HTTP_PORT}, with the same precedence as {@link #knownNodes}; a blank or unusable value
+   * falls back to the default.
+   */
+  public static final int HTTP_PORT =
+      parseHttpPort(System.getProperty("redpanda.httpPort", System.getenv("REDPANDA_HTTP_PORT")));
+
+  /** A blank value counts as "not configured"; anything but a port number is reported. */
+  static int parseHttpPort(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_HTTP_PORT;
+    }
+    try {
+      int parsed = Integer.parseInt(configured.trim());
+      if (parsed >= 1 && parsed <= 65535) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with the out-of-range case
+    }
+    System.err.println(
+        "ignoring invalid HTTP port '"
+            + configured
+            + "' (-Dredpanda.httpPort / REDPANDA_HTTP_PORT, expected 1 to 65535), using "
+            + DEFAULT_HTTP_PORT);
+    return DEFAULT_HTTP_PORT;
+  }
+
   public static int MAX_CONNECTIONS = 50;
+
+  /**
+   * Runtime switch for protocol 24 (T218). On: the node speaks protocol 24 only. Off (the default):
+   * protocol 23 only. There is no per-connection choice between the two.
+   *
+   * <p>On, the node creates and maintains its own identity anchor and key bundle and dials and
+   * accepts protocol-24 links only, so it has no connection with a node or client that speaks
+   * protocol 23. Without a crypto policy it neither dials nor accepts. Do not turn it on in
+   * operation.
+   *
+   * <p>Set via the system property {@code redpanda.protocol24} or the environment variable {@code
+   * REDPANDA_PROTOCOL24} ({@code true} or {@code false}), with the same precedence as {@link
+   * #knownNodes}. Read it from {@code ServerContext}, not from here: the composition root hands it
+   * over.
+   */
+  public static final boolean PROTOCOL_24 =
+      parseProtocol24(
+          System.getProperty("redpanda.protocol24", System.getenv("REDPANDA_PROTOCOL24")));
+
+  /** A blank value counts as "not configured"; anything but true or false is reported and off. */
+  static boolean parseProtocol24(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return false;
+    }
+    String value = configured.trim();
+    if (value.equalsIgnoreCase("true")) {
+      return true;
+    }
+    if (!value.equalsIgnoreCase("false")) {
+      System.err.println(
+          "ignoring invalid protocol 24 switch '"
+              + configured
+              + "' (-Dredpanda.protocol24 / REDPANDA_PROTOCOL24, expected true or false),"
+              + " leaving it off");
+    }
+    return false;
+  }
+
+  /**
+   * Path of a test root file for the crypto policy (T219), or null. Only looked at with {@link
+   * #PROTOCOL_24} on and a build without an embedded root.
+   *
+   * <p>Set via the system property {@code redpanda.testRoot} or the environment variable {@code
+   * REDPANDA_TEST_ROOT}, with the same precedence as {@link #knownNodes}.
+   */
+  public static final String TEST_ROOT =
+      parseTestRoot(System.getProperty("redpanda.testRoot", System.getenv("REDPANDA_TEST_ROOT")));
+
+  /** A blank value counts as "not configured". */
+  static String parseTestRoot(String configured) {
+    return configured == null || configured.isBlank() ? null : configured.trim();
+  }
 
   /**
    * Hard ceiling for accepting inbound connections (T66), enforced in {@code
@@ -85,25 +206,29 @@ public class Settings {
 
   public static final String SAVE_DIR = "data";
 
-  public static final int k = 20; // k value from kademlia (nodes in one bucket)
-
-  public static boolean IPV6_ONLY = false;
-  public static boolean IPV4_ONLY = false;
-
   public static void init(ServerContext serverContext) {
     File file = new File("redpanda.jar");
     if (!file.exists()) {
       System.out.println("No jar to update found, disable auto update");
       loadUpdates = false;
 
-      file = new File("target/redpanda.jar");
-      if (file.exists() && serverContext.getPort() == DEFAULT_PORT) {
+      if (isSeedSetup(serverContext.getPort())) {
         System.out.println("found compiled jar, this is a seed node");
         seedNode = true;
       }
     } else {
       loadUpdates = true;
     }
+  }
+
+  /**
+   * Whether a node on {@code port} in this directory is a seed node: it has no jar to update, but a
+   * compiled one, and listens on the default port.
+   */
+  public static boolean isSeedSetup(int port) {
+    return !new File("redpanda.jar").exists()
+        && new File("target/redpanda.jar").exists()
+        && port == DEFAULT_PORT;
   }
 
   /**
@@ -137,6 +262,8 @@ public class Settings {
    */
   public static int MAX_PEERLIST_SIZE = 200;
 
+  private static final Pattern IPV6_WITH_PORT = Pattern.compile("\\[[^\\]]+\\]:(\\d{1,5})");
+
   /**
    * Bootstrap peers as {@code host:port}. Overridable without rebuilding via the system property
    * {@code redpanda.knownNodes} (same key the E2E launcher uses) or the environment variable {@code
@@ -144,6 +271,10 @@ public class Settings {
    * blank values fall back to the defaults. The literal value {@code none} (case-insensitive)
    * disables bootstrapping entirely — the node starts without any seed peers, which isolated test
    * setups rely on.
+   *
+   * <p>An IPv6 address is written in brackets and has {@link #DEFAULT_PORT}. With {@link
+   * #PROTOCOL_24} on, {@code [address]:port} names another port; with it off such an entry is
+   * ignored.
    */
   public static String[] knownNodes =
       parseKnownNodes(
@@ -152,6 +283,13 @@ public class Settings {
   static final String NO_KNOWN_NODES = "none";
 
   static String[] parseKnownNodes(String configured) {
+    return parseKnownNodes(configured, PROTOCOL_24);
+  }
+
+  /**
+   * @param protocol24 whether a bracketed IPv6 address may name a port, as protocol 24 reads it
+   */
+  static String[] parseKnownNodes(String configured, boolean protocol24) {
     if (configured == null) {
       return DEFAULT_KNOWN_NODES.clone();
     }
@@ -162,9 +300,18 @@ public class Settings {
         Arrays.stream(configured.split(","))
             .map(String::trim)
             .filter(s -> !s.isEmpty())
-            .filter(Settings::isValidKnownNode)
+            .filter(entry -> protocol24 && hasIpv6Port(entry) || isValidKnownNode(entry))
             .toArray(String[]::new);
     return entries.length == 0 ? DEFAULT_KNOWN_NODES.clone() : entries;
+  }
+
+  private static boolean hasIpv6Port(String entry) {
+    Matcher matcher = IPV6_WITH_PORT.matcher(entry);
+    if (!matcher.matches()) {
+      return false;
+    }
+    int port = Integer.parseInt(matcher.group(1));
+    return port >= 1 && port <= 65535;
   }
 
   /** Accepts {@code host:port} or a bracketed IPv6 literal, matching what reseeding can parse. */
@@ -195,7 +342,14 @@ public class Settings {
     return false;
   }
 
-  public static String[] blacklistIps = {};
+  /**
+   * The configured seed pins, or null: the system property {@code redpanda.seedPins} or the
+   * environment variable {@code REDPANDA_SEED_PINS}. A method, so that a node with the protocol 24
+   * switch off reads neither.
+   */
+  public static String seedPins() {
+    return System.getProperty("redpanda.seedPins", System.getenv("REDPANDA_SEED_PINS"));
+  }
 
   public static int getStartPort() {
     return STD_PORT;

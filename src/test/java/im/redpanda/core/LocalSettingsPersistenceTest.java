@@ -84,6 +84,62 @@ class LocalSettingsPersistenceTest {
     assertThat(tmpSettingsFile()).doesNotExist();
   }
 
+  private static UpdateRecord record(int profile, long timestamp) {
+    byte[] digest = new byte[64];
+    Arrays.fill(digest, (byte) 7);
+    return new UpdateRecord(profile, timestamp, digest, new byte[] {1, 2, 3});
+  }
+
+  @Test
+  void updateRecordsRoundtripAndLeaveTheFileAsItWasOnceGone() throws Exception {
+    LocalSettings ls = new LocalSettings();
+    ls.save(port);
+    byte[] without = Files.readAllBytes(settingsFile().toPath());
+    assertThat(new String(without)).doesNotContain("updateV2", "updateAndroidV2");
+
+    ls.setUpdateV2(record(0x8001, 42));
+    ls.setUpdateAndroidV2(record(1, -1));
+    ls.save(port);
+    LocalSettings loaded = LocalSettings.load(port);
+
+    assertThat(loaded.getUpdateV2()).usingRecursiveComparison().isEqualTo(record(0x8001, 42));
+    assertThat(loaded.getUpdateAndroidV2()).usingRecursiveComparison().isEqualTo(record(1, -1));
+
+    loaded.setUpdateV2(null);
+    loaded.setUpdateAndroidV2(null);
+    loaded.save(port);
+    assertThat(Files.readAllBytes(settingsFile().toPath())).isEqualTo(without);
+  }
+
+  @Test
+  void anUnreadableUpdateRecordCountsAsNoneAndKeepsTheIdentity() throws Exception {
+    LocalSettings ls = new LocalSettings();
+    ls.setUpdateTimestamp(5);
+    ls.setUpdateAndroidV2(record(1, 9));
+    ls.save(port);
+    String saved = Files.readString(settingsFile().toPath());
+
+    String tooShort = java.util.Base64.getEncoder().encodeToString(new byte[74]);
+    String tooLong = java.util.Base64.getEncoder().encodeToString(new byte[74 + 65 * 1024]);
+    for (String broken :
+        new String[] {
+          "\"no base64 !\"", "\"" + tooShort + "\"", "\"" + tooLong + "\"", "{}", "[]", "12", "null"
+        }) {
+      JsonObject json = JsonParser.parseString(saved).getAsJsonObject();
+      json.add("updateV2", JsonParser.parseString(broken));
+      Files.writeString(settingsFile().toPath(), json.toString());
+
+      LocalSettings loaded = LocalSettings.load(port);
+
+      assertThat(loaded.getUpdateV2()).as(broken).isNull();
+      assertThat(loaded.getUpdateAndroidV2().getTimestamp()).as(broken).isEqualTo(9);
+      assertThat(loaded.getUpdateTimestamp()).as(broken).isEqualTo(5);
+      assertThat(loaded.getMyIdentity().exportWithPrivate())
+          .as(broken)
+          .isEqualTo(ls.getMyIdentity().exportWithPrivate());
+    }
+  }
+
   /**
    * Regression test for REDPANDAJ-2E6: a save that fails half way must not destroy the settings
    * file that is already on disk — it holds the node identity. Since T136 the encoder cannot fail

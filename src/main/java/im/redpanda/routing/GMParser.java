@@ -17,7 +17,6 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerList;
 import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.locks.Lock;
@@ -126,6 +125,15 @@ public class GMParser {
   }
 
   public static GMContent parse(ServerContext serverContext, byte[] content) {
+    return parse(serverContext, content, 1);
+  }
+
+  /**
+   * Parses {@code content} found at {@code nestingDepth} inside a received packet (1 for a packet
+   * as received). A garlic layer deeper than {@link GarlicMessage#MAX_NESTING_DEPTH} is dropped
+   * before it is stored in the {@link GMStoreManager}, decrypted or forwarded.
+   */
+  static GMContent parse(ServerContext serverContext, byte[] content, int nestingDepth) {
 
     if (content == null || content.length == 0) {
       return null;
@@ -136,6 +144,11 @@ public class GMParser {
     byte type = buffer.get();
 
     if (type == GMType.GARLIC_MESSAGE.getId()) {
+
+      if (nestingDepth > GarlicMessage.MAX_NESTING_DEPTH) {
+        Log.put("garlic message nested too deep, dropping packet...", 50);
+        return null;
+      }
 
       // v2 (MS03): authenticity is checked by the GCM tag at decryption time — only the
       // recipient can verify it; intermediate nodes just deduplicate and forward.
@@ -148,6 +161,8 @@ public class GMParser {
         Log.put("dropping malformed garlic message: " + e.getMessage(), 50);
         return null;
       }
+
+      garlicMessage.setNestingDepth(nestingDepth);
 
       boolean alreadyPresent = GMStoreManager.put(garlicMessage);
 
@@ -180,10 +195,6 @@ public class GMParser {
       }
 
       Job runningJob = serverContext.getJobRegistry().get(gmAck.getAckid());
-
-      if (runningJob instanceof PeerPerformanceTestFlaschenpostJob perfJob) {
-        perfJob.success();
-      }
 
       if (runningJob instanceof PeerPerformanceTestGarlicMessageJob perfJob) {
         perfJob.success();
@@ -271,7 +282,7 @@ public class GMParser {
           String jsonString = new String(kadContent.getContent());
           NodeInfoModel nodeInfoModel = NodeInfoModel.importFromString(jsonString);
           List<GMEntryPointModel> entryPoints = nodeInfoModel.getEntryPoints();
-          Collections.shuffle(entryPoints);
+          SecureShuffle.shuffle(entryPoints);
 
           for (GMEntryPointModel entryPoint : entryPoints) {
             // REDPANDAJ-2EH/TD032: the JSON is attacker-controlled, so the array may contain null
@@ -311,17 +322,6 @@ public class GMParser {
         if (p.isLightClient()) {
           continue;
         }
-
-        // /**
-        // * do not add peers which are further or equally away from the key than us
-        // */
-        // int peersDistanceToKey =
-        // garlicMessage.getDestination().getDistance(p.getKademliaId());
-        // if (myDistanceToKey <= peersDistanceToKey) {
-        // continue;
-        // }
-        // System.out.println("my distance: " + myDistanceToKey + " theirs distance: " +
-        // peersDistanceToKey);
 
         peers.add(p);
       }
@@ -387,10 +387,6 @@ public class GMParser {
 
   private static void sendFpToPeer(Peer peerToSendFP, byte[] content) {
     sendFpToPeer(peerToSendFP, content, null, 0, null);
-  }
-
-  public static void sendFpToPeer(Peer peerToSendFP, byte[] content, OhId ohId, int hopCount) {
-    sendFpToPeer(peerToSendFP, content, ohId, hopCount, null);
   }
 
   /**

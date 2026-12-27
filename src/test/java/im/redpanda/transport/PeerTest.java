@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Utils;
@@ -353,6 +354,6 @@ class PeerTest {
     // Same 32-byte key for both directions so the stream can decrypt its own
     // frames in these loopback tests (v23 GCM framed streams).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
   }
 }

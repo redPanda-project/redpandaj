@@ -18,8 +18,6 @@
         <maven.compiler.target>21</maven.compiler.target>
 
         <bcprov.version>1.85</bcprov.version>
-        <commons-text.version>1.15.0</commons-text.version>
-        <commons-lang3.version>3.21.0</commons-lang3.version>
         <!-- Deliberately overrides mapdb 3.1.0's own range [1.9.22,1.9.999) (TD070). -->
         <kotlin.version>2.4.10</kotlin.version>
         <!-- One version for every org.apache.logging.log4j artifact, bumps stay atomic (TD069). -->
@@ -29,23 +27,29 @@
 
         <sonar.organization>redpanda-project</sonar.organization>
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
+        <!-- Ignore the test-only reliability rules S5845/S5783 (false positives here) in test sources only; production code stays fully analysed. -->
+        <sonar.issue.ignore.multicriteria>e1,e2</sonar.issue.ignore.multicriteria>
+        <sonar.issue.ignore.multicriteria.e1.ruleKey>java:S5845</sonar.issue.ignore.multicriteria.e1.ruleKey>
+        <sonar.issue.ignore.multicriteria.e1.resourceKey>src/test/java/**/*</sonar.issue.ignore.multicriteria.e1.resourceKey>
+        <sonar.issue.ignore.multicriteria.e2.ruleKey>java:S5783</sonar.issue.ignore.multicriteria.e2.ruleKey>
+        <sonar.issue.ignore.multicriteria.e2.resourceKey>src/test/java/**/*</sonar.issue.ignore.multicriteria.e2.resourceKey>
 
         <!-- Default empty argLine so @{argLine} resolves even when Jacoco is inactive -->
         <argLine></argLine>
+
+        <!-- Parallel unit test JVMs; override with -DforkCount=1 -->
+        <forkCount>8</forkCount>
+
+        <!-- Kill a hung test fork instead of letting it block CI until the job timeout. Read by
+             surefire/failsafe as forkedProcessTimeoutInSeconds; with reuseForks the clock runs
+             from the fork's first test class to its last, so this bounds the whole test phase.
+             Local unit run: ~40 s on 8 cores. Override with -Dsurefire.timeout=... -->
+        <surefire.timeout>600</surefire.timeout>
+        <failsafe.timeout>1800</failsafe.timeout>
     </properties>
 
     <dependencyManagement>
         <dependencies>
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-text</artifactId>
-                <version>${commons-text.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-lang3</artifactId>
-                <version>${commons-lang3.version}</version>
-            </dependency>
             <dependency>
                 <groupId>org.jetbrains.kotlin</groupId>
                 <artifactId>kotlin-stdlib</artifactId>
@@ -68,11 +72,6 @@
         <dependency>
             <groupId>org.jgrapht</groupId>
             <artifactId>jgrapht-core</artifactId>
-            <version>1.5.3</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jgrapht</groupId>
-            <artifactId>jgrapht-io</artifactId>
             <version>1.5.3</version>
         </dependency>
 
@@ -102,13 +101,6 @@
             <artifactId>bcprov-jdk18on</artifactId>
             <version>${bcprov.version}</version>
         </dependency>
-
-        <!-- https://mvnrepository.com/artifact/com.google.guava/guava -->
-        <!--        <dependency>-->
-        <!--            <groupId>com.google.guava</groupId>-->
-        <!--            <artifactId>guava</artifactId>-->
-        <!--            <version>28.1-jre</version>-->
-        <!--        </dependency>-->
 
         <!-- https://mvnrepository.com/artifact/io.sentry/sentry -->
         <dependency>
@@ -198,7 +190,7 @@
                         <trimStackTrace>false</trimStackTrace>
 
                         <reuseForks>true</reuseForks>
-                        <forkCount>8</forkCount>
+                        <forkCount>${forkCount}</forkCount>
 
                     </configuration>
 
@@ -284,7 +276,7 @@
                 <configuration>
                     <trimStackTrace>false</trimStackTrace>
                     <reuseForks>true</reuseForks>
-                    <forkCount>8</forkCount>
+                    <forkCount>${forkCount}</forkCount>
                     <argLine>@{argLine} -Dredpanda.android.update.file=${project.build.directory}/android-${surefire.forkNumber}.apk</argLine>
                     <systemPropertyVariables>
                         <!-- NodeId() skips the HashCash proof of work in tests (TD176) -->
@@ -296,6 +288,14 @@
                 <groupId>org.jacoco</groupId>
                 <artifactId>jacoco-maven-plugin</artifactId>
                 <version>0.8.14</version>
+                <!-- Plugin level, not per execution: CI also calls jacoco:prepare-agent directly. The
+                     library is not part of our coverage report, and instrumenting it slows the
+                     post-quantum tests down. -->
+                <configuration>
+                    <excludes>
+                        <exclude>org.bouncycastle.*</exclude>
+                    </excludes>
+                </configuration>
                 <executions>
                     <execution>
                         <goals>
@@ -341,7 +341,6 @@
                             <mainClass>im.redpanda.App</mainClass>
                         </manifest>
                         <manifestEntries>
-                            <Implementation-Build>${buildNumber}</Implementation-Build>
                             <Multi-Release>true</Multi-Release>
                         </manifestEntries>
                     </archive>
@@ -520,6 +519,8 @@
                                  put it on the module path and collide with the real
                                  jgrapht-core jar, collecting 0 tests. Force the plain classpath
                                  and run ITs against the classes directory instead of the jar. -->
+                            <!-- ITs start real nodes: one JVM, independent of the unit test forkCount -->
+                            <forkCount>1</forkCount>
                             <useModulePath>false</useModulePath>
                             <classesDirectory>${project.build.outputDirectory}</classesDirectory>
                             <systemPropertyVariables>

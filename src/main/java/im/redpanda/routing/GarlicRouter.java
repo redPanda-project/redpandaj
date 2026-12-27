@@ -3,11 +3,14 @@ package im.redpanda.routing;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.dht.ChannelDht;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
 import im.redpanda.dht.RecordLookupJob;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
@@ -16,7 +19,6 @@ import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.Peer;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -32,12 +34,18 @@ import lombok.extern.slf4j.Slf4j;
  *       packet_id, but their length is physically bounded by the layer count: every layer costs 85
  *       bytes of the fixed 2048-byte packet, so a sender cannot construct unbounded relay loops.
  *       The packet intentionally carries no hop counter (it would leak the position in the path).
+ *   <li>Layer dedup (T210): a layer addressed to us is additionally deduplicated on its ephemeral
+ *       public key + nonce, which the AEAD binds. The key is recorded after the layer authenticated
+ *       and before its command runs.
  *   <li>If {@code next_hop} is not us, the packet is routed unchanged toward {@code next_hop}
  *       (Kademlia step between garlic hops).
  *   <li>If it is us, the layer is peeled: {@code CMD_FORWARD} rebuilds a fresh 2048-byte packet
  *       (new random packet_id, new random padding) and routes it to the inner next hop; {@code
  *       CMD_DELIVER} deposits the payload into the local OH mailbox (falling back to the MS02b
  *       {@link OhForwarder} if the OH is hosted on another node).
+ *   <li>A packet this node builds for itself (the inner next hop of a {@code CMD_FORWARD} layer or
+ *       the first hop of a return path is us) is delivered locally like one that arrived from a
+ *       peer, up to {@link #MAX_LOCAL_LAYERS} layers in a row.
  *   <li>Any malformed or unauthenticated packet is dropped silently (best-effort layer, no error
  *       responses).
  * </ul>
@@ -45,7 +53,13 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class GarlicRouter {
 
-  private static final SecureRandom RANDOM = new SecureRandom();
+  /**
+   * Most layers of one packet this node peels in a row, the one that arrived included. Every layer
+   * costs a key agreement and a layer-dedup entry, so this bounds the compute time and dedup memory
+   * that one arriving packet, plus its return path, can use here. Four is what a return path of
+   * {@link ReturnPath#MAX_HOPS} hops needs when all of them are this node.
+   */
+  static final int MAX_LOCAL_LAYERS = 4;
 
   /**
    * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
@@ -97,7 +111,15 @@ public final class GarlicRouter {
 
   /** Entry point for a received FLASCHENPOST_V2 payload (the raw 2048-byte packet). */
   public static void handle(ServerContext serverContext, byte[] packet) {
-    FlaschenpostV2 fp = FlaschenpostV2.parse(packet);
+    handle(serverContext, packet, 0);
+  }
+
+  /**
+   * @param peeledHere the number of layers this node has already peeled from this packet in a row
+   */
+  private static void handle(ServerContext serverContext, byte[] packet, int peeledHere) {
+    OnionSuite suite = Protocol23Suites.onion();
+    FlaschenpostV2 fp = FlaschenpostV2.parse(suite, packet);
     if (fp == null) {
       log.debug("dropping malformed flaschenpost v2 packet");
       return;
@@ -107,22 +129,27 @@ public final class GarlicRouter {
       return;
     }
     if (!fp.getNextHop().equals(serverContext.getOwnNodeId())) {
-      routeToNextHop(serverContext, fp.getNextHop(), packet);
+      routeToNextHop(serverContext, fp.getNextHop(), packet, peeledHere);
       return;
     }
 
     byte[] plaintext;
     try {
-      plaintext = fp.decryptLayer(serverContext.getNodeId().getEncryptionKey());
+      plaintext = fp.decryptLayer(serverContext.getNodeId().encryptionPrivateKey());
     } catch (GeneralSecurityException e) {
       // not encrypted to us or tampered with — drop silently, never flood-forward
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
       return;
     }
+    if (GMStoreManager.putV2Layer(fp.layerReplayKey())) {
+      log.debug("dropping already processed flaschenpost v2 layer (packet {})", fp.getPacketId());
+      return;
+    }
 
-    byte cmd = plaintext[0]; // MIN_CIPHERTEXT_LEN guarantees at least one plaintext byte
+    byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
-      case FlaschenpostV2.CMD_FORWARD -> handleForward(serverContext, plaintext);
+      case FlaschenpostV2.CMD_FORWARD ->
+          handleForward(suite, serverContext, plaintext, peeledHere + 1);
       case FlaschenpostV2.CMD_DELIVER -> handleDeliver(serverContext, plaintext, false);
       case FlaschenpostV2.CMD_DELIVER_TAGGED -> handleDeliver(serverContext, plaintext, true);
       case FlaschenpostV2.CMD_DELIVER_ACKED -> handleDeliverAcked(serverContext, plaintext);
@@ -133,12 +160,13 @@ public final class GarlicRouter {
   }
 
   /** CMD_FORWARD: [1 cmd][20 next_hop][body = nonce|ephemeral_pub|ct_len|ct]. */
-  private static void handleForward(ServerContext serverContext, byte[] plaintext) {
+  private static void handleForward(
+      OnionSuite suite, ServerContext serverContext, byte[] plaintext, int peeledHere) {
     int minLen =
         1
             + KademliaId.ID_LENGTH_BYTES
-            + FlaschenpostV2.BODY_HEADER_LEN
-            + FlaschenpostV2.MIN_CIPHERTEXT_LEN;
+            + FlaschenpostV2.bodyHeaderLength(suite)
+            + FlaschenpostV2.minCiphertextLength(suite);
     if (plaintext.length < minLen) {
       log.debug("flaschenpost v2 forward layer too short, dropping");
       return;
@@ -150,16 +178,16 @@ public final class GarlicRouter {
     byte[] rebuilt;
     try {
       // fresh random packet_id so the dedup caches on the next hops never collide
-      rebuilt = FlaschenpostV2.buildPacket(RANDOM.nextInt(), innerNextHop, body);
+      rebuilt = FlaschenpostV2.buildPacket(suite, SecureRandoms.nextInt(), innerNextHop, body);
     } catch (IllegalArgumentException e) {
       log.debug("flaschenpost v2 inner packet invalid, dropping: {}", e.getMessage());
       return;
     }
-    if (FlaschenpostV2.parse(rebuilt) == null) {
+    if (FlaschenpostV2.parse(suite, rebuilt) == null) {
       log.debug("rebuilt flaschenpost v2 packet invalid, dropping");
       return;
     }
-    routeToNextHop(serverContext, innerNextHop, rebuilt);
+    routeToNextHop(serverContext, innerNextHop, rebuilt, peeledHere);
   }
 
   /**
@@ -423,8 +451,25 @@ public final class GarlicRouter {
    * Routes a (raw, still 2048-byte) packet toward {@code nextHop} using the shared next-peer
    * selection: direct connection, weighted graph route or greedy Kademlia step. Best-effort —
    * without a route the packet is dropped silently.
+   *
+   * <p>If {@code nextHop} is this node, the packet goes through the same checks and limits as one
+   * from a peer, unless {@link #MAX_LOCAL_LAYERS} layers were already peeled in a row; then it is
+   * dropped. A return-path onion starts counting at zero and carries only forward and tagged
+   * deliver layers, so it starts no further onion.
+   *
+   * @param peeledHere the number of layers this node has already peeled from this packet in a row,
+   *     0 for a packet it builds itself
    */
-  static void routeToNextHop(ServerContext serverContext, KademliaId nextHop, byte[] packet) {
+  static void routeToNextHop(
+      ServerContext serverContext, KademliaId nextHop, byte[] packet, int peeledHere) {
+    if (nextHop.equals(serverContext.getOwnNodeId())) {
+      if (peeledHere >= MAX_LOCAL_LAYERS) {
+        log.debug("flaschenpost v2 local layer limit reached, dropping");
+        return;
+      }
+      handle(serverContext, packet, peeledHere);
+      return;
+    }
     Peer peer = OhForwarder.selectNextPeer(serverContext, nextHop);
     if (peer == null) {
       log.debug("no route toward flaschenpost v2 next hop {}, dropping", nextHop);

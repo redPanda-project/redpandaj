@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
@@ -35,6 +37,8 @@ import org.junit.jupiter.api.Test;
  * OH host.
  */
 class ReverseGarlicRouterTest {
+
+  private static final OnionSuite SUITE = Protocol23Suites.onion();
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -140,7 +144,8 @@ class ReverseGarlicRouterTest {
     ServerContext last = hops[hops.length - 1];
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            last.getNodeId().getEncryptionPubKey(),
+            SUITE,
+            last.getNodeId().encryptionPublicKey(),
             last.getOwnNodeId(),
             buildTaggedDeliverPlaintext(aliceOhId, sessionTag, payload));
 
@@ -151,9 +156,12 @@ class ReverseGarlicRouterTest {
       forward.put(body);
       body =
           FlaschenpostV2.encryptLayer(
-              hops[i].getNodeId().getEncryptionPubKey(), hops[i].getOwnNodeId(), forward.array());
+              SUITE,
+              hops[i].getNodeId().encryptionPublicKey(),
+              hops[i].getOwnNodeId(),
+              forward.array());
     }
-    return FlaschenpostV2.buildPacket(RANDOM.nextInt(), hops[0].getOwnNodeId(), body);
+    return FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hops[0].getOwnNodeId(), body);
   }
 
   @Test
@@ -163,13 +171,13 @@ class ReverseGarlicRouterTest {
 
     byte[] payload = "reverse garlic reply".getBytes(StandardCharsets.UTF_8);
     byte[] packet = buildReplyPacket(payload, hop1, hop2, hop3);
-    int originalPacketId = FlaschenpostV2.parse(packet).getPacketId();
+    int originalPacketId = FlaschenpostV2.parse(SUITE, packet).getPacketId();
 
     // return-path relay 1 behaves exactly like an MS04 forward relay
     processor1.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(hop1, 9500));
     byte[] toHop2 = readV2Frame(peer1To2);
     assertThat(toHop2).hasSize(FlaschenpostV2.PACKET_SIZE);
-    FlaschenpostV2 parsed2 = FlaschenpostV2.parse(toHop2);
+    FlaschenpostV2 parsed2 = FlaschenpostV2.parse(SUITE, toHop2);
     assertThat(parsed2.getNextHop()).isEqualTo(hop2.getOwnNodeId());
     assertThat(parsed2.getPacketId()).isNotEqualTo(originalPacketId);
 
@@ -177,7 +185,7 @@ class ReverseGarlicRouterTest {
     processor2.parseCommand(Command.FLASCHENPOST_V2, buildFrame(toHop2), sender(hop2, 9503));
     byte[] toHop3 = readV2Frame(peer2To3);
     assertThat(toHop3).hasSize(FlaschenpostV2.PACKET_SIZE);
-    assertThat(FlaschenpostV2.parse(toHop3).getNextHop()).isEqualTo(hop3.getOwnNodeId());
+    assertThat(FlaschenpostV2.parse(SUITE, toHop3).getNextHop()).isEqualTo(hop3.getOwnNodeId());
 
     // final station peels CMD_DELIVER_TAGGED and deposits payload + session tag
     processor3.parseCommand(Command.FLASCHENPOST_V2, buildFrame(toHop3), sender(hop3, 9504));
@@ -200,8 +208,8 @@ class ReverseGarlicRouterTest {
     deliver.put(payload);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            hop3.getNodeId().getEncryptionPubKey(), hop3.getOwnNodeId(), deliver.array());
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), hop3.getOwnNodeId(), body);
+            SUITE, hop3.getNodeId().encryptionPublicKey(), hop3.getOwnNodeId(), deliver.array());
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hop3.getOwnNodeId(), body);
 
     processor3.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(hop3, 9510));
 
@@ -237,8 +245,8 @@ class ReverseGarlicRouterTest {
     deliver.putInt(0);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            hop3.getNodeId().getEncryptionPubKey(), hop3.getOwnNodeId(), deliver.array());
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), hop3.getOwnNodeId(), body);
+            SUITE, hop3.getNodeId().encryptionPublicKey(), hop3.getOwnNodeId(), deliver.array());
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hop3.getOwnNodeId(), body);
 
     processor3.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(hop3, 9530));
 
@@ -256,8 +264,8 @@ class ReverseGarlicRouterTest {
     deliver.putInt(500);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            hop3.getNodeId().getEncryptionPubKey(), hop3.getOwnNodeId(), deliver.array());
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), hop3.getOwnNodeId(), body);
+            SUITE, hop3.getNodeId().encryptionPublicKey(), hop3.getOwnNodeId(), deliver.array());
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hop3.getOwnNodeId(), body);
 
     processor3.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(hop3, 9540));
 
@@ -280,10 +288,11 @@ class ReverseGarlicRouterTest {
     byte[] payload = "reply for remote oh".getBytes(StandardCharsets.UTF_8);
     byte[] body =
         FlaschenpostV2.encryptLayer(
-            hop1.getNodeId().getEncryptionPubKey(),
+            SUITE,
+            hop1.getNodeId().encryptionPublicKey(),
             hop1.getOwnNodeId(),
             buildTaggedDeliverPlaintext(remoteOhId, sessionTag, payload));
-    byte[] packet = FlaschenpostV2.buildPacket(RANDOM.nextInt(), hop1.getOwnNodeId(), body);
+    byte[] packet = FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), hop1.getOwnNodeId(), body);
 
     processor1.parseCommand(Command.FLASCHENPOST_V2, buildFrame(packet), sender(hop1, 9550));
 

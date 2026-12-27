@@ -4,10 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.routing.graph.NodeStore;
-import java.io.IOException;
-import java.nio.file.Files;
+import im.redpanda.transport.Saver;
 import java.nio.file.Path;
 import java.security.Security;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -16,6 +16,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * TD223: {@code Server.shutdown()} runs twice on a job-triggered restart. {@code
@@ -29,13 +30,16 @@ import org.junit.jupiter.api.Test;
  *
  * <p>These tests drive the real {@code Server.shutdown()}, which has two process-global effects
  * this class has to clean up after: it sets the static {@code shuttingDown} flag that every polling
- * loop in this fork reads ({@code @AfterEach} clears it again), and it writes the peers file of the
- * working directory (backed up and restored around the class).
+ * loop in this fork reads ({@code @AfterEach} clears it again), and it writes the peers file —
+ * redirected into a directory of this class, because the default {@code data/peers.json} of the
+ * working directory is shared with every other Surefire fork.
  */
 class ServerShutdownIdempotencyTest {
 
-  private static final Path PEERS_FILE = Path.of("data", "peers.json");
-  private static byte[] peersFileBackup;
+  @TempDir static Path peersDir;
+
+  /** The value of {@link Saver#PEERS_DIR_PROPERTY} before this class, {@code null} if unset. */
+  private static String previousPeersDir;
 
   static {
     Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -73,16 +77,16 @@ class ServerShutdownIdempotencyTest {
   }
 
   @BeforeAll
-  static void backUpPeersFile() throws IOException {
-    if (Files.exists(PEERS_FILE)) {
-      peersFileBackup = Files.readAllBytes(PEERS_FILE);
-    }
+  static void usePrivatePeersDir() {
+    previousPeersDir = System.setProperty(Saver.PEERS_DIR_PROPERTY, peersDir.toString());
   }
 
   @AfterAll
-  static void restorePeersFile() throws IOException {
-    if (peersFileBackup != null) {
-      Files.write(PEERS_FILE, peersFileBackup);
+  static void restorePreviousPeersDir() {
+    if (previousPeersDir == null) {
+      System.clearProperty(Saver.PEERS_DIR_PROPERTY);
+    } else {
+      System.setProperty(Saver.PEERS_DIR_PROPERTY, previousPeersDir);
     }
   }
 
@@ -102,6 +106,11 @@ class ServerShutdownIdempotencyTest {
     serverContext.setNodeId(settings.getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithMemoryCacheOnly(serverContext));
     return serverContext;
+  }
+
+  private static boolean isWaiting(Thread thread) {
+    return Arrays.stream(thread.getStackTrace())
+        .anyMatch(frame -> frame.getMethodName().equals("awaitInFlight"));
   }
 
   @Test
@@ -169,12 +178,13 @@ class ServerShutdownIdempotencyTest {
             "shutdown-second");
     second.start();
 
-    // no sleep: the second caller must end up BLOCKED on the shutdown monitor
+    // no sleep: the second caller must end up waiting for the shutdown in flight (T237: a bounded
+    // wait, no longer a monitor)
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-    while (second.getState() != Thread.State.BLOCKED && System.nanoTime() < deadlineNanos) {
+    while (!isWaiting(second) && System.nanoTime() < deadlineNanos) {
       Thread.onSpinWait();
     }
-    assertThat(second.getState()).isEqualTo(Thread.State.BLOCKED);
+    assertThat(isWaiting(second)).isTrue();
     assertThat(secondReturned).isFalse();
 
     settings.releaseSave.countDown();

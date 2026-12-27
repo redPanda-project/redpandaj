@@ -4,6 +4,7 @@ import static com.google.protobuf.ByteString.copyFrom;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OhResolveJob;
 import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.ops.Job;
@@ -158,7 +159,7 @@ public class RecordLookupJob extends KademliaSearchJob {
 
     DelayedSearchJob(
         ServerContext serverContext, KademliaId searchedKey, RecordLookupCoalescer.Window window) {
-      super(serverContext, rand.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
+      super(serverContext, SecureRandoms.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
       this.searchedKey = searchedKey;
       this.window = window;
     }

@@ -1,9 +1,53 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <FindBugsFilter>
+    <!-- Saver builds the peers file paths from the system property redpanda.peers.dir (default
+         "data"). The value comes from the operator's own JVM flags (tests set it so that Surefire
+         forks don't share data/peers.json), the same trust level as the redpanda.update.*.path
+         overrides of UpdateTransfer (which go through Path.of and are not reported); nothing a peer
+         sends reaches it. Only these three methods and only this pattern. -->
+    <Match>
+        <Class name="im.redpanda.transport.Saver"/>
+        <Or>
+            <Method name="peersFile"/>
+            <Method name="tmpPeersFile"/>
+            <Method name="legacyPeersFile"/>
+        </Or>
+        <Bug pattern="PATH_TRAVERSAL_IN"/>
+    </Match>
     <!-- Generated protobuf code (target/generated-sources/protobuf, java_package of the .proto
          files under src/main/proto), not ours to fix (TD073). No hand-written production class lives in
          these packages (only tests do, and SpotBugs does not analyse them). -->
     <Match>
         <Package name="~im\.redpanda\.(proto|outbound\.v1)"/>
+    </Match>
+    <!-- The same for the classes generated from crypto.proto. Their package also holds hand-written
+         classes, so the generated ones are listed by name (with their nested classes): anything
+         else in the package is analysed. A message added to crypto.proto is added here. -->
+    <Match>
+        <Class name="~^im\.redpanda\.crypto\.proto\.(CryptoProto|(KeyBundle|Signature|SignatureBlock|SignedKeyBundle|TypedKey)(OrBuilder)?)(\$.*)?$"/>
+    </Match>
+    <!-- im.redpanda.crypto.AlgId is immutable (one final int, no setter). SpotBugs takes it for
+         mutable because of its codec method writeTo(ByteBuffer) (a "write..." name counts as a
+         mutator) and then reports every algId() getter that returns the field. Only that getter,
+         only that return type, only that pattern, only in the classes that return an AlgId field:
+         the two key handles and the Bc* adapters (KeyPair delegates and needs no exclusion). -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="~im\.redpanda\.crypto\.(PublicKey|PrivateKey|provider\.bc\.Bc\w+)"/>
+        <Method name="algId" params="" returns="im.redpanda.crypto.AlgId"/>
+    </Match>
+    <!-- Same story for im.redpanda.crypto.SuiteId (immutable: one final int, no setter; its codec
+         method writeTo(ByteBuffer) makes SpotBugs take it for mutable): the three suite records
+         store the id they are given and hand it out again. Only the record component "id" of the
+         three suite types, only these two patterns. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Method name="id" params="" returns="im.redpanda.crypto.SuiteId"/>
+    </Match>
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+        <Class name="~im\.redpanda\.crypto\.suite\.(Link|Onion|E2e)Suite"/>
+        <Field name="id" type="im.redpanda.crypto.SuiteId"/>
     </Match>
 </FindBugsFilter>

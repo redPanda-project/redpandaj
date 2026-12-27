@@ -1,0 +1,6 @@
+# Golden values of im.redpanda.golden — do not edit by hand.
+# How to regenerate, and when that is legitimate: see GoldenFile.java.
+core-developers.kademlia-id = a70c12c7515574ab3dbadba747ebc15f927d1cff
+core-developers.public-export = 28e910fbb3e30d1371b849aadf6eb482ade5aee63aa10c236a2314fa33083849c68b2719fad788df79c3f5a313be61085516237a2759a81d0d89251c9528df11
+signature = 2d945c1a09e431abf027090415d725edb875426cca6618b82191aeb0658db627c392d02b87f077f019b1a88f68d443819649341ee03004d6e480c1adfd6e9908
+signer.public-export = 8b13411ee4518e3208607a60729a490df257da1b561536bc4743114e7c5c1c07392491e10d5967956a29df2919366c472a6ed6576ede19d9fe0d8b0548452f57

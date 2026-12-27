@@ -1,8 +1,8 @@
 package im.redpanda.routing;
 
-import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 
 /**
  * This class represents the basic information for a Flaschenpost and will be extended by a
@@ -37,7 +37,7 @@ public abstract class Flaschenpost extends GMContent {
   public Flaschenpost(ServerContext serverContext, KademliaId destination) {
     this.serverContext = serverContext;
     this.destination = destination;
-    this.id = Server.secureRandom.nextInt();
+    this.id = SecureRandoms.nextInt();
     this.timestamp = System.currentTimeMillis();
   }
 

@@ -1,0 +1,5 @@
+# Golden values of im.redpanda.golden — do not edit by hand.
+# How to regenerate, and when that is legitimate: see GoldenFile.java.
+apk.signature = fad82afcdb7d95e270941014bc16910887156dc785e58d9b3da4b18d25866ee5c27d32cc05fa4f7421ca92041b8a594735c44975b3c58d12715b72cfd8b15909
+jar.signature = 2d945c1a09e431abf027090415d725edb875426cca6618b82191aeb0658db627c392d02b87f077f019b1a88f68d443819649341ee03004d6e480c1adfd6e9908
+key-file.base58 = HfQqVDNmVUPxhPq98h4w9Ls7bXVUYy7dCGribh8GduzSftB3Bc5GaSNGUApweeos8r7NeLcLcXSygWwgSqG75ZNuiSQgfc7aQHp4q9zhdz3SBVSrKmxcDHMY9hbJdYNNWBBCXGvFhCUYY4hbhax2kBh5RQM7K58gREpBWG3YeikbgLn

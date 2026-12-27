@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import im.redpanda.transport.v24.CommandV24;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
@@ -71,6 +72,28 @@ class WireRegistryTest {
     assertTrue(
         section(registry, "## Top-level commands").contains("| `FLASCHENPOST_V2` | 142 | `0x8E` |"),
         "top-level command FLASCHENPOST_V2 = 142 missing from rendered registry");
+  }
+
+  /**
+   * The protocol-24 command table has its own row format: a reader of the command tables, which
+   * takes {@code | `NAME` | dec | `hex` |} as a command, finds no row in it.
+   */
+  @Test
+  void protocol24CommandRowsAreNotCommandRows() throws IOException {
+    String registry = WireRegistry.render(projectDir().resolve(WireRegistry.PROTO_DIR));
+    String table = section(registry, "## Protocol 24 commands");
+
+    assertTrue(table.contains("| `PING` | 5 (`0x05`) | 64 | N, C>, >C |"), table);
+    assertTrue(table.contains("| `OUTBOUND_FETCH_RES` | 153 (`0x99`) | 262144 | >C |"), table);
+    assertTrue(table.contains("their limit is 65536"), table);
+    assertEquals(
+        CommandV24.values().length, table.lines().filter(l -> l.startsWith("| `")).count());
+    assertFalse(
+        table
+            .lines()
+            .anyMatch(l -> l.matches("\\| `[A-Z0-9_]+` \\| \\d+ \\| `0x[0-9A-F]{2}` \\|")));
+    String handshake = section(registry, "## Protocol 24 handshake types");
+    assertFalse(handshake.contains("KEY_BUNDLE") || handshake.contains("POLICY_ANNOUNCE"));
   }
 
   /**

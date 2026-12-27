@@ -40,10 +40,11 @@ public class Node {
   public Node(ServerContext serverContext, NodeId nodeId) {
     this.nodeId = nodeId;
     lastSeen = System.currentTimeMillis();
+    // before the put: a save running at the same time sees a complete node
+    connectionPoints = new ArrayList<>();
     serverContext.getNodeStore().put(nodeId.getKademliaId(), this);
     // run the get command afterwards to trigger the eviction timer
     serverContext.getNodeStore().get(nodeId.getKademliaId());
-    connectionPoints = new ArrayList<>();
   }
 
   /**
@@ -193,6 +194,26 @@ public class Node {
     return true;
   }
 
+  /** Forgets the failed attempts counted for this connection point, after a successful one. */
+  public void resetRetry(String ip, int port) {
+    ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
+    for (ConnectionPoint point : connectionPoints) {
+      if (point.equals(connectionPoint)) {
+        point.resetRetries();
+      }
+    }
+  }
+
+  /** Takes one failed attempt back that was counted for this connection point. */
+  public void takeBackRetry(String ip, int port) {
+    ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
+    for (ConnectionPoint point : connectionPoints) {
+      if (point.equals(connectionPoint)) {
+        point.takeBackRetry();
+      }
+    }
+  }
+
   public int incrRetry(String ip, int port) {
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
     for (ConnectionPoint point : connectionPoints) {
@@ -201,11 +222,6 @@ public class Node {
         return point.getRetries();
       }
     }
-
-    //        for (ConnectionPoint point : connectionPoints) {
-    //            System.out.println("ip list for node: " + point.getIp() + ":" + point.getPort() +
-    // " reties: " + point.getRetries());
-    //        }
     return 0;
   }
 
@@ -261,6 +277,10 @@ public class Node {
 
     public void IncrRetries() {
       retries++;
+    }
+
+    void takeBackRetry() {
+      retries = Math.max(0, retries - 1);
     }
 
     public void resetRetries() {

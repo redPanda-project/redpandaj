@@ -15,11 +15,15 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.mapdb.DBException;
 
 /**
  * What happens to a {@link NodeStore} reference once the store behind it is <em>closed</em>.
@@ -334,14 +338,12 @@ class NodeStoreClosedStoreTest {
   }
 
   /**
-   * The TD215 scenario as it actually happens: a thread hammering a cached reference while the
-   * recovery swaps the store underneath it. Covers both the resolution through {@link
-   * NodeStore#liveStore()} and its residual check-then-act window (which the accessors answer with
-   * one retry) — that window cannot be hit deterministically without another production seam, so
-   * this is a bounded stress run whose only failure mode is an escaping throwable.
+   * Reads and writes through a cached reference while the recovery replaces the store. A bounded
+   * stress run whose only failure mode is an escaping throwable. It does not prove the retry in
+   * {@code put()}: that window is a few instructions wide and the run hardly ever enters it.
    */
   @Test
-  void put_concurrentWithTheRecovery_neverLetsAThrowableEscape() throws Exception {
+  void putAndGet_whileTheStoreIsReplaced_letNothingEscape() throws Exception {
     firstStore = NodeStore.buildWithDiskCache(serverContext);
     serverContext.setNodeStore(firstStore);
 
@@ -374,7 +376,9 @@ class NodeStoreClosedStoreTest {
     writer.start();
     assertThat(writerIsWarm.await(10, TimeUnit.SECONDS)).isTrue();
 
-    firstStore.breakDiskTierForTest();
+    // The flush fails inside saveToDisk(): the nodes of this test carry no keys and cannot be
+    // persisted. Closing the disk tier from outside would open a window in which the tier is closed
+    // but the store is not yet marked closed, which the real recovery never shows.
     firstStore.saveToDisk();
 
     writer.join(30_000);
@@ -382,6 +386,111 @@ class NodeStoreClosedStoreTest {
     assertThat(failed.get())
         .as("a cached NodeStore reference must survive the swap without throwing")
         .isNull();
+    assertThat(firstStore.isClosed()).as("the broken store was closed").isTrue();
     assertThat(serverContext.getNodeStore()).isNotSameAs(firstStore);
+    assertThat(serverContext.getNodeStore().isClosed()).as("its successor is open").isFalse();
+  }
+
+  /**
+   * A key whose first {@code hashCode()}, which a tier calls before anything else, runs {@code
+   * before} and then fails the way MapDB does on a missing record. Later calls succeed.
+   */
+  private KademliaId keyFailingOnce(NodeId nodeId, Runnable before) {
+    return keyFailingOnce(nodeId, before, new DBException.GetVoid(1L));
+  }
+
+  /** What a tier throws on a missing record, and on a record number which was handed out again. */
+  private static Stream<RuntimeException> tierFailures() {
+    return Stream.of(new DBException.GetVoid(1L), new ClassCastException("foreign record"));
+  }
+
+  /** As {@link #keyFailingOnce(NodeId, Runnable)}, but the first call throws {@code failure}. */
+  private KademliaId keyFailingOnce(NodeId nodeId, Runnable before, RuntimeException failure) {
+    AtomicBoolean failed = new AtomicBoolean();
+    return new KademliaId(nodeId.getKademliaId().getBytes()) {
+      @Override
+      public int hashCode() {
+        if (failed.compareAndSet(false, true)) {
+          before.run();
+          throw failure;
+        }
+        return super.hashCode();
+      }
+    };
+  }
+
+  /** An open store, installed in the context as the successor of {@link #firstStore}. */
+  private NodeStore installSuccessor() {
+    NodeStore successor = NodeStore.buildWithMemoryCacheOnly(serverContext);
+    serverContext.setNodeStore(successor);
+    return successor;
+  }
+
+  /**
+   * The store is closed while a read is inside the on-heap tier, and MapDB answers the read with a
+   * {@code DBException.GetVoid} instead of "Store was closed". That is no sign of a corrupt cache:
+   * the read must take the same retry as the closed-store error.
+   */
+  @Test
+  void get_whenTheTierFailsBecauseTheStoreWasClosed_readsTheSuccessor() {
+    firstStore = NodeStore.buildWithDiskCache(serverContext);
+    NodeStore successor = installSuccessor();
+    NodeId nodeId = new NodeId();
+    Node node = unregisteredNode(nodeId);
+    successor.put(nodeId.getKademliaId(), node);
+    KademliaId key = keyFailingOnce(nodeId, firstStore::close);
+
+    assertThat(firstStore.get(key)).isSameAs(node);
+  }
+
+  /**
+   * A read fails on an open store whose disk tier is closed, so dropping that tier fails with
+   * MapDB's {@code IllegalAccessError}. It must not escape, and the store is replaced.
+   */
+  @Test
+  void get_whenClearingTheDiskTierFailsAsClosed_replacesTheStore() {
+    firstStore = NodeStore.buildWithDiskCache(serverContext);
+    serverContext.setNodeStore(firstStore);
+    firstStore.breakDiskTierForTest();
+    KademliaId key = keyFailingOnce(new NodeId(), () -> {});
+
+    assertThatCode(() -> assertThat(firstStore.get(key)).isNull()).doesNotThrowAnyException();
+
+    assertThat(firstStore.isClosed()).isTrue();
+    assertThat(serverContext.getNodeStore()).isNotSameAs(firstStore);
+  }
+
+  /** A write which fails on an open store is dropped, and the store is left as it is. */
+  @ParameterizedTest
+  @MethodSource("tierFailures")
+  void put_whenTheTierFailsOnAnOpenStore_dropsTheEntryAndKeepsTheStore(RuntimeException failure) {
+    firstStore = NodeStore.buildWithDiskCache(serverContext);
+    serverContext.setNodeStore(firstStore);
+    NodeId known = new NodeId();
+    firstStore.put(known.getKademliaId(), unregisteredNode(known));
+    NodeId nodeId = new NodeId();
+    KademliaId key = keyFailingOnce(nodeId, () -> {}, failure);
+
+    assertThatCode(() -> firstStore.put(key, unregisteredNode(nodeId))).doesNotThrowAnyException();
+
+    assertThat(serverContext.getNodeStore()).isSameAs(firstStore);
+    assertThat(firstStore.isClosed()).isFalse();
+    assertThat(firstStore.get(nodeId.getKademliaId())).isNull();
+    assertThat(firstStore.get(known.getKademliaId())).isNotNull();
+  }
+
+  /** The write side of the closed store that MapDB reports as some other error. */
+  @ParameterizedTest
+  @MethodSource("tierFailures")
+  void put_whenTheTierFailsBecauseTheStoreWasClosed_writesToTheSuccessor(RuntimeException failure) {
+    firstStore = NodeStore.buildWithDiskCache(serverContext);
+    NodeStore successor = installSuccessor();
+    NodeId nodeId = new NodeId();
+    Node node = unregisteredNode(nodeId);
+    KademliaId key = keyFailingOnce(nodeId, firstStore::close, failure);
+
+    assertThatCode(() -> firstStore.put(key, node)).doesNotThrowAnyException();
+
+    assertThat(successor.get(nodeId.getKademliaId())).isSameAs(node);
   }
 }
