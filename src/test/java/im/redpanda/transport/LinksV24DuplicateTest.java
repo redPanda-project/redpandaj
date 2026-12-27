@@ -504,8 +504,10 @@ class LinksV24DuplicateTest {
    * link takes to count as dead, and waits until every link has answered after it.
    */
   private void pass(Node node, Duration time) {
-    for (long left = time.toSeconds(); left > 0; left -= 40) {
-      nodes.advance(Duration.ofSeconds(Math.min(40, left)));
+    // a step is less than half of the PONG timeout: a worker may note a frame it has read only
+    // after the next one
+    for (long left = time.toSeconds(); left > 0; left -= 30) {
+      nodes.advance(Duration.ofSeconds(Math.min(30, left)));
       node.links.tick();
       await(
           () ->
@@ -820,7 +822,8 @@ class LinksV24DuplicateTest {
     Peer peer = a.dial(b);
     await(() -> closed.get() && a.links.links().isEmpty() && b.links.links().isEmpty());
 
-    assertThat(watched.links.bookedNodeLinks()).isZero();
+    // the worker may still be on its way out of the books
+    await(() -> watched.links.bookedNodeLinks() == 0);
     assertThat(peer.linkV24).isNull();
     a.redial(peer);
     await(() -> settled(peer) && oneLinkEach(a, b));
