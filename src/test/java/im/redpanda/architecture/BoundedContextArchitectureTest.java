@@ -4541,6 +4541,7 @@ class BoundedContextArchitectureTest {
                   "policyOfferMaxBytes()",
                   "alertMaxBytes()",
                   "messageMaxBytes()",
+                  "earlyFramesMaxBytes()",
                   "deadlineSeconds()"),
               // T221: the links of a node build its one bundle verifier from the policy in
               // effect, speak with its own identity and recognise a connection to themselves

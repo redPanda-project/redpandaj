@@ -41,6 +41,12 @@ public final class FrameReaderV24 {
     int of(byte type);
   }
 
+  /** Whether the caller can still keep a frame of this type and length. */
+  @FunctionalInterface
+  public interface Room {
+    boolean holds(byte type, long length);
+  }
+
   private ByteBuffer buffer = ByteBuffer.allocate(0);
   private int start;
   private HandshakeFailureV24 failure;
@@ -77,6 +83,15 @@ public final class FrameReaderV24 {
   /** As {@link #next(Accepts, int)}, with the smallest length given by the type. */
   public Optional<Frame> next(Accepts accepts, MinimumLength minimumLength)
       throws HandshakeRejectedV24 {
+    return next(accepts, minimumLength, (type, length) -> true);
+  }
+
+  /**
+   * As {@link #next(Accepts, MinimumLength)}, for a caller that keeps frames: one it has no room
+   * for is rejected at its header.
+   */
+  public Optional<Frame> next(Accepts accepts, MinimumLength minimumLength, Room room)
+      throws HandshakeRejectedV24 {
     if (failure != null) {
       throw new HandshakeRejectedV24(failure);
     }
@@ -93,6 +108,9 @@ public final class FrameReaderV24 {
     }
     if (length < minimumLength.of(type)) {
       throw reject(HandshakeFailureV24.FRAME_TOO_SHORT);
+    }
+    if (!room.holds(type, length)) {
+      throw reject(HandshakeFailureV24.EARLY_FRAMES_TOO_LONG);
     }
     if (buffered() - HEADER_LENGTH < length) {
       return Optional.empty();

@@ -38,6 +38,11 @@ import org.apache.logging.log4j.Logger;
  * read is being processed the link does not read on, which bounds what it buffers and slows the
  * sender down.
  *
+ * <p>An accepted link may hold traffic of the dialer until it has authenticated it. The task that
+ * does so takes the first {@link #HELD_PER_TASK} bytes of it on the thread it is on; the rest runs
+ * as further tasks of the then established link, on the own workers. Nothing that came later is
+ * looked at before the held frames are gone.
+ *
  * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}. A
  * link is established once the other side has authenticated this one too: the accepting side when
  * the handshake is done, the dialing side only with the first traffic frame it opens, because until
@@ -52,6 +57,9 @@ final class LinkV24 implements HalfOpenConnection {
 
   /** How much one read event takes from the socket. */
   static final int READ_CHUNK = 8 * 1024;
+
+  /** How much of the held frames one task takes before it gives its thread back. */
+  private static final int HELD_PER_TASK = 8 * 1024;
 
   enum State {
     HANDSHAKING,
@@ -98,6 +106,11 @@ final class LinkV24 implements HalfOpenConnection {
   private HandshakeV24 handshake;
   private EstablishedV24 established;
   private IdentitySpeaker speaker;
+
+  /** Whether held frames are left, and whether a PING among those taken is still to be answered. */
+  private boolean holding;
+
+  private boolean heldPing;
 
   private volatile Fingerprint peerFingerprint;
 
@@ -312,8 +325,13 @@ final class LinkV24 implements HalfOpenConnection {
       return;
     }
     reader.feed(bytes);
+    processInput();
+  }
+
+  /** Processes what the reader has, then reads on; held frames come first. */
+  private void processInput() {
     try {
-      while (state.get() != State.CLOSED && processNextFrame()) {
+      while (state.get() != State.CLOSED && !holding && processNextFrame()) {
         // one frame at a time: the state decides about the next header
       }
     } catch (HandshakeRejectedV24 e) {
@@ -323,13 +341,15 @@ final class LinkV24 implements HalfOpenConnection {
       close("cannot seal: " + e.getMessage());
       return;
     }
-    arm(SelectionKey.OP_READ);
+    if (!holding) {
+      arm(SelectionKey.OP_READ);
+    }
   }
 
   private boolean processNextFrame() throws GeneralSecurityException {
     Optional<FrameReaderV24.Frame> next =
         established == null
-            ? reader.next(handshake::accepts, handshake::minimumLength)
+            ? reader.next(handshake::accepts, handshake::minimumLength, handshake::holds)
             : reader.next(established::accepts, established.minimumLength());
     if (next.isEmpty()) {
       return false;
@@ -374,10 +394,58 @@ final class LinkV24 implements HalfOpenConnection {
     if (dialer) {
       // the other side has not judged this one yet: traffic() establishes the link
       send.forEach(this::write);
+      // the answer is due at once, also from a node that had nothing to send of its own
+      write(established.seal(FrameTypeV24.PING, new byte[0]));
     } else if (establish()) {
       send.forEach(this::write);
-      // the accepting side sends first
       ping();
+      // what the dialer has sent ahead goes before anything that is still in the reader
+      holding = true;
+      takeHeld();
+    }
+  }
+
+  /**
+   * Takes held frames up to {@link #HELD_PER_TASK} bytes and queues a task for the rest. All held
+   * PINGs get one PONG, after the last frame.
+   */
+  private void takeHeld() throws GeneralSecurityException {
+    int taken = 0;
+    while (state.get() != State.CLOSED) {
+      if (taken >= HELD_PER_TASK) {
+        submit(this::takeMoreHeld);
+        return;
+      }
+      Optional<FrameReaderV24.Frame> next = established.nextEarly();
+      if (next.isEmpty()) {
+        holding = false;
+        if (heldPing) {
+          write(established.seal(FrameTypeV24.PONG, new byte[0]));
+        }
+        return;
+      }
+      taken += FrameReaderV24.HEADER_LENGTH + next.get().body().length;
+      if (opened(next.get()) == EstablishedV24.Kind.PING) {
+        heldPing = true;
+      }
+    }
+  }
+
+  private void takeMoreHeld() {
+    if (state.get() == State.CLOSED) {
+      return;
+    }
+    try {
+      takeHeld();
+    } catch (HandshakeRejectedV24 e) {
+      giveUp(e);
+      return;
+    } catch (GeneralSecurityException e) {
+      close("cannot seal: " + e.getMessage());
+      return;
+    }
+    if (!holding) {
+      processInput();
     }
   }
 
@@ -433,20 +501,27 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
+    if (opened(frame) == EstablishedV24.Kind.PING) {
+      write(established.seal(FrameTypeV24.PONG, new byte[0]));
+    }
+  }
+
+  /** Opens one traffic frame and does all it asks for but the answer to a PING. */
+  private EstablishedV24.Kind opened(FrameReaderV24.Frame frame) throws GeneralSecurityException {
     EstablishedV24.Received result = established.receive(frame);
-    // on a dialing node maySend turns true with the first traffic frame of the other side
-    if (state.get() == State.HANDSHAKING && established.maySend() && !establish()) {
-      return;
+    // a dialled link: the first traffic frame shows that the other side has accepted this node
+    if (state.get() == State.HANDSHAKING && established.trafficReceived() && !establish()) {
+      return EstablishedV24.Kind.SKIPPED;
     }
     if (result.kind() == EstablishedV24.Kind.PING) {
       pingsReceived.incrementAndGet();
-      write(established.seal(FrameTypeV24.PONG, new byte[0]));
     } else if (result.kind() == EstablishedV24.Kind.PONG) {
       // before the count: whoever sees this PONG counted must also see its time
       lastPongNanos = links.nanoTime();
       pongsReceived.incrementAndGet();
     }
     result.reply().forEach(this::write);
+    return result.kind();
   }
 
   private void ping() {

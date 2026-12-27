@@ -49,6 +49,11 @@ import java.util.function.Supplier;
  * The side whose hello named the higher policy epoch sends its policy once; the other one applies
  * it before it judges the suite and the signature set at the end.
  *
+ * <p>A dialer is done with its {@code Finished} and may send traffic right behind it. An acceptor
+ * that still waits for the dialer's bundle holds such frames unopened, up to the registry value,
+ * and hands them on with its {@link EstablishedV24}; in every other state traffic before the end
+ * closes.
+ *
  * <p>A dialer sends its own flight only after it has authenticated the node. A side that has failed
  * is dead and has erased its keys. No socket, thread or clock: the caller cuts the frames with a
  * {@link FrameReaderV24}, one at a time, sends what is returned in that order, and switches to
@@ -167,6 +172,9 @@ public final class HandshakeV24 {
 
   private final LinkNegotiator negotiator;
   private final TranscriptV24 transcript = new TranscriptV24();
+
+  /** Traffic of a dialer whose bundle an acceptor waits for. */
+  private final EarlyFramesV24 earlyFrames = new EarlyFramesV24();
 
   private State state;
   private HandshakeFailureV24 failure;
@@ -290,13 +298,29 @@ public final class HandshakeV24 {
       return (type == FrameTypeV24.NEED_BUNDLE && !bundleSent)
           || type == (peerIsLightClient ? FrameTypeV24.FINISHED : FrameTypeV24.IDENTITY);
     }
-    if (state == State.WAIT_IDENTITY || state == State.WAIT_BUNDLE) {
+    if (state == State.WAIT_IDENTITY) {
       return type == FrameTypeV24.IDENTITY;
+    }
+    if (state == State.WAIT_BUNDLE) {
+      return type == FrameTypeV24.IDENTITY || isEarly(type);
     }
     if (state == State.WAIT_VERIFY) {
       return type == FrameTypeV24.VERIFY;
     }
     return state == State.WAIT_FINISHED && type == FrameTypeV24.FINISHED;
+  }
+
+  /**
+   * Whether a frame of this type and length can still be taken: the room of the frame reader. False
+   * only for a frame that would have to be held beyond the registry value.
+   */
+  public boolean holds(byte type, long length) {
+    return !isEarly(type) || earlyFrames.holds(length);
+  }
+
+  /** Traffic before the end: only the dialer can have finished before the acceptor. */
+  private boolean isEarly(byte type) {
+    return state == State.WAIT_BUNDLE && !dialer && !FrameTypeV24.isHandshake(type);
   }
 
   /**
@@ -401,6 +425,9 @@ public final class HandshakeV24 {
       alert(frame.body(), send);
     } else if (state == State.WAIT_SERVER_HELLO) {
       serverHello(frame.body(), send);
+    } else if (isEarly(frame.type())) {
+      require(holds(frame.type(), frame.body().length), HandshakeFailureV24.EARLY_FRAMES_TOO_LONG);
+      earlyFrames.add(frame);
     } else {
       encrypted(frame.type(), open(frame), send);
     }
@@ -721,8 +748,6 @@ public final class HandshakeV24 {
     established =
         new EstablishedV24(
             suite,
-            dialer,
-            speaker == null && dialer,
             peerBundle == null ? null : peerBundle.fingerprint(),
             dialer ? traffic.client() : traffic.server(),
             dialer ? traffic.server() : traffic.client(),
@@ -730,7 +755,8 @@ public final class HandshakeV24 {
             answersNeedBundle ? schedule.serverHandshake() : null,
             answersNeedBundle
                 ? HandshakeCodecV24.encodeBundle(speaker.bundle().signedBundle())
-                : null);
+                : null,
+            earlyFrames);
     state = State.DONE;
   }
 
@@ -819,6 +845,7 @@ public final class HandshakeV24 {
   private void die() {
     state = State.FAILED;
     ephemeral = null;
+    earlyFrames.clear();
     if (schedule != null) {
       schedule.erase();
       eraseHandshakeKeys();

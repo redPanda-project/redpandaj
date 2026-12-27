@@ -18,6 +18,7 @@ class HandshakeFailureV24Test {
           entry(HandshakeFailureV24.UNEXPECTED_TYPE, true),
           entry(HandshakeFailureV24.FRAME_TOO_LONG, true),
           entry(HandshakeFailureV24.FRAME_TOO_SHORT, true),
+          entry(HandshakeFailureV24.EARLY_FRAMES_TOO_LONG, true),
           entry(HandshakeFailureV24.MALFORMED_MESSAGE, true),
           entry(HandshakeFailureV24.BODY_NOT_EMPTY, true),
           entry(HandshakeFailureV24.BAD_NONCE, true),

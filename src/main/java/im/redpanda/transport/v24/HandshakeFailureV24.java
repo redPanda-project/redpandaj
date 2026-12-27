@@ -8,6 +8,8 @@ public enum HandshakeFailureV24 {
   FRAME_TOO_LONG,
   /** An encrypted frame shorter than its tag. */
   FRAME_TOO_SHORT,
+  /** More frames of an unauthenticated dialer than the node holds. */
+  EARLY_FRAMES_TOO_LONG,
   /** Not protobuf. */
   MALFORMED_MESSAGE,
   /** A body where the message has none. */

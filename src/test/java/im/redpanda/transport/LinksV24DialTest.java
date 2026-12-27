@@ -76,6 +76,8 @@ class LinksV24DialTest {
       // a peer of the list that the maintenance has not heard of for long
       peer.setLastPongReceived(System.currentTimeMillis() - 100_000);
       new PeerJobs(a.context).runOnce();
+      // the one PING behind the Finished, held until the bundle was there, and nothing after it
+      assertThat(other.held(session).kind()).isEqualTo(EstablishedV24.Kind.PING);
       nodes.advance(Duration.ofSeconds(2));
       a.links.tick();
       other.assertSilent();
@@ -186,6 +188,7 @@ class LinksV24DialTest {
       LinkV24 newer = new LinkV24(a.links, unused, peer, peer.ip, peer.port);
       peer.linkV24 = newer;
 
+      assertThat(other.held(session).kind()).isEqualTo(EstablishedV24.Kind.PING);
       other.client.send(session.seal(FrameTypeV24.PING, new byte[0]));
       assertThat(other.next(session).kind()).isEqualTo(EstablishedV24.Kind.PONG);
       assertThat(peer.retries).isOne();
@@ -304,7 +307,7 @@ class LinksV24DialTest {
       return speaker.fingerprint();
     }
 
-    /** The whole handshake; nothing is sent afterwards. */
+    /** The whole handshake; this side sends nothing afterwards. */
     EstablishedV24 handshake() throws IOException, GeneralSecurityException {
       HandshakeV24 handshake =
           HandshakeV24.acceptor(
@@ -318,6 +321,11 @@ class LinksV24DialTest {
         }
       }
       return handshake.established().orElseThrow();
+    }
+
+    /** The next frame that arrived before this side was done. */
+    EstablishedV24.Received held(EstablishedV24 session) throws GeneralSecurityException {
+      return session.receive(session.nextEarly().orElseThrow());
     }
 
     EstablishedV24.Received next(EstablishedV24 session)
