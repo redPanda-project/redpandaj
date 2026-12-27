@@ -1,7 +1,12 @@
 package im.redpanda.crypto.proto;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.Descriptors.Descriptor;
+import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.Message;
+import com.google.protobuf.Parser;
+import com.google.protobuf.WireFormat;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
@@ -11,9 +16,10 @@ import java.util.List;
 
 /**
  * Translates between the messages of {@code crypto.proto} and the types of {@code
- * im.redpanda.crypto}. What is checked: that the bytes parse as protobuf, that a translated id is
- * at most 0xFFFF, and that a translated list of signatures is strictly ascending; a failure is a
- * {@link MalformedCryptoMessageException}.
+ * im.redpanda.crypto}. What is checked: that the bytes parse as protobuf, that no varint of a
+ * parsed message has more than 10 bytes, that a translated id is at most 0xFFFF, and that a
+ * translated list of signatures is strictly ascending; a failure is a {@link
+ * MalformedCryptoMessageException}.
  *
  * <p>Nothing else is checked here. The caller bounds the size of its input, and the value ranges of
  * the messages ({@code seq}, {@code not_after}, {@code epoch}) are not looked at. The id check sees
@@ -25,48 +31,56 @@ public final class CryptoProtoCodec {
   private CryptoProtoCodec() {}
 
   public static KeyBundle parseKeyBundle(byte[] bytes) throws MalformedCryptoMessageException {
-    try {
-      return KeyBundle.parseFrom(bytes);
-    } catch (InvalidProtocolBufferException e) {
-      throw new MalformedCryptoMessageException("not a KeyBundle", e);
-    }
+    return parse(KeyBundle.parser(), KeyBundle.getDescriptor(), bytes);
   }
 
   public static SignedKeyBundle parseSignedKeyBundle(byte[] bytes)
       throws MalformedCryptoMessageException {
-    try {
-      return SignedKeyBundle.parseFrom(bytes);
-    } catch (InvalidProtocolBufferException e) {
-      throw new MalformedCryptoMessageException("not a SignedKeyBundle", e);
-    }
+    return parse(SignedKeyBundle.parser(), SignedKeyBundle.getDescriptor(), bytes);
   }
 
   public static CryptoPolicy parseCryptoPolicy(byte[] bytes)
       throws MalformedCryptoMessageException {
-    try {
-      return CryptoPolicy.parseFrom(bytes);
-    } catch (InvalidProtocolBufferException e) {
-      throw new MalformedCryptoMessageException("not a CryptoPolicy", e);
-    }
+    return parse(CryptoPolicy.parser(), CryptoPolicy.getDescriptor(), bytes);
   }
 
   public static SignedPolicy parseSignedPolicy(byte[] bytes)
       throws MalformedCryptoMessageException {
-    try {
-      return SignedPolicy.parseFrom(bytes);
-    } catch (InvalidProtocolBufferException e) {
-      throw new MalformedCryptoMessageException("not a SignedPolicy", e);
-    }
+    return parse(SignedPolicy.parser(), SignedPolicy.getDescriptor(), bytes);
   }
 
   /** The block of an encoded {@code SignatureBlock} message; unknown fields are skipped. */
   public static im.redpanda.crypto.SignatureBlock parseSignatureBlock(byte[] bytes)
       throws MalformedCryptoMessageException {
-    try {
-      return fromProto(SignatureBlock.parseFrom(bytes));
-    } catch (InvalidProtocolBufferException e) {
-      throw new MalformedCryptoMessageException("not a SignatureBlock", e);
-    }
+    return fromProto(parse(SignatureBlock.parser(), SignatureBlock.getDescriptor(), bytes));
+  }
+
+  public static ClientHello parseClientHello(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(ClientHello.parser(), ClientHello.getDescriptor(), bytes);
+  }
+
+  public static ServerHello parseServerHello(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(ServerHello.parser(), ServerHello.getDescriptor(), bytes);
+  }
+
+  public static PolicyOffer parsePolicyOffer(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(PolicyOffer.parser(), PolicyOffer.getDescriptor(), bytes);
+  }
+
+  public static Alert parseAlert(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Alert.parser(), Alert.getDescriptor(), bytes);
+  }
+
+  public static Identity parseIdentity(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Identity.parser(), Identity.getDescriptor(), bytes);
+  }
+
+  public static Verify parseVerify(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Verify.parser(), Verify.getDescriptor(), bytes);
+  }
+
+  public static Finished parseFinished(byte[] bytes) throws MalformedCryptoMessageException {
+    return parse(Finished.parser(), Finished.getDescriptor(), bytes);
   }
 
   /** The id of a {@code uint32} field (negative as a Java {@code int} means above 2^31). */
@@ -139,6 +153,60 @@ public final class CryptoProtoCodec {
               .build());
     }
     return signatures;
+  }
+
+  private static <T extends Message> T parse(Parser<T> parser, Descriptor type, byte[] bytes)
+      throws MalformedCryptoMessageException {
+    T message;
+    try {
+      message = parser.parseFrom(bytes);
+    } catch (InvalidProtocolBufferException e) {
+      throw new MalformedCryptoMessageException("not a " + type.getName(), e);
+    }
+    requireVarintLengths(ByteBuffer.wrap(bytes), type);
+    return message;
+  }
+
+  /**
+   * protobuf-java does not refuse every varint of more than 10 bytes: it may read the value of a
+   * {@code uint64} or unknown field as ending at a tenth byte that says another one follows.
+   *
+   * @param in a message that protobuf has parsed as {@code type}, so its structure is sound
+   */
+  private static void requireVarintLengths(ByteBuffer in, Descriptor type)
+      throws MalformedCryptoMessageException {
+    int groups = 0; // the fields of an unknown group are none of the fields of type
+    while (in.hasRemaining()) {
+      int tag = (int) varint(in);
+      switch (WireFormat.getTagWireType(tag)) {
+        case WireFormat.WIRETYPE_VARINT -> varint(in);
+        case WireFormat.WIRETYPE_FIXED64 -> in.position(in.position() + Long.BYTES);
+        case WireFormat.WIRETYPE_FIXED32 -> in.position(in.position() + Integer.BYTES);
+        case WireFormat.WIRETYPE_START_GROUP -> groups++;
+        case WireFormat.WIRETYPE_END_GROUP -> groups--;
+        default -> {
+          int length = (int) varint(in);
+          FieldDescriptor field =
+              groups == 0 ? type.findFieldByNumber(WireFormat.getTagFieldNumber(tag)) : null;
+          if (field != null && field.getType() == FieldDescriptor.Type.MESSAGE) {
+            requireVarintLengths(in.slice(in.position(), length), field.getMessageType());
+          }
+          in.position(in.position() + length);
+        }
+      }
+    }
+  }
+
+  private static long varint(ByteBuffer in) throws MalformedCryptoMessageException {
+    long value = 0;
+    for (int shift = 0; shift < 70; shift += 7) {
+      byte next = in.get();
+      value |= (long) (next & 0x7f) << shift;
+      if (next >= 0) {
+        return value;
+      }
+    }
+    throw new MalformedCryptoMessageException("varint of more than 10 bytes");
   }
 
   private static ByteBuffer idBytes(int wire) throws MalformedCryptoMessageException {
