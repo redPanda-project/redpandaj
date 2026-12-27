@@ -58,7 +58,15 @@ public class KademliaSearchJobAnswerPeer extends KademliaSearchJob {
       // dropped answer used to leave the requester waiting for its whole job timeout with no
       // trace on our side. Stop after the first drop: the remaining frames would go to the same
       // gone peer.
-      if (!answerTo.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answerMsg.toByteArray())) {
+      byte[] answer = answerMsg.toByteArray();
+      if (!answerTo.fitsFrame(Command.KADEMLIA_GET_ANSWER, answer.length)) {
+        logger.warn(
+            "KADEMLIA_GET_ANSWER of {} bytes is above the frame limit, not sent to {}",
+            answer.length,
+            answerTo);
+        continue;
+      }
+      if (!answerTo.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answer)) {
         logger.debug(
             "could not queue KADEMLIA_GET_ANSWER for {}: peer already disconnected, dropping the"
                 + " remaining {} answer(s)",

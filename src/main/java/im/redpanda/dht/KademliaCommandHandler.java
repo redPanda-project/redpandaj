@@ -63,7 +63,13 @@ public class KademliaCommandHandler {
               .setContent(copyFrom(kadContent.getContent()))
               .setSignature(copyFrom(kadContent.getSignature()))
               .build();
-      if (!peer.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answerMsg.toByteArray())) {
+      byte[] answer = answerMsg.toByteArray();
+      if (!peer.fitsFrame(Command.KADEMLIA_GET_ANSWER, answer.length)) {
+        logger.warn(
+            "KADEMLIA_GET_ANSWER of {} bytes is above the frame limit, not sent to {}",
+            answer.length,
+            peer);
+      } else if (!peer.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answer)) {
         logger.debug("could not queue KADEMLIA_GET_ANSWER for {}: peer already disconnected", peer);
       }
     } else {

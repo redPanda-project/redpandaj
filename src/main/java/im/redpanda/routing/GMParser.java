@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import lombok.extern.slf4j.Slf4j;
 import org.jgrapht.GraphPath;
@@ -122,6 +123,13 @@ public class GMParser {
     }
 
     return new RouteSelection(bestPeer, bestPeer == null ? maxWeight : bestWeight);
+  }
+
+  /** Messages dropped on protocol 24 because their target has no link. */
+  private static final AtomicLong droppedNotConnected = new AtomicLong();
+
+  public static long droppedNotConnected() {
+    return droppedNotConnected.get();
   }
 
   public static GMContent parse(ServerContext serverContext, byte[] content) {
@@ -261,6 +269,13 @@ public class GMParser {
 
     if (peerToSendFP == null || !peerToSendFP.isConnected()) {
 
+      // protocol 24 has no graph and no entry points yet: only direct targets are served
+      if (serverContext.isProtocol24()) {
+        droppedNotConnected.incrementAndGet();
+        log.debug("target of a garlic message is not connected, dropped");
+        return;
+      }
+
       Node node = serverContext.getNodeStore().get(garlicMessage.destination);
 
       if (node != null) {
@@ -314,7 +329,9 @@ public class GMParser {
       for (Peer p : peerList.snapshot()) {
 
         // do not add the peer if the peer is not connected or the nodeId is unknown!
-        if (p.getNodeId() == null || !p.isConnected() || !p.hasNode()) {
+        if (p.getNodeId() == null
+            || !p.isConnected()
+            || !OhForwarder.isForwardable(serverContext, p)) {
           continue;
         }
 

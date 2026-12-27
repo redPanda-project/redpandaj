@@ -52,6 +52,10 @@ public class KademliaInsertJob extends Job {
         continue;
       }
 
+      if (serverContext.isProtocol24() && !p.isAttachedNodeV24()) {
+        continue;
+      }
+
       peers.put(p, NONE);
     }
   }
@@ -92,11 +96,20 @@ public class KademliaInsertJob extends Job {
                 .setSignature(copyFrom(kadContent.getSignature()))
                 .build();
 
+        byte[] body = storeMsg.toByteArray();
+        if (!p.fitsFrame(Command.KADEMLIA_STORE, body.length)) {
+          logger.warn(
+              "KADEMLIA_STORE of {} bytes is above the frame limit, not sent to {}",
+              body.length,
+              p);
+          peers.remove(p);
+          continue;
+        }
+
         try {
           // lets not wait too long for a lock, since this job may timeout otherwise — a peer
           // whose write buffer stays busy (or that disconnected) is simply not counted as asked.
-          if (p.tryEnqueueFrame(
-              Command.KADEMLIA_STORE, storeMsg.toByteArray(), 50, TimeUnit.MILLISECONDS)) {
+          if (p.tryEnqueueFrame(Command.KADEMLIA_STORE, body, 50, TimeUnit.MILLISECONDS)) {
             peers.put(p, ASKED);
             askedPeers++;
 

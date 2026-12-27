@@ -286,6 +286,14 @@ public final class OhForwarder {
   }
 
   /**
+   * Whether a packet can go through this peer: on protocol 23 a peer with a node in the graph, on
+   * protocol 24 a node with a link.
+   */
+  static boolean isForwardable(ServerContext serverContext, Peer peer) {
+    return serverContext.isProtocol24() ? peer.isAttachedNodeV24() : peer.hasNode();
+  }
+
+  /**
    * Selects the next peer toward {@code targetNodeId}: the target itself if directly connected,
    * otherwise the cheapest next hop in the weighted node graph, otherwise the greedy Kademlia step
    * (only if it makes strict forward progress). Shared by the MS02b OH forwarding and the MS04
@@ -317,7 +325,10 @@ public final class OhForwarder {
                 .thenComparing(peer -> peer.getKademliaId().getBytes(), Arrays::compareUnsigned));
     for (Peer p : peerList.snapshot()) {
       // same candidate filter as garlic routing: connected full nodes with known node id
-      if (p.getNodeId() == null || !p.isConnected() || !p.hasNode() || p.isLightClient()) {
+      if (p.getNodeId() == null
+          || !p.isConnected()
+          || !isForwardable(serverContext, p)
+          || p.isLightClient()) {
         continue;
       }
       candidates.add(p);
@@ -366,8 +377,12 @@ public final class OhForwarder {
     // No graph route — greedy Kademlia fallback: next hop must be strictly closer to the target
     // than we are (forward progress). Loop protection is the caller's job: the hop limit for the
     // MS02b OH forwarding, the packet_id dedup for Flaschenpost v2 routing.
+    KademliaId own = serverContext.getOwnNodeId();
+    if (own == null) {
+      return null; // no identity yet: nothing can be closer than we are
+    }
     Peer nearest = candidates.first();
-    int ourDistance = targetNodeId.getDistance(serverContext.getOwnNodeId());
+    int ourDistance = targetNodeId.getDistance(own);
     int nearestDistance = targetNodeId.getDistance(nearest.getKademliaId());
     if (nearestDistance < ourDistance) {
       return nearest;

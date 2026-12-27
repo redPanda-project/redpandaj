@@ -106,6 +106,10 @@ public class KademliaSearchJob extends Job {
         continue;
       }
 
+      if (serverContext.isProtocol24() && !p.isAttachedNodeV24()) {
+        continue;
+      }
+
       peers.put(p, NONE);
     }
   }
