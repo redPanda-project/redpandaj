@@ -293,7 +293,7 @@ class InboundCommandProcessorTest {
       if (p.getPort() == 44444) {
         found = true;
         assertArrayEquals(
-            knownNodeId.getEncryptionPubKey().getEncoded(),
+            java.util.Arrays.copyOfRange(knownNodeId.exportPublic(), 32, 64),
             p.getEncryptionPublicKey().toByteArray());
       }
     }

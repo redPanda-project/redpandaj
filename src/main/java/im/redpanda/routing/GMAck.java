@@ -1,6 +1,6 @@
 package im.redpanda.routing;
 
-import im.redpanda.core.Server;
+import im.redpanda.identity.crypt.SecureRandoms;
 import java.nio.ByteBuffer;
 
 public class GMAck extends GMContent {
@@ -12,17 +12,10 @@ public class GMAck extends GMContent {
   }
 
   public GMAck() {
-    this.ackid = Server.secureRandom.nextInt();
+    this.ackid = SecureRandoms.nextInt();
   }
 
   public GMAck(byte[] contentToParse) {
-
-    //        ByteBuffer buffer = ByteBuffer.wrap(contentToParse);
-    //
-    //        byte[] content = new byte[4];
-    //
-    //        buffer.get(content);
-
     setContent(contentToParse);
   }
 
@@ -58,13 +51,6 @@ public class GMAck extends GMContent {
   public GMType getGMType() {
     return GMType.ACK;
   }
-
-  //    @Override
-  //    public GMContent fromContent(byte[] bytes) {
-  //        ByteBuffer wrap = ByteBuffer.wrap(bytes);
-  //        int ackId = wrap.getInt();
-  //        return new GMAck(ackId);
-  //    }
 
   public int getAckid() {
     return ackid;

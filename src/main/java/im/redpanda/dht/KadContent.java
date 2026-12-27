@@ -106,10 +106,6 @@ public class KadContent {
     return timestamp;
   }
 
-  public void setTimestamp(long timestamp) {
-    this.timestamp = timestamp;
-  }
-
   public byte[] getContent() {
     return content;
   }

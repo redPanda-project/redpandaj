@@ -6,7 +6,6 @@ import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.mailbox.OhDht;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.Security;
 import java.util.List;
 
 /**
@@ -41,10 +40,6 @@ import java.util.List;
  * the T43 spec decisions).
  */
 public final class ChannelDht {
-
-  static {
-    Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
-  }
 
   /**
    * Domain separation tag: rendezvous record keys live in their own namespace, distinct from node

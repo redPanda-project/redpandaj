@@ -79,7 +79,8 @@ public class JobScheduler extends ScheduledThreadPoolExecutor {
    * whose periods are multiples of each other collide only for the width of the race window instead
    * of always.
    *
-   * <p>Not {@link java.security.SecureRandom}: this is scheduling noise, nothing here is a secret.
+   * <p>Not cryptographic randomness ({@code identity.crypt.SecureRandoms}): this is scheduling
+   * noise, nothing here is a secret.
    */
   static long initialDelayWithJitter(long period) {
     long span = period / INITIAL_DELAY_JITTER_DIVISOR;
@@ -97,6 +98,11 @@ public class JobScheduler extends ScheduledThreadPoolExecutor {
 
   @Override
   protected void terminated() {}
+
+  /** Runs {@code command} once, on the threads of the jobs, after the delay. */
+  public static void runLater(Runnable command, long delayInMS) {
+    jobScheduler.schedule(command, delayInMS, TimeUnit.MILLISECONDS);
+  }
 
   public static void runNow(Runnable command) {
     jobScheduler.execute(command);

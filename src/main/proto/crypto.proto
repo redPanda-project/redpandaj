@@ -1,0 +1,302 @@
+syntax = "proto3";
+
+package im.redpanda.crypto.proto;
+
+option java_package = "im.redpanda.crypto.proto";
+option java_multiple_files = true;
+option java_outer_classname = "CryptoProto";
+
+// Identity anchor and key bundle (SPEC-crypto-agility §3.2). Ids are unsigned 16-bit values: a parsed value
+// above 0xFFFF is rejected. Parsing keeps only the low 32 bits of a longer varint in a uint32 field,
+// so 0x1_0000_0181 on the wire reads as 0x0181.
+
+message TypedKey {
+  uint32 alg_id = 1;
+  bytes key = 2;
+}
+
+// The operational keys of one identity. Signatures cover the exact serialized bytes of this
+// message, so a receiver verifies the bytes it got and never a re-serialization.
+message KeyBundle {
+  bytes identity_tlv = 1;  // anchor keys, §3.1, exact bytes
+  bytes pow_nonce = 2;     // 8 bytes
+  // Strictly increasing per identity; 1 .. 2^63-1.
+  uint64 seq = 3;
+  // Unix seconds, 1 .. 2^63-1; receivers reject an expired bundle.
+  uint64 not_after = 4;
+  // Operational signature set, strictly ascending by alg_id.
+  repeated TypedKey sig_keys = 5;
+  // Static KEM/DH keys, one per alg_id, strictly ascending by alg_id.
+  repeated TypedKey kem_keys = 6;
+  // ONION suites this node accepts, preference order.
+  repeated uint32 suites = 7;
+  // For signed, rotating onion key entries. Receivers ignore unknown fields; the signature covers
+  // the exact bytes, unknown fields included.
+  reserved 8;
+}
+
+message Signature {
+  uint32 alg_id = 1;
+  bytes sig = 2;
+}
+
+// A composite signature: strictly ascending by alg_id, one entry per signing key.
+message SignatureBlock {
+  repeated Signature sigs = 1;
+}
+
+message SignedKeyBundle {
+  // Serialized KeyBundle; the signed bytes, context "key bundle" under "rp-sig-v1".
+  bytes bundle = 1;
+  SignatureBlock anchor_sigs = 2;  // one per anchor key
+}
+
+// Crypto policy (SPEC-crypto-agility §6.1).
+
+// A state this build does not know counts as FORBIDDEN. Generated readers report it differently per
+// language: as unrecognized, or as an unknown field 2 of the SuiteRule next to the default or an
+// earlier value. Any unknown field 2 means FORBIDDEN; the receiver has to tell this apart itself.
+// A missing state is EXPERIMENTAL.
+enum SuiteState {
+  EXPERIMENTAL = 0;
+  ACTIVE = 1;
+  PREFERRED = 2;
+  SUNSET = 3;
+  FORBIDDEN = 4;
+}
+
+message SuiteRule {
+  uint32 suite_id = 1;
+  SuiteState state = 2;
+  // A hint for logs and UI only.
+  uint64 sunset_hint = 3;
+}
+
+// One accepted operational signature set.
+message SigSet {
+  repeated uint32 alg_ids = 1;
+}
+
+message CryptoPolicy {
+  // Inside the signed bytes.
+  uint32 root_profile = 1;
+  // Strictly increasing; 1 .. 2^63-1.
+  uint64 epoch = 2;
+  // Unix seconds, information only.
+  uint64 issued_at = 3;
+  // All layers; order = preference within a layer.
+  repeated SuiteRule rules = 4;
+  // Preference order.
+  repeated SigSet node_sig_sets = 5;
+}
+
+message SignedPolicy {
+  // Serialized CryptoPolicy. Signed are the ASCII bytes "rp-policy-v1" followed by the exact bytes
+  // of this field.
+  bytes policy = 1;
+  repeated Signature root_sigs = 2;  // strictly ascending by alg_id
+}
+
+// Protocol 24 handshake (SPEC-crypto-agility §4.2). Each message is the body of one frame
+// u8(type) || u32(length) || body; the type bytes are in the wire registry. Suite ids are unsigned
+// 16-bit values. A receiver ignores unknown fields; the transcript covers the bytes as received.
+// A value that breaks one of the rules below closes the connection.
+//
+// The transcript holds the handshake frames in the order of the message flow. Four are never part of
+// it: PolicyOffer, Alert, NeedBundle and the Identity that answers a NeedBundle. PolicyOffer and
+// Alert are plaintext and use no number of a record counter. NeedBundle and the Identity that answers
+// it are encrypted with the sender's handshake key and take the next number of its counter, also
+// after the sender's Finished.
+//
+// The rules apply to the values after protobuf parsing:
+//   - a uint32 field keeps the low 32 bits of a longer varint;
+//   - an empty bytes field counts as not set;
+//   - of a scalar (number, bool, bytes) field that occurs more than once, the last occurrence wins;
+//     a message field that occurs more than once is merged, so its repeated entries add up;
+//   - repeated numbers are read packed, unpacked or mixed, in the order of occurrence;
+//   - a bytes or message field with another wire type, and a number with a fixed-width wire type,
+//     are unknown fields; what a single number or bool sent length-delimited does is not defined
+//     between implementations.
+// Senders write canonical encodings: each field at most once, a singular number or bool with the
+// value 0 and an empty bytes field left out, repeated numbers packed, shortest varints. retry is 0
+// or 1; what another value does is not defined between implementations.
+
+message ClientHello {
+  uint32 client_type = 1;  // 0 = node, 1 = light client
+  // Offered LINK suites in preference order: 1 .. 16 entries, no duplicates.
+  repeated uint32 suites = 2;
+  uint64 policy_epoch = 3;  // 1 .. 2^63-1
+  bytes nonce = 4;          // 32 bytes
+  // Equals suites[0], except in the second ClientHello after a retry: there it is the
+  // selected_suite of that retry, and kem_public is a newly generated key for it (the node does not
+  // check that it differs from the first one). Every other field is as in the first ClientHello; the
+  // offer is never reordered or shortened.
+  uint32 share_suite = 5;
+  bytes kem_public = 6;     // ephemeral (hybrid) KEM public key of share_suite
+  uint32 listen_port = 7;   // 0 .. 65535
+}
+
+// Retry (retry = true), at most one: the node selects by its own preference, and selected_suite is
+// offered, is not the share_suite of the ClientHello and is listed in suites. The dialer answers
+// with a second ClientHello; the final ServerHello has retry = false and repeats selected_suite,
+// suites and policy_epoch of the retry. Its nonce is drawn anew; the dialer does not compare it
+// with the nonce of the retry. The transcript of such a handshake starts with
+// H(first ClientHello frame, type and length included) as bare hash bytes, H being the hash of
+// selected_suite, followed by the retry ServerHello, the second ClientHello and the final
+// ServerHello as framed bytes.
+message ServerHello {
+  uint32 selected_suite = 1;  // offered; without retry it is share_suite and listed in suites
+  // Everything the node would accept, preference order: 1 .. 16 entries, no duplicates.
+  repeated uint32 suites = 2;
+  uint64 policy_epoch = 3;    // 1 .. 2^63-1
+  bytes nonce = 4;            // 32 bytes
+  bytes kem_ciphertext = 5;   // exactly the ciphertext length of selected_suite; empty in a retry
+  bool retry = 6;
+}
+
+// Brings the policy of one side to the other. "Higher epoch" always compares the policy_epoch of the
+// two hellos, not what a side holds by now. signed_policy is the policy the sender held when the
+// handshake began.
+//
+// Sending, at most once: the side whose hello named the higher epoch sends it. The node sends it
+// right after the final ServerHello. The dialer sends it as its next frame once it has read the
+// final ServerHello. Nobody sends it after a retry ServerHello. The only other case is the dialer's
+// answer to an Alert (see Alert).
+//
+// Receiving, at most once: from the final ServerHello until the receiver has accepted the sender's
+// Finished, and only if the sender's hello named the higher epoch. After its Alert the node takes
+// it if the epoch of the ClientHello is higher than that of the node's policy. A PolicyOffer at any
+// other time closes the connection.
+//
+// The receiver applies it like any policy, before it judges the suite and the peer's signature set.
+// It judges both before it completes the handshake and closes if the policy then in force does not
+// accept them. After an Alert every PolicyOffer ends the connection (see Alert). Otherwise the offer
+// itself closes the connection only in these cases:
+//   - the message is not valid protobuf, or signed_policy is malformed;
+//   - a signature is wrong, or the signatures do not have the shape of the root profile;
+//   - the policy is refused for its age (its epoch is below that of the receiver's policy, or below
+//     the lowest epoch the receiver accepts) and its epoch is also below the policy_epoch of the
+//     sender's hello.
+// Signatures are judged only for a policy the receiver would otherwise apply, so not for one refused
+// for its age, one for another root profile or the one in force. Of another policy with the epoch of
+// the one in force, which is never applied, a receiver may judge the Ed25519 signature alone. Every
+// other outcome goes on under the receiver's own policy, for example: the receiver has this policy
+// already, it is for another root profile, it exceeds a size limit of policies, or it cannot be
+// stored.
+// The lowest accepted epoch is checked before the root profile: a policy below it counts as refused
+// for its age, here and after an Alert, whatever its root profile is.
+message PolicyOffer {
+  bytes signed_policy = 1;  // a serialized SignedPolicy; self-authenticating, sent in plaintext
+}
+
+// Exactly one of the two fields is set.
+message Identity {
+  bytes signed_key_bundle = 1;  // a serialized SignedKeyBundle, only as the answer to NeedBundle
+  bytes key_bundle_ref = 2;     // 32-byte fingerprint || u64 seq (big-endian, 1 .. 2^63-1)
+}
+
+// Answer to a ref the receiver cannot resolve, at most once. Its body is empty.
+message NeedBundle {}
+
+message Verify {
+  SignatureBlock transcript_sig = 1;
+}
+
+message Finished {
+  bytes mac = 1;  // as long as the hash of the suite
+}
+
+// Plaintext. Only the node sends it, only in answer to the first ClientHello. The dialer accepts it
+// only before any ServerHello, so never after a retry. Code 1 means that there is no common suite;
+// signed_policy is then the policy the node held when the handshake began, a serialized
+// SignedPolicy. On any other code the dialer closes and ignores signed_policy.
+//
+// On code 1 the dialer verifies signed_policy like any policy and applies it if it is newer. Then it
+// closes and dials again the normal way. The one exception is a node that is behind, which is the
+// case only if both hold: the dialer refused the policy for its age (its epoch is below that of the
+// dialer's policy, or below the lowest epoch the dialer accepts), and its epoch is below the
+// policy_epoch of the dialer's own ClientHello. Then the dialer sends its PolicyOffer and waits for
+// the node to close.
+//
+// An Alert is not authenticated: without a valid newer policy it changes nothing the dialer stores
+// and sets no lasting penalty.
+//
+// After its Alert the node closes once it has read and applied a PolicyOffer it may take (see
+// PolicyOffer). Otherwise the dialer or the handshake deadline ends the connection.
+message Alert {
+  uint32 code = 1;
+  bytes signed_policy = 2;
+}
+
+// Protocol 24 services (SPEC-crypto-agility §3.2, §4.3, §6.3), sent after the handshake. Each
+// message is the body of one frame of the type of the same name; type bytes, limits and directions
+// are in the wire registry. POLICY_REQUEST has an empty body and no message.
+//
+// Values are read by the rules above ClientHello; a varint of more than 10 bytes makes a message
+// malformed. A body that is not valid protobuf or breaks one of the rules below is skipped and
+// counted; it does not close the connection. The one exception is a delivered policy that is at
+// fault, see PolicyAnswer.
+//
+// All times and counts below are per connection and per direction.
+
+// Asks for the key bundle of one identity. A node sends it to a node, a light client to a node.
+// A request is open until its answer arrives, for 10 s at most. A requester has at most 4 requests
+// open on a connection, and one per fingerprint. The receiver answers every well-formed request
+// with one KeyBundleAnswer; a malformed one is skipped and gets none.
+message KeyBundleRequest {
+  bytes fingerprint = 1;  // 32 bytes
+}
+
+// A node sends it in answer to a KeyBundleRequest. It is valid only to an open request on the same
+// connection and only with exactly the fingerprint of that request; any other answer, one after the
+// 10 s included, is skipped. The receiver verifies the bundle like any other (SPEC §3.2): the
+// sender only carries it. A node hands out at most bundleFetchesPerConnectionAndDay (crypto
+// registry) bundles on a connection within a day and answers empty above that. A day is a period of
+// 24 h counted from the establishment of the connection; the count starts again with each period.
+// An empty answer does not count.
+message KeyBundleAnswer {
+  bytes fingerprint = 1;  // 32 bytes, as in the request
+  // A serialized SignedKeyBundle of this fingerprint. Empty: the sender does not have it or does
+  // not hand it out now; the requester may ask elsewhere.
+  bytes signed_key_bundle = 2;
+}
+
+// Either side sends it, light clients included, whenever its policy in effect changes, once per
+// epoch, on every finished connection, also if the other side has already named that epoch: this is
+// how the side that delivered the policy learns that it is applied. It also sends it after the
+// handshake if its policy changed during the handshake or its epoch is above the one in the other
+// side's hello. It is a claim and changes nothing by itself. A receiver with a lower epoch sends
+// POLICY_REQUEST, as does one that got no PolicyOffer from a side whose hello named a higher epoch
+// (SPEC §4.3).
+//
+// At most one request is open on a connection. It is made for the highest epoch the other side has
+// named when it is sent (hello or PolicyAnnounce) and is open until its answer arrives, for 15 s at
+// most. A try is unsuccessful if no answer arrives in that time, if the delivered policy is for
+// another root profile, exceeds a size limit or cannot be stored, or if it leaves the requester's
+// epoch unchanged while nothing higher has been announced. After an unsuccessful try the requester
+// waits 65 s before it asks again on this connection, and then asks while the other side's epoch is
+// above its own. After any other answer it compares the epochs again at once: a higher one may have
+// been announced meanwhile.
+message PolicyAnnounce {
+  uint64 epoch = 1;  // 1 .. 2^63-1
+}
+
+// Either side sends it in answer to POLICY_REQUEST, only if its epoch is above the policy_epoch of
+// the requester's hello, and does not answer otherwise. It delivers a higher epoch than its last
+// PolicyAnswer on the connection at once; the same epoch again no sooner than 60 s after the last
+// delivery of it and at most 5 times in all on a connection (a PolicyOffer of the handshake does not
+// count). A request it does not answer for these reasons is ignored.
+//
+// It is valid only to an open request on the same connection; a late or unrequested answer is
+// skipped. The receiver applies it like any policy (SPEC §6.2). Exception to the rule above on
+// skipping: the receiver closes the connection and penalizes the sender, in memory only (SPEC §4.3,
+// §6.3), if
+//   - the delivered policy's epoch is below the one the request was made for, also if the receiver
+//     has that policy already: an honest sender's epoch never falls within a connection; or
+//   - signed_policy is malformed, or its signatures are wrong or do not have the shape of the root
+//     profile, as judged for a PolicyOffer.
+// Neither applies, whatever epoch the policy states, if it is for another root profile, exceeds a
+// size limit, cannot be stored or is superseded by a policy the receiver took meanwhile.
+message PolicyAnswer {
+  bytes signed_policy = 1;  // a serialized SignedPolicy
+}

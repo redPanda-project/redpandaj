@@ -14,7 +14,7 @@ class ProtocolStep03ExceptionHandlingDocsTest {
     String text = Files.readString(doc);
     assertTrue(text.contains("Title: Exception Handling Adjustments in Crypto"));
     assertTrue(text.contains("Removed ShortBufferException"));
-    assertTrue(text.contains("AEADBadTagException"));
+    assertTrue(text.contains("AeadAuthenticationException"));
     assertTrue(text.contains("PeerProtocolException"));
   }
 }

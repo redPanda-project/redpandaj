@@ -3,6 +3,7 @@ package im.redpanda.mailbox;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import java.time.Duration;
 import java.util.List;
@@ -61,7 +62,8 @@ public class OhAnnounceJob extends Job {
   @Override
   public void work() {
     // symmetric jitter: 30 min ± 5 min
-    setReRunDelay(BASE_PERIOD_MS - PERIOD_JITTER_MS + rand.nextLong(2 * PERIOD_JITTER_MS + 1));
+    setReRunDelay(
+        BASE_PERIOD_MS - PERIOD_JITTER_MS + SecureRandoms.nextLong(2 * PERIOD_JITTER_MS + 1));
 
     OutboundStore outboundStore = serverContext.getOutboundStore();
     if (outboundStore == null) {
@@ -107,7 +109,7 @@ public class OhAnnounceJob extends Job {
     SingleAnnounceJob(ServerContext serverContext, OhId ohId, long maxStaggerMs) {
       // sample the randomized delay first, then hand it to the primary constructor (super(...)
       // must be the first statement, so the sampling cannot live inline below)
-      this(serverContext, ohId, maxStaggerMs, rand.nextLong(maxStaggerMs + 1));
+      this(serverContext, ohId, maxStaggerMs, SecureRandoms.nextLong(maxStaggerMs + 1));
     }
 
     /** Visible for testing: constructs the job with an explicit (already sampled) delay. */

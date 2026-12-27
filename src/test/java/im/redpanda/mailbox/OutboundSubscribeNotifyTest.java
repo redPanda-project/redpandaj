@@ -26,16 +26,12 @@ import org.junit.jupiter.api.Test;
 class OutboundSubscribeNotifyTest {
 
   private OutboundService service;
-  private OutboundHandleStore handleStore;
-  private OutboundMailboxStore mailboxStore;
   private Peer peer;
   private NodeId clientNode;
 
   @BeforeEach
   void setUp() {
     OutboundStore store = OutboundStore.inMemory();
-    handleStore = store.handles();
-    mailboxStore = store.mailbox();
     service = new OutboundService(store);
 
     peer = newConnectedPeer(12345);

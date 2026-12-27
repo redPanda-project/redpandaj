@@ -6,8 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import im.redpanda.core.Command;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
-import im.redpanda.identity.crypt.CryptoUtils;
+import im.redpanda.testutil.ReferenceCrypto;
 import im.redpanda.testutil.TestNodeProcess;
 import im.redpanda.transport.GcmFramedStreams;
 import im.redpanda.transport.PeerInHandshake;
@@ -302,7 +303,10 @@ public class HandshakeVersionsE2EIT {
   }
 
   /** Protocol v23: Ed25519/X25519 identity, ephemeral X25519, HKDF, framed AES-256-GCM. */
-  private static final class V23Client extends LightClientBase {
+  static final class V23Client extends LightClientBase {
+    /** The node's 64-byte public key export, as sent in the handshake. */
+    byte[] nodePublicKey;
+
     private GcmFramedStreams streams;
     private final ByteBuffer decrypted = ByteBuffer.allocate(64 * 1024);
 
@@ -345,7 +349,7 @@ public class HandshakeVersionsE2EIT {
       X25519PrivateKeyParameters ephemeral = new X25519PrivateKeyParameters(RANDOM);
       byte[] shared;
       try {
-        shared = CryptoUtils.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
+        shared = ReferenceCrypto.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
       } catch (InvalidKeyException e) {
         // the node under test always sends an honestly generated ephemeral key
         throw new IOException("node sent a degenerate ephemeral X25519 key", e);
@@ -355,10 +359,10 @@ public class HandshakeVersionsE2EIT {
       byte[] minKey = Arrays.compareUnsigned(ourVerify, nodeVerify) <= 0 ? ourVerify : nodeVerify;
       byte[] maxKey = minKey == ourVerify ? nodeVerify : ourVerify;
       byte[] clientKey =
-          CryptoUtils.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
+          ReferenceCrypto.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
       byte[] serverKey =
-          CryptoUtils.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
-      streams = new GcmFramedStreams(clientKey, serverKey);
+          ReferenceCrypto.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
+      streams = new GcmFramedStreams(Protocol23Suites.link().aead(), clientKey, serverKey);
 
       // now build ACTIVATE_ENCRYPTION(+ our ephemeral key) and our first encrypted frame
       // (PING, counter 0) back to back in one buffer and write them in a single write() call.
@@ -367,7 +371,8 @@ public class HandshakeVersionsE2EIT {
       activate.put(ephemeral.generatePublicKey().getEncoded());
       activate.flip();
 
-      ByteBuffer firstFrame = ByteBuffer.allocate(1 + GcmFramedStreams.FRAME_OVERHEAD);
+      ByteBuffer firstFrame =
+          ByteBuffer.allocate(1 + GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()));
       streams.encrypt(ByteBuffer.wrap(new byte[] {Command.PING}), firstFrame);
       firstFrame.flip();
 
@@ -385,7 +390,7 @@ public class HandshakeVersionsE2EIT {
       out.write(new byte[] {Command.REQUEST_PUBLIC_KEY});
       out.flush();
       readPlaintextCommandAnswering(identity.exportPublic(), Command.SEND_PUBLIC_KEY);
-      byte[] nodePublicKey = readFully(NodeId.PUBLIC_KEYLEN);
+      nodePublicKey = readFully(NodeId.PUBLIC_KEYLEN);
 
       // exchange ephemeral X25519 keys
       pause();
@@ -402,7 +407,7 @@ public class HandshakeVersionsE2EIT {
       // key schedule (we initiated the connection -> client role)
       byte[] shared;
       try {
-        shared = CryptoUtils.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
+        shared = ReferenceCrypto.x25519(ephemeral, new X25519PublicKeyParameters(nodeEphemeral, 0));
       } catch (InvalidKeyException e) {
         // the node under test always sends an honestly generated ephemeral key
         throw new IOException("node sent a degenerate ephemeral X25519 key", e);
@@ -412,14 +417,18 @@ public class HandshakeVersionsE2EIT {
       byte[] minKey = Arrays.compareUnsigned(ourVerify, nodeVerify) <= 0 ? ourVerify : nodeVerify;
       byte[] maxKey = minKey == ourVerify ? nodeVerify : ourVerify;
       byte[] clientKey =
-          CryptoUtils.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
+          ReferenceCrypto.hkdfSha256(shared, minKey, PeerInHandshake.HKDF_INFO_TCP_CLIENT, 32);
       byte[] serverKey =
-          CryptoUtils.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
-      streams = new GcmFramedStreams(clientKey, serverKey);
+          ReferenceCrypto.hkdfSha256(shared, maxKey, PeerInHandshake.HKDF_INFO_TCP_SERVER, 32);
+      streams = new GcmFramedStreams(Protocol23Suites.link().aead(), clientKey, serverKey);
     }
 
     byte readEncryptedCommand() throws Exception {
-      while (decrypted.position() == 0) {
+      return readEncrypted(1)[0];
+    }
+
+    byte[] readEncrypted(int n) throws Exception {
+      while (decrypted.position() < n) {
         byte[] chunk = new byte[4096];
         int read = in.read(chunk);
         if (read == -1) {
@@ -427,21 +436,26 @@ public class HandshakeVersionsE2EIT {
         }
         streams.decrypt(ByteBuffer.wrap(chunk, 0, read), decrypted);
       }
+      byte[] bytes = new byte[n];
       decrypted.flip();
-      byte command = decrypted.get();
+      decrypted.get(bytes);
       decrypted.compact();
-      return command;
+      return bytes;
     }
 
     void sendEncrypted(byte[] plaintext) throws IOException {
-      ByteBuffer frame = ByteBuffer.allocate(plaintext.length + GcmFramedStreams.FRAME_OVERHEAD);
+      ByteBuffer frame =
+          ByteBuffer.allocate(
+              plaintext.length + GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()));
       streams.encrypt(ByteBuffer.wrap(plaintext), frame);
       out.write(frame.array(), 0, frame.position());
       out.flush();
     }
 
     void sendTamperedFrame(byte[] plaintext) throws IOException {
-      ByteBuffer frame = ByteBuffer.allocate(plaintext.length + GcmFramedStreams.FRAME_OVERHEAD);
+      ByteBuffer frame =
+          ByteBuffer.allocate(
+              plaintext.length + GcmFramedStreams.frameOverhead(Protocol23Suites.link().aead()));
       streams.encrypt(ByteBuffer.wrap(plaintext), frame);
       byte[] bytes = Arrays.copyOf(frame.array(), frame.position());
       bytes[bytes.length - 1] ^= 0x01; // flip one bit in the GCM tag

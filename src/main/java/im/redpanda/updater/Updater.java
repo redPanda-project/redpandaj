@@ -13,7 +13,6 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.Security;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -38,10 +37,6 @@ public class Updater {
    */
   public static final String PUBLIC_SIGNING_KEY_OF_CORE_DEVELOPERS =
       "pSX1GUpVfPuNUPvC5LZZQtRyt1f8xk9JvnYeWocXtVEgeXNwK3VPQe626HmA45af9zipa47W5gu26wnJT19FMaQ";
-
-  static {
-    Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
-  }
 
   /**
    * Lazily-decoded, cached updater public key. {@code null} both before the first lookup and after

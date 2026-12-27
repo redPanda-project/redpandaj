@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -79,7 +80,7 @@ class ReadConnectionHandlerExceptionTest {
     // by its own send stream (loopback test trick, see PeerTest /
     // ReadConnectionOwnershipHandoffTest).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
     return peer;
   }
 

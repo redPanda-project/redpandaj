@@ -68,19 +68,6 @@ public final class OhForwarder {
   private OhForwarder() {}
 
   /**
-   * Forwards a deposit for a non-local OH toward its host node. Resolution result and routing
-   * happen asynchronously (the DHT lookup is randomized-delayed against profiling).
-   *
-   * @param hopCount the hop count the packet arrived with
-   * @return {@code true} if forwarding was initiated (hop budget available), {@code false} if the
-   *     packet was dropped at the hop limit
-   */
-  public static boolean forward(
-      ServerContext serverContext, OhId ohId, byte[] content, int hopCount) {
-    return forward(serverContext, ohId, content, hopCount, null);
-  }
-
-  /**
    * Forwards a deposit for a non-local OH toward its host node, preserving an MS05 reverse-garlic
    * session tag (or {@code null}/empty for untagged deposits). Resolution result and routing happen
    * asynchronously (the DHT lookup is randomized-delayed against profiling).

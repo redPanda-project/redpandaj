@@ -1,14 +1,11 @@
 package im.redpanda.ops;
 
 import im.redpanda.core.ServerContext;
-import java.security.SecureRandom;
 import java.util.concurrent.ScheduledFuture;
 
 public abstract class Job implements Runnable {
 
   // public static final long RERUNTIME = 500L;
-  public static final SecureRandom rand = new SecureRandom();
-
   protected ServerContext serverContext;
 
   private long reRunDelay = 500L; // default value

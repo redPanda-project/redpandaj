@@ -1,10 +1,9 @@
 package im.redpanda.transport;
 
-import im.redpanda.core.Server;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
-import im.redpanda.ops.Settings;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -93,9 +92,6 @@ public class PeerList {
    */
   private final HashMap<String, Peer> peerlistIpPort = new HashMap<>();
 
-  /** Blacklist of ips via HashMap */
-  private final HashMap<String, Peer> blacklistIp = new HashMap<>();
-
   /**
    * We store each Peer in a ArrayList to obtain a sorted list of Peers where the good peers are on
    * top
@@ -103,10 +99,6 @@ public class PeerList {
   private final ArrayList<Peer> peerArrayList = new ArrayList<>();
 
   private final ReadWriteLock readWriteLock = new ReentrantReadWriteLock();
-
-  public PeerList() {
-    initBlacklist();
-  }
 
   /**
    * Adds a Peer to the Peerlist by handling all Hashmaps and the Arraylist. Acquires locks.
@@ -244,7 +236,7 @@ public class PeerList {
         // ip/port/identity triple). Exactly one of the two objects may keep the address, otherwise
         // the outbound thread has two dial candidates for one socket; which one depends on who can
         // actually be reached there:
-        if (oldPeer.isConnected() || oldPeer.isConnecting) {
+        if (oldPeer.isConnected() || oldPeer.isConnecting || oldPeer.linkV24 != null) {
           // We are talking to the old identity at this address right now, or a dial to it is in
           // flight, so the claim is wrong or stale. Register the newcomer without connection
           // details — this class explicitly allows peers without them — instead of letting anyone
@@ -560,6 +552,20 @@ public class PeerList {
   }
 
   /**
+   * Set while the peers of the last run are still to be restored; the list is not persisted then,
+   * see {@link Saver#savePeers(PeerList)}.
+   */
+  private volatile boolean restorePending;
+
+  public void setRestorePending(boolean restorePending) {
+    this.restorePending = restorePending;
+  }
+
+  public boolean isRestorePending() {
+    return restorePending;
+  }
+
+  /**
    * A copy of the peer list, taken under the read lock.
    *
    * <p>This is the only way out of this class for the whole list, and it replaces {@code
@@ -735,7 +741,7 @@ public class PeerList {
       // lets get a random x percent peer
       int max = (int) Math.ceil(size * upperPercent);
 
-      int i = Server.secureRandom.nextInt(max);
+      int i = SecureRandoms.nextInt(max);
 
       return peerArrayList.get(i);
     } finally {
@@ -770,15 +776,5 @@ public class PeerList {
     } finally {
       readWriteLock.writeLock().unlock();
     }
-  }
-
-  private void initBlacklist() {
-    for (String ip : Settings.blacklistIps) {
-      blacklistIp.put(ip, null);
-    }
-  }
-
-  public boolean isBlacklisted(String ip) {
-    return blacklistIp.containsKey(ip);
   }
 }

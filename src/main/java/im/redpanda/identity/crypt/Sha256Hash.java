@@ -21,7 +21,6 @@ import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import org.bouncycastle.util.encoders.Hex;
 
 /**
  * A Sha256Hash just wraps a byte[] so that equals and hashcode work correctly, allowing it to be
@@ -39,10 +38,15 @@ public class Sha256Hash {
     this.bytes = rawHashBytes;
   }
 
-  /** Creates a Sha256Hash by decoding the given hex string. It must be 64 characters long. */
+  /**
+   * Creates a Sha256Hash by decoding the given hex string. It must be 64 characters long.
+   *
+   * @throws IllegalArgumentException if the string is not 64 characters long
+   * @throws IllegalStateException if the string is not hex, see {@link Utils#decodeHex(String)}
+   */
   public Sha256Hash(String hexString) {
     checkArgument(hexString.length() == 64);
-    this.bytes = Hex.decode(hexString);
+    this.bytes = Utils.decodeHex(hexString);
   }
 
   /** Calculates the (one-time) hash of contents and returns it as a new wrapped hash. */

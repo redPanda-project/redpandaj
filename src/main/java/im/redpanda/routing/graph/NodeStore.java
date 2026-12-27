@@ -3,16 +3,19 @@ package im.redpanda.routing.graph;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
 import im.redpanda.transport.Peer;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,6 +30,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jgrapht.graph.DefaultDirectedWeightedGraph;
 import org.mapdb.DB;
+import org.mapdb.DBException;
 import org.mapdb.DBMaker;
 import org.mapdb.HTreeMap;
 
@@ -55,6 +59,18 @@ public class NodeStore {
   private final ScheduledExecutorService threadPool = Executors.newScheduledThreadPool(2);
 
   /**
+   * Upper bound for the executor wait of {@link #close()}; an eviction pass normally takes
+   * microseconds.
+   */
+  private static final long EXPIRY_EXECUTOR_STOP_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+  /** How long {@link #saveAndClose(long)} waits for the expiry executor before it copies. */
+  private static final long EXPIRY_WAIT_BEFORE_COPY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+  /** Kept back from the deadline of {@link #saveAndClose(long)} for closing the tiers. */
+  private static final long CLOSE_RESERVE_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+  /**
    * These sizes are upper limits of the different dbs, the main eviction should be done via a
    * timeout after a get operation since the eviction by size is random.
    */
@@ -73,7 +89,6 @@ public class NodeStore {
   private DefaultDirectedWeightedGraph<Node, NodeEdge> nodeGraph;
   private long lastTimeEdgeAdded = 0;
   private final ServerContext serverContext;
-  private final SecureRandom random = new SecureRandom();
 
   /**
    * Guards {@link #nodeGraph}. Not final: a store built to replace a broken one takes over the lock
@@ -84,9 +99,7 @@ public class NodeStore {
   /**
    * Serializes {@link #saveToDisk()} against {@link #close()}.
    *
-   * <p>Both run on the job pool, and by construction at the same instant: {@code ServerRestartJob}
-   * ticks hourly and {@code SaveJobs} every 15 minutes, both counted from process start, so every
-   * restart tick is also a save tick. {@code Server.shutdown()} then closed the tiers while the
+   * <p>Both run on the job pool and can meet. {@code Server.shutdown()} closed the tiers while the
    * save was still inside {@code clearWithExpire()}; MapDB threw {@code IllegalAccessError: Store
    * was closed}, and the recovery path below read that as a corrupt cache — deleted the file and
    * rebuilt the store a moment before the JVM exited (REDPANDAJ-2EZ, testnet node1 restart
@@ -108,9 +121,10 @@ public class NodeStore {
   private final AtomicBoolean reportedNoLiveStore = new AtomicBoolean();
 
   /**
-   * Test seam: runs between the flush steps of {@link #saveToDiskLocked()}, i.e. while the save
-   * holds {@link #lifecycleLock}. Null outside tests. Lets {@code NodeStoreShutdownRaceTest} park a
-   * close() on the lock deterministically instead of hoping a sleep lines up.
+   * Test seam: runs between the steps of {@link #flush()} and of {@link #copyToDisk()}, i.e. while
+   * the save holds {@link #lifecycleLock}. Null outside tests. Lets {@code
+   * NodeStoreShutdownRaceTest} park a close() on the lock deterministically instead of hoping a
+   * sleep lines up.
    */
   static volatile Runnable betweenFlushStepsForTest;
 
@@ -119,8 +133,88 @@ public class NodeStore {
     nodeGraph = new DefaultDirectedWeightedGraph<>(NodeEdge.class);
   }
 
+  /**
+   * A cache file whose content cannot be opened, as a power cut or a full disk can leave it, is
+   * taken out of the way and replaced by an empty one: the cache is rebuilt from the network. Any
+   * other failure is thrown to the caller and leaves the file alone. See {@link #damageOf}.
+   */
   public static NodeStore buildWithDiskCache(ServerContext serverContext) {
-    return buildWithDiskCache(serverContext, null);
+    try {
+      return buildWithDiskCache(serverContext, null);
+    } catch (RuntimeException | Error e) {
+      Path path = Path.of(nodeCachePath(serverContext.getPort()));
+      Damage damage = damageOf(e);
+      if (damage == Damage.NONE || !Files.isRegularFile(path)) {
+        throw e;
+      }
+      logger.warn(
+          "could not open the node cache {}, {} and starting with an empty one",
+          path,
+          damage == Damage.CONTENT ? "discarding it" : "setting it aside",
+          e);
+      try {
+        if (damage == Damage.CONTENT) {
+          Files.delete(path);
+        } else {
+          Files.move(
+              path,
+              path.resolveSibling(path.getFileName() + ".unreadable"),
+              StandardCopyOption.REPLACE_EXISTING);
+        }
+      } catch (IOException removeFailure) {
+        e.addSuppressed(removeFailure);
+        throw e;
+      }
+      return buildWithDiskCache(serverContext, null);
+    }
+  }
+
+  /** What a failed open says about the cache file. */
+  enum Damage {
+    /** Nothing, or nothing certain: keep the file. */
+    NONE,
+    /** The content is damaged. */
+    CONTENT,
+    /**
+     * The heap did not suffice. A damaged length field does that, a heap which is really too small
+     * does too, so the file is kept under another name.
+     */
+    HEAP
+  }
+
+  /**
+   * A list of what MapDB 3.1.0 was seen to throw on damaged files. A locked or inaccessible file,
+   * used up direct memory, a failed mapping, a missing class or a thread which cannot be started
+   * are not on it.
+   */
+  static Damage damageOf(Throwable failure) {
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (t instanceof DBException.FileLocked || t instanceof DBException.OutOfMemory) {
+        return Damage.NONE;
+      }
+      if (t instanceof DBException.DataCorruption
+          || t instanceof DBException.WrongFormat
+          || t instanceof DBException.NewMapDBFormat
+          || t instanceof DBException.WrongConfiguration
+          || t instanceof DBException.GetVoid
+          || t instanceof DBException.SerializationError
+          || t instanceof DBException.VolumeEOF
+          || t instanceof IndexOutOfBoundsException
+          || t instanceof NegativeArraySizeException
+          || t instanceof NumberFormatException) {
+        return Damage.CONTENT;
+      }
+      if (t instanceof OutOfMemoryError && isHeapExhaustion(t.getMessage())) {
+        return Damage.HEAP;
+      }
+    }
+    return Damage.NONE;
+  }
+
+  private static boolean isHeapExhaustion(String message) {
+    return message != null
+        && (message.startsWith("Java heap space")
+            || message.startsWith("Requested array size exceeds VM limit"));
   }
 
   /**
@@ -354,15 +448,31 @@ public class NodeStore {
       live.onHeap.put(kademliaId, node);
     } catch (IllegalAccessError closedUnderUs) {
       // "Store was closed": the store was open when liveStore() resolved it and was closed before
-      // this line ran. See liveStore()'s note on the check-then-act window. Exactly one retry —
-      // the close has happened by now, so this resolves to the successor.
-      NodeStore retry = live.liveStore();
-      if (retry == null) {
-        reportNoLiveStore();
+      // this line ran. See liveStore()'s note on the check-then-act window.
+      live.putIntoSuccessor(kademliaId, node);
+    } catch (RuntimeException e) {
+      // Not only DBException: a failed flush frees record numbers which are handed out again, so
+      // the old index can hit a foreign object and MapDB fails with a ClassCastException.
+      if (live.closed) {
+        // closed under the write and reported by MapDB as some other error, see get()
+        live.putIntoSuccessor(kademliaId, node);
         return;
       }
-      retry.onHeap.put(kademliaId, node);
+      // A failed flush can leave index and entries apart until the store is replaced. The entry is
+      // dropped and the store left to that replacement.
+      logger.warn("could not write node {} to the node cache, dropping it", kademliaId, e);
+      reportToSentry(e);
     }
+  }
+
+  /** The one retry of a write that found this store closed. */
+  private void putIntoSuccessor(KademliaId kademliaId, Node node) {
+    NodeStore successor = liveStore();
+    if (successor == null) {
+      reportNoLiveStore();
+      return;
+    }
+    successor.onHeap.put(kademliaId, node);
   }
 
   /**
@@ -395,12 +505,32 @@ public class NodeStore {
         return null;
       }
       return retry.onHeap.get(kademliaId);
+    } catch (OutOfMemoryError e) {
+      // the heap may be short for a reason of its own: the node is unknown, the cache stays
+      logger.warn("out of memory while reading node {} from the node cache", kademliaId, e);
+      reportToSentry(e);
+      return null;
     } catch (Exception e) {
+      if (live.closed) {
+        // The store was closed under the read and MapDB reported it as some other error (for
+        // example a missing record). Not a corrupt cache: take the same retry as above.
+        NodeStore retry = live.liveStore();
+        if (retry == null) {
+          reportNoLiveStore();
+          return null;
+        }
+        return retry.onHeap.get(kademliaId);
+      }
       logger.warn(
           "could not read node {} from the node cache, dropping the on-disk tier", kademliaId, e);
-      Log.sentry(e);
+      reportToSentry(e);
       if (live.onDisk != null) {
-        live.onDisk.clear();
+        try {
+          live.onDisk.clear();
+        } catch (RuntimeException | IllegalAccessError clearFailure) {
+          logger.warn("could not clear the on-disk tier, replacing the store", clearFailure);
+          live.replaceBrokenStore();
+        }
       }
       return null;
     }
@@ -435,6 +565,226 @@ public class NodeStore {
     }
   }
 
+  /**
+   * The shutdown variant of {@link #saveToDisk()}: copies the memory tiers to disk and closes the
+   * store under one hold of {@link #lifecycleLock}. The cache file is kept in every case.
+   *
+   * <p>The copy leaves the memory tiers unchanged and can therefore be repeated: entries which fail
+   * are written once more at the end. It stops one second before the deadline, so that the store is
+   * still closed in order, and writes the on-heap tier, which holds the latest entries, first.
+   *
+   * <p>A running {@link #saveToDisk()} is waited for outside the deadline; the caller's budget then
+   * bounds it.
+   *
+   * <p>The expiry executor is shut down first, before any tier lock is taken (see {@link
+   * #close()}), and waited for only briefly. A running task which holds no segment lock does not
+   * delay the copy; one which holds a segment lock can stall the copy at that segment, bounded only
+   * by the caller's budget. An eviction still running after the wait may overwrite a copied value
+   * with an older one. The tiers are closed only if the executor has ended.
+   *
+   * <p>Writers are not turned away during the copy; {@link #closed} is only set by the close that
+   * follows. An entry written behind the copy of its segment is not persisted.
+   *
+   * @param deadlineNanos the {@link System#nanoTime()} at which the store should be closed
+   */
+  public void saveAndClose(long deadlineNanos) {
+    synchronized (lifecycleLock) {
+      if (!closed) {
+        long copyDeadline = deadlineNanos - CLOSE_RESERVE_NANOS;
+        long expiryDeadline = System.nanoTime() + EXPIRY_WAIT_BEFORE_COPY_NANOS;
+        if (copyDeadline - expiryDeadline < 0) {
+          expiryDeadline = copyDeadline;
+        }
+        boolean interrupted = stopExpiryExecutor(expiryDeadline);
+        try {
+          copyToDisk(copyDeadline);
+        } finally {
+          if (threadPool.isTerminated()) {
+            close();
+          } else {
+            abandon();
+          }
+          if (interrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
+        return;
+      }
+    }
+    // Closed already: if a recovery replaced this store, its successor holds the entries.
+    NodeStore successor = serverContext.getNodeStore();
+    if (successor != null && successor != this) {
+      successor.saveAndClose(deadlineNanos);
+    }
+  }
+
+  /**
+   * Gives the store up without closing its tiers, for an expiry task which does not end: MapDB's
+   * {@code DB.close()} waits for it without a limit. The disk store is flushed; the end of the
+   * process releases it.
+   */
+  private void abandon() {
+    closed = true;
+    logger.warn(
+        "an expiry task is still running, leaving the node cache to the end of the process");
+    if (dbDisk != null) {
+      try {
+        dbDisk.commit();
+      } catch (RuntimeException e) {
+        logger.warn("could not flush the node cache", e);
+      }
+    }
+  }
+
+  /** {@link #saveAndClose(long)} with all the time it needs. */
+  void saveAndClose() {
+    saveAndClose(System.nanoTime() + TimeUnit.HOURS.toNanos(1));
+  }
+
+  /**
+   * Writes the entries of the memory tiers into the disk tier; a memory-only store has nothing to
+   * write. An entry which cannot be written does not keep the others from being written.
+   */
+  private void copyToDisk(long deadlineNanos) {
+    if (offHeap == null) {
+      return;
+    }
+    Copy copy = new Copy(deadlineNanos);
+    try {
+      Throwable upper = copy.tier("on-heap", onHeap);
+      // again before the older values of the off-heap tier can take the place of these
+      if (upper != null) {
+        upper = copy.tier("on-heap", onHeap);
+      }
+      Runnable seam = betweenFlushStepsForTest;
+      if (seam != null) {
+        seam.run();
+      }
+      Throwable lower = copy.tier("off-heap", offHeap);
+      // once more for what is missing
+      if (lower != null) {
+        lower = copy.tier("off-heap", offHeap);
+      }
+      copy.retryFailed();
+      Throwable failure = upper != null ? upper : lower;
+      if (failure == null && !copy.failed.isEmpty()) {
+        failure = copy.lastFailure;
+      }
+      if (failure != null) {
+        logger.warn(
+            "could not save all of the node cache at shutdown ({} entries written, {} failed),"
+                + " keeping what is on disk",
+            copy.written.size(),
+            copy.failed.size(),
+            failure);
+        reportToSentry(failure);
+      }
+    } catch (OutOfTime e) {
+      logger.warn(
+          "no time left to save the node cache: {} entries written, {} failed, stopped in the {}"
+              + " step, the rest is not saved",
+          copy.written.size(),
+          copy.failed.size(),
+          copy.step);
+    }
+  }
+
+  /** The state of one {@link #copyToDisk(long)}. */
+  private final class Copy {
+    private final long deadlineNanos;
+    private final Set<KademliaId> written = new HashSet<>();
+    private final Map<KademliaId, Node> failed = new LinkedHashMap<>();
+    private Throwable lastFailure;
+    private String step;
+
+    private Copy(long deadlineNanos) {
+      this.deadlineNanos = deadlineNanos;
+    }
+
+    private void checkTime() {
+      if (System.nanoTime() - deadlineNanos >= 0) {
+        throw new OutOfTime();
+      }
+    }
+
+    /**
+     * Writes what an upper tier has not supplied already. {@code forEach} holds the lock of one
+     * segment at a time, so the locks are taken from the upper tier to the disk tier only; the
+     * consumer must not touch a tier above the one iterated.
+     *
+     * @return the failure which ended the iteration, or {@code null}
+     */
+    private Throwable tier(String name, HTreeMap<KademliaId, Node> tier) {
+      step = name;
+      checkTime();
+      try {
+        tier.forEach(
+            (key, node) -> {
+              checkTime();
+              if (!written.contains(key) && !failed.containsKey(key)) {
+                write(key, node);
+              }
+            });
+        return null;
+      } catch (OutOfTime e) {
+        throw e;
+      } catch (Throwable e) {
+        return e;
+      }
+    }
+
+    private void write(KademliaId key, Node node) {
+      try {
+        onDisk.put(key, node);
+        written.add(key);
+      } catch (Throwable e) {
+        failed.put(key, node);
+        lastFailure = e;
+      }
+    }
+
+    private void retryFailed() {
+      step = "retry";
+      List<Map.Entry<KademliaId, Node>> retry =
+          failed.entrySet().stream().map(e -> Map.entry(e.getKey(), e.getValue())).toList();
+      for (Map.Entry<KademliaId, Node> entry : retry) {
+        checkTime();
+        failed.remove(entry.getKey());
+        write(entry.getKey(), entry.getValue());
+      }
+    }
+  }
+
+  /** Ends the iteration of a tier; carries no stack trace. */
+  private static final class OutOfTime extends RuntimeException {
+    OutOfTime() {
+      super(null, null, false, false);
+    }
+  }
+
+  /** Moves all entries of the memory tiers to disk; a memory-only store has nothing to flush. */
+  private void flush() {
+    if (offHeap == null) {
+      return;
+    }
+    offHeap.clearWithExpire();
+    onHeap.clearWithExpire();
+    Runnable seam = betweenFlushStepsForTest;
+    if (seam != null) {
+      seam.run();
+    }
+    offHeap.clearWithExpire();
+  }
+
+  private void deleteCacheFile() {
+    Path path = Path.of(nodeCachePath(serverContext.getPort()));
+    try {
+      Files.delete(path);
+    } catch (IOException ex) {
+      logger.warn("could not delete the broken node cache {}", path, ex);
+    }
+  }
+
   private void saveToDiskLocked() {
 
     if (offHeap == null) {
@@ -444,24 +794,22 @@ public class NodeStore {
     }
 
     try {
-      offHeap.clearWithExpire();
-      onHeap.clearWithExpire();
-      Runnable seam = betweenFlushStepsForTest;
-      if (seam != null) {
-        seam.run();
-      }
-      offHeap.clearWithExpire();
+      flush();
     } catch (Throwable e) {
       logger.warn("NodeStore may be broken, closing and reopening the store", e);
-      Log.sentry(e);
+      reportToSentry(e);
+      replaceBrokenStore();
+    }
+  }
 
-      close();
-      Path path = Path.of(nodeCachePath(serverContext.getPort()));
-      try {
-        Files.delete(path);
-      } catch (IOException ex) {
-        logger.warn("could not delete the broken node cache {}", path, ex);
+  /** Closes this store, deletes its cache file and installs an empty successor. */
+  private void replaceBrokenStore() {
+    synchronized (lifecycleLock) {
+      if (closed) {
+        return;
       }
+      close();
+      deleteCacheFile();
       // TD185: this used to install `new NodeStore(serverContext)` — the bare private constructor,
       // which leaves onHeap/offHeap/onDisk null and replaces the live node graph with an empty
       // one. Recovery therefore produced a store whose every get() threw
@@ -479,17 +827,36 @@ public class NodeStore {
         // a node without a store at all does not.
         logger.error(
             "could not rebuild the on-disk node cache, continuing without one", rebuildFailure);
-        Log.sentry(rebuildFailure);
+        reportToSentry(rebuildFailure);
         serverContext.setNodeStore(buildWithMemoryCacheOnly(serverContext, this));
       }
     }
   }
 
+  /** {@code Log.sentry} throws before {@code Log.init} has run, and stores are read before that. */
+  private static void reportToSentry(Throwable failure) {
+    try {
+      Log.sentry(failure);
+    } catch (RuntimeException e) {
+      logger.warn("could not report to Sentry: {}", e.toString());
+    }
+  }
+
   /**
-   * Closes all cache tiers and this store's expiry executor.
+   * Closes this store's expiry executor, then all cache tiers.
    *
    * <p>Null-safe per tier: {@link #buildWithMemoryCacheOnly(ServerContext)} builds a store with
    * only the on-heap tier.
+   *
+   * <p><b>The executor goes first, before any tier lock is taken</b> (T214). MapDB 3.1's {@code
+   * HTreeMap.close()} takes the write lock of every segment and, still holding them, runs {@code
+   * DB.close()}, which shuts the expiry executor down and waits for it without a limit. The expiry
+   * tasks run {@code expireEvictSegment} under exactly those segment locks. A task the executor had
+   * already started when the closer took the locks therefore waited for the closer, and the closer
+   * waited for the task: {@code close()} never returned (seen in a surefire fork; the same close
+   * runs hourly in {@code ServerRestartJob}). Stopped here, the executor cancels its queued
+   * periodic tasks and lets the running ones finish while nobody here holds a tier lock; the tiers'
+   * own {@code DB.close()} then finds it terminated and does not wait at all.
    */
   public void close() {
     synchronized (lifecycleLock) {
@@ -500,6 +867,11 @@ public class NodeStore {
       }
       closed = true;
 
+      boolean interrupted =
+          stopExpiryExecutor(System.nanoTime() + EXPIRY_EXECUTOR_STOP_TIMEOUT_NANOS);
+
+      // Top tier first: the order in which MapDB takes the tier locks (a miss reads through to the
+      // tier below, an eviction overflows into it), so a closer never waits against that order.
       closeQuietly(onHeap);
       closeQuietly(offHeap);
       closeQuietly(onDisk);
@@ -509,7 +881,42 @@ public class NodeStore {
       closeQuietly(dbDisk);
 
       threadPool.shutdownNow();
+
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
+  }
+
+  /**
+   * Shuts {@link #threadPool} down and waits, bounded, for the eviction tasks that are already
+   * running. An interrupt does not cut the wait short — stopping early is what reopens the deadlock
+   * — it is only reported back so {@link #close()} can restore it after the tiers are closed (with
+   * the flag set, MapDB's own {@code awaitTermination} would throw out of the first tier close and
+   * leave the others open).
+   *
+   * <p>After the deadline the caller carries on regardless; that is the pre-T214 behaviour. After
+   * the wait of {@link #close()}, a task can only still run if it waits for a tier lock that a
+   * <em>different</em> thread holds, never for one of the closer's.
+   *
+   * @return whether the calling thread was interrupted while waiting
+   */
+  private boolean stopExpiryExecutor(long deadlineNanos) {
+    threadPool.shutdown();
+    boolean interrupted = Thread.interrupted();
+    while (!threadPool.isTerminated()) {
+      long left = deadlineNanos - System.nanoTime();
+      if (left <= 0) {
+        logger.warn("node cache expiry executor did not stop in time, carrying on");
+        break;
+      }
+      try {
+        threadPool.awaitTermination(left, TimeUnit.NANOSECONDS);
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    return interrupted;
   }
 
   /**
@@ -646,7 +1053,7 @@ public class NodeStore {
     if (nodeEdges.size() < 10) {
       return;
     }
-    NodeEdge randomEdge = nodeEdges.get(random.nextInt(nodeEdges.size()));
+    NodeEdge randomEdge = nodeEdges.get(SecureRandoms.nextInt(nodeEdges.size()));
     double edgeWeight = nodeGraph.getEdgeWeight(randomEdge);
     edgeWeight++;
     if (edgeWeight > PeerPerformanceTestGarlicMessageJob.MAX_WEIGHT) {

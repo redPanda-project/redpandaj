@@ -4,7 +4,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.Base58;
 import im.redpanda.ops.Log;
-import im.redpanda.routing.graph.Node;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -84,7 +83,6 @@ public class KadStoreManager {
         if (foundContent != null) {
           size -= foundContent.getContent().length;
         }
-        // System.out.println("stored");
         saved = true;
       }
 
@@ -108,16 +106,12 @@ public class KadStoreManager {
 
             int distance = serverContext.getOwnNodeId().getDistance(c.getId());
 
-            // long keepTime = (long) Math.ceil(MAX_KEEP_TIME * (160 - distance) / 160);
             long keepTime = (long) Math.ceil(1000L * 60L * 60L * 24L * (long) (160 - distance));
 
             keepTime =
                 Math.max(keepTime, 1000L * 60L * 61L); // at least 61 mins such that the maintenance
             // routine can spread the entry
             keepTime = Math.min(keepTime, MAX_KEEP_TIME); // max time
-
-            // System.out.println("keep time: " +
-            // formatDuration(Duration.ofMillis(keepTime)) + " distance: " + distance);
 
             if (c.getTimestamp() < currTime - keepTime) {
               kademliaIds.add(c.getId());
@@ -137,10 +131,6 @@ public class KadStoreManager {
     }
 
     return saved;
-  }
-
-  public KadContent get(Node node) {
-    return get(KadContent.createKademliaId(node.getNodeId()));
   }
 
   /**

@@ -1,8 +1,12 @@
 package im.redpanda;
 
 import im.redpanda.core.LocalSettings;
+import im.redpanda.core.OwnIdentityStartup;
+import im.redpanda.core.PolicyStartup;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
+import im.redpanda.core.UpdateStartup;
+import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.dht.KadRefreshJob;
 import im.redpanda.dht.KademliaSearchJobHousekeeper;
 import im.redpanda.mailbox.OhAnnounceJob;
@@ -11,6 +15,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.ServerRestartJob;
+import im.redpanda.ops.Settings;
 import im.redpanda.ops.UpTimeReporterJob;
 import im.redpanda.ops.driver.ListenConsole;
 import im.redpanda.ops.driver.SaveJobs;
@@ -22,6 +27,7 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerJobs;
+import im.redpanda.transport.SeedPins;
 import io.sentry.Sentry;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -35,6 +41,14 @@ import org.apache.logging.log4j.Logger;
 public class App {
 
   private static final Logger logger = LogManager.getLogger();
+
+  private static final long SENTRY_FLUSH_TIMEOUT_MILLIS = 5_000;
+
+  /** Counted from the start of the shutdown; above the budget of {@link Server#shutdown}. */
+  private static final long SHUTDOWN_HALT_MILLIS = 10_000;
+
+  /** Tests shorten this; it is read when a shutdown begins. */
+  static volatile long shutdownHaltMillis = SHUTDOWN_HALT_MILLIS;
 
   public static void main(String[] args) throws IOException {
 
@@ -78,6 +92,15 @@ public class App {
       Log.sentryAllowed = true;
     }
 
+    // Fail fast, before anything reads or writes node state, if the crypto registry cannot be
+    // built or its algorithms do not compute: every later first use would report it as something
+    // else (an unreadable identity file, a malformed garlic message, ...). After Sentry.init, which
+    // reads no node state, so that a broken jar rolled out by the updater still reports (pinned by
+    // AppCryptoStartCheckTest).
+    if (!cryptoStartCheck()) {
+      System.exit(1);
+    }
+
     if (gitRev != null) {
       logger.info("found git revision: " + gitRev + " Sentry: " + activateSentry);
     } else {
@@ -90,11 +113,73 @@ public class App {
     new ListenConsole(serverContext).start();
   }
 
+  /**
+   * The start-up check of the crypto core: registers the BouncyCastle JCA provider, builds the
+   * protocol-23 crypto registry and runs the known-answer {@link CryptoSelfTest} on its ports. The
+   * self test draws no randomness; nothing here touches a file.
+   *
+   * <p>The provider registration is kept for behavioural parity with 0bcb045 only: no code path
+   * asks for the JCA provider "BC" (see BcProviderRegistration). It is part of the check so that a
+   * jar without {@code BouncyCastleProvider} stops with the fatal line and a Sentry report instead
+   * of a bare {@code NoClassDefFoundError} before Sentry is up (review 06, finding 4). App is the
+   * composition root, the one place that knows the crypto adapter package (MS-CA §8.1, TD320).
+   *
+   * @return whether the node may start; if not, the fatal line has been logged
+   */
+  static boolean cryptoStartCheck() {
+    return cryptoRegistryUsable(
+        () -> {
+          BcProviderRegistration.ensureRegistered();
+          CryptoSelfTest.run();
+        });
+  }
+
+  /**
+   * Runs {@code check} and reports whether it completed. If it fails, logs one fatal line naming
+   * the failure (whose message names its cause) and reports the failure itself to Sentry when
+   * Sentry is enabled, waiting a bounded time for its delivery; the caller then must not start the
+   * node. The failure branch throws nothing.
+   *
+   * <p>Not through {@code Log.sentry}: its throttle only exists once {@code Log.init} has run at
+   * the end of {@code startServer}, long after this check (review 06, finding 1).
+   */
+  static boolean cryptoRegistryUsable(Runnable check) {
+    try {
+      check.run();
+      return true;
+    } catch (RuntimeException | LinkageError e) {
+      logger.fatal(
+          "the crypto registry is not usable - redpanda cannot start (no node state was read or"
+              + " written): {}",
+          e.toString(),
+          e);
+      if (Log.sentryAllowed) {
+        reportToSentry(e);
+      }
+      return false;
+    }
+  }
+
+  private static void reportToSentry(Throwable failure) {
+    try {
+      Sentry.captureException(failure);
+      // the caller exits right away: deliver the event first
+      Sentry.flush(SENTRY_FLUSH_TIMEOUT_MILLIS);
+    } catch (RuntimeException | LinkageError e) {
+      logger.error("could not report the crypto start failure to Sentry: {}", e.toString(), e);
+    }
+  }
+
   private static void startServer(ServerContext serverContext) {
     ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, true);
     serverContext.setConnectionHandler(connectionHandler);
     int port = connectionHandler.bind();
     serverContext.setPort(port);
+    serverContext.setProtocol24(Settings.PROTOCOL_24);
+    // before any thread starts, so that an unusable test root stops the node as a whole
+    PolicyStartup.start(serverContext);
+    SeedPins.start(serverContext);
+    UpdateStartup.start(serverContext);
     serverContext.setLocalSettings(LocalSettings.load(serverContext.getPort()));
     serverContext.setNodeId(serverContext.getLocalSettings().getMyIdentity());
     serverContext.setNodeStore(NodeStore.buildWithDiskCache(serverContext));
@@ -110,27 +195,9 @@ public class App {
             + " port: "
             + serverContext.getPort());
 
-    Runtime.getRuntime()
-        .addShutdownHook(
-            new Thread() {
-
-              @Override
-              public void run() {
-                final String orgName = Thread.currentThread().getName();
-                Thread.currentThread().setName(orgName + " - shutdownhook");
-                logger.info("started shutdownhook...");
-                try {
-                  Server.shutdown(serverContext);
-                  logger.info("shutdownhook done");
-                } finally {
-                  // TD222: log4j's own shutdown hook is disabled in log4j2.xml, so the logging
-                  // configuration stays alive for the whole shutdown (it used to be stopped ~2 ms
-                  // into this hook, which swallowed every line Server.shutdown() logged). Stopping
-                  // the context here, as the very last action, is what replaces it.
-                  LogManager.shutdown();
-                }
-              }
-            });
+    // until Server.startUpRoutines has restored them, a shutdown must not write the peers file
+    serverContext.getPeerList().setRestorePending(true);
+    registerShutdownHook(serverContext);
 
     // lets restart the server once in a while until we have stable releases...
     new ServerRestartJob(serverContext).start();
@@ -147,6 +214,60 @@ public class App {
     Log.init(serverContext);
 
     startPermanentJobsWithServerContext(serverContext);
+  }
+
+  /** The JVM shutdown hook and the watchdog which ends the process if the shutdown hangs. */
+  static void registerShutdownHook(ServerContext serverContext) {
+    Server.setOnShutdownBegin(
+        () -> armShutdownWatchdog(shutdownHaltMillis, () -> Runtime.getRuntime().halt(0)));
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> runShutdownHook(serverContext)));
+  }
+
+  private static void runShutdownHook(ServerContext serverContext) {
+    // first of all: this arms the watchdog, also if the logging below does not return
+    Server.beginShutdownClock();
+    Thread current = Thread.currentThread();
+    current.setName(current.getName() + " - shutdownhook");
+    try {
+      logger.info("started shutdownhook...");
+      Server.shutdown(serverContext);
+      logger.info("shutdownhook done");
+    } catch (RuntimeException | Error e) {
+      logger.error("shutdownhook failed", e);
+    } finally {
+      // TD222: log4j's own shutdown hook is disabled in log4j2.xml, so the logging
+      // configuration stays alive for the whole shutdown (it used to be stopped ~2 ms
+      // into this hook, which swallowed every line Server.shutdown() logged). Stopping
+      // the context here, as the very last action, is what replaces it.
+      LogManager.shutdown();
+    }
+  }
+
+  /**
+   * Ends the process by {@code halt} if it is still running after {@code millis}: on a hung disk
+   * logging can block too, so this depends on neither the logger nor the shutdown itself.
+   */
+  @SuppressWarnings("java:S6881") // deliberate: hung disk I/O can pin all virtual-thread carriers
+  static Thread armShutdownWatchdog(long millis, Runnable halt) {
+    return Thread.ofPlatform()
+        .name("shutdown-watchdog")
+        .daemon()
+        .start(
+            () -> {
+              try {
+                Thread.sleep(millis);
+                // on a thread of its own: a blocked stderr must not hold up the halt
+                Thread note =
+                    Thread.ofPlatform()
+                        .daemon()
+                        .start(() -> System.err.println("shutdown hangs, halting the process"));
+                note.join(200);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              } finally {
+                halt.run();
+              }
+            });
   }
 
   private static void initServerNode(ServerContext serverContext) {
@@ -171,6 +292,7 @@ public class App {
     new UpTimeReporterJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
     new OhAnnounceJob(serverContext).start();
+    OwnIdentityStartup.start(serverContext);
     serverContext
         .getOutboundService()
         .setOhRegisteredListener(

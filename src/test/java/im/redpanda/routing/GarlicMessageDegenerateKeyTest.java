@@ -5,23 +5,26 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.OnionSuite;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.identity.crypt.CryptoUtils;
 import java.nio.ByteBuffer;
 import java.security.InvalidKeyException;
 import java.security.SecureRandom;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.junit.jupiter.api.Test;
 
 /**
  * Regression tests for L2 (bug hunt 2026-07-26) on the packet-parsing paths: a garlic message or
  * flaschenpost layer whose ephemeral X25519 key is a small-order point must be dropped like any
- * other bad packet. Before the check in {@code CryptoUtils.x25519}, BouncyCastle's own
- * contributory-behaviour failure surfaced as an unchecked {@link IllegalStateException} — these
- * paths catch only {@code GeneralSecurityException}, so a remote peer could throw an unchecked
- * exception onto a reader thread with a 32-byte payload.
+ * other bad packet. Before the check in the key agreement ({@code CryptoUtils.x25519}, now the
+ * {@code DiffieHellman} port), BouncyCastle's own contributory-behaviour failure surfaced as an
+ * unchecked {@link IllegalStateException} — these paths catch only {@code
+ * GeneralSecurityException}, so a remote peer could throw an unchecked exception onto a reader
+ * thread with a 32-byte payload.
  */
 class GarlicMessageDegenerateKeyTest {
+
+  private static final OnionSuite SUITE = Protocol23Suites.onion();
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -56,16 +59,18 @@ class GarlicMessageDegenerateKeyTest {
     // a well-formed MS04 layer body whose ephemeral_pub is an all-zero (degenerate) point
     byte[] ciphertext = new byte[64];
     RANDOM.nextBytes(ciphertext);
-    ByteBuffer body = ByteBuffer.allocate(FlaschenpostV2.BODY_HEADER_LEN + ciphertext.length);
-    byte[] nonce = new byte[CryptoUtils.GCM_NONCE_LEN];
+    ByteBuffer body =
+        ByteBuffer.allocate(FlaschenpostV2.bodyHeaderLength(SUITE) + ciphertext.length);
+    byte[] nonce = new byte[SUITE.aead().nonceLength()];
     RANDOM.nextBytes(nonce);
     body.put(nonce);
-    body.put(new byte[CryptoUtils.X25519_KEY_LEN]);
+    body.put(new byte[SUITE.keyAgreement().publicKeyLength()]);
     body.putInt(ciphertext.length);
     body.put(ciphertext);
 
     byte[] packet =
-        FlaschenpostV2.buildPacket(RANDOM.nextInt(), serverContext.getOwnNodeId(), body.array());
+        FlaschenpostV2.buildPacket(
+            SUITE, RANDOM.nextInt(), serverContext.getOwnNodeId(), body.array());
 
     assertThatCode(() -> GarlicRouter.handle(serverContext, packet)).doesNotThrowAnyException();
   }
@@ -76,17 +81,17 @@ class GarlicMessageDegenerateKeyTest {
    * long before the GCM tag is ever checked.
    */
   private static byte[] buildPacketWithZeroEphemeralKey(KademliaId destination) {
-    byte[] nonce = new byte[GarlicMessage.NONCE_LEN];
+    byte[] nonce = new byte[SUITE.aead().nonceLength()];
     RANDOM.nextBytes(nonce);
-    byte[] ciphertext = new byte[CryptoUtils.GCM_TAG_LEN + 16];
+    byte[] ciphertext = new byte[SUITE.aead().tagLength() + 16];
     RANDOM.nextBytes(ciphertext);
 
     int overallLength =
         1
             + 4
             + KademliaId.ID_LENGTH_BYTES
-            + GarlicMessage.NONCE_LEN
-            + GarlicMessage.EPHEMERAL_KEY_LEN
+            + SUITE.aead().nonceLength()
+            + SUITE.keyAgreement().publicKeyLength()
             + 4
             + ciphertext.length;
 
@@ -95,7 +100,7 @@ class GarlicMessageDegenerateKeyTest {
     packet.putInt(overallLength - 1 - 4);
     packet.put(destination.getBytes());
     packet.put(nonce);
-    packet.put(new byte[GarlicMessage.EPHEMERAL_KEY_LEN]); // degenerate ephemeral key
+    packet.put(new byte[SUITE.keyAgreement().publicKeyLength()]); // degenerate ephemeral key
     packet.putInt(ciphertext.length);
     packet.put(ciphertext);
     return packet.array();
@@ -107,9 +112,13 @@ class GarlicMessageDegenerateKeyTest {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     assertThatThrownBy(
             () ->
-                CryptoUtils.x25519(
-                    serverContext.getNodeId().getEncryptionKey(),
-                    new X25519PublicKeyParameters(new byte[CryptoUtils.X25519_KEY_LEN], 0)))
+                SUITE
+                    .keyAgreement()
+                    .agree(
+                        serverContext.getNodeId().encryptionPrivateKey(),
+                        SUITE
+                            .keyAgreement()
+                            .publicKey(new byte[SUITE.keyAgreement().publicKeyLength()])))
         .isInstanceOf(InvalidKeyException.class);
   }
 }

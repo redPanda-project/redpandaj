@@ -1,7 +1,7 @@
 package im.redpanda.mailbox;
 
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.identity.crypt.CryptoUtils;
 import im.redpanda.routing.FlaschenpostV2;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -34,8 +34,21 @@ public record ReturnPath(OhId ackOhId, byte[] ackSessionTag, List<Hop> hops) {
   /** Maximum number of return-path hops a sender may request. */
   public static final int MAX_HOPS = 4;
 
+  /**
+   * Length of a hop's encryption public key: the key-agreement public key of the onion suite (32
+   * bytes, X25519, in protocol 23) — the R-ACK sender builds onion layers against these keys.
+   *
+   * <p>Read once, when this class is initialised. The block format has no suite field, so there is
+   * one length per node, and the sizes derived from it stay the constants their users expect. The
+   * price: if the crypto registry could not be built, this class fails to initialise ({@code
+   * ExceptionInInitializerError} with the registry's message as cause). A node in that state has
+   * already failed at start-up, when it loaded its own identity through the same registry.
+   */
+  private static final int ENCRYPTION_PUB_LEN =
+      Protocol23Suites.onion().keyAgreement().publicKeyLength();
+
   /** Serialized size of one hop descriptor (20-byte KademliaId + 32-byte X25519 key). */
-  public static final int HOP_LEN = KademliaId.ID_LENGTH_BYTES + CryptoUtils.X25519_KEY_LEN;
+  public static final int HOP_LEN = KademliaId.ID_LENGTH_BYTES + ENCRYPTION_PUB_LEN;
 
   /** Serialized size of the fixed part: ack_oh_id + ack_session_tag + hop_count byte (37). */
   public static final int FIXED_LEN =
@@ -55,7 +68,7 @@ public record ReturnPath(OhId ackOhId, byte[] ackSessionTag, List<Hop> hops) {
       throw new IllegalArgumentException("too many return-path hops: " + hops.size());
     }
     for (Hop hop : hops) {
-      if (hop.encryptionPub().length != CryptoUtils.X25519_KEY_LEN) {
+      if (hop.encryptionPub().length != ENCRYPTION_PUB_LEN) {
         throw new IllegalArgumentException(
             "invalid hop encryption key length: " + hop.encryptionPub().length);
       }
@@ -82,7 +95,7 @@ public record ReturnPath(OhId ackOhId, byte[] ackSessionTag, List<Hop> hops) {
     Hop[] hops = new Hop[hopCount];
     for (int i = 0; i < hopCount; i++) {
       KademliaId kademliaId = KademliaId.fromBuffer(buffer);
-      byte[] encryptionPub = new byte[CryptoUtils.X25519_KEY_LEN];
+      byte[] encryptionPub = new byte[ENCRYPTION_PUB_LEN];
       buffer.get(encryptionPub);
       hops[i] = new Hop(kademliaId, encryptionPub);
     }

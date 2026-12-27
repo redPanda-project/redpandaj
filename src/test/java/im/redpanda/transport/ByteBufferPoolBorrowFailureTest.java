@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -135,7 +136,7 @@ class ByteBufferPoolBorrowFailureTest {
     Peer peer = new Peer("127.0.0.1", 0, new NodeId());
     // Same 32-byte key for both directions so the stream decrypts its own frames (see PeerTest).
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
     // Too small for the 24 bytes of plaintext below, so decryptInputData takes its grow branch.
     ByteBuffer tooSmall = ByteBuffer.allocate(16);
     peer.readBuffer = tooSmall;
@@ -211,7 +212,7 @@ class ByteBufferPoolBorrowFailureTest {
     peer.writeBuffer = ByteBuffer.allocate(1024);
     peer.writeBufferCrypted = ByteBuffer.allocate(1024);
     byte[] key = new byte[32];
-    peer.setPeerChiperStreams(new GcmFramedStreams(key, key));
+    peer.setPeerChiperStreams(new GcmFramedStreams(Protocol23Suites.link().aead(), key, key));
     assertThat(peer.readBuffer).as("precondition: the reader has to borrow one").isNull();
 
     ByteBuffer in = ByteBuffer.allocate(8);

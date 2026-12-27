@@ -404,6 +404,86 @@ class OutboundServiceIntegrationTest {
     assertThat(res.getNextCursor()).isEqualTo(1L);
   }
 
+  // --- T211: fetch limit clamped to MAX_FETCH_LIMIT after the signature check ---
+
+  /** Registers the OH and deposits {@code count} small items (sequence ids 1..count). */
+  private void registerAndDeposit(int count) throws Exception {
+    PeerTestSupport.initWriteBuffer(peer, 1024 * 1024);
+    service.handleRegister(peer, createSignedRegisterRequest());
+    readRegisterResponse();
+    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    for (int i = 0; i < count; i++) {
+      assertThat(service.depositMessage(ohId, ("m" + i).getBytes(StandardCharsets.UTF_8)))
+          .isEqualTo(OutboundService.DepositResult.DEPOSITED);
+    }
+  }
+
+  @Test
+  void fetchLimitAboveMaximumIsClampedAndCursorContinues() throws Exception {
+    int max = MailboxLimits.MAX_FETCH_LIMIT;
+    registerAndDeposit(max + 10);
+
+    // The signature covers the client's original limit; the clamp happens after verification.
+    service.handleFetch(peer, createSignedFetchRequest(0, 10_000));
+    FetchResponse first = readFetchResponse();
+    assertThat(first.getStatus()).isEqualTo(Status.OK);
+    assertThat(first.getItemsCount()).isEqualTo(max);
+    assertThat(first.getItems(0).getSequenceId()).isEqualTo(1L);
+    assertThat(first.getNextCursor()).isEqualTo((long) max);
+
+    // Following next_cursor delivers the rest.
+    service.handleFetch(peer, createSignedFetchRequest(first.getNextCursor(), Integer.MAX_VALUE));
+    FetchResponse second = readFetchResponse();
+    assertThat(second.getStatus()).isEqualTo(Status.OK);
+    assertThat(second.getItemsCount()).isEqualTo(10);
+    assertThat(second.getItems(0).getSequenceId()).isEqualTo(max + 1L);
+    assertThat(second.getNextCursor()).isEqualTo(max + 10L);
+  }
+
+  @Test
+  void fetchLimitAtMaximumIsNotClamped() throws Exception {
+    int max = MailboxLimits.MAX_FETCH_LIMIT;
+    registerAndDeposit(max + 1);
+
+    service.handleFetch(peer, createSignedFetchRequest(0, max));
+    FetchResponse res = readFetchResponse();
+    assertThat(res.getItemsCount()).isEqualTo(max);
+    assertThat(res.getNextCursor()).isEqualTo((long) max);
+  }
+
+  /** The light client asks for 50 items per fetch; the maximum leaves that request unchanged. */
+  @Test
+  void fetchWithLightClientLimitIsUnaffected() throws Exception {
+    assertThat(MailboxLimits.MAX_FETCH_LIMIT).isGreaterThanOrEqualTo(4 * 50);
+    registerAndDeposit(60);
+
+    service.handleFetch(peer, createSignedFetchRequest(0, 50));
+    FetchResponse res = readFetchResponse();
+    assertThat(res.getStatus()).isEqualTo(Status.OK);
+    assertThat(res.getItemsCount()).isEqualTo(50);
+    assertThat(res.getNextCursor()).isEqualTo(50L);
+  }
+
+  /**
+   * Pins the behaviour for a limit of 0 or below (also what a request without the field carries):
+   * OK with no items, next_cursor echoes the effective cursor, nothing is consumed.
+   */
+  @Test
+  void fetchLimitZeroOrNegativeReturnsNoItems() throws Exception {
+    registerAndDeposit(3);
+
+    for (int limit : new int[] {0, -1, Integer.MIN_VALUE}) {
+      service.handleFetch(peer, createSignedFetchRequest(1, limit));
+      FetchResponse res = readFetchResponse();
+      assertThat(res.getStatus()).as("limit %d", limit).isEqualTo(Status.OK);
+      assertThat(res.getItemsCount()).as("limit %d", limit).isZero();
+      assertThat(res.getNextCursor()).as("limit %d", limit).isEqualTo(1L);
+    }
+
+    service.handleFetch(peer, createSignedFetchRequest(0, 50));
+    assertThat(readFetchResponse().getItemsCount()).isEqualTo(3);
+  }
+
   // --- MS02 AC: AckFetch deletes items with sequence_id <= acked_sequence_id ---
 
   @Test
@@ -529,7 +609,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void registerRateLimitPerConnection() throws Exception {
-    for (int i = 0; i < OutboundService.REGISTER_LIMIT_PER_WINDOW; i++) {
+    for (int i = 0; i < MailboxLimits.REGISTER_LIMIT_PER_WINDOW; i++) {
       service.handleRegister(peer, createSignedRegisterRequest());
       assertThat(readRegisterResponse().getStatus()).isEqualTo(Status.OK);
     }
