@@ -17,6 +17,7 @@ app's repository (see [here](#kem-0x0120-dartjson) and [here](#ed25519-verify-bc
 | `policy.json` | Signed crypto policies (§6) under a test testnet root and a test root of profile 1, their effect on a receiver, and accept/reject cases |
 | `policy-root-testnet.json` | The test testnet root and its baseline in the format of the node's root file. **Test keys only** |
 | `update-v2.json` | Signed update statements (§7) under the test testnet root, and accept/reject cases |
+| `handshake-v24-flows.json` | The further flows of that handshake: retry, `NeedBundle` with early frames, `PolicyOffer`, `Alert`, and their must-fail cases |
 | `handshake-v24.json` | Transcripts of the protocol-24 handshake and the first traffic frames (L-H1 and L-H2, node and light client, with and without unknown protobuf fields), and 61 must-fail cases |
 | `ed25519-verify-bc.json` | Reference verdicts of Ed25519 signature verification, shared with the app; not generated here |
 
@@ -623,8 +624,8 @@ The protocol-24 handshake (SPEC-crypto-agility §4.1, §4.2, §4.5) from the `Cl
 traffic frames. **Test keys only** (also the top-level `warning`). All integers below are big-endian, `‖` is concatenation, ASCII
 strings have no terminator.
 
-Not part of this file: a `ServerHello` with `retry`, and the delivery of a full bundle after a
-`NeedBundle`. In every case each side already holds the bundle of the other one, so no `NeedBundle`
+Not part of this file, but of `handshake-v24-flows.json` (below): a `ServerHello` with `retry`, the
+delivery of a full bundle after a `NeedBundle`, `PolicyOffer` and `Alert`. In every case each side already holds the bundle of the other one, so no `NeedBundle`
 is sent in `cases`. In `mustFail` it mostly appears where it is refused; the two
 `second-need-bundle-*` cases first contain one that is accepted, which the receiver answers with its
 own bundle. That answer is not in this file.
@@ -646,8 +647,8 @@ frame = u8(type) ‖ u32(length) ‖ body
 | `0x05` / `0x06` | `PING` / `PONG` | 64 |
 | not known | (after the handshake, skipped) | 65536 |
 
-`0x22` `POLICY_OFFER` and `0x27` `ALERT` (both 49152) are reserved handshake types that are not used
-here. `CLIENT_HELLO` and `SERVER_HELLO` are plaintext: `body` is the protobuf message and `length` its
+`0x22` `POLICY_OFFER` and `0x27` `ALERT` (both 49152) are handshake types that are not used in this
+file. `CLIENT_HELLO` and `SERVER_HELLO` are plaintext: `body` is the protobuf message and `length` its
 length. Every later frame is encrypted: on the wire `body` is `AEAD ciphertext ‖ 16-byte tag` of the
 plaintext body and `length` counts both. `PING`, `PONG` and `NEED_BUNDLE` have an empty plaintext
 body (`length` = 16).
@@ -678,7 +679,7 @@ protobuf (repeated occurrences, wire types) is the comment above `ClientHello` i
 | `Finished` | 1 `mac` bytes |
 
 Rules: `client_type` is 0 or 1; `nonce` is 32 bytes; `suites` has 1 to 16 entries, each at most `0xFFFF`, no duplicates;
-`policy_epoch` is 1 to 2^63−1; `listen_port` is at most 65535; `share_suite` = `suites[0]`;
+`policy_epoch` is 1 to 2^63−1; `listen_port` is at most 65535; `share_suite` = `suites[0]` (but in the second `ClientHello` after a retry);
 `kem_public` and `kem_ciphertext` have the exact length of the KEM (1600); `selected_suite` was
 offered, is `share_suite` and is in the node's `suites`. The acceptor selects the first suite of its
 own `suites` that was offered; in these cases both policies list the same suites in the same order,
@@ -872,14 +873,15 @@ it.
 | State | Accepts |
 | --- | --- |
 | `WAIT_CLIENT_HELLO` (a) | `CLIENT_HELLO` |
-| `WAIT_SERVER_HELLO` (d) | `SERVER_HELLO` |
+| `WAIT_SERVER_HELLO` (d) | `SERVER_HELLO`; before the first one also `ALERT` |
 | `WAIT_IDENTITY` | `IDENTITY` |
 | `WAIT_VERIFY` | `VERIFY` |
 | `WAIT_FINISHED` | `FINISHED` |
 | `WAIT_CLIENT` (a, after its flight) | once `NEED_BUNDLE`; `IDENTITY` of a node resp. `FINISHED` of a light client (`client_type` 1) |
 | `DONE` | every type outside `0x20`–`0x27`; a dialing node also one `NEED_BUNDLE` until it has opened its first traffic frame |
 
-After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISHED`.
+A side whose hello named the lower policy epoch also takes one `PolicyOffer` (see
+`handshake-v24-flows.json`, where all states are listed). After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISHED`.
 
 `expect` names: `UNEXPECTED_TYPE`, `FRAME_TOO_LONG`, `FRAME_TOO_SHORT` (header);
 `RECORD_FAILED` (the AEAD does not open); `BODY_NOT_EMPTY`; `BAD_CLIENT_TYPE`, `BAD_NONCE`,
@@ -888,7 +890,7 @@ After `WAIT_CLIENT` the acceptor of a node passes `WAIT_VERIFY` and `WAIT_FINISH
 `BAD_SIGNATURE_BLOCK` (content); `MAC_MISMATCH`, `SIGNATURE_INVALID`. They are the names of
 `HandshakeFailureV24` in Java.
 
-Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
+Further names, with no case in this file (some have one in `handshake-v24-flows.json`): `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
 `EARLY_FRAMES_TOO_LONG` (above), `BAD_RETRY`, `BAD_ALERT`, `POLICY_REJECTED`, `NO_COMMON_SUITE`,
 `REF_OUTDATED` (the ref is older than the stored bundle),
@@ -896,6 +898,218 @@ Further names, with no case here: `MALFORMED_MESSAGE` (not protobuf), `KEM_INVAL
 not valid), `BUNDLE_UNACCEPTABLE` (expired or valid too far ahead, superseded, of a signature set
 the policy does not accept or with an unknown signature algorithm),
 `SUITE_NOT_ACCEPTED` (the policy no longer accepts the suite at the end).
+
+### `handshake-v24-flows.json`
+
+The flows `handshake-v24.json` does not have: a retry, the delivery of a bundle after `NeedBundle`
+with the traffic an acceptor holds meanwhile, `PolicyOffer` and `Alert`. Same style and same **test
+keys** warning. Everything is recomputed from this file, `policy.json` and `key-bundle.json` and
+what this README says: "`handshake-v24.json`" above (frames, messages, transcript, key schedule,
+record layer, signatures, identities), "`kem-0x0120.json`" (the KEM: `e = SHAKE256(seed, 96)`, the
+combiner and its label) and "`policy.json`" (signed bytes of a policy, root keys, the effect of a
+policy). This section adds what those do not say. The formats and the derivation are those of
+"Format"; the fields of the derivation are `client-nonce`, `server-nonce`, `retry-server-nonce`,
+`kem-seed`, `retry-kem-seed`, `encaps-m`, `encaps-sk-e` (32 bytes each) and `unknown-body`
+(16 bytes), the index is the case index, the file name `handshake-v24-flows.json`.
+
+#### Sides, policies and suites
+
+`inputs.dialer` and `inputs.acceptor`:
+
+| Field | Meaning |
+| --- | --- |
+| `bundle` | Index into `bundles` of `key-bundle.json`; `null` is a light client |
+| `listenPort` | Dialer only |
+| `policy` | `name` of an entry of `policies` in `policy.json`: the policy the side holds when the handshake begins. All are signed by root 0 (`roots[0]`, the trusted root here; lowest accepted epoch 1) |
+| `ships` | The LINK suites this build has |
+| `knowsPeer` | Whether the side already holds the bundle (`signedBundle`) of the other one |
+| `nonce` | The nonce of its hello; for the acceptor that of the final `ServerHello` |
+| `retryNonce` | Acceptor of a retry case: the nonce of the retry |
+
+A side's `policy_epoch` is the policy's `epoch`. Its **offer** is `effect.offer.LINK` of the policy
+and its **acceptance** order `effect.accept.LINK`, each without the suites not in `ships`, the order
+kept. `ClientHello.suites` is the dialer's offer and `share_suite` its first entry;
+`ServerHello.suites` is the node's acceptance. The node selects the first suite of its acceptance
+that was offered. `kemSeed` is the seed of the dialer's first KEM key pair (`ek` = `kem_public`),
+`retryKemSeed` that of the second one after a retry; `encapsM` and `encapsSkE` are the node's draws,
+used once, for the final `ServerHello`. `now` is the clock of both sides.
+
+#### Messages
+
+In addition to the table above; canonical encoding as there (ascending field number, a number or
+byte string that is 0 or empty left out, so a retry has no field 5 and only a retry has field 6 = 1).
+
+| Message | Fields (number: type) | Frame |
+| --- | --- | --- |
+| `PolicyOffer` | 1 `signed_policy` bytes | `0x22`, plaintext |
+| `Alert` | 1 `code` uint32 (1 = no common suite), 2 `signed_policy` bytes | `0x27`, plaintext |
+| `NeedBundle` | none | `0x24`, encrypted |
+| `Identity` with a bundle | 1 `signed_key_bundle` bytes | `0x23`, encrypted |
+| `SignedPolicy` | 1 `policy` bytes, 2 `root_sigs` repeated `Signature` | |
+| `CryptoPolicy` | 1 `root_profile`, 2 `epoch` uint64, 3 `issued_at`, 4 `rules`, 5 `node_sig_sets` | |
+
+`signed_policy` is `signedPolicy` of the policy in `policy.json`, `signed_key_bundle` is
+`signedBundle` of the bundle in `key-bundle.json`, byte for byte.
+
+#### A case
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `description` | |
+| `inputs` | Above |
+| `suite` | The selected suite (absent after an `Alert`) |
+| `kemSharedSecret` | `ss` of the final `ServerHello` |
+| `frames` | Every frame of both sides, in the order in which they were sent |
+| `transcriptHashes` | `{through, th}`: `TH` after the frame with index `through`, one per frame of the transcript |
+| `keys` | `serverHandshake`, `clientHandshake`, `serverTraffic`, `clientTraffic` (`{key, iv}`), `serverFinishedKey`, `clientFinishedKey` |
+| `end` | How each side stands afterwards: `DONE`, `ALERTED` or the failure that closed it |
+| `policyEpochAfter` | The epoch of the policy each side holds afterwards |
+| `authenticatedPeer` | As in `handshake-v24.json` (absent after an `Alert`) |
+
+A **frame** has `direction`, `type` (the names of the frame table; `UNKNOWN` is the type `0x99`, which
+no build knows) and:
+
+- a plaintext frame (`CLIENT_HELLO`, `SERVER_HELLO`, `POLICY_OFFER`, `ALERT`): `wire`, the whole
+  frame `u8(type) ‖ u32(length) ‖ body`;
+- an encrypted frame: `key` (a name in `keys`), `counter`, `body` (the plaintext) and `wire`; nonce,
+  AAD and sealing as under "Record layer";
+- instead of bytes that are in another file: `bodyPrefix` and `bodyRef`, with
+  body = `bodyPrefix ‖` the referenced bytes (`{file: "policy.json", policy: name}`: that
+  `signedPolicy`; `{file: "key-bundle.json", bundle: i}`: that `signedBundle`). `bodyPrefix` is the
+  protobuf in front of it (tag and length; in an `Alert` the code too). Such a frame has no `wire`,
+  but `wireLength` and `wireSha256` (SHA-256) of the frame built as above, plaintext or sealed;
+- a traffic frame: `received` (`PING`, `PONG`, `SKIPPED`), and `held: true` if the receiver keeps it
+  unopened for later.
+
+`PING` and `PONG` have an empty plaintext. The order in `frames` is one possible order on the wire;
+binding is only the order within each direction.
+
+#### Retry
+
+The node answers a `ClientHello` whose `share_suite` is not the suite it selects with a `ServerHello`
+with `retry` = true: `selected_suite` = its selection, `suites`, `policy_epoch`, `retryNonce`, no
+`kem_ciphertext`. It costs no KEM operation and no signature. The dialer answers with a second
+`ClientHello`, equal to the first one but for `share_suite` = that `selected_suite` and a new
+`kem_public`. Then the node sends the final `ServerHello` (`retry` false, `nonce`) and everything
+goes on as without a retry.
+
+```
+T = H(frame(ClientHello 1)) ‖ frame(ServerHello retry) ‖ frame(ClientHello 2) ‖ frame(ServerHello) ‖ …
+frame(m) = u8(type) ‖ u32(length) ‖ plaintext body
+```
+
+`H` is the hash of the selected suite (SHA-512); its 64 bytes stand in `T` with no header of their
+own. In a retry case the entry `through: 0` of `transcriptHashes` is therefore those 64 bytes
+themselves, and `through: 1` is `H(H(frame 0) ‖ frame 1)`. Keys, signatures and MACs follow the
+formulas above with `TH` taken over this `T`.
+
+The dialer takes at most one retry. The retry's `selected_suite` was offered, is not the
+`share_suite` sent, and is in the retry's `suites` (`BAD_SELECTED_SUITE`); its `kem_ciphertext` is
+empty (`KEM_WRONG_LENGTH`). The final `ServerHello` has `retry` false and the retry's `suites` and
+`policy_epoch` (`BAD_RETRY`), and selects the retry's `selected_suite` (`BAD_SELECTED_SUITE`); its
+nonce is not compared. The node checks that the second hello repeats `client_type`, `suites`,
+`policy_epoch`, `nonce` and `listen_port` (`BAD_RETRY`), then that `share_suite` is its selection
+(`BAD_SHARE_SUITE`) and the length of `kem_public`.
+
+#### `NeedBundle` and early frames
+
+`Identity` names a bundle by `fingerprint ‖ u64 seq` (`fingerprint`, `seq` in `key-bundle.json`). A
+receiver that holds a bundle of this fingerprint with a higher `seq` closes (`REF_OUTDATED`). One
+that does not hold the bundle goes on: it checks `Verify`'s shape and the `Finished` MAC, then sends
+`NeedBundle` (once) and takes one `Identity` with `signed_key_bundle`. That bundle must be the one
+of the ref (`BUNDLE_MISMATCH`; a `key_bundle_ref` instead is `BAD_IDENTITY`); then the signature of
+the stored `Verify` is verified with its keys. The other side answers a `NeedBundle` also when it
+has finished (state `DONE`); a dialing node accepts it until it has opened its first traffic frame.
+
+`NeedBundle` and the `Identity` that answers it are sealed with the sender's **handshake** key and
+take the next number of its counter, whether sent before or after its `Finished`. Neither is part of
+`T`: a signature, MAC and traffic key are the same with and without them.
+
+- The dialer lacks the node's bundle: it sends `NeedBundle` (`clientHandshake` 0) before its own
+  `Identity`, which then has counter 1.
+- The node lacks the dialer's: the dialer has finished and may already have sent traffic. The node
+  keeps every frame of a type outside `0x20`–`0x27` **unopened** until it has verified the dialer,
+  and then opens them in order of arrival with `clientTraffic` from counter 0. The dialer's answer
+  uses `clientHandshake` (counter 3 after its flight) although traffic frames with `clientTraffic`
+  counters were sent before it.
+- Held frames are limited to 65536 bytes (`handshakeEarlyFramesMaxBytes`), counting 5 + `length`
+  per frame. Judged at the header: with `h` bytes held, a frame is taken only if
+  `length <= 65536 - h - 5`, otherwise `EARLY_FRAMES_TOO_LONG`.
+
+#### Traffic in these cases
+
+A dialer, node or light client, sends a `PING` right behind its `Finished`; in the cases with early
+frames then a `0x99` frame (body `unknown-body`) and a second `PING`. An acceptor answers each `PING`
+with a `PONG`, but all `PING`s it has held with one. Then the node sends a `PING` of its own and the
+dialer answers. A frame of an unknown type is skipped and uses a counter like any other.
+
+#### `PolicyOffer`
+
+The side whose hello named the higher `policy_epoch` sends the policy it held when the handshake
+began, once: the node right after its final `ServerHello`, the dialer as its next frame once it has
+read the final `ServerHello` (in `frames` it therefore follows the node's flight). Nobody sends it
+after a retry `ServerHello`. It is plaintext, not part of `T` and uses no counter. A receiver takes
+it at most once, only if the sender's hello named a higher epoch than its own hello, after the final
+`ServerHello` and before it has accepted the sender's `Finished`; otherwise `UNEXPECTED_TYPE`.
+
+The receiver applies a newer, correctly signed policy before it completes: the suite must still be
+in its acceptance order then (`SUITE_NOT_ACCEPTED`), and the peer's signature set accepted. It
+closes with `POLICY_REJECTED` if the message or policy is malformed, a signature is wrong or missing
+(both root signatures, Ed25519 and SLH-DSA, over `"rp-policy-v1" ‖ policy`), or the policy's epoch
+is below that of the policy the receiver holds and also below the sender's hello epoch. Signatures
+are judged only for an epoch above the one held. Any other outcome goes on under the receiver's
+policy. `PolicyOffer` and `Alert` may be up to 49152 bytes; their minimum `length` is 0, not 16.
+
+#### `Alert`
+
+A node whose acceptance has none of the offered suites answers the first `ClientHello` with `Alert`
+code 1 and its policy, and nothing else: no `ServerHello`, no keys. A dialer takes an `Alert` only
+before any `ServerHello`, so not after a retry (`UNEXPECTED_TYPE`). Another code closes
+(`BAD_ALERT`) and the policy is ignored. On code 1 the dialer applies the policy if it is newer and
+closes (`NO_COMMON_SUITE`). Only if the node is behind (the policy's epoch is below the dialer's own
+hello epoch and therefore refused for its age) the dialer sends its `PolicyOffer` and waits
+(`ALERTED`). The node takes it if the `ClientHello` epoch is higher than its own, applies it and
+closes (`NO_COMMON_SUITE`); otherwise it takes nothing after its `Alert` and the dialer or the
+deadline ends the connection (`ALERTED`).
+
+#### States
+
+`PO` = a `PolicyOffer`, where one is due (above). Any other type: `UNEXPECTED_TYPE`, judged at the
+header together with the limits.
+
+| State | Side | Accepts |
+| --- | --- | --- |
+| `WAIT_CLIENT_HELLO` | a | `CLIENT_HELLO` |
+| `WAIT_SECOND_HELLO` (after its retry) | a | `CLIENT_HELLO` |
+| `WAIT_SERVER_HELLO` | d | `SERVER_HELLO`; before any `SERVER_HELLO` also `ALERT` |
+| `WAIT_IDENTITY`, `WAIT_VERIFY`, `WAIT_FINISHED` | d, a | `IDENTITY` resp. `VERIFY` resp. `FINISHED`; `PO` |
+| `WAIT_CLIENT` (after its flight) | a | `NEED_BUNDLE` once; `IDENTITY` (node) or `FINISHED` (light client); `PO` |
+| `WAIT_BUNDLE` | d, a | `IDENTITY`; the acceptor also every type outside `0x20`–`0x27`, held |
+| `ALERTED` | a | `PO` |
+| `ALERTED` | d | nothing |
+| `DONE` | d, a | every type outside `0x20`–`0x27`; a dialing node also one `NEED_BUNDLE` |
+
+#### Must-fail cases
+
+The fields of `mustFail` are those of `handshake-v24.json`: the side `receiver` of `cases[case]`
+takes, unchanged, the frames with index below `at` that go to it (and sends its own as in the case),
+then `frames` in order; only the last one fails, with `expect`, and `state` is the receiver's state
+when it arrives. A frame here is `{base, edits}` (the edits, as in `key-bundle.json`, applied to the
+whole frame `base` of the case, built first if it is referenced), `{wire}`, or an encrypted one with
+`type`, `key`, `counter` (keys of the case) and `body` or `bodyPrefix`/`bodyRef` as above.
+
+- `injected-retry`: the retry was not the node's. A third party sent it and passed the dialer's
+  second `ClientHello` to the node with `suites` = `[0112]`, a valid first hello. The node's
+  `ServerHello` and `Identity` are sealed under keys of its own transcript,
+  `frame(that hello) ‖ frame(ServerHello)`; the dialer derives its keys over its `T` and cannot open
+  the `Identity` (`RECORD_FAILED`: the failing MAC is the record's; a `Finished` is never reached).
+- `finished-over-transcript-without-retry-hash`: sealed correctly, but the MAC is over `T` without
+  its first 64 bytes.
+- `lower-seq-at-*`: the ref names `seq - 1` of the bundle the receiver holds.
+- `early-frames-over-the-limit`: only a header.
+
+`expect` names beyond those above: `BAD_RETRY`, `BAD_ALERT`, `POLICY_REJECTED`, `REF_OUTDATED`,
+`BUNDLE_MISMATCH`, `EARLY_FRAMES_TOO_LONG`.
 
 ### `kem-0x0120-dart.json`
 
@@ -917,17 +1131,19 @@ are rejected).
 
 `handshake-v24.json` is written and checked the same way by `HandshakeVectorsTest`
 (`src/test/java/im/redpanda/transport/v24/`; same property), which also runs a receiving handshake
-over the stored frames and every must-fail case.
+over the stored frames and every must-fail case; `handshake-v24-flows.json` likewise by
+`HandshakeFlowVectorsTest`, which has each side of each case answer with exactly the stored bytes.
 
 To rewrite the files after an intended change, from the project root:
 
 ```
 mvn -B test -Dtest=CrossLanguageVectorsTest -Dcrypto.vectors.write=true
-mvn -B test -Dtest=HandshakeVectorsTest -Dcrypto.vectors.write=true
-mvn -B test -Dtest='CrossLanguageVectorsTest,HandshakeVectorsTest'
+mvn -B test -Dtest='HandshakeVectorsTest,HandshakeFlowVectorsTest' -Dcrypto.vectors.write=true
+mvn -B test -Dtest='CrossLanguageVectorsTest,HandshakeVectorsTest,HandshakeFlowVectorsTest'
 ```
 
-The order matters: `handshake-v24.json` is built from `key-bundle.json`, which the first run writes.
+The order matters: the handshake files are built from `key-bundle.json` and `policy.json`, which the
+first run writes.
 The first two runs write the files to `src/test/resources/crypto-vectors/` (their verification tests
 still read the old copies on the classpath and may fail); the third run must be green. A changed
 file is a cross-language change: the Dart verifier has to pass against it too.
