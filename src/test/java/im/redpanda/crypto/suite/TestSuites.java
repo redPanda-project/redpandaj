@@ -81,6 +81,18 @@ public final class TestSuites {
     return LinkSuite.overKem(FAKE_SUITE_ID, "L-FAKE", new FakeKem(), FAKE_AEAD, FAKE_KDF, PURPOSE);
   }
 
+  /** {@code base} with the fake LINK row over a KEM: a build that ships one suite more. */
+  public static SuiteRegistry withFakeKemLink(SuiteRegistry base) {
+    return SuiteRegistry.builder()
+        .from(base)
+        .allowTestOnlySuites()
+        .algorithm(FakeKem.ALG_ID, "Fake KEM (test-only)")
+        .algorithm(FakeAead.ALG_ID, "Fake AEAD (test-only)")
+        .algorithm(FakeKdf.ALG_ID, "Fake KDF (test-only)")
+        .link(fakeKemLink())
+        .build();
+  }
+
   /** The standard rows plus the fake suite {@code 0xFF01} in every layer. */
   public static SuiteRegistry registry() {
     return REGISTRY;
