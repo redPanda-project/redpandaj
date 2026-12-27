@@ -18,8 +18,6 @@
         <maven.compiler.target>21</maven.compiler.target>
 
         <bcprov.version>1.85</bcprov.version>
-        <commons-text.version>1.15.0</commons-text.version>
-        <commons-lang3.version>3.21.0</commons-lang3.version>
         <!-- Deliberately overrides mapdb 3.1.0's own range [1.9.22,1.9.999) (TD070). -->
         <kotlin.version>2.4.10</kotlin.version>
         <!-- One version for every org.apache.logging.log4j artifact, bumps stay atomic (TD069). -->
@@ -39,6 +37,9 @@
         <!-- Default empty argLine so @{argLine} resolves even when Jacoco is inactive -->
         <argLine></argLine>
 
+        <!-- Parallel unit test JVMs; override with -DforkCount=1 -->
+        <forkCount>8</forkCount>
+
         <!-- Kill a hung test fork instead of letting it block CI until the job timeout. Read by
              surefire/failsafe as forkedProcessTimeoutInSeconds; with reuseForks the clock runs
              from the fork's first test class to its last, so this bounds the whole test phase.
@@ -49,16 +50,6 @@
 
     <dependencyManagement>
         <dependencies>
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-text</artifactId>
-                <version>${commons-text.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-lang3</artifactId>
-                <version>${commons-lang3.version}</version>
-            </dependency>
             <dependency>
                 <groupId>org.jetbrains.kotlin</groupId>
                 <artifactId>kotlin-stdlib</artifactId>
@@ -81,11 +72,6 @@
         <dependency>
             <groupId>org.jgrapht</groupId>
             <artifactId>jgrapht-core</artifactId>
-            <version>1.5.3</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jgrapht</groupId>
-            <artifactId>jgrapht-io</artifactId>
             <version>1.5.3</version>
         </dependency>
 
@@ -204,7 +190,7 @@
                         <trimStackTrace>false</trimStackTrace>
 
                         <reuseForks>true</reuseForks>
-                        <forkCount>8</forkCount>
+                        <forkCount>${forkCount}</forkCount>
 
                     </configuration>
 
@@ -290,7 +276,7 @@
                 <configuration>
                     <trimStackTrace>false</trimStackTrace>
                     <reuseForks>true</reuseForks>
-                    <forkCount>8</forkCount>
+                    <forkCount>${forkCount}</forkCount>
                     <argLine>@{argLine} -Dredpanda.android.update.file=${project.build.directory}/android-${surefire.forkNumber}.apk</argLine>
                     <systemPropertyVariables>
                         <!-- NodeId() skips the HashCash proof of work in tests (TD176) -->
@@ -533,6 +519,8 @@
                                  put it on the module path and collide with the real
                                  jgrapht-core jar, collecting 0 tests. Force the plain classpath
                                  and run ITs against the classes directory instead of the jar. -->
+                            <!-- ITs start real nodes: one JVM, independent of the unit test forkCount -->
+                            <forkCount>1</forkCount>
                             <useModulePath>false</useModulePath>
                             <classesDirectory>${project.build.outputDirectory}</classesDirectory>
                             <systemPropertyVariables>
