@@ -29,6 +29,9 @@ class LinksV24OutageTest {
   private final Peer seedOfB;
 
   LinksV24OutageTest() throws IOException {
+    // the nodes know each other through the relays only, whose outage is the one of the network
+    a.links.peerLists().learnsInboundAddresses = false;
+    b.links.peerLists().learnsInboundAddresses = false;
     toA = new TestRelay(a.port);
     toB = new TestRelay(b.port);
     seedOfA = seed(a, toB);

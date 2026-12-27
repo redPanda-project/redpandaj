@@ -79,6 +79,9 @@ final class BundleExchangeV24 {
     private final ArrayDeque<LinkV24> next;
     private final CompletableFuture<Optional<VerifiedBundle>> result = new CompletableFuture<>();
 
+    /** Whether there was a link to send the first request on. */
+    private boolean sent;
+
     /** The link the open request is on. */
     private LinkV24 asked;
 
@@ -168,7 +171,7 @@ final class BundleExchangeV24 {
    * open gets the same result. Empty if nobody had it.
    */
   CompletableFuture<Optional<VerifiedBundle>> fetch(Fingerprint fingerprint) {
-    return start(fingerprint, 0).map(fetch -> fetch.result).orElseThrow();
+    return start(fingerprint, 0).result;
   }
 
   /**
@@ -182,25 +185,26 @@ final class BundleExchangeV24 {
         return false;
       }
     }
-    Optional<Fetch> started = start(fingerprint, above);
-    return started.isPresent() && !started.get().result.isDone();
+    // not whether it is still open: the answer may have arrived already
+    return start(fingerprint, above).sent;
   }
 
-  private Optional<Fetch> start(Fingerprint fingerprint, long above) {
+  private Fetch start(Fingerprint fingerprint, long above) {
     List<LinkV24> candidates = candidates(fingerprint);
     Fetch fetch;
     LinkV24 first;
     synchronized (this) {
       Fetch open = fetches.get(fingerprint);
       if (open != null) {
-        return Optional.of(open);
+        return open;
       }
       fetch = new Fetch(fingerprint, above, candidates);
       fetches.put(fingerprint, fetch);
       first = advance(fetch);
+      fetch.sent = first != null;
     }
     proceed(fetch, first);
-    return Optional.of(fetch);
+    return fetch;
   }
 
   /** The node itself if it has a link, then some others. */
