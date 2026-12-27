@@ -24,6 +24,23 @@ import java.util.Optional;
  *   <li>The epoch of an <i>unsupported</i> stored policy, which only a higher one replaces.
  * </ul>
  *
+ * <p>Two different, fully verified policies of one epoch are the proof of an equivocation. It is
+ * recorded in these cases:
+ *
+ * <ul>
+ *   <li>A stored policy that is read differs from the one of its epoch that is in effect or
+ *       pending.
+ *   <li>A policy handed in differs from the effective one of its epoch and {@link
+ *       EquivocationWatch} lets it be verified in full.
+ *   <li>A policy of a higher epoch is handed in and verified, and by then another one of its epoch
+ *       has been taken: in effect, pending, or stored in a form this build cannot use.
+ * </ul>
+ *
+ * <p>Not every pair is found. A policy handed in with the epoch of an unsupported stored one above
+ * the effective epoch is answered {@code SUPERSEDED} without a check, and while a pending policy
+ * cannot be stored nothing handed in is verified. The proof is held in memory only: after a restart
+ * it is gone until one of the cases occurs again.
+ *
  * <p>A policy is stored before it takes effect and the stored epoch never decreases. Within one run
  * the effective epoch never decreases; a restart starts from what the store then holds. A baseline
  * is not stored: after going back to a build with an older baseline, the stored policy or that
@@ -52,6 +69,7 @@ public final class PolicyService implements PolicyView {
   private StoredPolicy stored = StoredPolicy.NONE;
   private Optional<PolicyDecision> storedRejection = Optional.empty();
   private long unsupportedEpoch;
+  private byte[] unsupportedPolicy; // the signed bytes of the policy of that epoch
 
   /**
    * @throws IllegalStateException if the embedded baseline is not acceptable under its own root,
@@ -150,19 +168,28 @@ public final class PolicyService implements PolicyView {
   private synchronized PolicyDecision store(PolicyVerifier.Verified verified) {
     boolean readable = !storeUnknown || readStore(false);
     long epoch = verified.content().epoch();
+    byte[] bytes = verified.content().bytes();
+    // the other one may have been taken while this one was verified
+    if (anotherOfItsEpoch(epoch, bytes, current.content())
+        || pending != null && anotherOfItsEpoch(epoch, bytes, pending.content())
+        || epoch == unsupportedEpoch && !Arrays.equals(bytes, unsupportedPolicy)) {
+      watch.proven(epoch);
+      return PolicyDecision.EQUIVOCATION;
+    }
     PolicyContent newest = pending != null ? pending.content() : current.content();
     if (epoch <= unsupportedEpoch || epoch < newest.epoch()) {
       return PolicyDecision.SUPERSEDED;
     }
     if (epoch > newest.epoch()) {
       pending = verified;
-    } else if (!Arrays.equals(verified.content().bytes(), newest.bytes())) {
-      watch.proven(epoch);
-      return PolicyDecision.EQUIVOCATION;
     } else if (pending == null) {
       return PolicyDecision.SAME;
     }
     return readable && commit() ? PolicyDecision.APPLIED : PolicyDecision.NOT_STORED;
+  }
+
+  private static boolean anotherOfItsEpoch(long epoch, byte[] bytes, PolicyContent held) {
+    return epoch == held.epoch() && !Arrays.equals(bytes, held.bytes());
   }
 
   /** Writes the pending policy and puts it into effect. */
@@ -250,6 +277,10 @@ public final class PolicyService implements PolicyView {
       current = applied(verified);
     } else {
       if (pending == null || epoch >= pending.content().epoch()) {
+        if (pending != null
+            && anotherOfItsEpoch(epoch, verified.content().bytes(), pending.content())) {
+          watch.proven(epoch);
+        }
         pending = verified;
       }
       return;
@@ -259,7 +290,8 @@ public final class PolicyService implements PolicyView {
 
   /**
    * Takes note of a stored policy this build cannot use. Unless the effective one is newer anyway,
-   * only a higher epoch may replace it. Another policy of the effective epoch is a proof.
+   * only a higher epoch may replace it. Another policy of the effective or the pending epoch is a
+   * proof.
    */
   private void keepUnsupported(PolicyVerifier.Signed signed) {
     long epoch = signed.epoch();
@@ -273,7 +305,11 @@ public final class PolicyService implements PolicyView {
     }
     stored = StoredPolicy.UNSUPPORTED;
     unsupportedEpoch = epoch;
-    if (pending != null && pending.content().epoch() <= unsupportedEpoch) {
+    unsupportedPolicy = signed.policy();
+    if (pending != null && pending.content().epoch() <= epoch) {
+      if (anotherOfItsEpoch(epoch, unsupportedPolicy, pending.content())) {
+        watch.proven(epoch);
+      }
       pending = null;
     }
   }

@@ -19,13 +19,16 @@ public enum PolicyDecision {
   WRONG_ROOT,
   LOWER_EPOCH,
   /**
-   * Not below the effective policy as far as the sender could know, but below another one: a newer
-   * policy took effect or waits to be stored, or the stored one is newer and unsupported.
+   * Not below the effective policy as far as the sender could know, but overtaken: a newer policy
+   * took effect or waits to be stored, or the stored one is unsupported and of this epoch or a
+   * higher one. A policy of the effective epoch is not answered this way.
    */
   SUPERSEDED,
   /**
-   * Another policy of the effective epoch with a valid cheap signature; see {@link
-   * PolicyService#equivocation()}. The effective policy stays.
+   * A second policy of one epoch: of the effective epoch with a valid cheap signature, or, fully
+   * verified, of an epoch for which another one was taken meanwhile (pending, or stored and
+   * unsupported). It does not take effect. For what is proven see {@link
+   * PolicyService#equivocation()}.
    */
   EQUIVOCATION,
   /** Not one signature of the right length per algorithm of the root profile. */
