@@ -4,17 +4,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
+import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -71,6 +75,20 @@ class ReadConnectionOwnershipHandoffTest {
     }
     if (serverSocket != null && serverSocket.isOpen()) {
       serverSocket.close();
+    }
+  }
+
+  @BeforeEach
+  @SuppressWarnings("unchecked")
+  void tmpPollute() throws Exception {
+    var f = ConnectionReaderThread.class.getDeclaredField("threads");
+    f.setAccessible(true);
+    var list = (java.util.ArrayList<ConnectionReaderThread>) f.get(null);
+    for (int i = 0; i < 31; i++) {
+      list.add(ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0));
+    }
+    if (Boolean.getBoolean("tmp.shutdown")) {
+      im.redpanda.core.Server.setShuttingDown(true);
     }
   }
 
@@ -377,6 +395,7 @@ class ReadConnectionOwnershipHandoffTest {
 
   private void assertSwappedInConnectionSurvives(Throwable failure) throws Exception {
     SwapOnReleaseLock lock = new SwapOnReleaseLock();
+    AtomicBoolean swapped = new AtomicBoolean();
     Peer peer =
         connect(
             new Peer("127.0.0.1", 0, new NodeId()) {
@@ -395,13 +414,14 @@ class ReadConnectionOwnershipHandoffTest {
                         peer.setSocketChannel(fresh);
                         peer.setPeerChiperStreams(freshStreams);
                         peer.setConnected(true);
+                        swapped.set(true);
                       },
               failure));
       remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
 
       runReaderLoopOnce(peer);
 
-      assertThat(lock.onRelease).as("the swap has run").isNull();
+      assertThat(swapped).as("the swap has run").isTrue();
       assertThat(peerSide.isOpen()).isFalse();
       assertThat(peer.isConnected()).isTrue();
       assertThat(fresh.isOpen()).isTrue();
@@ -412,19 +432,48 @@ class ReadConnectionOwnershipHandoffTest {
   /**
    * Runs {@link ConnectionReaderThread#run()} on this thread for one queued peer. With a timeout of
    * zero the loop ends as soon as the queue is empty.
+   *
+   * <p>The loop also depends on state that other tests leave behind in this JVM: it does not read
+   * once the shutdown signal is set or too many readers are registered. Both are reset for the run.
    */
-  private void runReaderLoopOnce(Peer peer) {
+  private void runReaderLoopOnce(Peer peer) throws ReflectiveOperationException {
     BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
     String threadName = Thread.currentThread().getName();
     // a queue of its own, so that no other reader thread can take the peer
     ConnectionHandler.peersToReadAndParse = new LinkedBlockingQueue<>(List.of(peer));
+    boolean wasShuttingDown = Server.isShuttingDown();
+    List<ConnectionReaderThread> registered = registeredReaders();
+    List<ConnectionReaderThread> saved;
+    ConnectionReaderThread.threadLock.lock();
     try {
+      saved = new ArrayList<>(registered);
+      registered.clear();
+    } finally {
+      ConnectionReaderThread.threadLock.unlock();
+    }
+    try {
+      Server.setShuttingDown(false);
       ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0).run();
     } finally {
+      Server.setShuttingDown(wasShuttingDown);
+      ConnectionReaderThread.threadLock.lock();
+      try {
+        registered.addAll(saved);
+      } finally {
+        ConnectionReaderThread.threadLock.unlock();
+      }
       ConnectionHandler.peersToReadAndParse = originalQueue;
       ConnectionHandler.doneRead.remove(peer);
       Thread.currentThread().setName(threadName);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<ConnectionReaderThread> registeredReaders()
+      throws ReflectiveOperationException {
+    Field field = ConnectionReaderThread.class.getDeclaredField("threads");
+    field.setAccessible(true);
+    return (List<ConnectionReaderThread>) field.get(null);
   }
 
   /** Runs {@link #onRelease} once, as soon as the current holder has let go of the lock. */
