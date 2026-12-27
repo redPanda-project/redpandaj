@@ -860,6 +860,52 @@ class OwnIdentityTest {
     assertThat(identity.isPublishedForCurrentPolicy()).isTrue();
   }
 
+  @Test
+  void aPolicyAppliedWhileSigningGetsABundleOfItsOwn() throws Exception {
+    apply(1, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+
+    apply(2, HYBRID);
+    // the save of the reserved seq, between reading the policy and publishing
+    store.duringNextSave = () -> apply(3, HYBRID);
+    assertThat(identity.refresh()).isPresent();
+    long seq = content(identity).seq();
+
+    assertThat(identity.isPublishedFor(2)).isTrue();
+    assertThat(identity.isPublishedFor(3)).isFalse();
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+    assertThat(identity.refresh()).isPresent();
+    assertThat(content(identity).seq()).isGreaterThan(seq);
+    assertThat(identity.isPublishedFor(3)).isTrue();
+  }
+
+  /**
+   * At the start the node speaks with the stored bundle until the new one is signed, also if the
+   * policy does not accept its signature set any more, and also if creating the keys of the new one
+   * fails.
+   */
+  @Test
+  void theStoredBundleIsPublishedBeforeKeysForTheNewOneAreCreated() throws Exception {
+    apply(1, ED_ONLY);
+    following().refresh();
+    byte[] old = store.state.signedBundle();
+
+    apply(2, HYBRID);
+    OwnIdentity restarted = following();
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(restarted::refresh).isInstanceOf(StoreException.class);
+    assertThat(restarted.speaker().orElseThrow().bundle().signedBundle()).isEqualTo(old);
+    assertThat(restarted.isPublishedFor(2)).isFalse();
+
+    List<byte[]> spokenWhileRenewing = new ArrayList<>();
+    store.duringNextSave =
+        () -> spokenWhileRenewing.add(restarted.current().orElseThrow().signedBundle());
+    assertThat(restarted.refresh()).isPresent();
+    assertThat(spokenWhileRenewing).containsExactly(old);
+    assertThat(sigSet(restarted)).isEqualTo(HYBRID);
+  }
+
   /**
    * A crash at each save that follows a policy change, which are the new keys, the reserved seq and
    * the signed bundle, before or after it was kept: the restarted node ends up with the bundle the

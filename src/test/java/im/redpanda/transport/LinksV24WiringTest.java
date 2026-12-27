@@ -114,6 +114,14 @@ class LinksV24WiringTest {
     assertThat(isAccepted(older)).isFalse();
   }
 
+  /** The handshake verifies with the one verifier of the node, which the cache file is kept of. */
+  @Test
+  void theNodeKeepsTheBundleOfAHandshake() throws Exception {
+    assertThat(isAccepted(newer)).isTrue();
+
+    assertThat(node.context.getBundleVerifier().find(newer.fingerprint())).isPresent();
+  }
+
   /** Dials the node by hand; true if a PING of the node arrives, false if it closes. */
   private boolean isAccepted(IdentitySpeaker speaker) throws IOException, GeneralSecurityException {
     try (RawClient client = new RawClient(node.port)) {

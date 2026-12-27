@@ -26,6 +26,9 @@ public final class KeyBundleCacheFile implements BundleCacheStore {
   static final String FORMAT = "redpanda-key-bundle-cache";
   static final int VERSION = 1;
 
+  /** A larger file is not read; a full cache takes less than half of it. */
+  static final long MAX_FILE_BYTES = 64L * 1024 * 1024;
+
   private final File file;
 
   public KeyBundleCacheFile(File directory, int port) {
@@ -43,6 +46,11 @@ public final class KeyBundleCacheFile implements BundleCacheStore {
       return new BundleCacheSnapshot(entries);
     }
     try {
+      long size = Files.size(file.toPath());
+      if (size > MAX_FILE_BYTES) {
+        log.warn("{} has {} bytes, too many; starting with an empty bundle cache", file, size);
+        return new BundleCacheSnapshot(entries);
+      }
       JsonObject json = StateFormat.parse(Files.readAllBytes(file.toPath()), FORMAT, VERSION);
       int skipped = 0;
       for (JsonElement element : json.getAsJsonArray("entries")) {
