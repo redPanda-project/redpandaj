@@ -16,6 +16,7 @@ import im.redpanda.proto.PeerInfoProto;
 import im.redpanda.transport.BundleNodesV24.Side;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -296,6 +297,39 @@ class LinksV24HintTest {
     deliver(liars[5], node, lie(wanted));
     settle(node, liars[5]);
     assertThat(node.linkTo(liars[5]).bundleState().unconfirmed).isOne();
+  }
+
+  @Test
+  void theSearchesOfOneIpv6NetworkAreCountedTogether() throws Exception {
+    BundleExchangeV24 exchange = exchange(nodes.side());
+
+    synchronized (exchange) {
+      Object first = exchange.unborneOf(InetAddress.getByName("2001:db8:0:1::1"), 0);
+      assertThat((Object) exchange.unborneOf(InetAddress.getByName("2001:db8:0:1:ffff::2"), 0))
+          .isSameAs(first);
+      assertThat((Object) exchange.unborneOf(InetAddress.getByName("2001:db8:0:2::1"), 0))
+          .isNotSameAs(first);
+    }
+  }
+
+  @Test
+  void aBundleOlderThanTheKnownOneCountsAgainstItsSender() {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    Side wanted = nodes.side();
+    byte[] older = bundleOf(wanted);
+    wanted.renew();
+    node.connect(wanted);
+    assertThat(node.heldSeq(wanted)).isEqualTo(wanted.seq());
+    node.linkTo(wanted).close("test");
+    await(() -> node.node.established().isEmpty());
+    node.connect(sender);
+    answering(sender, any -> older);
+
+    deliver(sender, node, lie(wanted));
+    settle(node, sender);
+
+    assertThat(node.linkTo(sender).bundleState().unconfirmed).isOne();
   }
 
   @Test

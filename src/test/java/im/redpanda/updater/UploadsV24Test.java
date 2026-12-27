@@ -172,6 +172,34 @@ class UploadsV24Test {
   }
 
   @Test
+  void oneUploadIsDisplacedInTenMinutes() {
+    List<Line> running = new ArrayList<>();
+    for (int node = 1; node <= 8; node++) {
+      running.add(uploading(node));
+    }
+    keepGoing(running, 31);
+    Line ninth = uploading(9);
+    running.set(0, ninth);
+    // the other seven are due for a long time now
+    keepGoing(running, 29);
+    advance(Duration.ofSeconds(19));
+    assertThat(ask(new Line(10, 10))).isFalse();
+
+    advance(Duration.ofSeconds(1));
+
+    assertThat(ask(new Line(10, 10))).isTrue();
+    assertThat(ask(new Line(11, 11))).isFalse();
+  }
+
+  /** So many times 20 s, after each of which every upload sends a part. */
+  private void keepGoing(List<Line> running, int rounds) {
+    for (int round = 0; round < rounds; round++) {
+      advance(Duration.ofSeconds(20));
+      running.forEach(this::send);
+    }
+  }
+
+  @Test
   void anUploadEndsAfterThirtySecondsWithoutProgress() {
     Line stalled = uploading(1);
     advance(Duration.ofSeconds(29));

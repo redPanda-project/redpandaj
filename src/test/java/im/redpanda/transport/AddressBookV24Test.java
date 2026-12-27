@@ -43,10 +43,10 @@ class AddressBookV24Test {
     return peer;
   }
 
-  /** Fills the list with addresses the node has reached itself. */
+  /** Fills the list with addresses the node has reached itself, each at an IP of its own. */
   private void fill(int upTo) {
     for (int i = 0; list.size() < upTo; i++) {
-      reached("198.51.100.1", 1000 + i, node(900));
+      reached("198.19." + i / 250 + "." + i % 250, 1000 + i, node(900));
     }
   }
 
@@ -175,6 +175,71 @@ class AddressBookV24Test {
     assertThat(list.getByAddress("192.0.2.1", 1)).isNull();
     assertThat(list.getByAddress("192.0.2.2", 2)).isNull();
     assertThat(list.snapshot()).contains(linked);
+  }
+
+  @Test
+  void inAFullListASourceWithManyReachedAddressesGivesOneUp() {
+    for (int i = 0; i < MAX; i++) {
+      reached("198.51.100.1", 1000 + i, node(900));
+    }
+
+    // the inbound node has a link, so its claim does not give way to the named address
+    linked.add(node(2));
+    book.inbound(node(2), "192.0.2.2", 2);
+    name(node(1), "192.0.2.1", 1);
+
+    assertThat(list.getByAddress("192.0.2.1", 1)).isNotNull();
+    assertThat(list.getByAddress("192.0.2.2", 2)).isNotNull();
+    assertThat(list.size()).isEqualTo(MAX);
+  }
+
+  @Test
+  void theSourceWithTheMostReachedAddressesGivesUpAndKeepsFour() {
+    for (int i = 0; i < AddressBookV24.REACHED_KEPT_PER_SOURCE + 1; i++) {
+      reached("198.51.100.1", 1 + i, node(900));
+    }
+    for (int i = 0; i < AddressBookV24.REACHED_KEPT_PER_SOURCE + 3; i++) {
+      reached("2001:db8:0:1::" + (i + 1), 9, node(901));
+    }
+    fill(MAX);
+
+    for (int i = 1; i <= 10; i++) {
+      name(node(i), "192.0.2." + i, 77);
+      Peer learned = list.getByAddress("192.0.2." + i, 77);
+      // reached at once, so that it does not give way to the next one
+      if (learned != null) {
+        learned.authenticatedV24(node(i), now.get());
+      }
+      if (i == 1) {
+        assertThat(list.snapshot()).filteredOn(peer -> peer.port == 9).hasSize(6);
+      }
+    }
+
+    assertThat(list.snapshot())
+        .filteredOn(peer -> peer.ip.equals("198.51.100.1"))
+        .hasSize(AddressBookV24.REACHED_KEPT_PER_SOURCE);
+    assertThat(list.snapshot())
+        .filteredOn(peer -> peer.port == 9)
+        .hasSize(AddressBookV24.REACHED_KEPT_PER_SOURCE);
+    assertThat(list.snapshot()).filteredOn(peer -> peer.port == 77).hasSize(4);
+    assertThat(list.size()).isEqualTo(MAX);
+  }
+
+  @Test
+  void aReachedAddressThatBecomesAClaimCountsTowardsTheClaimsOfItsSource() {
+    for (int n = 1; n <= AddressBookV24.CLAIMS_PER_SOURCE; n++) {
+      linked.add(node(n));
+      claim(n, "192.0.2.1", n);
+    }
+    name(node(50), "192.0.2.1", 50);
+    Peer peer = list.getByAddress("192.0.2.1", 50);
+    peer.authenticatedV24(node(50), now.get());
+    now.addAndGet(Duration.ofHours(2).toNanos());
+
+    claim(5, "192.0.2.1", 50);
+
+    assertThat(peer.fingerprintV24).isEqualTo(node(50));
+    assertThat(peer.claimedFingerprintV24).isNull();
   }
 
   @Test

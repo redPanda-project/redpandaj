@@ -48,10 +48,10 @@ import org.apache.logging.log4j.Logger;
  *
  * <p><b>Sending.</b> Up to {@link UploadsV24#MAX_UPLOADS} uploads at a time, one for each node and
  * source (IPv4 address or IPv6 /64). If all slots are taken, a request displaces the oldest upload
- * that has run longer than {@link UploadsV24#DISPLACEABLE_AFTER}. A request without a slot is
- * skipped; the protocol has no answer for that. The next part is read only when at most {@link
- * UploadsV24#SEND_BELOW_BYTES} wait on the connection. An upload ends after {@link
- * TransferPace#STALL} without progress or {@link TransferPace#TOTAL} in all.
+ * that has run longer than {@link UploadsV24#DISPLACEABLE_AFTER}, at most one in that time. A
+ * request without a slot is skipped; the protocol has no answer for that. The next part is read
+ * only when at most {@link UploadsV24#SEND_BELOW_BYTES} wait on the connection. An upload ends
+ * after {@link TransferPace#STALL} without progress or {@link TransferPace#TOTAL} in all.
  *
  * <p><b>Receiving.</b> One download at a time, only for an open request, into a new temporary file
  * beside the target; the parts follow each other from offset 0, all full but the last. An offer is
@@ -65,7 +65,9 @@ import org.apache.logging.log4j.Logger;
  * Only a wrong signature, a wrong file or a broken rule closes the connection and blocks the node
  * for {@link #REFUSAL}, also over a new connection. The parts of a request this node has ended
  * itself are dropped; a part at offset 0 that answers the open request starts the file anew. After
- * the own file could not be written or installed, nothing is asked for during {@link #WRITE_PAUSE}.
+ * the own file could not be written or installed, nothing is asked for during {@link #WRITE_PAUSE},
+ * twice as long after each further failure, at most {@link #LONGEST_WRITE_PAUSE}. An installation
+ * starts the pauses over, those of its sender too.
  */
 public final class UpdateExchangeV24 {
 
@@ -73,6 +75,7 @@ public final class UpdateExchangeV24 {
 
   static final Duration REFUSAL = Duration.ofHours(1);
   static final Duration WRITE_PAUSE = Duration.ofMinutes(5);
+  static final Duration LONGEST_WRITE_PAUSE = WRITE_PAUSE.multipliedBy(32);
   static final Duration NO_ANSWER = Duration.ofSeconds(15);
   static final Duration ASK_AGAIN = Duration.ofSeconds(60);
   static final int LONGEST_PAUSE_MINUTES = 30;
@@ -188,6 +191,10 @@ public final class UpdateExchangeV24 {
   private long turns;
   private boolean paused;
   private long pausedNanos;
+  private long pauseNanos;
+
+  /** The failures of the own disk or installation since the last installation. */
+  private int writeFailures;
 
   /**
    * Removes what broken off runs have left of downloads long ago.
@@ -389,7 +396,7 @@ public final class UpdateExchangeV24 {
     Download next;
     synchronized (this) {
       long now = nanoClock.getAsLong();
-      if (paused && now - pausedNanos >= WRITE_PAUSE.toNanos()) {
+      if (paused && now - pausedNanos >= pauseNanos) {
         paused = false;
       }
       if (download != null || paused) {
@@ -508,6 +515,15 @@ public final class UpdateExchangeV24 {
   private synchronized void pauseAfterWriteError() {
     paused = true;
     pausedNanos = nanoClock.getAsLong();
+    pauseNanos = WRITE_PAUSE.toNanos() << writeFailures;
+    if (pauseNanos < LONGEST_WRITE_PAUSE.toNanos()) {
+      writeFailures++;
+    }
+  }
+
+  private synchronized void startPausesOver(Peer sender) {
+    writeFailures = 0;
+    sender(sender).pauses = 0;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -528,6 +544,10 @@ public final class UpdateExchangeV24 {
     String deviation = null;
     Download current;
     synchronized (this) {
+      // closed(peer) has passed since the link looked at its state: no fault of the sender
+      if (!connections.containsKey(peer)) {
+        return true;
+      }
       current = download;
       boolean open = current != null && current.peer == peer && awaits(current, part);
       boolean follows =
@@ -666,6 +686,7 @@ public final class UpdateExchangeV24 {
         pauseAfterWriteError();
       }
       if (installed) {
+        startPausesOver(complete.peer);
         forgetOffers(complete.artifact, complete.offered.getTimestamp());
       }
       finish(complete);

@@ -155,7 +155,7 @@ final class BundleExchangeV24 {
   private record Hint(Fingerprint identity, Fingerprint sender) {}
 
   /** The searches of one source that count, since when. Guarded by the exchange. */
-  private static final class Unborne {
+  static final class Unborne {
     private long sinceNanos;
     private int count;
   }
@@ -312,12 +312,10 @@ final class BundleExchangeV24 {
     Fetch fetch;
     LinkV24 first;
     Unborne source;
-    long window;
     synchronized (this) {
       long now = links.nanoTime();
       roll(sender);
-      source = unborneOf(AddressBookV24.sourceOf(address), now);
-      window = source.sinceNanos;
+      source = unborneOf(address, now);
       if (stopped
           || source.count >= UNBORNE_PER_SOURCE
           || sender.unconfirmed + sender.pending >= MAX_UNCONFIRMED
@@ -354,30 +352,29 @@ final class BundleExchangeV24 {
         hintedNanos.put(hint, now);
       }
     }
-    fetch.result.thenAccept(found -> judge(sender, source, window, found, seq));
+    fetch.result.thenAccept(found -> judge(sender, source, found, seq));
     proceed(fetch, first);
   }
 
-  /** Holds the lock of this object. */
-  private Unborne unborneOf(InetAddress address, long now) {
-    Unborne source = unborne.get(address);
+  /** The searches counted for the source of this address. Holds the lock of this object. */
+  Unborne unborneOf(InetAddress address, long now) {
+    InetAddress key = AddressBookV24.sourceOf(address);
+    Unborne source = unborne.get(key);
     if (source == null || now - source.sinceNanos >= DAY_NANOS) {
       source = new Unborne();
       source.sinceNanos = now;
-      unborne.put(address, source);
+      unborne.put(key, source);
     }
     return source;
   }
 
   /** A search on a hint has ended: one that is borne out costs its sender nothing. */
   private synchronized void judge(
-      State sender, Unborne source, long window, Optional<VerifiedBundle> found, long hinted) {
+      State sender, Unborne source, Optional<VerifiedBundle> found, long hinted) {
     sender.pending--;
     if (found.filter(bundle -> bundle.content().seq() >= hinted).isPresent()) {
       sender.unconfirmed = 0;
-      if (source.sinceNanos == window) {
-        source.count--;
-      }
+      source.count--;
     }
   }
 

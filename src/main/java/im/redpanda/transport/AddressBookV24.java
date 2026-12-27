@@ -39,7 +39,9 @@ import java.util.function.Predicate;
  *   <li>Service peers do not count towards the size of the list. In a full one gives way, in this
  *       order: an address whose dials have failed; a merely named one of the sender that has the
  *       most of them, if the new one comes from a sender with fewer; the oldest claimed one whose
- *       node has no link; for an inbound node also the oldest claimed one with a link.
+ *       node has no link; for an inbound node also the oldest claimed one with a link; one reached
+ *       of the source that has the most of them, if it has more than {@link
+ *       #REACHED_KEPT_PER_SOURCE}.
  *   <li>An authenticated node at an address counts more than a claim: a claim of another node
  *       removes the fingerprint only once the authentication is no longer current.
  *   <li>Addresses are passed on in random order, those reached or with a link first.
@@ -56,6 +58,9 @@ final class AddressBookV24 {
   static final int NAMED_PER_SOURCE = 4;
 
   static final int CLAIMS_PER_SOURCE = 4;
+
+  /** A full list takes no reached address from a source that has this many or fewer. */
+  static final int REACHED_KEPT_PER_SOURCE = 4;
 
   /** How long an address that has led back to this node is left alone. */
   static final Duration OWN_FOR = Duration.ofDays(1);
@@ -203,11 +208,16 @@ final class AddressBookV24 {
   /** A node claims an address that is in the list already. */
   private void claimKnown(PeerList peerList, Peer known, Fingerprint node, InetAddress address) {
     boolean claim = known.claimOrderV24 > 0 || known.namedByV24 != null;
-    if (isMerelyNamed(known) && !makeRoomAtSource(peerList, sourceOf(address))) {
+    boolean forgets =
+        known.nodeAtAddressV24(nanoClock.getAsLong()) == null && !node.equals(known.fingerprintV24);
+    // one that only now counts as claimed, named or reached until here, needs room at its source
+    if (claim
+        && !isClaim(known)
+        && (known.fingerprintV24 == null || forgets)
+        && !makeRoomAtSource(peerList, sourceOf(address))) {
       return;
     }
-    if (known.nodeAtAddressV24(nanoClock.getAsLong()) == null
-        && !node.equals(known.fingerprintV24)) {
+    if (forgets) {
       known.fingerprintV24 = null;
     }
     known.claimedFingerprintV24 = node;
@@ -300,7 +310,28 @@ final class AddressBookV24 {
             .orElse(false);
     return ofNamed
         || dropOldest(peerList, withoutLink)
-        || (inbound && dropOldest(peerList, withLink));
+        || (inbound && dropOldest(peerList, withLink))
+        || dropCrowded(peerList);
+  }
+
+  /** One reached address of the source that has the most, if it has more than are kept. */
+  private static boolean dropCrowded(PeerList peerList) {
+    Map<InetAddress, List<Peer>> reached = new HashMap<>();
+    for (Peer peer : peerList.snapshot()) {
+      if (peer.fingerprintV24 != null && !(peer instanceof ServicePeerV24)) {
+        parse(peer.ip)
+            .ifPresent(
+                address ->
+                    reached
+                        .computeIfAbsent(sourceOf(address), source -> new ArrayList<>())
+                        .add(peer));
+      }
+    }
+    return reached.values().stream()
+        .filter(there -> there.size() > REACHED_KEPT_PER_SOURCE)
+        .max(Comparator.comparingInt(List::size))
+        .map(there -> there.stream().anyMatch(peer -> drop(peerList, peer)))
+        .orElse(false);
   }
 
   private static boolean dropOldest(PeerList peerList, List<Peer> claimed) {
