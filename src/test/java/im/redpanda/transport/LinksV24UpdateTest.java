@@ -29,10 +29,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -60,12 +63,39 @@ class LinksV24UpdateTest {
   /** The declared length of a file that a test never completes. */
   private static final int ENDLESS = 30 * 1024 * 1024;
 
+  private static final byte[] TINY_APK = content(1000);
+
+  /** Further ahead than an offer may be. */
+  private static final long FUTURE = System.currentTimeMillis() + Duration.ofDays(2).toMillis();
+
+  private static final int LARGE = 36 * 1024 * 1024;
+  private static final int UPLOADED = 16 * 1024 * 1024;
+
   @TempDir File directory;
 
   private UpdateV24Fixture fixture;
   private final LinkTestNodes nodes = new LinkTestNodes();
   private final List<Node> started = new ArrayList<>();
   private final List<CountDownLatch> latches = new ArrayList<>();
+
+  /**
+   * A signature takes seconds and is made once per record: all records of this class are signed
+   * side by side from the start. A test that needs one earlier waits for it, so none depends on
+   * this.
+   */
+  @BeforeAll
+  static void signAhead() {
+    Stream.<Runnable>of(
+            LinksV24UpdateTest::small,
+            LinksV24UpdateTest::smallApk,
+            () -> UpdateV24Fixture.record(Artifact.APK, TS, TINY_APK),
+            () -> UpdateV24Fixture.record(Artifact.NODE_JAR, TS + 1, SMALL),
+            () -> UpdateV24Fixture.record(Artifact.NODE_JAR, TS - 2_000, SMALL),
+            () -> UpdateV24Fixture.record(Artifact.NODE_JAR, FUTURE, SMALL),
+            () -> UpdateV24Fixture.record(Artifact.NODE_JAR, TS, content(UPLOADED)),
+            () -> UpdateV24Fixture.record(Artifact.NODE_JAR, TS, content(LARGE)))
+        .forEach(CompletableFuture::runAsync);
+  }
 
   @BeforeEach
   void setUp() {
@@ -235,20 +265,21 @@ class LinksV24UpdateTest {
     await(() -> sender.requests.size() == before + 1);
   }
 
-  private static void assertNotAsked(Scripted sender) {
-    int before = sender.requests.size();
-    sender.send(OFFER, smallOffer());
-    sender.settle();
-    pause(100);
-    assertThat(sender.requests).hasSize(before);
+  /**
+   * Returns when the other side has read all that was sent before, has done what its updater took
+   * on for it and what that sent has arrived.
+   */
+  private void quiet(Scripted scripted) {
+    scripted.settle();
+    await(fixture::tasksDone);
+    scripted.settle();
   }
 
-  private static void pause(int millis) {
-    try {
-      Thread.sleep(millis);
-    } catch (InterruptedException e) {
-      throw new IllegalStateException(e);
-    }
+  private void assertNotAsked(Scripted sender) {
+    int before = sender.requests.size();
+    sender.send(OFFER, smallOffer());
+    quiet(sender);
+    assertThat(sender.requests).hasSize(before);
   }
 
   private Node receiver() throws IOException {
@@ -312,7 +343,7 @@ class LinksV24UpdateTest {
 
   @Test
   void aLargeFileLeavesRoomForOtherCommandsAndLittleWaits() throws Exception {
-    byte[] large = content(36 * 1024 * 1024);
+    byte[] large = content(LARGE);
     Node publisher = publisher(new Settings24(), large);
     Node receiver = updating();
     LinkV24 link = connect(receiver, publisher);
@@ -485,8 +516,7 @@ class LinksV24UpdateTest {
             Artifact.NODE_JAR,
             new UpdateRecord(
                 own.getRootProfile() + 1, TS, own.getDigest(), own.getSignatureBlock())));
-    receiver.settle();
-    Thread.sleep(200);
+    quiet(receiver);
 
     assertThat(receiver.parts).isEmpty();
     assertThat(receiver.isClosed()).isFalse();
@@ -535,9 +565,7 @@ class LinksV24UpdateTest {
 
   @Test
   void anOfferFromTheFutureIsIgnored() throws Exception {
-    assertIgnored(
-        UpdateV24Fixture.record(
-            Artifact.NODE_JAR, System.currentTimeMillis() + Duration.ofDays(2).toMillis(), SMALL));
+    assertIgnored(UpdateV24Fixture.record(Artifact.NODE_JAR, FUTURE, SMALL));
   }
 
   private void assertIgnored(UpdateRecord record) throws IOException {
@@ -640,12 +668,11 @@ class LinksV24UpdateTest {
     assertNothingOffered(publisher);
   }
 
-  private void assertNothingOffered(Node publisher) throws InterruptedException {
+  private void assertNothingOffered(Node publisher) {
     Scripted other = new Scripted(publisher);
 
-    // answered behind the offer, if there were one
-    other.settle();
-    Thread.sleep(200);
+    // an offer would be here
+    quiet(other);
 
     assertThat(other.offers).isEmpty();
     assertThat(other.isClosed()).isFalse();
@@ -659,8 +686,7 @@ class LinksV24UpdateTest {
     Files.write(fixture.jar.toPath(), content(100));
 
     receiver.send(REQUEST, UpdateV24Fixture.request(Artifact.NODE_JAR, small()));
-    receiver.settle();
-    Thread.sleep(200);
+    quiet(receiver);
 
     assertThat(receiver.parts).isEmpty();
     assertThat(receiver.isClosed()).isFalse();
@@ -898,7 +924,7 @@ class LinksV24UpdateTest {
 
   @Test
   void anInstalledOfferDoesNotWait() throws Exception {
-    byte[] apk = content(1000);
+    byte[] apk = TINY_APK;
     UpdateRecord record = UpdateV24Fixture.record(Artifact.APK, TS, apk);
     Node receiver = receiver();
     Scripted sender = new Scripted(receiver);
@@ -952,8 +978,7 @@ class LinksV24UpdateTest {
     sender.send(ANSWER, firstPart());
     await(() -> downloadGone(receiver));
     sender.send(ANSWER, part(SMALL.length, PART, PART));
-    sender.settle();
-    Thread.sleep(100);
+    quiet(sender);
 
     assertThat(sender.isClosed()).isFalse();
     assertThat(other.requests).isEmpty();
@@ -1059,7 +1084,7 @@ class LinksV24UpdateTest {
 
   /** A large jar on a slow line, with a node that takes the upload and stops reading. */
   private final class Upload {
-    final byte[] jar = content(16 * 1024 * 1024);
+    final byte[] jar = content(UPLOADED);
     final Node publisher;
     final UpdateRecord record;
     final Scripted holder;
@@ -1131,7 +1156,7 @@ class LinksV24UpdateTest {
 
   @Test
   void aNewApkIsOfferedToTheOtherConnections() throws Exception {
-    byte[] apk = content(1000);
+    byte[] apk = TINY_APK;
     UpdateRecord record = UpdateV24Fixture.record(Artifact.APK, TS, apk);
     Node receiver = updating();
     Scripted other = new Scripted(receiver);
