@@ -256,8 +256,13 @@ class LinksV24UpdateTest {
     return updating();
   }
 
+  /**
+   * The download has ended with all that follows from it. The missing file alone does not say so:
+   * an installation deletes it first and sets its pause later, by the clock of the test. For await
+   * only: tasks of the updater may also run while there is no download.
+   */
   private boolean downloadGone(Node receiver) {
-    return fixture.temporary(Artifact.NODE_JAR).isEmpty();
+    return fixture.temporary(Artifact.NODE_JAR).isEmpty() && fixture.tasksDone();
   }
 
   /** The bytes of the running download; -1 without one. */
@@ -443,7 +448,7 @@ class LinksV24UpdateTest {
     sender.send(ANSWER, firstPart());
 
     await(sender::isClosed);
-    assertThat(downloadGone(receiver)).isTrue();
+    assertThat(fixture.temporary(Artifact.NODE_JAR)).isEmpty();
   }
 
   @Test
@@ -609,7 +614,7 @@ class LinksV24UpdateTest {
 
       assertThat(client.commandsUntilPong()).isEmpty();
     }
-    assertThat(downloadGone(receiver)).isTrue();
+    assertThat(fixture.temporary(Artifact.NODE_JAR)).isEmpty();
   }
 
   @Test
@@ -693,7 +698,7 @@ class LinksV24UpdateTest {
     for (int asked = 1; asked <= 4; asked++) {
       // no offer again: it is kept
       pass(receiver, Duration.ofSeconds(13), busy);
-      assertThat(downloadGone(receiver)).isFalse();
+      assertThat(fixture.temporary(Artifact.NODE_JAR)).isNotEmpty();
       pass(receiver, Duration.ofSeconds(3), busy);
       await(() -> downloadGone(receiver));
       pass(receiver, Duration.ofSeconds(42), busy);
@@ -723,7 +728,8 @@ class LinksV24UpdateTest {
         });
     first.send(ANSWER, firstPart());
     await(() -> downloadGone(receiver));
-    pass(receiver, Duration.ofMinutes(6), first, second);
+    // just past the pause: later the first one would be asked a third time
+    pass(receiver, Duration.ofSeconds(301), first, second);
 
     // the first one offered earlier but was asked for more recently
     await(() -> second.requests.size() == 2);
@@ -926,7 +932,8 @@ class LinksV24UpdateTest {
 
     pass(receiver, Duration.ofMinutes(4), sender);
     assertThat(sender.requests).hasSize(1);
-    pass(receiver, Duration.ofMinutes(2), sender);
+    // just past the pause: a minute later the node would ask a third time
+    pass(receiver, Duration.ofSeconds(61), sender);
     await(() -> sender.requests.size() == 2);
   }
 

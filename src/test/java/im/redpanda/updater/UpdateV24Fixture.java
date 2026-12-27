@@ -10,6 +10,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -28,6 +30,8 @@ public final class UpdateV24Fixture implements AutoCloseable {
   public final File install;
   public final CountDownLatch restart = new CountDownLatch(1);
   private final boolean loadUpdatesBefore = Settings.loadUpdates;
+  private final Executor poolBefore = UpdateTransfer.updateTaskPool;
+  private final AtomicInteger tasks = new AtomicInteger();
 
   public UpdateV24Fixture(File directory) {
     jar = new File(directory, "redpanda.jar");
@@ -38,6 +42,18 @@ public final class UpdateV24Fixture implements AutoCloseable {
     System.setProperty(UpdateTransfer.INSTALL_PATH_PROPERTY, install.getAbsolutePath());
     UpdateTransfer.restartAction = restart::countDown;
     Settings.loadUpdates = true;
+    UpdateTransfer.updateTaskPool =
+        task -> {
+          tasks.incrementAndGet();
+          poolBefore.execute(
+              () -> {
+                try {
+                  task.run();
+                } finally {
+                  tasks.decrementAndGet();
+                }
+              });
+        };
   }
 
   public static Optional<TrustedRoot> root() {
@@ -51,6 +67,11 @@ public final class UpdateV24Fixture implements AutoCloseable {
   /** The files that downloads of the artifact are written to. */
   public List<Path> temporary(Artifact artifact) {
     return UpdateExchangeV24.temporaryFiles(artifact);
+  }
+
+  /** Whether every task the updater has handed to its pool has returned. */
+  public boolean tasksDone() {
+    return tasks.get() == 0;
   }
 
   /** Runs before each write of a downloaded part. */
@@ -93,5 +114,6 @@ public final class UpdateV24Fixture implements AutoCloseable {
     UpdateTransfer.restartAction = () -> {};
     Settings.loadUpdates = loadUpdatesBefore;
     UpdateExchangeV24.writeHookForTests = file -> {};
+    UpdateTransfer.updateTaskPool = poolBefore;
   }
 }
