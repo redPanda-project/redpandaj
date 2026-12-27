@@ -463,7 +463,8 @@ class LinksV24DuplicateTest {
     await(() -> b.context.getPeerList().getByAddress("127.0.0.1", a.port) != null);
     Peer learned = b.context.getPeerList().getByAddress("127.0.0.1", a.port);
     LinkV24 stale = a.established().get(0);
-    freeze(relay, stale);
+    // both ends, so that nothing under way makes one of them fresh again
+    freeze(relay, stale, b.established().get(0));
     nodes.advance(Duration.ofSeconds(6));
 
     new OutboundHandler(b.context).runOnce();
