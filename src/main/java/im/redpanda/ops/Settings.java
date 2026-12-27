@@ -3,6 +3,8 @@ package im.redpanda.ops;
 import im.redpanda.core.ServerContext;
 import java.io.File;
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Settings {
 
@@ -136,8 +138,10 @@ public class Settings {
    * Runtime switch for protocol 24 (T218). On: the node speaks protocol 24 only. Off (the default):
    * protocol 23 only. There is no per-connection choice between the two.
    *
-   * <p>So far it only makes the node create and maintain its own identity anchor and key bundle;
-   * the wire protocol follows later. Do not turn it on in operation.
+   * <p>On, the node creates and maintains its own identity anchor and key bundle and dials and
+   * accepts protocol-24 links only, so it has no connection with a node or client that speaks
+   * protocol 23. Without a crypto policy it neither dials nor accepts. Do not turn it on in
+   * operation.
    *
    * <p>Set via the system property {@code redpanda.protocol24} or the environment variable {@code
    * REDPANDA_PROTOCOL24} ({@code true} or {@code false}), with the same precedence as {@link
@@ -258,6 +262,8 @@ public class Settings {
    */
   public static int MAX_PEERLIST_SIZE = 200;
 
+  private static final Pattern IPV6_WITH_PORT = Pattern.compile("\\[[^\\]]+\\]:(\\d{1,5})");
+
   /**
    * Bootstrap peers as {@code host:port}. Overridable without rebuilding via the system property
    * {@code redpanda.knownNodes} (same key the E2E launcher uses) or the environment variable {@code
@@ -265,6 +271,10 @@ public class Settings {
    * blank values fall back to the defaults. The literal value {@code none} (case-insensitive)
    * disables bootstrapping entirely — the node starts without any seed peers, which isolated test
    * setups rely on.
+   *
+   * <p>An IPv6 address is written in brackets and has {@link #DEFAULT_PORT}. With {@link
+   * #PROTOCOL_24} on, {@code [address]:port} names another port; with it off such an entry is
+   * ignored.
    */
   public static String[] knownNodes =
       parseKnownNodes(
@@ -273,6 +283,13 @@ public class Settings {
   static final String NO_KNOWN_NODES = "none";
 
   static String[] parseKnownNodes(String configured) {
+    return parseKnownNodes(configured, PROTOCOL_24);
+  }
+
+  /**
+   * @param protocol24 whether a bracketed IPv6 address may name a port, as protocol 24 reads it
+   */
+  static String[] parseKnownNodes(String configured, boolean protocol24) {
     if (configured == null) {
       return DEFAULT_KNOWN_NODES.clone();
     }
@@ -283,9 +300,18 @@ public class Settings {
         Arrays.stream(configured.split(","))
             .map(String::trim)
             .filter(s -> !s.isEmpty())
-            .filter(Settings::isValidKnownNode)
+            .filter(entry -> protocol24 && hasIpv6Port(entry) || isValidKnownNode(entry))
             .toArray(String[]::new);
     return entries.length == 0 ? DEFAULT_KNOWN_NODES.clone() : entries;
+  }
+
+  private static boolean hasIpv6Port(String entry) {
+    Matcher matcher = IPV6_WITH_PORT.matcher(entry);
+    if (!matcher.matches()) {
+      return false;
+    }
+    int port = Integer.parseInt(matcher.group(1));
+    return port >= 1 && port <= 65535;
   }
 
   /** Accepts {@code host:port} or a bracketed IPv6 literal, matching what reseeding can parse. */
@@ -314,6 +340,15 @@ public class Settings {
   private static boolean warnInvalidKnownNode(String entry) {
     System.err.println("ignoring invalid known-node entry: '" + entry + "' (expected host:port)");
     return false;
+  }
+
+  /**
+   * The configured seed pins, or null: the system property {@code redpanda.seedPins} or the
+   * environment variable {@code REDPANDA_SEED_PINS}. A method, so that a node with the protocol 24
+   * switch off reads neither.
+   */
+  public static String seedPins() {
+    return System.getProperty("redpanda.seedPins", System.getenv("REDPANDA_SEED_PINS"));
   }
 
   public static int getStartPort() {

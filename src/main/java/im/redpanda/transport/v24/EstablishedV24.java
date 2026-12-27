@@ -42,6 +42,8 @@ public final class EstablishedV24 {
   }
 
   private final int tagLength;
+  private final String suiteName;
+  private final boolean suiteSunset;
   private final Fingerprint peer;
   private final RecordKeyV24 send;
   private final RecordKeyV24 receive;
@@ -58,6 +60,8 @@ public final class EstablishedV24 {
 
   EstablishedV24(
       NegotiatedSuite negotiated,
+      String suiteName,
+      boolean suiteSunset,
       Fingerprint peer,
       RecordKeyV24 send,
       RecordKeyV24 receive,
@@ -66,6 +70,8 @@ public final class EstablishedV24 {
       byte[] ownBundle,
       EarlyFramesV24 earlyFrames) {
     this.tagLength = negotiated.suite().aead().tagLength();
+    this.suiteName = suiteName;
+    this.suiteSunset = suiteSunset;
     this.earlyFrames = earlyFrames;
     this.peer = peer;
     this.send = send;
@@ -81,6 +87,16 @@ public final class EstablishedV24 {
    */
   public Optional<Fingerprint> peer() {
     return Optional.ofNullable(peer);
+  }
+
+  /** The registry name of the LINK suite of this side. */
+  public String suiteName() {
+    return suiteName;
+  }
+
+  /** Whether the policy in force at the end of the handshake had that suite on its way out. */
+  public boolean suiteSunset() {
+    return suiteSunset;
   }
 
   /** Whether this side may send traffic: as long as it is not closed. */

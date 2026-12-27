@@ -2565,7 +2565,13 @@ class BoundedContextArchitectureTest {
   void theStartOfTheNodeWiresThePolicy() {
     // no test sees these calls: the switch is off on main and the other tests pass their own
     assertThat(targetsOf(App.class))
-        .contains("Settings.PROTOCOL_24", "ServerContext.setProtocol24", "PolicyStartup.start");
+        .contains(
+            "Settings.PROTOCOL_24",
+            "ServerContext.setProtocol24",
+            "PolicyStartup.start",
+            "SeedPins.start");
+    assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
+        .isLessThan(lineOfTheCall(App.class, "SeedPins.start"));
     // the start of the policy looks at the switch of the context, so it has to be set before
     assertThat(lineOfTheCall(App.class, "ServerContext.setProtocol24"))
         .isLessThan(lineOfTheCall(App.class, "PolicyStartup.start"));
@@ -4530,7 +4536,9 @@ class BoundedContextArchitectureTest {
                   "acceptance()",
                   "select(List)",
                   "names(NegotiatedSuite, int)",
-                  "stillAcceptable(NegotiatedSuite, PolicyView)"),
+                  "stillAcceptable(NegotiatedSuite, PolicyView)",
+                  "name(NegotiatedSuite)",
+                  "isSunset(NegotiatedSuite, PolicyView)"),
               members(PolicyView.class, "epoch()"),
               // T222: the frame sizes and the deadline of the handshake are registry values
               members(
@@ -4743,31 +4751,30 @@ class BoundedContextArchitectureTest {
               members(im.redpanda.crypto.Kem.class, "sharedSecretLength()"),
               members(im.redpanda.crypto.SignatureBlock.class, "size()"),
               members(
-                  CryptoProtoCodec.class, "fromProto(SignatureBlock)", "toProto(SignatureBlock)"),
+                  CryptoProtoCodec.class,
+                  "fromProto(SignatureBlock)",
+                  "toProto(SignatureBlock)",
+                  // the handshake messages are parsed where the varint lengths are checked
+                  "parseClientHello(byte[])",
+                  "parseServerHello(byte[])",
+                  "parsePolicyOffer(byte[])",
+                  "parseAlert(byte[])",
+                  "parseIdentity(byte[])",
+                  "parseVerify(byte[])",
+                  "parseFinished(byte[])"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),
               members(PolicyDecision.class, "LOWER_EPOCH"),
               members(ServerHello.Builder.class, "setRetry(boolean)"),
-              members(
-                  PolicyOffer.class,
-                  "parseFrom(byte[])",
-                  "newBuilder()",
-                  "toByteArray()",
-                  "getSignedPolicy()"),
+              members(PolicyOffer.class, "newBuilder()", "toByteArray()", "getSignedPolicy()"),
               members(PolicyOffer.Builder.class, "setSignedPolicy(ByteString)", "build()"),
               members(
-                  Alert.class,
-                  "parseFrom(byte[])",
-                  "newBuilder()",
-                  "toByteArray()",
-                  "getCode()",
-                  "getSignedPolicy()"),
+                  Alert.class, "newBuilder()", "toByteArray()", "getCode()", "getSignedPolicy()"),
               members(
                   Alert.Builder.class, "setCode(int)", "setSignedPolicy(ByteString)", "build()"),
               members(
                   ClientHello.class,
-                  "parseFrom(byte[])",
                   "newBuilder()",
                   "toByteArray()",
                   "getClientType()",
@@ -4789,7 +4796,6 @@ class BoundedContextArchitectureTest {
                   "build()"),
               members(
                   ServerHello.class,
-                  "parseFrom(byte[])",
                   "newBuilder()",
                   "toByteArray()",
                   "getSelectedSuite()",
@@ -4808,7 +4814,6 @@ class BoundedContextArchitectureTest {
                   "build()"),
               members(
                   Identity.class,
-                  "parseFrom(byte[])",
                   "newBuilder()",
                   "toByteArray()",
                   "getSignedKeyBundle()",
@@ -4818,17 +4823,11 @@ class BoundedContextArchitectureTest {
                   "setSignedKeyBundle(ByteString)",
                   "setKeyBundleRef(ByteString)",
                   "build()"),
-              members(
-                  Verify.class,
-                  "parseFrom(byte[])",
-                  "newBuilder()",
-                  "toByteArray()",
-                  "getTranscriptSig()"),
+              members(Verify.class, "newBuilder()", "toByteArray()", "getTranscriptSig()"),
               members(Verify.Builder.class, "setTranscriptSig(SignatureBlock)", "build()"),
               // the number of entries, bounded before the block is translated
               members(im.redpanda.crypto.proto.SignatureBlock.class, "getSigsCount()"),
-              members(
-                  Finished.class, "parseFrom(byte[])", "newBuilder()", "toByteArray()", "getMac()"),
+              members(Finished.class, "newBuilder()", "toByteArray()", "getMac()"),
               members(Finished.Builder.class, "setMac(ByteString)", "build()"),
               // T220: the start of the node builds the update verifier; the updater hands it
               // statements and files and names the two artifacts
@@ -5281,7 +5280,6 @@ class BoundedContextArchitectureTest {
   private static final Set<String> PROTOCOL_24_CLASSES =
       Set.of(
           "com.google.protobuf.ByteString",
-          "com.google.protobuf.InvalidProtocolBufferException",
           "java.io.ByteArrayOutputStream", // the handshake transcript
           "java.lang.Enum",
           "java.lang.FunctionalInterface",

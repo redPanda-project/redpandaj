@@ -15,6 +15,7 @@ import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerList;
+import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -45,6 +46,9 @@ public class ServerContext {
 
   /** What the exchange of update format v2 remembers for this node. */
   private final UpdateV2State updateV2State = new UpdateV2State();
+
+  /** The fingerprints expected at pinned addresses; only set with {@link #protocol24}. */
+  private SeedPins seedPins = SeedPins.NONE;
 
   /** The suites of protocol 24; set together with {@link #nodePolicy}. */
   private SuiteRegistry suiteRegistry;

@@ -39,6 +39,8 @@ class HandshakeFailureV24Test {
           entry(HandshakeFailureV24.KEM_DECAPSULATION_REJECTED, true),
           entry(HandshakeFailureV24.BAD_IDENTITY, true),
           entry(HandshakeFailureV24.REF_OUTDATED, false),
+          // only a dialer has a pin
+          entry(HandshakeFailureV24.PIN_MISMATCH, true),
           entry(HandshakeFailureV24.BAD_SIGNATURE_BLOCK, true),
           entry(HandshakeFailureV24.MAC_MISMATCH, true),
           entry(HandshakeFailureV24.NO_COMMON_SUITE, false),
