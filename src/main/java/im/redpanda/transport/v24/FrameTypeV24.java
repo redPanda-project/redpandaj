@@ -8,8 +8,9 @@ import im.redpanda.crypto.suite.HandshakeLimits;
  * share one u8 space with the commands of {@code core.Command}. The limits of the types after the
  * handshake are those of {@link CommandV24}.
  *
- * <p>{@code 0x6B}, the first byte of a protocol-23 handshake, is never assigned. The handshake
- * types are rendered into the wire registry from here, all others from {@link CommandV24}.
+ * <p>{@code 0x6B}, the first byte of a protocol-23 handshake, and {@link CommandV24#NEVER_ASSIGNED}
+ * are never assigned. The handshake types are rendered into the wire registry from here, all others
+ * from {@link CommandV24}.
  */
 public final class FrameTypeV24 {
 

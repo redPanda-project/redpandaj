@@ -84,7 +84,15 @@ longer frame closes the connection. `N`: node to node, `C>`: light client to nod
 `>C`: node to light client. A type from another direction is skipped like an
 unknown one and gets the smaller of its limit and the unknown one. Unknown types are
 skipped; their limit is 65536. Not on protocol 24: command bytes
-1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16.
+1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16. They count as unknown types.
+A sender does not send a frame above the limit of its type.
+
+Types 32 to 39 are the handshake messages: after the handshake they close the
+connection and are not skipped (except the one `NEED_BUNDLE` a dialer may still get
+before the first traffic frame). `PING`, `PONG`, `REQUEST_PEERLIST` and
+`POLICY_REQUEST` have an empty body: a `PING` or `PONG` with a body closes the
+connection, the other two are then skipped and counted. Type 254 (`0xFE`) is
+never assigned.
 
 | Name | Byte | Limit | Directions |
 | --- | --- | ---: | --- |

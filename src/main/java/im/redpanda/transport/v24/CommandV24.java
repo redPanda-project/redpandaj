@@ -56,6 +56,9 @@ public enum CommandV24 {
   /** The largest {@code length} of a type that has no row; such a frame is skipped. */
   public static final int UNKNOWN_MAX_LENGTH = 65536;
 
+  /** A type byte that no release assigns, so it stays unknown to every build. */
+  public static final int NEVER_ASSIGNED = 0xFE;
+
   /** The command bytes of {@code core.Command} that do not exist on protocol 24. */
   public static final List<Integer> NOT_ON_PROTOCOL_24 =
       List.of(1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16);

@@ -284,9 +284,12 @@ public final class CryptoRegistry {
             + " the handshake limits is ever lowered below a published value, and the deadline is"
             + " never shortened.",
         "Key bundle exchange (protocol 24, SPEC-crypto-agility 3.2): bundleFetchesPerConnectionAndDay"
-            + " is the most key bundles a node hands out on one connection within a day, and a light"
-            + " client asks for no more. An answer with an empty bundle hands out none; above the"
-            + " value every answer is such an empty one.");
+            + " is the most key bundles a node hands out on one connection within a day. A day is a"
+            + " period of 24 h counted from the establishment of the connection; the count starts"
+            + " again with each period. An answer with an empty bundle hands out none and does not"
+            + " count; above the value every answer of that period is such an empty one. A light"
+            + " client asks for no further bundle once it has received that many in a period. The"
+            + " value is never lowered below a published one.");
   }
 
   /**
