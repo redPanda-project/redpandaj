@@ -101,6 +101,12 @@ public class Peer implements Comparable<Peer> {
    */
   volatile Fingerprint claimedFingerprintV24;
 
+  /** The node whose peer list this address was read from, or null. */
+  volatile Fingerprint namedByV24;
+
+  /** Set when the address is removed from a full list: it is not dialled any more. */
+  volatile boolean droppedV24;
+
   /** How long after its last established link a peer is not removed for its retries. */
   private static final long KEPT_AFTER_LINK_V24_NANOS = TimeUnit.HOURS.toNanos(1);
 

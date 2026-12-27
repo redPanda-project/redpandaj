@@ -122,6 +122,8 @@ final class LinksV24 {
 
   private final PeerListExchangeV24 peerLists;
 
+  private final AddressBookV24 addresses;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -188,7 +190,8 @@ final class LinksV24 {
     BundleVerifier bundles =
         serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
-    this.peerLists = new PeerListExchangeV24(serverContext, this, bundles, bundleExchange);
+    this.addresses = new AddressBookV24(serverContext, nanoClock);
+    this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -549,6 +552,10 @@ final class LinksV24 {
       timer.shutdownNow();
     }
     links.forEach(link -> link.close("node stops"));
+    // without the timer nothing moves an open search on
+    if (bundleExchange != null) {
+      bundleExchange.stop();
+    }
     workers.shutdown();
     ownWorkers.shutdown();
     clientWorkers.shutdown();
@@ -627,6 +634,10 @@ final class LinksV24 {
 
   PeerListExchangeV24 peerLists() {
     return peerLists;
+  }
+
+  AddressBookV24 addresses() {
+    return addresses;
   }
 
   /** Null without a crypto policy. */
@@ -829,6 +840,7 @@ final class LinksV24 {
 
   /** Drops a peer whose address led back to this node. */
   void forget(Peer peer) {
+    addresses.ownAddress(peer.ip, peer.port);
     serverContext.getPeerList().removeExact(peer);
   }
 

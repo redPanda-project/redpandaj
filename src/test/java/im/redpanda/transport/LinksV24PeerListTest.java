@@ -13,7 +13,6 @@ import im.redpanda.ops.Settings;
 import im.redpanda.proto.PeerInfoProto;
 import im.redpanda.proto.SendPeerList;
 import im.redpanda.transport.BundleNodesV24.Side;
-import im.redpanda.transport.v24.BundleCodecV24;
 import im.redpanda.transport.v24.CommandV24;
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -36,16 +35,16 @@ class LinksV24PeerListTest {
     nodes.close();
   }
 
-  private static PeerInfoProto.Builder entry(String ip, int port) {
+  static PeerInfoProto.Builder entry(String ip, int port) {
     return PeerInfoProto.newBuilder().setIp(ip).setPort(port);
   }
 
-  private static PeerInfoProto.Builder entry(String ip, int port, Fingerprint node, long seq) {
+  static PeerInfoProto.Builder entry(String ip, int port, Fingerprint node, long seq) {
     return entry(ip, port).setFingerprint(ByteString.copyFrom(node.bytes())).setBundleSeq(seq);
   }
 
   /** The entry of a sender for itself, or a hint without an address. */
-  private static PeerInfoProto.Builder self(Fingerprint node, long seq) {
+  static PeerInfoProto.Builder self(Fingerprint node, long seq) {
     return PeerInfoProto.newBuilder()
         .setFingerprint(ByteString.copyFrom(node.bytes()))
         .setBundleSeq(seq);
@@ -55,7 +54,7 @@ class LinksV24PeerListTest {
    * Sends a list and waits until it has been read: a request follows it on the same link, and a
    * link runs its commands one after another.
    */
-  private static void deliver(Side from, Side to, List<PeerInfoProto> entries) {
+  static void deliver(Side from, Side to, List<PeerInfoProto> entries) {
     LinkV24 link = from.linkTo(to);
     AtomicInteger answers = new AtomicInteger();
     from.node
@@ -182,69 +181,18 @@ class LinksV24PeerListTest {
     behind.connect(renewing);
     renewing.linkTo(behind).close("test");
     await(() -> behind.node.established().isEmpty() && renewing.node.established().size() == 1);
-    behind.connect(neighbour);
     assertThat(behind.heldSeq(renewing)).isEqualTo(renewing.seq());
     renewing.renew();
 
-    // one round: the neighbour asks its only node
+    // one round: the neighbour has one node to ask, the renewing one
     neighbour.requestPeerList();
     await(() -> neighbour.heldSeq(renewing) == renewing.seq());
 
     // the next one: the node behind hears the new seq from the neighbour and gets the bundle there
+    behind.connect(neighbour);
+    assertThat(behind.heldSeq(renewing)).isLessThan(renewing.seq());
     behind.requestPeerList();
     await(() -> behind.heldSeq(renewing) == renewing.seq());
-  }
-
-  @Test
-  void anInventedSeqCostsOneFetchInTenMinutes() {
-    Side node = nodes.side();
-    Side liar = nodes.side();
-    Side victim = nodes.side();
-    List<Fingerprint> asked = new CopyOnWriteArrayList<>();
-    victim
-        .node
-        .links
-        .commands()
-        .register(
-            CommandV24.KEY_BUNDLE_REQUEST,
-            null,
-            request -> {
-              Fingerprint wanted = BundleCodecV24.decodeRequest(request.body());
-              asked.add(wanted);
-              request
-                  .link()
-                  .send(
-                      CommandV24.KEY_BUNDLE_ANSWER.type(),
-                      BundleCodecV24.encodeAnswer(wanted, new byte[0]));
-            });
-    victim.connect(node);
-    liar.connect(node);
-    long held = node.heldSeq(victim);
-    BundleExchangeV24 exchange = node.node.links.bundleExchange();
-    List<PeerInfoProto> lie =
-        List.of(
-            self(victim.fingerprint(), Long.MAX_VALUE).build(),
-            entry("127.0.0.1", victim.node.port, victim.fingerprint(), Long.MAX_VALUE).build());
-
-    for (int i = 0; i < 20; i++) {
-      deliver(liar, node, lie);
-    }
-    await(() -> asked.size() == 1 && exchange.openFetches() == 0);
-    deliver(liar, node, lie);
-    assertThat(asked).hasSize(1);
-    assertThat(node.heldSeq(victim)).isEqualTo(held);
-
-    nodes.advance(PeerListExchangeV24.REFETCH);
-    deliver(liar, node, lie);
-    await(() -> asked.size() == 2);
-
-    // the node itself names a higher seq: asked at once, and not again for the same one
-    await(() -> exchange.openFetches() == 0);
-    List<PeerInfoProto> own = List.of(self(victim.fingerprint(), held + 1).build());
-    deliver(victim, node, own);
-    await(() -> asked.size() == 3 && exchange.openFetches() == 0);
-    deliver(victim, node, own);
-    assertThat(asked).hasSize(3);
   }
 
   @Test
@@ -316,7 +264,50 @@ class LinksV24PeerListTest {
       thousands.add(entry("192.0.2." + (i % 250), 1000 + i).build());
     }
     deliver(liar, node, thousands);
-    assertThat(list.size()).isEqualTo(Settings.MAX_PEERLIST_SIZE);
+    // two of them stand already: the address on a foreign port and 192.0.2.4
+    assertThat(list.size()).isEqualTo(before + AddressBookV24.NAMED_PER_SENDER);
+  }
+
+  @Test
+  void aListIsReadAndSentUpToTheLimit() {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    sender.connect(node);
+    PeerList list = node.node.context.getPeerList();
+    List<PeerInfoProto> entries = new ArrayList<>();
+    for (int i = 0; i < Settings.MAX_PEERLIST_SIZE; i++) {
+      entries.add(entry("example.org", 1 + i).build());
+    }
+    entries.add(entry("192.0.2.7", 1).build());
+
+    deliver(sender, node, entries);
+    assertThat(list.getByAddress("192.0.2.7", 1)).isNull();
+
+    // delivering has put a handler of its own in place
+    Lists lists = new Lists(sender);
+    for (int i = 0; i < Settings.MAX_PEERLIST_SIZE + 10; i++) {
+      Peer reached = new Peer("192.0.2.1", 1000 + i);
+      reached.authenticatedV24(sender.fingerprint(), 0);
+      list.add(reached);
+    }
+    assertThat(listOf(sender, node, lists).getPeersCount()).isEqualTo(Settings.MAX_PEERLIST_SIZE);
+  }
+
+  @Test
+  void anAddressConfiguredAgainAfterItLedBackToTheNodeIsNotDialled() {
+    Side node = nodes.side();
+    Peer own = node.dial(node);
+    PeerList list = node.node.context.getPeerList();
+    await(() -> !list.snapshot().contains(own));
+    int accepted = node.node.accepted.get();
+    Peer again = new Peer("127.0.0.1", node.node.port);
+    list.add(again);
+
+    new OutboundHandler(node.node.context).runOnce();
+
+    assertThat(again.isConnecting).isFalse();
+    assertThat(list.snapshot()).doesNotContain(again);
+    assertThat(node.node.accepted).hasValue(accepted);
   }
 
   @Test
@@ -359,6 +350,21 @@ class LinksV24PeerListTest {
     }
 
     assertThat(list.getByAddress("127.0.0.1", seed)).isNotNull();
+  }
+
+  @Test
+  void aLightClientThatNamesAPortDoesNotBecomeAnAddress() throws Exception {
+    Side node = nodes.side();
+    node.lightClient();
+    LinkV24 link = node.node.established().getFirst();
+    int before = node.node.context.getPeerList().size();
+    var port = LinkV24.class.getDeclaredField("peerListenPort");
+    port.setAccessible(true);
+    port.setInt(link, 4711);
+
+    node.node.links.peerLists().attached(link);
+
+    assertThat(node.node.context.getPeerList().size()).isEqualTo(before);
   }
 
   @Test

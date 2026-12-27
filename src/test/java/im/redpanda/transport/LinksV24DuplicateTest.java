@@ -450,6 +450,33 @@ class LinksV24DuplicateTest {
     assertThat(peer.retries).isZero();
   }
 
+  /** The only address the other side has of a node is the one it learned from its connection. */
+  @Test
+  void aDeadLinkIsReplacedOverALearnedAddress() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    b.links.peerLists().learnsInboundAddresses = true;
+    TestRelay relay = relayTo(b);
+    Peer peer = peerAt(a, relay.port());
+    a.redial(peer);
+    await(() -> settled(peer) && oneLinkEach(a, b));
+    await(() -> b.context.getPeerList().getByAddress("127.0.0.1", a.port) != null);
+    Peer learned = b.context.getPeerList().getByAddress("127.0.0.1", a.port);
+    LinkV24 stale = a.established().get(0);
+    freeze(relay, stale);
+    nodes.advance(Duration.ofSeconds(6));
+
+    new OutboundHandler(b.context).runOnce();
+
+    await(() -> settled(learned) && learned.linkV24 != null);
+    await(
+        () -> a.links.isAliveTo(larger.fingerprint()) && b.links.isAliveTo(smaller.fingerprint()));
+    assertThat(stale.state()).isEqualTo(LinkV24.State.CLOSED);
+    assertThat(learned.fingerprintV24).isEqualTo(smaller.fingerprint());
+    assertNothingToDial(a, peer);
+    assertNothingToDial(b, learned);
+  }
+
   @Test
   void aNodeLinkedByItsOwnDialCountsAsAConnection() {
     Node a = node(smaller);
