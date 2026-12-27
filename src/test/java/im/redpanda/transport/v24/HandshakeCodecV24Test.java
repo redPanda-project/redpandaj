@@ -19,6 +19,7 @@ import im.redpanda.crypto.proto.Verify;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.IntStream;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
@@ -398,6 +399,69 @@ class HandshakeCodecV24Test {
   }
 
   // ----- helpers ------------------------------------------------------------------------------
+
+  /** Ten bytes, the tenth with the continuation bit: protobuf-java ends a 64-bit varint there. */
+  private static final String LONG_VARINT = "80".repeat(9) + "81";
+
+  /** Unknown field 15 with such a varint. */
+  private static final String UNKNOWN_LONG = "78" + LONG_VARINT;
+
+  private interface Decoding {
+    void decode(byte[] body) throws HandshakeRejectedV24;
+  }
+
+  @Test
+  void everyMessageRefusesAVarintOfMoreThanTenBytes() throws Exception {
+    byte[] clientHello = client().build().toByteArray();
+    byte[] serverHello = server().build().toByteArray();
+    byte[] mac = bytes(32).toByteArray();
+    Signature signature = Signature.newBuilder().setAlgId(1).setSig(bytes(1)).build();
+    String sig = hex(signature.toByteArray());
+    Decoding clientHellos = HandshakeCodecV24::decodeClientHello;
+    Decoding secondHellos = HandshakeCodecV24::decodeSecondClientHello;
+    Decoding serverHellos = HandshakeCodecV24Test::decodeServerHello;
+    Decoding offers = HandshakeCodecV24::decodePolicyOffer;
+    Decoding alerts = HandshakeCodecV24::decodeAlert;
+    Decoding refs = HandshakeCodecV24::decodeBundleRef;
+    Decoding bundles = HandshakeCodecV24::decodeBundle;
+    Decoding verifies = body -> HandshakeCodecV24.decodeVerify(body, 2);
+    Decoding finisheds = body -> HandshakeCodecV24.decodeFinished(body, mac.length);
+    var table =
+        List.of(
+            Map.entry(clientHellos, with(clientHello, UNKNOWN_LONG)),
+            Map.entry(clientHellos, with(clientHello, "18" + LONG_VARINT + "1807")),
+            Map.entry(secondHellos, with(clientHello, UNKNOWN_LONG)),
+            Map.entry(serverHellos, with(serverHello, UNKNOWN_LONG)),
+            Map.entry(serverHellos, with(serverHello, "18" + LONG_VARINT + "1807")),
+            Map.entry(serverHellos, with(serverHello, "30" + LONG_VARINT + "3000")),
+            Map.entry(offers, with(new byte[0], UNKNOWN_LONG)),
+            Map.entry(alerts, with(new byte[0], UNKNOWN_LONG)),
+            Map.entry(refs, with(ref(32, 1), UNKNOWN_LONG)),
+            Map.entry(bundles, with(HandshakeCodecV24.encodeBundle(mac), UNKNOWN_LONG)),
+            Map.entry(verifies, with(verify(1), UNKNOWN_LONG)),
+            // in the SignatureBlock and in its Signature
+            Map.entry(verifies, delimited("0a", hex(delimited("0a", sig)) + UNKNOWN_LONG)),
+            Map.entry(verifies, delimited("0a", hex(delimited("0a", sig + UNKNOWN_LONG)))),
+            Map.entry(finisheds, with(HandshakeCodecV24.encodeFinished(mac), UNKNOWN_LONG)));
+
+    for (var row : table) {
+      assertThatThrownBy(() -> row.getKey().decode(row.getValue()))
+          .as(hex(row.getValue()))
+          .isInstanceOfSatisfying(
+              HandshakeRejectedV24.class,
+              e -> assertThat(e.failure()).isEqualTo(HandshakeFailureV24.MALFORMED_MESSAGE));
+    }
+    // a NeedBundle has no body, so none with a varint
+    rejects(
+        () -> HandshakeCodecV24.requireEmpty(with(new byte[0], UNKNOWN_LONG)),
+        HandshakeFailureV24.BODY_NOT_EMPTY);
+  }
+
+  /** A length-delimited field of less than 128 bytes; {@code tag} and {@code value} in hex. */
+  private static byte[] delimited(String tag, String value) {
+    return HexFormat.of()
+        .parseHex(tag + HexFormat.of().toHexDigits((byte) (value.length() / 2)) + value);
+  }
 
   private static byte[] with(byte[] body, String appendedHex) {
     return HexFormat.of().parseHex(hex(body) + appendedHex);

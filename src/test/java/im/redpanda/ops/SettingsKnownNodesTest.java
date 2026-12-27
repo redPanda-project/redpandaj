@@ -130,6 +130,15 @@ class SettingsKnownNodesTest {
   }
 
   @Test
+  void anIpv6SeedMayNameItsPortWithProtocol24Only() {
+    assertArrayEquals(
+        new String[] {"[2001:db8::1]:4000", "[::1]"},
+        Settings.parseKnownNodes("[2001:db8::1]:4000,[::1],[::2]:70000", true));
+    assertArrayEquals(
+        new String[] {"[::1]"}, Settings.parseKnownNodes("[2001:db8::1]:4000,[::1]", false));
+  }
+
+  @Test
   void httpPortFallsBackToTheDefaultForAnythingUnusable() {
     assertEquals(8081, Settings.parseHttpPort(null));
     assertEquals(8081, Settings.parseHttpPort("  "));

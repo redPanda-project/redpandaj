@@ -42,6 +42,8 @@ public enum HandshakeFailureV24 {
   BAD_IDENTITY,
   /** A ref to an older bundle than the stored one. */
   REF_OUTDATED,
+  /** A ref with another identity than the one pinned for the dialled address. */
+  PIN_MISMATCH,
   /** No signature, more than a bundle has signing keys, or signatures out of order. */
   BAD_SIGNATURE_BLOCK,
   MAC_MISMATCH,

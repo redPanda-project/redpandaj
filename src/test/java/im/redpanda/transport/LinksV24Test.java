@@ -79,6 +79,37 @@ class LinksV24Test {
   }
 
   @Test
+  void aLinkOverASunsetSuiteIsNamedSoAndWarnedAboutOnceAMinute() throws Exception {
+    Settings24 sunset = new Settings24();
+    sunset.sunset = true;
+    Node old = nodes.node(sunset);
+    Node current = nodes.node();
+    try (Logged log = new Logged(Level.INFO, LinkV24.class, LinksV24.class);
+        RawClient plain = new RawClient(current.port);
+        RawClient first = new RawClient(old.port);
+        RawClient second = new RawClient(old.port);
+        RawClient third = new RawClient(old.port)) {
+      nodes.lightClient(plain, List.of());
+      await(() -> log.messages.size() == 1);
+      assertThat(log.messages.get(0)).endsWith(", suite L-H1");
+
+      nodes.lightClient(first, List.of());
+      await(() -> log.messages.size() == 3);
+      assertThat(log.messages.get(1)).endsWith(", suite L-H1 (SUNSET)");
+      assertThat(log.messages.get(2)).contains("uses the suite L-H1", "SUNSET");
+
+      nodes.lightClient(second, List.of());
+      await(() -> old.established().size() == 2 && log.messages.size() == 4);
+      assertThat(log.messages.get(3)).endsWith(", suite L-H1 (SUNSET)");
+
+      nodes.advance(Duration.ofSeconds(61));
+      nodes.lightClient(third, List.of());
+      await(() -> log.messages.size() == 6);
+      assertThat(log.messages.get(5)).contains("uses the suite L-H1", "SUNSET");
+    }
+  }
+
+  @Test
   void aLinkOverMoreThan70SecondsStaysTheOneLinkOfOneDial() {
     Node a = node(LinkTestNodes.L_H1);
     Node b = node(LinkTestNodes.L_H1);
@@ -188,8 +219,10 @@ class LinksV24Test {
     Node a = node(LinkTestNodes.L_H1);
     Node b = node(LinkTestNodes.L_H1);
     Peer peer = a.dial(b);
-    a.awaitLink();
+    LinkV24 link = a.awaitLink();
     b.awaitLink();
+    // a PONG still under way would be newer than the move of the clock
+    await(() -> link.pongsReceived() > 0);
 
     nodes.advance(Duration.ofSeconds(66));
     a.links.tick();

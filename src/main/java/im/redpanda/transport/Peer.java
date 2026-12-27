@@ -6,6 +6,7 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
@@ -81,6 +82,27 @@ public class Peer implements Comparable<Peer> {
    * #nodeId}: a peer with such a link is not {@link #isConnected() connected}.
    */
   volatile LinkV24 linkV24;
+
+  /** How long the node found at an address is taken to be there without a new authentication. */
+  private static final long FINGERPRINT_V24_NANOS = TimeUnit.HOURS.toNanos(1);
+
+  /**
+   * The node last authenticated at this address over protocol 24, or null. In memory only; see
+   * {@link #nodeAtAddressV24}.
+   */
+  volatile Fingerprint fingerprintV24;
+
+  /** When that was, on the clock of the links; written before {@link #fingerprintV24}. */
+  private volatile long fingerprintV24Nanos;
+
+  /** How long after its last established link a peer is not removed for its retries. */
+  private static final long KEPT_AFTER_LINK_V24_NANOS = TimeUnit.HOURS.toNanos(1);
+
+  /**
+   * When an established protocol-24 link of this peer last ended or was last seen alive, on the
+   * clock of the links, or null if never. In memory only.
+   */
+  private volatile Long linkedV24Nanos;
 
   long lastPinged = 0;
   double ping = 0;
@@ -267,6 +289,39 @@ public class Peer implements Comparable<Peer> {
 
   public void setSocketChannel(SocketChannel socketChannel) {
     this.socketChannel = socketChannel;
+  }
+
+  /** A dial of this address has authenticated this node. */
+  void authenticatedV24(Fingerprint node, long now) {
+    fingerprintV24Nanos = now;
+    fingerprintV24 = node;
+  }
+
+  /**
+   * The node at this address, or null if that is not known: the one of the established link of this
+   * peer, or one authenticated here less than an hour ago. While a link to it stands, this peer is
+   * not dialled; after that hour it is, since another node may have taken the address over.
+   */
+  Fingerprint nodeAtAddressV24(long now) {
+    Fingerprint node = fingerprintV24;
+    if (hasEstablishedLinkV24() || now - fingerprintV24Nanos < FINGERPRINT_V24_NANOS) {
+      return node;
+    }
+    return null;
+  }
+
+  /** An established link of this peer ends now, or the node at this address has a live one. */
+  void linkedV24(long now) {
+    linkedV24Nanos = now;
+  }
+
+  /**
+   * Whether {@link #linkedV24} was called less than an hour ago: an outage of the network must not
+   * remove a peer from the list.
+   */
+  boolean wasLinkedV24Recently(long now) {
+    Long last = linkedV24Nanos;
+    return last != null && now - last < KEPT_AFTER_LINK_V24_NANOS;
   }
 
   boolean hasEstablishedLinkV24() {
