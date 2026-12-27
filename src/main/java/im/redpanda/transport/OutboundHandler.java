@@ -87,6 +87,21 @@ public class OutboundHandler extends Thread {
     }
   }
 
+  /**
+   * Counts a dial as failed although it had connected, and so cleared the counter of the peer. In
+   * memory only: the known node is not touched.
+   *
+   * @param attempts what the counter stood at when the dial succeeded
+   */
+  static void countFailedDial(Peer peer, int attempts) {
+    peer.getWriteBufferLock().lock();
+    try {
+      peer.retries = Math.max(peer.retries, Math.max(1, attempts));
+    } finally {
+      peer.getWriteBufferLock().unlock();
+    }
+  }
+
   static boolean connectTo(ServerContext serverContext, final Peer peer) {
 
     // null with the protocol 24 switch off

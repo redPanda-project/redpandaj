@@ -114,6 +114,8 @@ import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.Finished;
 import im.redpanda.crypto.proto.Identity;
 import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.PolicyAnnounce;
+import im.redpanda.crypto.proto.PolicyAnswer;
 import im.redpanda.crypto.proto.PolicyOffer;
 import im.redpanda.crypto.proto.ProtoCodecDependencyFixture;
 import im.redpanda.crypto.proto.ServerHello;
@@ -4788,6 +4790,19 @@ class BoundedContextArchitectureTest {
                   "parseFinished(byte[])",
                   // T223: the same rule for the bodies of commands.proto and outbound.proto
                   "requireWellFormed(Message, byte[])"),
+              // T223: the policy spreads over established links. Its messages, what a delivery is
+              // judged by, and what a new policy says about an older link
+              members(OwnIdentity.class, "isPublishedForCurrentPolicy()"),
+              members(BundleVerifier.class, "acceptsSignatureSet(VerifiedBundle)"),
+              members(PolicyDecision.class, "SIGNATURE_SHAPE", "BAD_SIGNATURE", "SUPERSEDED"),
+              members(
+                  CryptoProtoCodec.class,
+                  "parsePolicyAnnounce(byte[])",
+                  "parsePolicyAnswer(byte[])"),
+              members(PolicyAnnounce.class, "newBuilder()", "toByteArray()", "getEpoch()"),
+              members(PolicyAnnounce.Builder.class, "setEpoch(long)", "build()"),
+              members(PolicyAnswer.class, "newBuilder()", "toByteArray()", "getSignedPolicy()"),
+              members(PolicyAnswer.Builder.class, "setSignedPolicy(ByteString)", "build()"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),

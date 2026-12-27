@@ -403,6 +403,19 @@ public final class HandshakeV24 {
   }
 
   /**
+   * What the two sides of a finished handshake agreed on, to be judged again under a later policy.
+   *
+   * @throws IllegalStateException before the handshake is done
+   */
+  public LinkTermsV24 terms() {
+    if (state != State.DONE) {
+      throw new IllegalStateException("the handshake is not done");
+    }
+    return new LinkTermsV24(
+        environment.registry, negotiator, suite, peerBundle, peerEpoch, held.view().epoch());
+  }
+
+  /**
    * Why the handshake failed; empty if it has not, or was given up by {@link #abort}. {@link
    * HandshakeFailureV24#INTERNAL_ERROR} stands for an unchecked exception that came out of {@link
    * #start} or {@link #receive}.

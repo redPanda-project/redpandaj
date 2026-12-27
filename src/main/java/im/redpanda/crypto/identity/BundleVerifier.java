@@ -214,6 +214,16 @@ public final class BundleVerifier {
     }
   }
 
+  /** Whether the policy accepts the signature set of this bundle at this moment. */
+  public boolean acceptsSignatureSet(VerifiedBundle bundle) {
+    try {
+      checkSigSet(bundle.content());
+      return true;
+    } catch (BundleException e) {
+      return false;
+    }
+  }
+
   /**
    * Whether the block is the signature of this identity over the message: one entry for every
    * algorithm of the bundle's {@code sig_keys} and no other, which is compared before anything is

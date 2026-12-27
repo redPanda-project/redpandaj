@@ -67,6 +67,22 @@ public final class CryptoProtoCodec {
     return parse(PolicyOffer.parser(), PolicyOffer.getDescriptor(), bytes);
   }
 
+  /** Unlike the other methods also checks the value: an epoch is 1 to 2^63-1. */
+  public static PolicyAnnounce parsePolicyAnnounce(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    PolicyAnnounce announce = parse(PolicyAnnounce.parser(), PolicyAnnounce.getDescriptor(), bytes);
+    // a uint64 above 2^63-1 reads as negative
+    if (announce.getEpoch() < 1) {
+      throw new MalformedCryptoMessageException("policy epoch out of range");
+    }
+    return announce;
+  }
+
+  public static PolicyAnswer parsePolicyAnswer(byte[] bytes)
+      throws MalformedCryptoMessageException {
+    return parse(PolicyAnswer.parser(), PolicyAnswer.getDescriptor(), bytes);
+  }
+
   public static Alert parseAlert(byte[] bytes) throws MalformedCryptoMessageException {
     return parse(Alert.parser(), Alert.getDescriptor(), bytes);
   }
