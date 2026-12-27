@@ -962,6 +962,14 @@ public class Peer implements Comparable<Peer> {
     port = 0;
   }
 
+  /**
+   * The fingerprint of the node this peer stands for over protocol 24; null for every other peer,
+   * an address to dial and a light client included.
+   */
+  public Fingerprint fingerprintOfNodeV24() {
+    return null;
+  }
+
   public boolean hasNode() {
     return getNode() != null;
   }

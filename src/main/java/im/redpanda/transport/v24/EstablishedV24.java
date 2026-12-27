@@ -7,9 +7,9 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * One side of a link after its handshake: the traffic keys and who the other side is. In protocol
- * 24 after the handshake only {@code PING} and {@code PONG} are known; every other type that is not
- * a handshake message is opened, counted and discarded.
+ * One side of a link after its handshake: the traffic keys and who the other side is. A type of
+ * {@link CommandV24} that may come from the other side is handed out with its body; every other
+ * type that is not a handshake message is opened, counted and discarded.
  *
  * <p>Both sides may send at once. A dialer has authenticated the node then, not the node the
  * dialer: that it has, shows the first traffic frame of the node ({@link #trafficReceived}). The
@@ -29,15 +29,30 @@ public final class EstablishedV24 {
     PONG,
     /** The other side asked for the bundle of the own ref; the reply carries it. */
     NEED_BUNDLE,
-    /** A type this build does not know. */
+    /** A command other than the above; type and body are those of the frame. */
+    COMMAND,
+    /** A type this build does not know, or one that may not come from the other side. */
     SKIPPED
   }
 
-  /** The kind of a received frame and the frames to send in answer, mostly none. */
-  public record Received(Kind kind, List<byte[]> reply) {
+  /**
+   * The kind of a received frame and the frames to send in answer, mostly none. A {@link
+   * Kind#COMMAND} carries its type and its opened body; for the other kinds the body is empty.
+   */
+  public record Received(Kind kind, List<byte[]> reply, byte type, byte[] body) {
 
     public Received {
       reply = List.copyOf(reply);
+      body = body.clone();
+    }
+
+    private Received(Kind kind, List<byte[]> reply, byte type) {
+      this(kind, reply, type, new byte[0]);
+    }
+
+    @Override
+    public byte[] body() {
+      return body.clone();
     }
   }
 
@@ -45,6 +60,7 @@ public final class EstablishedV24 {
   private final String suiteName;
   private final boolean suiteSunset;
   private final Fingerprint peer;
+  private final CommandV24.Direction inbound;
   private final RecordKeyV24 send;
   private final RecordKeyV24 receive;
 
@@ -63,6 +79,7 @@ public final class EstablishedV24 {
       String suiteName,
       boolean suiteSunset,
       Fingerprint peer,
+      CommandV24.Direction inbound,
       RecordKeyV24 send,
       RecordKeyV24 receive,
       RecordKeyV24 handshakeSend,
@@ -74,6 +91,7 @@ public final class EstablishedV24 {
     this.suiteSunset = suiteSunset;
     this.earlyFrames = earlyFrames;
     this.peer = peer;
+    this.inbound = inbound;
     this.send = send;
     this.receive = receive;
     this.handshakeSend = handshakeSend;
@@ -120,7 +138,7 @@ public final class EstablishedV24 {
     return earlyFrames.poll();
   }
 
-  /** The frames opened and discarded because their type is unknown. */
+  /** The frames opened and discarded because their type is unknown or not to come from there. */
   public long skipped() {
     return skipped;
   }
@@ -139,6 +157,16 @@ public final class EstablishedV24 {
   /** The smallest {@code length} of a frame: the tag. */
   public int minimumLength() {
     return tagLength;
+  }
+
+  /**
+   * The largest {@code length} of a frame of this type from the other side: the maximum for the
+   * frame reader.
+   */
+  public int maxLength(byte type) {
+    return FrameTypeV24.isHandshake(type)
+        ? FrameTypeV24.maxLength(type)
+        : CommandV24.maxLength(type, inbound);
   }
 
   /**
@@ -209,7 +237,9 @@ public final class EstablishedV24 {
     bundleSent = true;
     try {
       return new Received(
-          Kind.NEED_BUNDLE, List.of(handshakeSend.seal(FrameTypeV24.IDENTITY, ownBundle)));
+          Kind.NEED_BUNDLE,
+          List.of(handshakeSend.seal(FrameTypeV24.IDENTITY, ownBundle)),
+          frame.type());
     } catch (GeneralSecurityException e) {
       throw new HandshakeRejectedV24(HandshakeFailureV24.RECORD_FAILED);
     }
@@ -221,10 +251,14 @@ public final class EstablishedV24 {
     eraseHandshakeKeys();
     if (frame.type() == FrameTypeV24.PING || frame.type() == FrameTypeV24.PONG) {
       HandshakeCodecV24.requireEmpty(body);
-      return new Received(frame.type() == FrameTypeV24.PING ? Kind.PING : Kind.PONG, List.of());
+      return new Received(
+          frame.type() == FrameTypeV24.PING ? Kind.PING : Kind.PONG, List.of(), frame.type());
+    }
+    if (CommandV24.of(frame.type()).filter(command -> command.allows(inbound)).isPresent()) {
+      return new Received(Kind.COMMAND, List.of(), frame.type(), body);
     }
     skipped++;
-    return new Received(Kind.SKIPPED, List.of());
+    return new Received(Kind.SKIPPED, List.of(), frame.type());
   }
 
   private static byte[] open(RecordKeyV24 key, FrameReaderV24.Frame frame)

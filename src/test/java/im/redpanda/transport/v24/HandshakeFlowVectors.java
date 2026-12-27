@@ -82,7 +82,7 @@ final class HandshakeFlowVectors {
 
   private static final long NOW = 1_800_000_000L;
   private static final int LISTEN_PORT = 59558;
-  private static final byte UNKNOWN_TYPE = (byte) 0x99;
+  private static final byte UNKNOWN_TYPE = (byte) 0xFE;
 
   /** A suite number no build ships. */
   private static final int FOREIGN_SUITE = 0x7f01;

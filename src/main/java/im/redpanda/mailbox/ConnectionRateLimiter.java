@@ -13,12 +13,12 @@ import java.util.function.LongSupplier;
  * <p><b>Bounded bookkeeping.</b> The buckets live in a {@link WeakHashMap} keyed by the {@code
  * Peer} object (identity, {@code Peer} does not override {@code equals}), like the register window
  * of {@link OutboundService}: one entry per {@code Peer} object that sent a request, and the entry
- * goes away with that object. A {@code Peer} object stands for a peer identity rather than one TCP
- * connection: the peer list keeps it after a disconnect and reuses it when the same identity
- * connects again, so a bucket is not reset by a reconnect. It is dropped only once the {@code Peer}
- * is removed from the peer list (the peer maintenance job evicts disconnected peers that cannot be
- * dialled) and collected. The state is kept here rather than on {@code Peer} so the transport layer
- * holds no mailbox state.
+ * goes away with that object. How long a bucket lasts therefore depends on the protocol. On
+ * protocol 23 a {@code Peer} object stands for a peer identity: the peer list keeps it after a
+ * disconnect and reuses it when the same identity connects again, so a reconnect does not reset the
+ * bucket. On protocol 24 every connection has a {@code Peer} object of its own for what it asks, so
+ * a reconnect starts with a full bucket; limits per source address are not affected by that. The
+ * state is kept here rather than on {@code Peer} so the transport layer holds no mailbox state.
  *
  * <p><b>Threads.</b> One short {@code synchronized} section per call; the clock is read outside it.
  */

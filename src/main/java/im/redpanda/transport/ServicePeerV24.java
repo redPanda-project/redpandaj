@@ -1,0 +1,113 @@
+package im.redpanda.transport;
+
+import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.NodeId;
+import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+/**
+ * The {@link Peer} the services see for the other side of protocol-24 links: it stands for a node
+ * or a light client, not for an address, and hands every frame to the link it carries. It has no
+ * address to dial (port 0) and no keys; a node's {@link KademliaId} is the start of its
+ * fingerprint.
+ *
+ * <p>Which link it carries is set by {@link ServicePeersV24}; without one it is not connected.
+ */
+final class ServicePeerV24 extends Peer {
+
+  private static final byte[] NO_BODY = new byte[0];
+
+  /** Null for a light client. */
+  private final Fingerprint fingerprint;
+
+  private final Consumer<String> closer;
+
+  private volatile LinkV24 link;
+
+  /**
+   * @param fingerprint of the node, or null for a light client
+   * @param closer what {@link #disconnect} does
+   */
+  ServicePeerV24(String ip, Fingerprint fingerprint, Consumer<String> closer) {
+    super(ip, 0, fingerprint == null ? null : new NodeId(KademliaId.fromFingerprint(fingerprint)));
+    this.fingerprint = fingerprint;
+    this.closer = closer;
+    setLightClient(fingerprint == null);
+    connectedSince = System.currentTimeMillis();
+    setLastPongReceived(connectedSince);
+  }
+
+  /** Sends over this link from now on; null for none. */
+  void carry(LinkV24 next) {
+    link = next;
+    setConnected(next != null);
+  }
+
+  LinkV24 carried() {
+    return link;
+  }
+
+  @Override
+  public Fingerprint fingerprintOfNodeV24() {
+    return fingerprint;
+  }
+
+  private boolean send(byte command, byte[] body) {
+    LinkV24 current = link;
+    return current != null && current.send(command, body);
+  }
+
+  @Override
+  public boolean enqueueCommand(byte command) {
+    return send(command, NO_BODY);
+  }
+
+  @Override
+  public boolean enqueueFrame(byte command, byte[] payload) {
+    return send(command, payload);
+  }
+
+  /** Queueing on a link never waits, so the timeout plays no part. */
+  @Override
+  public boolean tryEnqueueFrame(byte command, byte[] payload, long timeout, TimeUnit unit) {
+    return send(command, payload);
+  }
+
+  /** Protocol 24 has no command of this shape. */
+  @Override
+  public boolean enqueueTimestamp(byte command, long timestamp) {
+    return false;
+  }
+
+  /** Protocol 24 takes type and body, not built frames. */
+  @Override
+  public boolean enqueueGrowingFrame(ByteBuffer frame) {
+    return false;
+  }
+
+  @Override
+  public boolean hasQueuedOutboundBytes() {
+    LinkV24 current = link;
+    return current != null && current.backlog() > 0;
+  }
+
+  @Override
+  public SocketChannel getSocketChannel() {
+    LinkV24 current = link;
+    return current == null ? null : current.channel();
+  }
+
+  @Override
+  public void disconnect(String reason) {
+    closer.accept(reason);
+  }
+
+  /** The links ping on their own. */
+  @Override
+  public void sendPing() {
+    // nothing to do
+  }
+}

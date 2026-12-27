@@ -4785,7 +4785,9 @@ class BoundedContextArchitectureTest {
                   "parseAlert(byte[])",
                   "parseIdentity(byte[])",
                   "parseVerify(byte[])",
-                  "parseFinished(byte[])"),
+                  "parseFinished(byte[])",
+                  // T223: the same rule for the bodies of commands.proto and outbound.proto
+                  "requireWellFormed(Message, byte[])"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),

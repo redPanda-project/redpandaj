@@ -70,8 +70,10 @@ final class LinkTestNodes implements AutoCloseable {
     SuiteRegistry registry = Protocol24Suites.registry();
     int workers = 2;
     int ownWorkers = 2;
+    int clientWorkers = 2;
     int writeQueueBytes = 256 * 1024;
     long tickMillis = 0;
+    int pingBurst = LinksV24.Config.standard().pingBurst();
     Runnable onKem = () -> {};
     Runnable onSign = () -> {};
 
@@ -167,10 +169,12 @@ final class LinkTestNodes implements AutoCloseable {
                 new LinksV24.Config(
                     settings.workers,
                     settings.ownWorkers,
+                    settings.clientWorkers,
                     settings.writeQueueBytes,
                     settings.tickMillis,
                     1_000,
-                    65_000),
+                    65_000,
+                    settings.pingBurst),
                 () -> {
                   settings.onClock.run();
                   return System.nanoTime() + offset.get();

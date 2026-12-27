@@ -4,6 +4,7 @@ import im.redpanda.core.Server;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.ops.SourceRateLimiter;
+import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.FrameTypeV24;
@@ -20,6 +21,7 @@ import java.security.GeneralSecurityException;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,6 +45,23 @@ import org.apache.logging.log4j.Logger;
  * as further tasks of the then established link, on the own workers. Nothing that came later is
  * looked at before the held frames are gone.
  *
+ * <p><b>Commands.</b> Other frames than {@code PING} and {@code PONG} are commands, run one after
+ * another, each as a task of its own, so that what a command sends is sealed before the next one
+ * starts; the link is not read while one runs or waits. A light client's link runs on a pool of its
+ * own.
+ *
+ * <p><b>Back-pressure</b>, for light clients only: while more than {@link #BACKPRESSURE_BYTES} wait
+ * to go out, no further command is started and nothing more is read. As no frame is opened then,
+ * the bytes the socket takes count as a sign of life in that time. Links between nodes are always
+ * read, as two nodes that both stop reading would never drain; a node that asks for large answers
+ * faster than its line takes them is closed for its full write queue.
+ *
+ * <p><b>Liveness.</b> Every opened frame of the other side is a sign of life; without one for the
+ * timeout the link is closed. A node is pinged when no PONG has come for a while, so that it also
+ * hears from a node that is busy receiving; a light client only after {@link
+ * LinksV24#CLIENT_PING_AFTER_NANOS} of silence. PINGs are answered at most {@link
+ * LinksV24.Config#pingBurst} at once, then one a second; further ones are skipped.
+ *
  * <p><b>State.</b> {@code HANDSHAKING -> ESTABLISHED | CLOSED}, {@code ESTABLISHED -> CLOSED}. A
  * link is established once the other side has authenticated this one too: the accepting side when
  * the handshake is done, the dialing side only with the first traffic frame it opens, because until
@@ -55,8 +74,17 @@ final class LinkV24 implements HalfOpenConnection {
 
   private static final Logger logger = LogManager.getLogger();
 
+  /** After the burst of the configuration, one PING is answered per this time. */
+  private static final long PING_REFILL_NANOS = TimeUnit.SECONDS.toNanos(1);
+
   /** How much one read event takes from the socket. */
   static final int READ_CHUNK = 8 * 1024;
+
+  /**
+   * With more than this waiting to go out, the link of a light client starts no command and reads
+   * no more.
+   */
+  static final int BACKPRESSURE_BYTES = 64 * 1024;
 
   /** How much of the held frames one task takes before it gives its thread back. */
   private static final int HELD_PER_TASK = 8 * 1024;
@@ -98,13 +126,40 @@ final class LinkV24 implements HalfOpenConnection {
 
   private boolean running;
 
-  /** Guards {@link #writeQueue} and {@link #queuedBytes}; held for non-blocking writes only. */
+  /**
+   * Guards {@link #writeQueue}, {@link #queuedBytes} and {@link #unsealedBytes}; held for
+   * non-blocking writes only.
+   */
   private final ReentrantLock writeLock = new ReentrantLock();
 
   private final ArrayDeque<ByteBuffer> writeQueue = new ArrayDeque<>();
   private int queuedBytes;
 
+  /** The frames of {@link #send} that wait to be sealed, as long as they will be on the wire. */
+  private int unsealedBytes;
+
+  /** Set while the link is not read because too much waits to go out. */
+  private final AtomicBoolean stalled = new AtomicBoolean();
+
+  private volatile int tagLength;
+
+  /** The peer of this link for what the node starts itself; set once attached. */
+  private volatile ServicePeerV24 servicePeer;
+
+  /** The peer whose frames go out on this very link: the one for answers. */
+  private volatile ServicePeerV24 answerPeer;
+
+  private final AtomicLong commandsSkipped = new AtomicLong();
+
   // used by the tasks only
+  /** Opened commands that have not run yet. */
+  private final ArrayDeque<EstablishedV24.Received> commands = new ArrayDeque<>();
+
+  /** Whether the running task is on the workers for links that are not established yet. */
+  private boolean strangerTask;
+
+  private boolean attached;
+
   private final FrameReaderV24 reader = new FrameReaderV24();
   private HandshakeV24 handshake;
   private EstablishedV24 established;
@@ -114,6 +169,11 @@ final class LinkV24 implements HalfOpenConnection {
   private boolean holding;
 
   private boolean heldPing;
+
+  /** How many PINGs may be answered now, and when that number last grew. */
+  private int pingAllowance;
+
+  private long pingRefillNanos;
 
   private volatile Fingerprint peerFingerprint;
 
@@ -131,8 +191,19 @@ final class LinkV24 implements HalfOpenConnection {
 
   private volatile long lastPongNanos;
   private volatile long lastPingNanos;
+
+  /** When the last frame was opened, or the link was established. */
+  private volatile long lastFrameNanos;
+
+  /** When bytes of the other side were last taken up; a long frame takes many reads. */
+  private volatile long lastReadNanos;
+
+  /** When the socket last took bytes while the link was not read; see {@link #tick}. */
+  private volatile long lastDrainNanos;
+
   private final AtomicLong pingsReceived = new AtomicLong();
   private final AtomicLong pongsReceived = new AtomicLong();
+  private final AtomicLong pingsSkipped = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
   private final AtomicBoolean attemptTakenBack = new AtomicBoolean();
 
@@ -251,6 +322,10 @@ final class LinkV24 implements HalfOpenConnection {
         int written = channel.write(next);
         queuedBytes -= written;
         Server.addOutBytes(written);
+        // set for light clients only, see backedUp()
+        if (written > 0 && stalled.get()) {
+          lastDrainNanos = links.nanoTime();
+        }
         if (next.hasRemaining()) {
           return;
         }
@@ -259,6 +334,7 @@ final class LinkV24 implements HalfOpenConnection {
       selected.interestOpsAnd(~SelectionKey.OP_WRITE);
     } finally {
       writeLock.unlock();
+      resumeIfDrained();
     }
   }
 
@@ -278,7 +354,14 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void execute() {
-    if (!links.execute(dialer || wasEstablished, this::runTask)) {
+    boolean lightClient = !dialer && wasEstablished && !nodePeer;
+    boolean own = dialer || wasEstablished;
+    Runnable task =
+        () -> {
+          strangerTask = !own;
+          runTask();
+        };
+    if (!(lightClient ? links.executeLightClient(task) : links.execute(own, task))) {
       // the node stops; this thread has the link as a worker would, and running stays set
       eraseKeys();
     }
@@ -353,15 +436,31 @@ final class LinkV24 implements HalfOpenConnection {
         || (handshake == null && established == null && !createHandshake())) {
       return;
     }
+    lastReadNanos = links.nanoTime();
     reader.feed(bytes);
     processInput();
   }
 
-  /** Processes what the reader has, then reads on; held frames come first. */
+  /**
+   * Processes what the reader has and runs its commands, then reads on; held frames come first.
+   * While the link is backed up, the frames already read are opened but no command is run.
+   */
   private void processInput() {
     try {
-      while (state.get() != State.CLOSED && !holding && processNextFrame()) {
-        // one frame at a time: the state decides about the next header
+      while (state.get() != State.CLOSED && !holding) {
+        if (!commands.isEmpty() && !backedUp()) {
+          if (strangerTask) {
+            submit(this::processInput);
+            return;
+          }
+          run(commands.poll());
+          // one command per task: what it sends is sealed, and other links have their turn
+          submit(this::processInput);
+          return;
+        } else if (!processNextFrame()) {
+          // one frame at a time: the state decides about the next header
+          break;
+        }
       }
     } catch (HandshakeRejectedV24 e) {
       giveUp(e);
@@ -371,7 +470,40 @@ final class LinkV24 implements HalfOpenConnection {
       return;
     }
     if (!holding) {
+      readOn();
+    }
+  }
+
+  private void readOn() {
+    if (backedUp()) {
+      stalled.set(true);
+      // what has drained before the flag was set is not told again
+      resumeIfDrained();
+    } else if (!commands.isEmpty()) {
+      // they were held back and the queue has drained since: nothing else would run them
+      submit(this::processInput);
+    } else {
       arm(SelectionKey.OP_READ);
+    }
+  }
+
+  private boolean backedUp() {
+    return state.get() == State.ESTABLISHED && isLightClient() && backlog() > BACKPRESSURE_BYTES;
+  }
+
+  private void resumeIfDrained() {
+    if (stalled.get() && !backedUp() && stalled.compareAndSet(true, false)) {
+      submit(this::processInput);
+    }
+  }
+
+  private void run(EstablishedV24.Received command) {
+    ServicePeerV24 peerOfNode = servicePeer;
+    ServicePeerV24 answer = answerPeer;
+    // a link that is one too many is not attached and about to close
+    if (answer == null
+        || !links.commands().dispatch(this, command.type(), peerOfNode, answer, command.body())) {
+      commandsSkipped.incrementAndGet();
     }
   }
 
@@ -379,7 +511,8 @@ final class LinkV24 implements HalfOpenConnection {
     Optional<FrameReaderV24.Frame> next =
         established == null
             ? reader.next(handshake::accepts, handshake::minimumLength, handshake::holds)
-            : reader.next(established::accepts, established.minimumLength());
+            : reader.next(
+                established::accepts, established.minimumLength(), established::maxLength);
     if (next.isEmpty()) {
       return false;
     }
@@ -419,6 +552,7 @@ final class LinkV24 implements HalfOpenConnection {
       return;
     }
     established = result;
+    tagLength = result.minimumLength();
     handshake = null;
     if (dialer) {
       if (!reserve(result.peer().orElseThrow())) {
@@ -503,6 +637,11 @@ final class LinkV24 implements HalfOpenConnection {
     // before the state: a tick that sees ESTABLISHED must not see a silent link
     lastPongNanos = links.nanoTime();
     lastPingNanos = lastPongNanos;
+    lastDrainNanos = lastPongNanos;
+    lastFrameNanos = lastPongNanos;
+    lastReadNanos = lastPongNanos;
+    pingRefillNanos = lastPongNanos;
+    pingAllowance = links.pingBurst();
     if (!state.compareAndSet(State.HANDSHAKING, State.ESTABLISHED)) {
       return false;
     }
@@ -552,14 +691,34 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   private void traffic(FrameReaderV24.Frame frame) throws GeneralSecurityException {
-    if (opened(frame) == EstablishedV24.Kind.PING) {
+    if (opened(frame) == EstablishedV24.Kind.PING && mayAnswerPing()) {
       write(established.seal(FrameTypeV24.PONG, new byte[0]));
     }
+  }
+
+  /** Takes one answer out of the allowance; a PING above it is counted and not answered. */
+  private boolean mayAnswerPing() {
+    long now = links.nanoTime();
+    long grown = (now - pingRefillNanos) / PING_REFILL_NANOS;
+    pingRefillNanos += grown * PING_REFILL_NANOS;
+    pingAllowance = (int) Math.min(links.pingBurst(), pingAllowance + grown);
+    if (pingAllowance == links.pingBurst()) {
+      pingRefillNanos = now;
+    }
+    if (pingAllowance == 0) {
+      pingsSkipped.incrementAndGet();
+      return false;
+    }
+    pingAllowance--;
+    return true;
   }
 
   /** Opens one traffic frame and does all it asks for but the answer to a PING. */
   private EstablishedV24.Kind opened(FrameReaderV24.Frame frame) throws GeneralSecurityException {
     EstablishedV24.Received result = established.receive(frame);
+    // before the counts: whoever sees this frame counted must also see its time
+    long now = links.nanoTime();
+    lastFrameNanos = now;
     // a dialled link: the first traffic frame shows that the other side has accepted this node
     if (state.get() == State.HANDSHAKING && established.trafficReceived() && !establish()) {
       return EstablishedV24.Kind.SKIPPED;
@@ -568,11 +727,81 @@ final class LinkV24 implements HalfOpenConnection {
       pingsReceived.incrementAndGet();
     } else if (result.kind() == EstablishedV24.Kind.PONG) {
       // before the count: whoever sees this PONG counted must also see its time
-      lastPongNanos = links.nanoTime();
+      lastPongNanos = now;
       pongsReceived.incrementAndGet();
+      ServicePeerV24 answered = servicePeer;
+      if (answered != null) {
+        answered.setLastPongReceived(System.currentTimeMillis());
+      }
+    }
+    if (result.kind() == EstablishedV24.Kind.COMMAND) {
+      commands.add(result);
     }
     result.reply().forEach(this::write);
+    // only now has the other side shown that it takes services: see the limit on early frames
+    if (!attached && state.get() == State.ESTABLISHED) {
+      attached = true;
+      links.attach(this);
+    }
     return result.kind();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // any thread
+
+  /**
+   * Queues one command for the other side; a task of this link seals it.
+   *
+   * @return false if the link is not established, the command is not one to send to this side or
+   *     too long, or so much waits already that the link is closed
+   */
+  boolean send(byte type, byte[] body) {
+    if (state.get() != State.ESTABLISHED) {
+      return false;
+    }
+    CommandV24.Direction direction =
+        nodePeer ? CommandV24.Direction.NODE : CommandV24.Direction.TO_CLIENT;
+    if (CommandV24.of(type).filter(command -> command.allows(direction)).isEmpty()) {
+      logger.debug("command {} is none to send to {}:{}", type & 0xFF, ip, port);
+      return false;
+    }
+    long length = (long) body.length + tagLength;
+    if (length > CommandV24.maxLength(type)) {
+      logger.warn(
+          "command {} of {} bytes is too long for protocol 24, dropped", type & 0xFF, body.length);
+      return false;
+    }
+    int size = FrameReaderV24.HEADER_LENGTH + (int) length;
+    boolean full;
+    writeLock.lock();
+    try {
+      // what waits already counts, not this frame: a single frame always goes
+      full = queuedBytes + unsealedBytes > links.writeQueueLimit();
+      if (!full) {
+        unsealedBytes += size;
+      }
+    } finally {
+      writeLock.unlock();
+    }
+    if (full) {
+      close("write queue full");
+      return false;
+    }
+    byte[] copy = body.clone();
+    submit(() -> sealAndWrite(type, copy, size));
+    return true;
+  }
+
+  private void sealAndWrite(byte type, byte[] body, int size) {
+    if (state.get() != State.ESTABLISHED) {
+      return;
+    }
+    try {
+      write(established.seal(type, body), size);
+    } catch (GeneralSecurityException e) {
+      close("cannot seal: " + e.getMessage());
+    }
+    resumeIfDrained();
   }
 
   private void ping() {
@@ -590,18 +819,28 @@ final class LinkV24 implements HalfOpenConnection {
 
   /** Puts a sealed or plaintext frame on the wire; the order of the calls is the order there. */
   private void write(byte[] frame) {
+    write(frame, 0);
+  }
+
+  /**
+   * @param unsealed what {@link #send} has counted for this frame, or 0
+   */
+  private void write(byte[] frame, int unsealed) {
     ByteBuffer buffer = ByteBuffer.wrap(frame);
     String problem = null;
     writeLock.lock();
     try {
+      unsealedBytes -= unsealed;
       if (state.get() == State.CLOSED) {
         return;
       }
+      // a frame of send() was judged when it was queued
+      boolean full = unsealed == 0 && queuedBytes > links.writeQueueLimit();
       if (writeQueue.isEmpty()) {
         Server.addOutBytes(channel.write(buffer));
       }
       if (buffer.hasRemaining()) {
-        if (queuedBytes + buffer.remaining() > links.writeQueueLimit()) {
+        if (full) {
           problem = "write queue full";
         } else {
           writeQueue.add(buffer);
@@ -668,14 +907,20 @@ final class LinkV24 implements HalfOpenConnection {
     if (state.get() != State.ESTABLISHED) {
       return;
     }
-    if (now - lastPongNanos > links.pongTimeoutNanos()) {
-      close("no PONG");
-    } else if (now - lastPongNanos >= links.pingAfterNanos()
-        && now - lastPingNanos >= links.pingAfterNanos()
-        && pingQueued.compareAndSet(false, true)) {
+    // a light client that still takes what waits for it is alive: its frames are not read meanwhile
+    if (Math.min(now - lastFrameNanos, now - lastDrainNanos) > links.pongTimeoutNanos()) {
+      close("no sign of life");
+    } else if (pingDue(now) && pingQueued.compareAndSet(false, true)) {
       // the timer only queues: it neither gets lost nor runs beside another task of this link
       submit(this::ping);
     }
+  }
+
+  private boolean pingDue(long now) {
+    boolean client = isLightClient();
+    long after = client ? LinksV24.CLIENT_PING_AFTER_NANOS : links.pingAfterNanos();
+    long heard = client ? lastFrameNanos : lastPongNanos;
+    return now - heard >= after && now - lastPingNanos >= after;
   }
 
   /**
@@ -712,6 +957,7 @@ final class LinkV24 implements HalfOpenConnection {
     try {
       writeQueue.clear();
       queuedBytes = 0;
+      unsealedBytes = 0;
     } finally {
       writeLock.unlock();
     }
@@ -778,9 +1024,19 @@ final class LinkV24 implements HalfOpenConnection {
     return node;
   }
 
-  /** When the last PONG was opened, or the link was established. */
-  long lastPongNanos() {
-    return lastPongNanos;
+  /**
+   * When the other side was last heard: a frame opened or bytes of one taken up, so that a long
+   * frame on a slow line does not look like silence.
+   */
+  long lastHeardNanos() {
+    long frame = lastFrameNanos;
+    long read = lastReadNanos;
+    return read - frame > 0 ? read : frame;
+  }
+
+  /** When the last frame was opened, or the link was established. */
+  long lastFrameNanos() {
+    return lastFrameNanos;
   }
 
   long createdNanos() {
@@ -793,6 +1049,45 @@ final class LinkV24 implements HalfOpenConnection {
 
   boolean isEstablished() {
     return state.get() == State.ESTABLISHED;
+  }
+
+  String ip() {
+    return ip;
+  }
+
+  SocketChannel channel() {
+    return channel;
+  }
+
+  /** See {@link ServicePeersV24#attach}. */
+  void attached(ServicePeerV24 peerOfNode, ServicePeerV24 answer) {
+    servicePeer = peerOfNode;
+    answerPeer = answer;
+  }
+
+  /** The peer of the node or light client of this link; null before it is attached. */
+  ServicePeerV24 servicePeer() {
+    return servicePeer;
+  }
+
+  /** The peer that sends on this link only; null before it is attached. */
+  ServicePeerV24 answerPeer() {
+    return answerPeer;
+  }
+
+  /** Commands without a handler or with a body that could not be read. */
+  long commandsSkipped() {
+    return commandsSkipped.get();
+  }
+
+  /** The bytes waiting to go out, sealed or not. */
+  int backlog() {
+    writeLock.lock();
+    try {
+      return queuedBytes + unsealedBytes;
+    } finally {
+      writeLock.unlock();
+    }
   }
 
   boolean isDialer() {
@@ -830,6 +1125,10 @@ final class LinkV24 implements HalfOpenConnection {
 
   long pongsReceived() {
     return pongsReceived.get();
+  }
+
+  long pingsSkipped() {
+    return pingsSkipped.get();
   }
 
   int queuedBytes() {

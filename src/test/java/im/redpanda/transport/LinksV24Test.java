@@ -149,7 +149,7 @@ class LinksV24Test {
     AtomicReference<Node> acceptor = new AtomicReference<>();
     List<Long> countedAtClockReading = new CopyOnWriteArrayList<>();
     Settings24 settings = new Settings24();
-    // on the accepting side the only clock reading while a frame is handled is that of a PONG
+    // every clock reading while a frame is handled comes before the count of the first PONG
     settings.onClock =
         () -> {
           if (LinkTestNodes.inLinkMethod("traffic")) {
@@ -163,7 +163,7 @@ class LinksV24Test {
     LinkV24 acceptedLink = acceptor.get().awaitLink();
     await(() -> acceptedLink.pongsReceived() == 1);
 
-    assertThat(countedAtClockReading).containsExactly(0L);
+    assertThat(countedAtClockReading).isNotEmpty().containsOnly(0L);
   }
 
   /** A link that no longer is in the set has already queued the task that erases its keys. */
@@ -439,6 +439,7 @@ class LinksV24Test {
     // room for the handshake with its bundle, not for unread answers without end
     small.writeQueueBytes = 64 * 1024;
     small.sendBuffer = 4096;
+    small.pingBurst = Integer.MAX_VALUE;
     Node a = nodes.node(small);
 
     try (RawClient client = new RawClient(a.port, 4096)) {
@@ -463,7 +464,8 @@ class LinksV24Test {
         // closed by the node while writing
       }
       await(() -> a.links.links().isEmpty());
-      assertThat(most.get()).isLessThanOrEqualTo(64 * 1024);
+      // what waits already is judged, so one PONG may go beyond the limit
+      assertThat(most.get()).isLessThanOrEqualTo(64 * 1024 + 5 + 16);
     }
   }
 

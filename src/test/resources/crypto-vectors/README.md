@@ -1002,7 +1002,7 @@ the orders given here reports the same failures.
 | `policyEpochAfter` | The epoch of the policy each side holds afterwards |
 | `authenticatedPeer` | As in `handshake-v24.json` (absent after an `Alert`) |
 
-A **frame** has `direction`, `type` (the names of the frame table; `UNKNOWN` is the type `0x99`, which
+A **frame** has `direction`, `type` (the names of the frame table; `UNKNOWN` is the type `0xFE`, which
 no build knows) and:
 
 - a plaintext frame (`CLIENT_HELLO`, `SERVER_HELLO`, `POLICY_OFFER`, `ALERT`): `wire`, the whole
@@ -1108,7 +1108,7 @@ take the next number of its counter, whether sent before or after its `Finished`
 #### Traffic in these cases
 
 A dialer, node or light client, sends a `PING` right behind its `Finished`; with `inputs.earlyFrames`
-then a `0x99` frame (body `unknown-body`) and a second `PING`. An acceptor answers each `PING`
+then a `0xFE` frame (body `unknown-body`) and a second `PING`. An acceptor answers each `PING`
 with a `PONG`, but all `PING`s it has held with one. Then the node sends a `PING` of its own and the
 dialer answers. A frame of an unknown type is skipped and uses a counter like any other.
 
@@ -1163,8 +1163,8 @@ closes (`MALFORMED_MESSAGE`); another code closes (`BAD_ALERT`) and the policy i
 the dialer hands the policy to its store and then closes with `NO_COMMON_SUITE`, whatever the
 outcome: applied, malformed, wrongly signed, of another root, or of the epoch of the dialer's own
 hello (never `POLICY_REJECTED`). The one exception: the node is behind, that is the outcome is
-`LOWER_EPOCH` or `BELOW_FLOOR` (or `NOT_STORED`) and the delivered epoch is below that of the
-dialer's hello. Then the dialer sends its `PolicyOffer` and waits (`ALERTED`). The node takes it if
+`LOWER_EPOCH` or `BELOW_FLOOR` (or `NOT_STORED` with a read epoch > 0) and the delivered epoch is
+below that of the dialer's hello. Then the dialer sends its `PolicyOffer` and waits (`ALERTED`). The node takes it if
 the `ClientHello` epoch is higher than its own, judges it as above and closes; otherwise it takes
 nothing after its `Alert` and the dialer or the deadline ends the connection (`ALERTED`).
 

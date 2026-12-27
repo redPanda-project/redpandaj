@@ -372,7 +372,7 @@ public class OutboundHandler extends Thread {
   boolean round() {
     boolean sorted = true;
     try {
-      if (peerList.size() < 5) {
+      if (addressPeers() < 5) {
         reseed();
       }
       sorted = runOnce();
@@ -382,6 +382,14 @@ public class OutboundHandler extends Thread {
     }
     failures.endRound();
     return sorted;
+  }
+
+  /** The entries of the peer list, without the service peers of protocol 24. */
+  private long addressPeers() {
+    if (!serverContext.isProtocol24()) {
+      return peerList.size();
+    }
+    return peerList.snapshot().stream().filter(peer -> !(peer instanceof ServicePeerV24)).count();
   }
 
   /**
@@ -439,6 +447,10 @@ public class OutboundHandler extends Thread {
             : null;
     Set<Fingerprint> countedNodes = new HashSet<>();
     for (Peer peer : peers) {
+      if (peer instanceof ServicePeerV24) {
+        // counted below, once for a node that no address stands for
+        continue;
+      }
       // over protocol 24 connections count by node: its further addresses are no further ones
       Fingerprint node = links == null ? null : peer.nodeAtAddressV24(links.nanoTime());
       boolean linked = node != null && links.isAliveTo(node);
@@ -464,6 +476,13 @@ public class OutboundHandler extends Thread {
         if (dialable) {
           dialableCons++;
         }
+      }
+    }
+
+    for (Peer peer : peers) {
+      Fingerprint node = peer.fingerprintOfNodeV24();
+      if (node != null && links != null && links.isAliveTo(node) && countedNodes.add(node)) {
+        actCons++;
       }
     }
 
@@ -493,6 +512,11 @@ public class OutboundHandler extends Thread {
           }
         }
         break;
+      }
+
+      if (peer instanceof ServicePeerV24) {
+        // it has no address, and it leaves with its last link
+        continue;
       }
 
       if (!peer.isDialable()) {

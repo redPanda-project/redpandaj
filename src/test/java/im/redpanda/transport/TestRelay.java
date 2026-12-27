@@ -46,7 +46,14 @@ final class TestRelay implements AutoCloseable {
                     in.close();
                     return;
                   }
-                  Socket out = new Socket("127.0.0.1", this.target);
+                  Socket out;
+                  try {
+                    out = new Socket("127.0.0.1", this.target);
+                  } catch (IOException e) {
+                    // the node behind refuses: this connection ends, later ones are still taken
+                    in.close();
+                    continue;
+                  }
                   sockets.add(in);
                   sockets.add(out);
                   Forwarded connection = new Forwarded();
@@ -96,7 +103,10 @@ final class TestRelay implements AutoCloseable {
   private void stopListening() throws IOException {
     server.close();
     try {
-      acceptor.join();
+      acceptor.join(10_000);
+      if (acceptor.isAlive()) {
+        throw new IOException("the relay has not stopped taking connections");
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new InterruptedIOException();

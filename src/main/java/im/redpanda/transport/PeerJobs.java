@@ -119,7 +119,7 @@ public class PeerJobs extends Thread {
     for (Peer peer : peers) {
 
       // a protocol-24 link, dialing or established, has its deadline and liveness in LinksV24
-      if (peer.linkV24 != null) {
+      if (peer.linkV24 != null || peer instanceof ServicePeerV24) {
         continue;
       }
 
@@ -208,7 +208,9 @@ public class PeerJobs extends Thread {
    */
   private void evictUndialableDisconnectedPeers(List<Peer> peers) {
     for (Peer peer : peers) {
-      if (peer.isDialable()
+      // a service peer leaves with its last link, see ServicePeersV24
+      if (peer instanceof ServicePeerV24
+          || peer.isDialable()
           || peer.isConnected()
           || peer.isConnecting
           || peer.hasEstablishedLinkV24()) {
