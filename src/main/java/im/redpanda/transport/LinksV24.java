@@ -642,10 +642,6 @@ final class LinksV24 {
     }
   }
 
-  UpdateExchangeV24 updates() {
-    return updates;
-  }
-
   /** The link has shown that the other side takes services. */
   void attach(LinkV24 link) {
     if (bundleExchange != null) {

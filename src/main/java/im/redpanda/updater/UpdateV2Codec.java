@@ -12,7 +12,8 @@ import java.util.Optional;
  *
  * <p>Protocol 24 takes type and body apart, {@link #body}, and sends the file of an answer in
  * parts, {@link #part}: {@code u8 artifact, u16 profile, u64 ts, u32 fileLen, u32 offset}, then at
- * most {@link #PART_BYTES} of the file.
+ * most {@link #PART_BYTES} of the file. The parts of a file follow each other from offset 0 without
+ * a gap, each of {@link #PART_BYTES} but the last, which holds the rest.
  *
  * <p>Building returns a buffer ready to be sent, command byte included. Reading takes a buffer
  * positioned behind the command byte and never moves its position. It reports a {@link Head} as
