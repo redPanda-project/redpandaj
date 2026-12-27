@@ -233,6 +233,52 @@ class OwnIdentityStartupTest {
     assertThat(runs).hasValue(8);
   }
 
+  /** The context has no identity here, so nothing says that the node lacks a bundle. */
+  @Test
+  void theTicksGoOnWhileANodeWithABundleWaitsForARepetition() {
+    AtomicInteger runs = new AtomicInteger();
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(
+            context(true), counting(runs, new AtomicBoolean(true)), later);
+    job.wake();
+    later.runNext();
+
+    job.run();
+
+    assertThat(runs).hasValue(2);
+  }
+
+  @Test
+  void aBundleThatIsLostAgainLeavesOnlyTheNewRepetitions() throws Exception {
+    ServerContext context = context(true);
+    AtomicLong clock = new AtomicLong(NOW);
+    OwnIdentity identity =
+        OwnIdentity.forNode(clock::get, new IdentityAnchorFile(directory, PORT), null);
+    context.setOwnIdentity(identity);
+    AtomicInteger runs = new AtomicInteger();
+    AtomicBoolean failing = new AtomicBoolean(true);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context, counting(runs, failing), later);
+    job.run();
+    Runnable old = later.tasks.remove();
+
+    // a bundle, and a tick that succeeds; then the clock is far off and the next tick fails
+    identity.refresh();
+    failing.set(false);
+    job.run();
+    clock.set(NOW + Duration.ofDays(365).toSeconds());
+    failing.set(true);
+    job.run();
+    assertThat(runs).hasValue(3);
+
+    old.run();
+
+    assertThat(runs).hasValue(3);
+    assertThat(later.tasks).hasSize(1);
+  }
+
   @Test
   void aClockThatKeepsJumpingDoesNotMakeTheNodeSignAllDay() {
     AtomicLong clock = new AtomicLong();

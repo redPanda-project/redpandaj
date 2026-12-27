@@ -188,6 +188,10 @@ class Protocol24PolicyE2EIT {
     assertNothingWrong();
   }
 
+  /**
+   * A run of 30 minutes needs {@code -Dfailsafe.timeout=3000}, since the default of 1800 s ends the
+   * fork.
+   */
   @Test
   @EnabledIfEnvironmentVariable(named = "RP_LONG_RUN_MINUTES", matches = "\\d+")
   void theNetStaysStable() throws Exception {

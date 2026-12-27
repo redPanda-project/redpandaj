@@ -427,6 +427,58 @@ class PolicyLoadTest {
   }
 
   @Test
+  void anOfferReplacedBeforeTheSecondProofDoesNotCountAsHeld() throws Exception {
+    Path root = root(H1_ONLY);
+    Node node = node(H1_ONLY);
+    node.service.accept(policies.signed(2, H2_ONLY));
+    byte[] next = policies.signed(3, H2_ONLY);
+    Listener front =
+        new Listener(
+            (client, listening) -> {
+              try (Socket real = new Socket("127.0.0.1", node.port())) {
+                Listener.daemon(
+                    () -> {
+                      try {
+                        DataInputStream in = new DataInputStream(real.getInputStream());
+                        while (true) {
+                          byte[] frame = readFrame(in);
+                          if (frame[0] == FrameTypeV24.POLICY_OFFER) {
+                            frame =
+                                HandshakeCodecV24.frame(
+                                    FrameTypeV24.POLICY_OFFER,
+                                    HandshakeCodecV24.encodePolicyOffer(next));
+                          }
+                          if (frame[0] == FrameTypeV24.ALERT) {
+                            frame =
+                                HandshakeCodecV24.frame(
+                                    FrameTypeV24.ALERT,
+                                    HandshakeCodecV24.encodeAlert(
+                                        HandshakeCodecV24.ALERT_NO_COMMON_SUITE, next));
+                          }
+                          client.getOutputStream().write(frame);
+                        }
+                      } catch (IOException e) {
+                        // closed
+                      }
+                    });
+                DataInputStream in = new DataInputStream(client.getInputStream());
+                while (true) {
+                  byte[] frame = readFrame(in);
+                  if (frame[0] != FrameTypeV24.POLICY_OFFER) {
+                    real.getOutputStream().write(frame);
+                  }
+                }
+              } catch (IOException e) {
+                // closed
+              }
+            });
+    open.add(front);
+    int code = load(next, root, front.address(), "--fingerprint", node.fingerprint());
+    assertThat(code).as(text(out) + text(err)).isEqualTo(PolicyLoad.NOT_CONFIRMED);
+    assertThat(node.service.current().epoch()).isEqualTo(2);
+  }
+
+  @Test
   void theNodeOfTheFingerprintWithAHigherOrAnotherPolicySaysSo() throws Exception {
     Path root = root(BOTH);
     Node node = node(BOTH);
