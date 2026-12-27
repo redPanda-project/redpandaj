@@ -94,6 +94,8 @@ class LinksV24UpdateTest {
 
   /** A node that takes updates. */
   private Node updating(Settings24 settings) {
+    // settle() pings after each part, faster than a node answers by default
+    settings.pingBurst = 10_000;
     Node node = node(settings);
     UpdateStartup.start(node.context, UpdateV24Fixture.root());
     return node;
@@ -232,12 +234,20 @@ class LinksV24UpdateTest {
     await(() -> sender.requests.size() == before + 1);
   }
 
-  private static void assertNotAsked(Scripted sender) throws InterruptedException {
+  private static void assertNotAsked(Scripted sender) {
     int before = sender.requests.size();
     sender.send(OFFER, smallOffer());
     sender.settle();
-    Thread.sleep(100);
+    pause(100);
     assertThat(sender.requests).hasSize(before);
+  }
+
+  private static void pause(int millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   private Node receiver() throws IOException {
@@ -246,12 +256,12 @@ class LinksV24UpdateTest {
   }
 
   private boolean downloadGone(Node receiver) {
-    return fixture.temporary(Artifact.NODE_JAR, receiver.port).isEmpty();
+    return fixture.temporary(Artifact.NODE_JAR).isEmpty();
   }
 
   /** The bytes of the running download; -1 without one. */
   private long written(Node receiver) {
-    List<Path> files = fixture.temporary(Artifact.NODE_JAR, receiver.port);
+    List<Path> files = fixture.temporary(Artifact.NODE_JAR);
     return files.size() == 1 ? files.get(0).toFile().length() : -1;
   }
 
@@ -331,7 +341,36 @@ class LinksV24UpdateTest {
 
   @Test
   void aRepeatedPartClosesTheConnection() throws Exception {
-    assertDeviation(firstPart(), firstPart());
+    assertDeviation(firstPart(), part(SMALL.length, PART, PART), part(SMALL.length, PART, PART));
+  }
+
+  @Test
+  void aFileThatDoesNotStartAtItsBeginningClosesTheConnection() throws Exception {
+    assertDeviation(part(SMALL.length, PART, PART));
+  }
+
+  @Test
+  void aPartAtOffsetZeroStartsTheFileAnew() throws Exception {
+    Node receiver = receiver();
+    Scripted sender = requested(receiver);
+    sender.send(ANSWER, firstPart());
+    sender.send(ANSWER, part(SMALL.length, PART, PART));
+    sender.settle();
+
+    sender.send(ANSWER, firstPart());
+    sender.settle();
+    assertThat(written(receiver)).isEqualTo(PART);
+    sendRest(sender);
+
+    assertThat(fixture.restart.await(20, TimeUnit.SECONDS)).isTrue();
+    assertThat(fixture.install).hasBinaryContent(SMALL);
+  }
+
+  /** What follows the first part of the small jar. */
+  private static void sendRest(Scripted sender) {
+    sender.send(ANSWER, part(SMALL.length, PART, PART));
+    sender.send(ANSWER, part(SMALL.length, 2 * PART, PART));
+    sender.send(ANSWER, part(SMALL.length, 3 * PART, 17));
   }
 
   @Test
@@ -369,8 +408,7 @@ class LinksV24UpdateTest {
     await(sender::isClosed);
     await(() -> downloadGone(receiver));
     assertThat(fixture.install).doesNotExist();
-    sender.reconnect(receiver);
-    assertNotAsked(sender);
+    assertBlockedForAnHour(receiver, sender);
   }
 
   private void assertDeviation(byte[]... parts) throws IOException {
@@ -383,6 +421,17 @@ class LinksV24UpdateTest {
 
     await(sender::isClosed);
     await(() -> downloadGone(receiver));
+    assertBlockedForAnHour(receiver, sender);
+  }
+
+  /** Also over a new connection. */
+  private void assertBlockedForAnHour(Node receiver, Scripted sender) {
+    nodes.advance(Duration.ofMinutes(59));
+    sender.reconnect(receiver);
+    assertNotAsked(sender);
+    nodes.advance(Duration.ofMinutes(2));
+    sender.reconnect(receiver);
+    offerTo(sender);
   }
 
   @Test
@@ -407,25 +456,17 @@ class LinksV24UpdateTest {
   }
 
   @Test
-  void theSenderOfAWrongSignatureIsNotAskedForAnHour() throws Exception {
+  void aWrongSignatureClosesTheConnectionAndBlocksTheNode() throws Exception {
     Node receiver = receiver();
     Scripted sender = new Scripted(receiver);
     byte[] offer = smallOffer();
     offer[offer.length - 1] ^= 1;
 
     sender.send(OFFER, offer);
-    Scripted honest = new Scripted(receiver);
-    offerTo(honest);
-    honest.link.close("done");
-    await(() -> downloadGone(receiver));
 
+    await(sender::isClosed);
     assertThat(sender.requests).isEmpty();
-    assertThat(sender.isClosed()).isFalse();
-    assertNotAsked(sender);
-    sender.reconnect(receiver);
-    assertNotAsked(sender);
-    nodes.advance(Duration.ofMinutes(61));
-    offerTo(sender);
+    assertBlockedForAnHour(receiver, sender);
   }
 
   @Test
@@ -572,99 +613,139 @@ class LinksV24UpdateTest {
     Scripted slow = requested(receiver);
     slow.send(ANSWER, firstPart());
     slow.settle();
-
     tick(receiver, Duration.ofSeconds(31));
     await(() -> downloadGone(receiver));
+
     slow.send(ANSWER, part(SMALL.length, PART, PART));
+    slow.settle();
+    assertThat(slow.isClosed()).isFalse();
+    // asked again: what is left of the first answer comes before the second one
+    pass(receiver, Duration.ofSeconds(61), slow);
+    await(() -> slow.requests.size() == 2);
     slow.send(ANSWER, part(SMALL.length, 2 * PART, PART));
     slow.send(ANSWER, part(SMALL.length, 3 * PART, 17));
-    slow.settle();
-
-    assertThat(slow.isClosed()).isFalse();
-    // the last part is through: one more is not asked for
     slow.send(ANSWER, firstPart());
-    await(slow::isClosed);
+    sendRest(slow);
+
+    assertThat(fixture.restart.await(20, TimeUnit.SECONDS)).isTrue();
+    assertThat(fixture.install).hasBinaryContent(SMALL);
   }
 
   @Test
-  void aNodeThatWasTooSlowIsNotAskedForAnHourAlsoOverANewConnection() throws Exception {
+  void aBusySenderIsAskedAgainAfterAMinuteForAsLongAsItTakes() throws Exception {
+    Node receiver = receiver();
+    Scripted busy = requested(receiver);
+
+    for (int asked = 1; asked <= 4; asked++) {
+      // no offer again: it is kept
+      pass(receiver, Duration.ofSeconds(13), busy);
+      assertThat(downloadGone(receiver)).isFalse();
+      pass(receiver, Duration.ofSeconds(3), busy);
+      await(() -> downloadGone(receiver));
+      pass(receiver, Duration.ofSeconds(42), busy);
+      assertThat(busy.requests).hasSize(asked);
+      pass(receiver, Duration.ofSeconds(4), busy);
+      int again = asked + 1;
+      await(() -> busy.requests.size() == again);
+    }
+  }
+
+  @Test
+  void theOfferAskedForLeastRecentlyComesNext() throws Exception {
+    Node receiver = receiver();
+    Scripted first = requested(receiver);
+    Scripted second = new Scripted(receiver);
+    second.send(OFFER, smallOffer());
+    second.settle();
+
+    pass(receiver, Duration.ofSeconds(16), first, second);
+    await(() -> second.requests.size() == 1);
+    pass(receiver, Duration.ofSeconds(46), first, second);
+    await(() -> first.requests.size() == 2);
+    // nothing is asked for a while, so that both may be asked again at the same moment
+    fixture.onWrite(
+        file -> {
+          throw new UncheckedIOException(new IOException("no space left"));
+        });
+    first.send(ANSWER, firstPart());
+    await(() -> downloadGone(receiver));
+    pass(receiver, Duration.ofMinutes(6), first, second);
+
+    // the first one offered earlier but was asked for more recently
+    await(() -> second.requests.size() == 2);
+    assertThat(first.requests).hasSize(2);
+  }
+
+  @Test
+  void theNewestOfferOfAConnectionIsTheOneAskedFor() throws Exception {
+    Node receiver = receiver();
+    Scripted sender = requested(receiver);
+    UpdateRecord newer = UpdateV24Fixture.record(Artifact.NODE_JAR, TS + 1, SMALL);
+
+    sender.send(OFFER, UpdateV24Fixture.offer(Artifact.NODE_JAR, newer));
+    // an older one does not take its place
+    sender.send(OFFER, smallOffer());
+    sender.settle();
+    pass(receiver, Duration.ofSeconds(61), sender);
+
+    await(() -> sender.requests.size() == 2);
+    assertThat(sender.requests.get(1))
+        .isEqualTo(UpdateV24Fixture.request(Artifact.NODE_JAR, newer));
+  }
+
+  @Test
+  void aDownloadThatStopsPausesItsSenderEverLonger() throws Exception {
     Node receiver = receiver();
     Scripted slow = requested(receiver);
-    slow.send(ANSWER, firstPart());
-    slow.settle();
 
-    tick(receiver, Duration.ofSeconds(31));
-    await(() -> downloadGone(receiver));
+    int asked = 1;
+    for (int minutes : new int[] {1, 2, 4, 8, 16, 30, 30}) {
+      slow.send(ANSWER, firstPart());
+      slow.settle();
+      pass(receiver, Duration.ofSeconds(31), slow);
+      await(() -> downloadGone(receiver));
+      assertThat(slow.isClosed()).isFalse();
+      pass(receiver, Duration.ofMinutes(minutes).minusSeconds(3), slow);
+      assertThat(slow.requests).hasSize(asked);
+      pass(receiver, Duration.ofSeconds(4), slow);
+      int again = ++asked;
+      await(() -> slow.requests.size() == again);
+    }
+  }
 
+  @Test
+  void aPauseHoldsAlsoOverANewConnection() throws Exception {
+    Node receiver = receiver();
+    Scripted slow = requested(receiver);
+    for (int aborts = 0; aborts < 3; aborts++) {
+      slow.send(ANSWER, firstPart());
+      slow.settle();
+      pass(receiver, Duration.ofSeconds(31), slow);
+      await(() -> downloadGone(receiver));
+      if (aborts < 2) {
+        int again = slow.requests.size() + 1;
+        pass(receiver, Duration.ofMinutes(1L << aborts).plusSeconds(2), slow);
+        await(() -> slow.requests.size() == again);
+      }
+    }
+
+    nodes.advance(Duration.ofMinutes(3));
     slow.reconnect(receiver);
     assertNotAsked(slow);
-    offerTo(new Scripted(receiver));
-    nodes.advance(Duration.ofMinutes(61));
+    nodes.advance(Duration.ofMinutes(2));
     slow.reconnect(receiver);
-    slow.send(OFFER, smallOffer());
-    slow.settle();
-    // the other download is still on: end it
-    tick(receiver, Duration.ofSeconds(31));
-    await(() -> slow.requests.size() == 2);
+    offerTo(slow);
   }
 
   @Test
-  void threeRequestsWithoutAnyAnswerRefuseTheNode() throws Exception {
-    Node receiver = receiver();
-    Scripted silent = new Scripted(receiver);
-
-    for (int i = 0; i < 3; i++) {
-      offerTo(silent);
-      tick(receiver, Duration.ofSeconds(31));
-      await(() -> downloadGone(receiver));
-    }
-
-    assertNotAsked(silent);
-    silent.reconnect(receiver);
-    assertNotAsked(silent);
-  }
-
-  @Test
-  void aSecondOfferOfWhatIsAskedForMeansWait() throws Exception {
+  void aBusySenderIsAskedAtOnceOverNoNewConnectionWithinAMinute() throws Exception {
     Node receiver = receiver();
     Scripted busy = requested(receiver);
 
-    for (int i = 0; i < 4; i++) {
-      // the request comes again for each
-      offerTo(busy);
-      pass(receiver, Duration.ofSeconds(40), busy);
-    }
-    assertThat(written(receiver)).isZero();
-
-    busy.send(ANSWER, firstPart());
-    await(() -> written(receiver) == PART);
-    busy.send(OFFER, smallOffer());
-    busy.settle();
-    assertThat(busy.requests).hasSize(5);
-    // once the parts have started, they have to keep coming
-    tick(receiver, Duration.ofSeconds(31));
+    busy.reconnect(receiver);
     await(() -> downloadGone(receiver));
-  }
 
-  @Test
-  void aBusySenderIsLeftForAnotherOneAfterAMinute() throws Exception {
-    Node receiver = receiver();
-    Scripted busy = requested(receiver);
-    offerTo(busy);
-    Scripted other = new Scripted(receiver);
-    other.send(OFFER, smallOffer());
-    other.settle();
-    receiver.links.tick();
-
-    pass(receiver, Duration.ofSeconds(55), busy, other);
-    assertThat(other.requests).isEmpty();
-    pass(receiver, Duration.ofSeconds(6), busy, other);
-    await(() -> other.requests.size() == 1);
-
-    // its turn comes later: it is no fault to have been busy
-    other.link.close("gone");
-    await(() -> downloadGone(receiver));
-    offerTo(busy);
+    assertNotAsked(busy);
   }
 
   @Test
@@ -674,19 +755,27 @@ class LinksV24UpdateTest {
     Scripted other = new Scripted(receiver);
     other.send(OFFER, smallOffer());
     other.settle();
-    receiver.links.tick();
 
-    // 16 parts of 60 KiB are a minute of 16 KiB/s: 6 parts in 20 s are above it
-    int sent = 0;
+    // the minute starts with the first part, not with the request
+    pass(receiver, Duration.ofSeconds(14), slow, other);
+    deliver(slow, receiver, 0, 1);
+    pass(receiver, Duration.ofSeconds(25), slow, other);
+    deliver(slow, receiver, 1, 1);
+    pass(receiver, Duration.ofSeconds(25), slow, other);
+    assertThat(written(receiver)).isEqualTo(2L * PART);
+    // 16 parts of 60 KiB are a minute of 16 KiB/s
+    deliver(slow, receiver, 2, 14);
+    pass(receiver, Duration.ofSeconds(11), slow, other);
+    int sent = 16;
     for (int round = 0; round < 6; round++) {
       deliver(slow, receiver, sent, 6);
       sent += 6;
-      tick(receiver, Duration.ofSeconds(20));
+      pass(receiver, Duration.ofSeconds(20), slow, other);
     }
     assertThat(other.requests).isEmpty();
     for (int round = 0; round < 3; round++) {
       deliver(slow, receiver, sent++, 1);
-      tick(receiver, Duration.ofSeconds(25));
+      pass(receiver, Duration.ofSeconds(25), slow, other);
     }
 
     await(() -> other.requests.size() == 1);
@@ -699,6 +788,13 @@ class LinksV24UpdateTest {
   void aSlowDownloadThatNobodyWaitsForEndsAfterAnHour() throws Exception {
     Node receiver = receiver();
     Scripted slow = requested(receiver);
+    // another artifact of the same node does not wait
+    slow.send(OFFER, UpdateV24Fixture.offer(Artifact.APK, smallApk()));
+    Scripted gone = new Scripted(receiver);
+    gone.send(OFFER, smallOffer());
+    gone.settle();
+    gone.link.close("gone");
+    await(() -> receiver.established().size() == 1);
 
     // one part every 25 s, far below the minimum rate
     int sent = 0;
@@ -711,6 +807,73 @@ class LinksV24UpdateTest {
     tick(receiver, Duration.ofSeconds(25));
 
     await(() -> downloadGone(receiver));
+  }
+
+  private static UpdateRecord smallApk() {
+    return UpdateV24Fixture.record(Artifact.APK, TS, SMALL);
+  }
+
+  @Test
+  void aPausedSenderDoesNotCountAsWaiting() throws Exception {
+    Node receiver = receiver();
+    Scripted paused = requested(receiver);
+    paused.send(ANSWER, firstPart());
+    paused.settle();
+    Scripted slow = new Scripted(receiver);
+    slow.send(OFFER, smallOffer());
+    slow.settle();
+    pass(receiver, Duration.ofSeconds(31), paused, slow);
+    await(() -> slow.requests.size() == 1);
+    deliver(slow, receiver, 0, 1);
+
+    pass(receiver, Duration.ofSeconds(29), paused, slow);
+    deliver(slow, receiver, 1, 1);
+    pass(receiver, Duration.ofSeconds(29), paused, slow);
+    deliver(slow, receiver, 2, 1);
+    // the pause is over now, and the minute of the minimum rate starts over
+    pass(receiver, Duration.ofSeconds(29), paused, slow);
+
+    assertThat(written(receiver)).isEqualTo(3L * PART);
+  }
+
+  @Test
+  void anInstalledOfferDoesNotWait() throws Exception {
+    byte[] apk = content(1000);
+    UpdateRecord record = UpdateV24Fixture.record(Artifact.APK, TS, apk);
+    Node receiver = receiver();
+    Scripted sender = new Scripted(receiver);
+    sender.send(OFFER, UpdateV24Fixture.offer(Artifact.APK, record));
+    await(() -> sender.requests.size() == 1);
+    Scripted other = new Scripted(receiver);
+    other.send(OFFER, UpdateV24Fixture.offer(Artifact.APK, record));
+    other.settle();
+    sender.send(ANSWER, UpdateV24Fixture.part(Artifact.APK, record, apk.length, 0, apk));
+    await(() -> other.offers.size() == 1);
+    Scripted slow = requested(receiver);
+
+    deliver(slow, receiver, 0, 1);
+    for (int part = 1; part < 4; part++) {
+      pass(receiver, Duration.ofSeconds(25), sender, other, slow);
+      deliver(slow, receiver, part, 1);
+    }
+
+    assertThat(other.requests).isEmpty();
+  }
+
+  @Test
+  void anUpdateThatCannotBeInstalledIsNotFetchedAgainAtOnce() throws Exception {
+    Files.createDirectories(fixture.install.toPath().resolve("in the way"));
+    Node receiver = receiver();
+    Scripted sender = requested(receiver);
+
+    sender.send(ANSWER, firstPart());
+    sendRest(sender);
+    await(() -> downloadGone(receiver));
+
+    pass(receiver, Duration.ofMinutes(4), sender);
+    assertThat(sender.requests).hasSize(1);
+    pass(receiver, Duration.ofMinutes(2), sender);
+    await(() -> sender.requests.size() == 2);
   }
 
   @Test
@@ -735,8 +898,15 @@ class LinksV24UpdateTest {
     assertThat(other.requests).isEmpty();
     pass(receiver, Duration.ofMinutes(4), sender, other);
     assertThat(other.requests).isEmpty();
+    assertThat(sender.requests).hasSize(1);
+    fixture.onWrite(file -> {});
     pass(receiver, Duration.ofSeconds(61), sender, other);
-    await(() -> other.requests.size() == 1);
+
+    // over the same connection, without a new offer: it has waited longer than the other one
+    await(() -> sender.requests.size() == 2);
+    sender.send(ANSWER, firstPart());
+    sendRest(sender);
+    assertThat(fixture.restart.await(20, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test
@@ -791,22 +961,27 @@ class LinksV24UpdateTest {
   }
 
   @Test
-  void onlyWhatAnEarlierRunOfThisNodeHasLeftIsRemovedAtStart() throws Exception {
+  void whatWasLeftADayAgoIsRemovedAtStart() throws Exception {
     Node node = node(new Settings24());
     node.links.stop();
     Path directory = fixture.install.toPath().getParent();
-    Path own = directory.resolve("update." + node.port + "-1.part");
-    Path ownApk = directory.resolve("android.apk." + node.port + "-1.part");
-    Path others = directory.resolve("update." + (node.port + 1) + "-1.part");
-    for (Path file : List.of(own, ownApk, others)) {
+    Path old = directory.resolve("update.1.part");
+    Path oldApk = directory.resolve("android.apk.2.part");
+    Path young = directory.resolve("update.3.part");
+    Path other = directory.resolve("update.notes.part");
+    long day = Duration.ofHours(24).toMillis();
+    for (Path file : List.of(old, oldApk, young, other)) {
       Files.write(file, new byte[10]);
+      long age = file.equals(young) ? day - 60_000 : day + 60_000;
+      Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis() - age));
     }
 
     new UpdateExchangeV24(node.context, System::nanoTime);
 
-    assertThat(own).doesNotExist();
-    assertThat(ownApk).doesNotExist();
-    assertThat(others).exists();
+    assertThat(old).doesNotExist();
+    assertThat(oldApk).doesNotExist();
+    assertThat(young).exists();
+    assertThat(other).exists();
   }
 
   /** A publisher with a file that does not fit into the buffers of a connection. */
@@ -842,144 +1017,25 @@ class LinksV24UpdateTest {
       receiver.stops = true;
       return receiver;
     }
-
-    /** A node that asks while the upload is taken: it is told to wait by a second offer. */
-    Scripted queued() {
-      Scripted next = stopping();
-      ask(next, record);
-      await(() -> offers(next, Artifact.NODE_JAR) == 2);
-      return next;
-    }
-
-    void request(Scripted from) {
-      from.send(REQUEST, UpdateV24Fixture.request(Artifact.NODE_JAR, record));
-    }
-
-    /** The one uploading has read nothing for too long. */
-    void stall() {
-      nodes.advance(Duration.ofSeconds(31));
-    }
-
-    /** It is told that it is its turn, asks and gets the file. */
-    void takesItsTurn(Scripted next, int offers) {
-      await(() -> next.offers.size() == offers);
-      request(next);
-      await(() -> !next.parts.isEmpty());
-    }
   }
 
   @Test
-  void aNodeThatKeepsAskingDoesNotGetBeforeTheOnesThatWait() throws Exception {
+  void aRequestFromTheSourceOfARunningUploadIsSkipped() throws Exception {
     Upload upload = new Upload();
-    Scripted second = upload.queued();
-    Scripted third = upload.queued();
-    for (int i = 0; i < 50; i++) {
-      upload.request(upload.holder);
-    }
+    Scripted next = new Scripted(upload.publisher);
+    ask(next, upload.record);
+    next.settle();
     Thread.sleep(200);
-    assertThat(second.parts).isEmpty();
+    assertThat(next.parts).isEmpty();
+    assertThat(next.offers).hasSize(1);
 
-    upload.stall();
-
-    await(() -> second.offers.size() == 3);
-    assertThat(third.offers).hasSize(2);
-    // the slot is kept for the one whose turn it is
-    upload.request(upload.holder);
-    upload.request(third);
-    Thread.sleep(200);
-    assertThat(third.parts).isEmpty();
-    upload.takesItsTurn(second, 3);
-    upload.stall();
-    upload.takesItsTurn(third, 3);
-  }
-
-  @Test
-  void aTurnThatIsNotTakenPassesOn() throws Exception {
-    Upload upload = new Upload();
-    Scripted second = upload.queued();
-    Scripted third = upload.queued();
-    upload.stall();
-    await(() -> second.offers.size() == 3);
-
-    tick(upload.publisher, Duration.ofSeconds(9));
-    Thread.sleep(100);
-    assertThat(third.offers).hasSize(2);
-    tick(upload.publisher, Duration.ofSeconds(2));
-
-    upload.takesItsTurn(third, 3);
-  }
-
-  @Test
-  void theTurnOfAClosedConnectionPassesOnAtOnce() throws Exception {
-    Upload upload = new Upload();
-    Scripted second = upload.queued();
-    Scripted third = upload.queued();
-    upload.stall();
-    await(() -> second.offers.size() == 3);
-
-    second.link.close("gone");
-
-    upload.takesItsTurn(third, 3);
-  }
-
-  private static long offers(Scripted node, Artifact artifact) {
-    return node.offers.stream().filter(offer -> offer[0] == (byte) artifact.code()).count();
-  }
-
-  @Test
-  void aNodeHasOnePlaceAndGoesToTheBackAfterItsUpload() throws Exception {
-    byte[] apk = content(1000);
-    Files.write(fixture.apk.toPath(), apk);
-    Upload upload = new Upload();
-    UpdateRecord apkRecord = UpdateV24Fixture.record(Artifact.APK, TS, apk);
-    upload.publisher.context.getLocalSettings().setUpdateAndroidV2(apkRecord);
-    byte[] apkRequest = UpdateV24Fixture.request(Artifact.APK, apkRecord);
-    // the one that uploads asks for the second artifact before anyone else waits
-    upload.holder.send(REQUEST, apkRequest);
-    Thread.sleep(100);
-    Scripted second = upload.queued();
-    second.send(REQUEST, apkRequest);
-    Scripted third = upload.queued();
-
-    upload.stall();
-    await(() -> offers(second, Artifact.NODE_JAR) == 3);
-    upload.request(second);
-    await(() -> !second.parts.isEmpty());
-    upload.holder.reading.countDown();
-    upload.stall();
-
-    // one place for the second node: its APK does not come before the third one's jar
-    await(() -> offers(third, Artifact.NODE_JAR) == 3);
-    second.reading.countDown();
-    upload.request(third);
-    await(() -> !third.parts.isEmpty());
-    upload.stall();
-    third.reading.countDown();
-
-    // then the one that had the first upload, then the second one again
-    await(() -> offers(upload.holder, Artifact.APK) == 2);
-    assertThat(offers(second, Artifact.APK)).isEqualTo(2);
-    pass(upload.publisher, Duration.ofSeconds(11), upload.holder, second, third);
-    await(() -> offers(second, Artifact.APK) == 3);
-  }
-
-  @Test
-  void oneConnectionGetsAVersionThreeTimes() throws Exception {
-    Node publisher = publisher(new Settings24(), SMALL);
-    Scripted receiver = new Scripted(publisher);
-    await(() -> receiver.offers.size() == 1);
-    byte[] request = UpdateV24Fixture.request(Artifact.NODE_JAR, small());
-
-    for (int upload = 1; upload <= 3; upload++) {
-      receiver.send(REQUEST, request);
-      int parts = 4 * upload;
-      await(() -> receiver.parts.size() == parts);
-    }
-    receiver.send(REQUEST, request);
-    receiver.settle();
-    Thread.sleep(200);
-
-    assertThat(receiver.parts).hasSize(12);
+    upload.holder.link.close("gone");
+    await(
+        () -> {
+          ask(next, upload.record);
+          next.settle();
+          return !next.parts.isEmpty();
+        });
   }
 
   @Test
@@ -999,7 +1055,6 @@ class LinksV24UpdateTest {
   @Test
   void anUploadEndsWhenTheFileBecomesShorter() throws Exception {
     Upload upload = new Upload();
-    Scripted next = upload.queued();
 
     try (RandomAccessFile file = new RandomAccessFile(fixture.jar, "rw")) {
       file.setLength(1);
@@ -1007,11 +1062,10 @@ class LinksV24UpdateTest {
     upload.holder.stops = false;
     upload.holder.reading.countDown();
 
-    // the upload ends; the file is no longer the signed one, so nothing is offered again
     await(() -> linkTo(upload.publisher, upload.holder.node).backlog() == 0);
+    upload.holder.settle();
     assertThat(upload.holder.parts.size()).isLessThan(upload.jar.length / PART);
     assertThat(upload.holder.isClosed()).isFalse();
-    assertThat(next.parts).isEmpty();
   }
 
   @Test

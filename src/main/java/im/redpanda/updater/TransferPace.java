@@ -4,8 +4,8 @@ import java.time.Duration;
 import java.util.Optional;
 
 /**
- * The time limits of one transfer of a file, the same for the node that sends and the one that
- * receives; see {@link UpdateExchangeV24}.
+ * The time limits of one transfer of a file, from its first part on for the node that receives and
+ * from its start for the node that sends; see {@link UpdateExchangeV24}.
  */
 final class TransferPace {
 
@@ -37,14 +37,13 @@ final class TransferPace {
   /**
    * To be asked often: the minimum rate counts only over a minute in which others waited all along.
    *
-   * @param stalls whether {@link #STALL} without progress ends the transfer
    * @return why the transfer is over; empty while it may go on
    */
-  Optional<String> expired(long now, boolean othersWait, boolean stalls) {
+  Optional<String> expired(long now, boolean othersWait) {
     if (now - startedNanos >= TOTAL.toNanos()) {
       return Optional.of("not done within an hour");
     }
-    if (stalls && now - progressNanos >= STALL.toNanos()) {
+    if (now - progressNanos >= STALL.toNanos()) {
       return Optional.of("no part for 30 s");
     }
     if (!othersWait || now - windowNanos >= WINDOW.toNanos()) {

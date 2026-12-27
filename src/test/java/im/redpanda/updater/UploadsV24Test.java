@@ -2,18 +2,19 @@ package im.redpanda.updater;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import im.redpanda.core.Command;
 import im.redpanda.core.LocalSettings;
 import im.redpanda.core.ServerContext;
 import im.redpanda.core.UpdateRecord;
 import im.redpanda.core.UpdateStartup;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.policy.UpdateStatement.Artifact;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.transport.Peer;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
@@ -25,7 +26,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** The time limits of an upload, with connections whose speed the test sets part by part. */
+/** The slots and time limits of uploads, with connections whose speed the test sets. */
 class UploadsV24Test {
 
   @TempDir File directory;
@@ -39,25 +40,31 @@ class UploadsV24Test {
   /** A connection that takes a part only when the test lets it. */
   private final class Line extends Peer {
     private final Fingerprint node;
+    private final SourceRateLimiter.Source source;
     final Semaphore room = new Semaphore(0);
     final AtomicInteger parts = new AtomicInteger();
-    final AtomicInteger offers = new AtomicInteger();
     volatile boolean closed;
 
     /** The parts the upload has counted: it looks at the backlog only after that. */
-    volatile int counted;
+    volatile int counted = -1;
 
-    Line(int number) {
-      super("127.0.0.1", number);
+    Line(int node, int source) {
+      super("127.0.0.1", node);
       byte[] bytes = new byte[Fingerprint.LENGTH];
-      bytes[0] = (byte) number;
-      node = new Fingerprint(bytes);
+      bytes[0] = (byte) node;
+      this.node = new Fingerprint(bytes);
+      this.source = new SourceRateLimiter.Source(false, source);
       lines.add(this);
     }
 
     @Override
     public Fingerprint fingerprintOfNodeV24() {
       return node;
+    }
+
+    @Override
+    public SourceRateLimiter.Source sourceV24() {
+      return source;
     }
 
     @Override
@@ -73,12 +80,8 @@ class UploadsV24Test {
 
     @Override
     public boolean enqueueFrame(byte command, byte[] body) {
-      if (command == Command.UPDATE_V2_ANSWER) {
-        room.acquireUninterruptibly();
-        parts.incrementAndGet();
-      } else {
-        offers.incrementAndGet();
-      }
+      room.acquireUninterruptibly();
+      parts.incrementAndGet();
       return true;
     }
   }
@@ -102,59 +105,106 @@ class UploadsV24Test {
     fixture.close();
   }
 
-  private void ask(Line line) {
-    uploads.requested(line, Artifact.NODE_JAR, record);
+  private boolean ask(Line line) {
+    return uploads.requested(line, Artifact.NODE_JAR, record);
   }
 
-  /**
-   * So many parts in so many seconds, unless the upload ends first and {@code next} hears of it.
-   */
-  private void send(Line line, int parts, int seconds) {
-    send(line, parts, seconds, () -> false);
+  /** An upload that runs and waits for room. */
+  private Line uploading(int node) {
+    Line line = new Line(node, node);
+    assertThat(ask(line)).isTrue();
+    await(() -> line.counted == 0);
+    return line;
   }
 
-  private void send(Line line, int parts, int seconds, BooleanSupplier over) {
-    int target = line.parts.get() + parts;
-    line.room.release(parts);
-    await(() -> line.counted == target || over.getAsBoolean());
-    clock.addAndGet(Duration.ofSeconds(seconds).toNanos());
-    pause(10);
+  private void send(Line line) {
+    int target = line.parts.get() + 1;
+    line.room.release();
+    await(() -> line.counted == target);
+  }
+
+  private void advance(Duration time) {
+    clock.addAndGet(time.toNanos());
+  }
+
+  /** The slot of the node and source of this one is free again. */
+  private void awaitEndOf(Line line) {
+    await(() -> ask(new Line(line.getPort(), line.getPort())));
   }
 
   @Test
-  void anUploadBelowTheMinimumRateGivesWayOnlyToAWaitingNode() {
-    Line slow = new Line(1);
-    ask(slow);
-    // 4 parts in 20 s are below 16 KiB/s
-    for (int round = 0; round < 6; round++) {
-      send(slow, 4, 20);
-    }
-    Line next = new Line(2);
-    ask(next);
-    await(() -> next.offers.get() == 1);
+  void eachNodeAndEachSourceHasOneUpload() {
+    uploading(1);
 
-    for (int round = 0; round < 4; round++) {
-      send(slow, 4, 20, () -> next.offers.get() > 1);
-    }
+    assertThat(ask(new Line(1, 2))).isFalse();
+    assertThat(ask(new Line(2, 1))).isFalse();
+    assertThat(ask(new Line(2, 2))).isTrue();
+  }
 
-    await(() -> next.offers.get() == 2);
+  @Test
+  void aRequestDisplacesTheOldestUploadOnceItRunsLongerThanTenMinutes() throws Exception {
+    List<Line> running = new ArrayList<>();
+    for (int node = 1; node <= 8; node++) {
+      running.add(uploading(node));
+      advance(Duration.ofSeconds(1));
+    }
+    // all of them go on; the first one has run for 588 s then
+    for (int round = 0; round < 29; round++) {
+      advance(Duration.ofSeconds(20));
+      running.forEach(this::send);
+    }
+    advance(Duration.ofSeconds(11));
+    assertThat(ask(new Line(9, 9))).isFalse();
+    advance(Duration.ofSeconds(1));
+    assertThat(ask(new Line(9, 9))).isFalse();
+    advance(Duration.ofMillis(1));
+
+    assertThat(ask(new Line(9, 9))).isTrue();
+
+    // the next one in age is not yet due, and only the oldest has ended
+    assertThat(ask(new Line(10, 10))).isFalse();
+    Thread.sleep(100);
+    int before = running.get(0).parts.get();
+    running.get(0).room.release();
+    send(running.get(1));
+    Thread.sleep(100);
+    assertThat(running.get(0).parts.get()).isEqualTo(before);
+  }
+
+  @Test
+  void anUploadEndsAfterThirtySecondsWithoutProgress() {
+    Line stalled = uploading(1);
+    advance(Duration.ofSeconds(29));
+    pause(50);
+    assertThat(ask(new Line(1, 1))).isFalse();
+
+    advance(Duration.ofSeconds(1));
+
+    awaitEndOf(stalled);
   }
 
   @Test
   void anUploadEndsAfterAnHour() {
-    Line slow = new Line(1);
-    ask(slow);
+    Line slow = uploading(1);
     // a part every 29 s: it never stalls
     for (int part = 0; part < 124; part++) {
-      send(slow, 1, 29);
+      advance(Duration.ofSeconds(29));
+      send(slow);
     }
-    Line next = new Line(2);
-    ask(next);
-    await(() -> next.offers.get() == 1);
+    assertThat(ask(new Line(1, 1))).isFalse();
 
-    send(slow, 1, 5);
+    advance(Duration.ofSeconds(4));
 
-    await(() -> next.offers.get() == 2);
+    awaitEndOf(slow);
+  }
+
+  @Test
+  void theSlotOfAClosedConnectionIsFree() {
+    Line gone = uploading(1);
+
+    gone.closed = true;
+
+    awaitEndOf(gone);
   }
 
   private static void await(BooleanSupplier condition) {

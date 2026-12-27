@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
+import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameTypeV24;
 import java.io.ByteArrayOutputStream;
@@ -12,6 +13,8 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -102,6 +105,36 @@ class LinksV24LivenessTest {
 
       await(() -> a.links.nanoTime() - link.lastHeardNanos() < NodeLinksV24.DEAD_AFTER_NANOS);
       assertThat(link.pingsReceived()).isZero();
+    }
+  }
+
+  @Test
+  void bytesReadWhileTheWorkersAreBusyAreASignOfLife() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.clientWorkers = 1;
+    Node a = nodes.node(settings);
+    CountDownLatch release = new CountDownLatch(1);
+    try (RawClient client = new RawClient(a.port)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+      await(() -> LinkTestNodes.idle(link));
+      a.links.executeLightClient(
+          () -> {
+            try {
+              release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      nodes.advance(Duration.ofSeconds(6));
+
+      client.send(session.seal(FrameTypeV24.PING, new byte[0]));
+
+      await(() -> a.links.nanoTime() - link.lastHeardNanos() < NodeLinksV24.DEAD_AFTER_NANOS);
+      // the only worker is still taken, so the frame has not been opened
+      assertThat(link.pingsReceived()).isZero();
+    } finally {
+      release.countDown();
     }
   }
 

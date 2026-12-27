@@ -4,10 +4,12 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Settings;
 import im.redpanda.proto.PeerInfoProto;
 import im.redpanda.proto.SendPeerList;
 import im.redpanda.transport.v24.CommandV24;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -97,8 +99,11 @@ final class PeerListExchangeV24 {
     Fingerprint own = links.speaker().map(IdentitySpeaker::fingerprint).orElse(null);
     // one hint per identity and list: the highest
     Map<Fingerprint, Long> hints = new HashMap<>();
-    for (PeerInfoProto entry :
-        entries.subList(0, Math.min(entries.size(), Settings.MAX_PEERLIST_SIZE))) {
+    List<PeerInfoProto> read =
+        new ArrayList<>(entries.subList(0, Math.min(entries.size(), Settings.MAX_PEERLIST_SIZE)));
+    // a sender has only so many addresses taken: which of them must not depend on their order
+    SecureRandoms.shuffle(read);
+    for (PeerInfoProto entry : read) {
       Fingerprint node = fingerprintOf(entry);
       if (node != null && node.equals(own)) {
         continue;
