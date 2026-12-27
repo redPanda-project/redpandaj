@@ -1,7 +1,6 @@
 package im.redpanda.transport.v24;
 
 import com.google.protobuf.ByteString;
-import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.proto.Alert;
@@ -192,8 +191,8 @@ public final class HandshakeCodecV24 {
   static Offer decodeSecondClientHello(byte[] body) throws HandshakeRejectedV24 {
     ClientHello hello;
     try {
-      hello = ClientHello.parseFrom(body);
-    } catch (InvalidProtocolBufferException e) {
+      hello = CryptoProtoCodec.parseClientHello(body);
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
     int clientType = hello.getClientType();
@@ -238,8 +237,8 @@ public final class HandshakeCodecV24 {
       throws HandshakeRejectedV24 {
     ServerHello hello;
     try {
-      hello = ServerHello.parseFrom(body);
-    } catch (InvalidProtocolBufferException e) {
+      hello = CryptoProtoCodec.parseServerHello(body);
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
     boolean retry = hello.getRetry();
@@ -267,8 +266,8 @@ public final class HandshakeCodecV24 {
   /** The {@code SignedPolicy} bytes, not yet looked at. */
   public static byte[] decodePolicyOffer(byte[] body) throws HandshakeRejectedV24 {
     try {
-      return PolicyOffer.parseFrom(body).getSignedPolicy().toByteArray();
-    } catch (InvalidProtocolBufferException e) {
+      return CryptoProtoCodec.parsePolicyOffer(body).getSignedPolicy().toByteArray();
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
   }
@@ -284,9 +283,9 @@ public final class HandshakeCodecV24 {
   /** Code and policy, neither looked at yet. */
   public static AlertMessage decodeAlert(byte[] body) throws HandshakeRejectedV24 {
     try {
-      Alert alert = Alert.parseFrom(body);
+      Alert alert = CryptoProtoCodec.parseAlert(body);
       return new AlertMessage(alert.getCode(), alert.getSignedPolicy().toByteArray());
-    } catch (InvalidProtocolBufferException e) {
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
   }
@@ -344,13 +343,17 @@ public final class HandshakeCodecV24 {
    */
   public static SignatureBlock decodeVerify(byte[] body, int maxEntries)
       throws HandshakeRejectedV24 {
+    Verify verify;
+    try {
+      verify = CryptoProtoCodec.parseVerify(body);
+    } catch (MalformedCryptoMessageException e) {
+      throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
+    }
+    var transcriptSig = verify.getTranscriptSig();
+    require(transcriptSig.getSigsCount() <= maxEntries, HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
     SignatureBlock block;
     try {
-      var transcriptSig = Verify.parseFrom(body).getTranscriptSig();
-      require(transcriptSig.getSigsCount() <= maxEntries, HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
       block = CryptoProtoCodec.fromProto(transcriptSig);
-    } catch (InvalidProtocolBufferException e) {
-      throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.BAD_SIGNATURE_BLOCK);
     }
@@ -370,8 +373,8 @@ public final class HandshakeCodecV24 {
   public static byte[] decodeFinished(byte[] body, int macLength) throws HandshakeRejectedV24 {
     byte[] mac;
     try {
-      mac = Finished.parseFrom(body).getMac().toByteArray();
-    } catch (InvalidProtocolBufferException e) {
+      mac = CryptoProtoCodec.parseFinished(body).getMac().toByteArray();
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
     require(mac.length == macLength, HandshakeFailureV24.MAC_MISMATCH);
@@ -385,8 +388,8 @@ public final class HandshakeCodecV24 {
 
   private static Identity identity(byte[] body) throws HandshakeRejectedV24 {
     try {
-      return Identity.parseFrom(body);
-    } catch (InvalidProtocolBufferException e) {
+      return CryptoProtoCodec.parseIdentity(body);
+    } catch (MalformedCryptoMessageException e) {
       throw rejected(HandshakeFailureV24.MALFORMED_MESSAGE);
     }
   }
