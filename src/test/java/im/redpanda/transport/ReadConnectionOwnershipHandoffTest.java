@@ -78,20 +78,6 @@ class ReadConnectionOwnershipHandoffTest {
     }
   }
 
-  @BeforeEach
-  @SuppressWarnings("unchecked")
-  void tmpPollute() throws Exception {
-    var f = ConnectionReaderThread.class.getDeclaredField("threads");
-    f.setAccessible(true);
-    var list = (java.util.ArrayList<ConnectionReaderThread>) f.get(null);
-    for (int i = 0; i < 31; i++) {
-      list.add(ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0));
-    }
-    if (Boolean.getBoolean("tmp.shutdown")) {
-      im.redpanda.core.Server.setShuttingDown(true);
-    }
-  }
-
   private Peer newConnectedPeer() {
     return connect(new Peer("127.0.0.1", 0, new NodeId()));
   }
