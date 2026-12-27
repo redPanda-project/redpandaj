@@ -105,7 +105,15 @@ public final class TestNodeLauncher {
     Log.init(serverContext);
     startPermanentJobs(serverContext);
 
-    System.out.println("NODE_READY port=" + port + " kad=" + serverContext.getOwnNodeId());
+    Runnable ready =
+        () ->
+            System.out.println("NODE_READY port=" + port + " kad=" + serverContext.getOwnNodeId());
+    if (serverContext.isProtocol24()) {
+      // once the node has its key bundle and accepts connections
+      connectionHandler.whenServing().thenRun(ready);
+    } else {
+      ready.run();
+    }
 
     waitForStopSignal(
         serverContext, serverContext.isProtocol24() ? LinkStatusProbe.start(serverContext) : null);

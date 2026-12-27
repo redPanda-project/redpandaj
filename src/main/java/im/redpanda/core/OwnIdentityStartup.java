@@ -219,12 +219,21 @@ public final class OwnIdentityStartup {
         }
       } catch (GeneralSecurityException e) {
         backOff();
-        log.error("could not refresh the identity key bundle: {}", e.getMessage(), e);
+        log.error(
+            "could not refresh the identity key bundle{}: {}", consequence(), e.getMessage(), e);
       } catch (RuntimeException e) {
         backOff();
         // reported by Job
         throw e;
       }
+    }
+
+    /** What a failed run means while the node has no key bundle. */
+    private String consequence() {
+      OwnIdentity identity = serverContext.getOwnIdentity();
+      return identity != null && identity.speaker().isEmpty()
+          ? " (no connections are accepted or dialled without one)"
+          : "";
     }
 
     private void wokenRun() {

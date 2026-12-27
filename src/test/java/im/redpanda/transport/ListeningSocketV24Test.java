@@ -1,0 +1,84 @@
+package im.redpanda.transport;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import im.redpanda.core.NodePolicy;
+import im.redpanda.core.Server;
+import im.redpanda.core.ServerContext;
+import im.redpanda.core.TestNodePolicies;
+import im.redpanda.crypto.identity.TestSpeakers;
+import im.redpanda.crypto.policy.MemoryPolicyStore;
+import im.redpanda.crypto.policy.TestPolicies;
+import im.redpanda.crypto.policy.TestRoots;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.ServerSocketChannel;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/** The listening socket of a protocol-24 node whose identity comes late. */
+class ListeningSocketV24Test {
+
+  /** Its constructor clears the selector, which the handlers of a JVM share. */
+  private final LinkTestNodes nodes = new LinkTestNodes();
+
+  private ConnectionHandler handler;
+
+  @AfterEach
+  void tearDown() throws Exception {
+    Server.setShuttingDown(true);
+    ConnectionHandler.selector.wakeup();
+    handler.join(10_000);
+    Server.setShuttingDown(false);
+    for (SelectionKey key : ConnectionHandler.selector.keys()) {
+      if (key.channel() instanceof ServerSocketChannel) {
+        key.channel().close();
+      }
+    }
+    nodes.close();
+  }
+
+  @Test
+  void anEarlyClientWaitsAndIsServedOnceTheBundleExists() throws Exception {
+    TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
+    NodePolicy policy = TestNodePolicies.of(policies.service(1, new MemoryPolicyStore()));
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    context.setProtocol24(true);
+    context.setSuiteRegistry(nodes.speakers.linkRegistry());
+    context.setNodePolicy(policy);
+    // the node built here reads the system clock
+    nodes.speakers.now = System.currentTimeMillis() / 1000;
+    TestSpeakers.Node own = nodes.speakers.node();
+    TestSpeakers.Node caller = nodes.speakers.node();
+    handler = new ConnectionHandler(context, false);
+    context.setConnectionHandler(handler);
+    int port = handler.bind();
+    context.setPort(port);
+    handler.start();
+
+    try (LinkTestNodes.RawClient early = new LinkTestNodes.RawClient(port)) {
+      // several ticks of the links without an identity: neither served nor closed
+      early.socket.setSoTimeout(1_000);
+      assertThat(early.closedByNode()).isFalse();
+      assertThat(handler.whenServing()).isNotDone();
+
+      context.setOwnIdentity(own.identity());
+      handler.whenServing().get(10, TimeUnit.SECONDS);
+      assertThat(context.getOwnNodeId()).isNotNull();
+
+      early.socket.setSoTimeout(20_000);
+      assertThat(handshakes(early, caller)).isTrue();
+    }
+  }
+
+  private boolean handshakes(LinkTestNodes.RawClient client, TestSpeakers.Node caller)
+      throws Exception {
+    try {
+      return LinksV24WiringTest.awaitsPing(client, caller.speaker(), nodes.speakers);
+    } catch (SocketTimeoutException e) {
+      throw new IOException("no answer from the node", e);
+    }
+  }
+}

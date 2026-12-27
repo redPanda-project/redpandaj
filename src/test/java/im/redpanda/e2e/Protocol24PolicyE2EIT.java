@@ -467,6 +467,7 @@ class Protocol24PolicyE2EIT {
       assertThat(node.isAlive()).as(output).isTrue();
       assertThat(node.pid()).isEqualTo(pids.get(i));
       assertThat(output.split("NODE_READY", -1)).hasSize(2);
+      assertThat(output).doesNotContain("kad=null");
       assertThat(now.get(i).skipped()).as("unknown or wrong-direction frames%n%s", output).isZero();
       assertThat(now.get(i).refused()).as("commands not taken%n%s", output).isZero();
       assertThat(output)
