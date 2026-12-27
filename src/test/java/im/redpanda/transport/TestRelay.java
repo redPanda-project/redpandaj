@@ -23,14 +23,17 @@ final class TestRelay implements AutoCloseable {
 
   private final List<Socket> sockets = new CopyOnWriteArrayList<>();
 
+  private volatile int target;
+
   TestRelay(int target) throws IOException {
+    this.target = target;
     server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
     start(
         () -> {
           while (!server.isClosed()) {
             try {
               Socket in = server.accept();
-              Socket out = new Socket("127.0.0.1", target);
+              Socket out = new Socket("127.0.0.1", this.target);
               sockets.add(in);
               sockets.add(out);
               Forwarded connection = new Forwarded();
@@ -46,6 +49,11 @@ final class TestRelay implements AutoCloseable {
 
   int port() {
     return server.getLocalPort();
+  }
+
+  /** Later connections go to another node: it has taken the address over. */
+  void retarget(int port) {
+    target = port;
   }
 
   /** Freezes the connections that stand now; later ones are forwarded. */

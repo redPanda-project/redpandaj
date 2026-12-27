@@ -16,8 +16,9 @@ import java.util.concurrent.TimeUnit;
  * <p>One side alone decides which link of a pair goes, so never both:
  *
  * <ul>
- *   <li>two dialled: the dialer, before its own flight; the new one closes unless the old one is
- *       dead
+ *   <li>a dial to a node with a live link, in either direction, or with another dial under way: the
+ *       dialer, before its own flight; the new one closes. So whoever only forwards bytes cannot
+ *       displace a link
  *   <li>two accepted: the acceptor; the older one closes
  *   <li>one in each direction: the node with the smaller fingerprint; it keeps the one it has
  *       dialled unless that one is dead. The other node closes nothing
@@ -31,23 +32,49 @@ final class NodeLinksV24 {
   /** A link without a PONG for this long is dead for the choice between two links. */
   static final long DEAD_AFTER_NANOS = TimeUnit.SECONDS.toNanos(5);
 
-  private final Map<Fingerprint, List<LinkV24>> nodes = new HashMap<>();
+  /** Replacements of a live link within this time count together. */
+  private static final long REPLACED_WITHIN_NANOS = TimeUnit.MINUTES.toNanos(1);
+
+  /** The links to one node, and when the last live accepted ones were replaced. */
+  private static final class Entry {
+    final List<LinkV24> links = new ArrayList<>(2);
+    int replacements;
+    long beforeLastNanos;
+    long lastNanos;
+
+    /** Whether this replacement is the third within {@link #REPLACED_WITHIN_NANOS}. */
+    boolean replaced(long now) {
+      boolean third = replacements >= 2 && now - beforeLastNanos < REPLACED_WITHIN_NANOS;
+      beforeLastNanos = lastNanos;
+      lastNanos = now;
+      replacements = Math.min(2, replacements + 1);
+      return third;
+    }
+  }
+
+  /**
+   * What {@link #establish} has decided.
+   *
+   * @param losers the links to close
+   * @param replacedOften whether a live accepted link of this node has now been replaced for the
+   *     third time within a minute, as two running nodes with one identity do
+   */
+  record Decision(List<LinkV24> losers, boolean replacedOften) {}
+
+  private final Map<Fingerprint, Entry> nodes = new HashMap<>();
 
   /**
    * Checks and reserves in one step, for a dialled link whose node has just been authenticated.
    *
-   * @return false if this node has a live dialled link to that node already; the new one is marked
-   *     as a duplicate then and the caller closes it
+   * @return false if this node has a live link to that node or another dial to it under way; the
+   *     new one is marked as a duplicate then and the caller closes it
    */
   synchronized boolean reserve(LinkV24 link, Fingerprint node, long now) {
-    List<LinkV24> links = nodes.computeIfAbsent(node, key -> new ArrayList<>(2));
-    for (LinkV24 other : links) {
-      if (other.isDialer() && counts(other) && !isDead(other, now)) {
-        link.markDuplicate();
-        return false;
-      }
+    if (isLinked(node, now)) {
+      link.markDuplicate();
+      return false;
     }
-    links.add(link);
+    entry(node).links.add(link);
     return true;
   }
 
@@ -58,13 +85,14 @@ final class NodeLinksV24 {
    * @return the links to close, possibly {@code link} itself; they are marked as duplicates and no
    *     later decision considers them
    */
-  synchronized List<LinkV24> establish(LinkV24 link, Fingerprint own, Fingerprint node, long now) {
-    List<LinkV24> links = nodes.computeIfAbsent(node, key -> new ArrayList<>(2));
+  synchronized Decision establish(LinkV24 link, Fingerprint own, Fingerprint node, long now) {
+    Entry entry = entry(node);
+    List<LinkV24> links = entry.links;
     if (!links.contains(link)) {
       links.add(link);
     }
     if (link.isDuplicate()) {
-      return List.of(link);
+      return new Decision(List.of(link), false);
     }
     List<LinkV24> established =
         links.stream().filter(one -> counts(one) && one.isEstablished()).toList();
@@ -82,31 +110,50 @@ final class NodeLinksV24 {
       losers.add(isDead(dialled, now) ? dialled : accepted);
     }
     losers.forEach(LinkV24::markDuplicate);
-    return losers;
+    boolean replaced =
+        !link.isDialer()
+            && link == accepted
+            && losers.stream().anyMatch(one -> !one.isDialer() && !isDead(one, now));
+    return new Decision(losers, replaced && entry.replaced(now));
   }
 
   /** Takes a link out; does nothing for one that is not in. */
   synchronized void remove(LinkV24 link, Fingerprint node) {
-    List<LinkV24> links = nodes.get(node);
-    if (links != null && links.remove(link) && links.isEmpty()) {
+    Entry entry = nodes.get(node);
+    if (entry != null && entry.links.remove(link) && entry.links.isEmpty()) {
       nodes.remove(node);
     }
   }
 
-  /** Whether there is a reserved or established link to this node. */
-  synchronized boolean isLinked(Fingerprint node) {
-    return nodes.getOrDefault(node, List.of()).stream().anyMatch(NodeLinksV24::counts);
+  /** Whether there is a reserved link to this node, or an established one that is not dead. */
+  synchronized boolean isLinked(Fingerprint node, long now) {
+    return links(node).stream().anyMatch(link -> counts(link) && !isDead(link, now));
   }
 
   /** Whether there is an established link to this node, other than {@code except}. */
   synchronized boolean isEstablished(Fingerprint node, LinkV24 except) {
-    return nodes.getOrDefault(node, List.of()).stream()
+    return links(node).stream()
         .anyMatch(link -> link != except && counts(link) && link.isEstablished());
+  }
+
+  /** Whether there is an established link to this node that is not dead. */
+  synchronized boolean isAlive(Fingerprint node, long now) {
+    return links(node).stream()
+        .anyMatch(link -> counts(link) && link.isEstablished() && !isDead(link, now));
   }
 
   /** The number of links in the books. */
   synchronized int size() {
-    return nodes.values().stream().mapToInt(List::size).sum();
+    return nodes.values().stream().mapToInt(entry -> entry.links.size()).sum();
+  }
+
+  private Entry entry(Fingerprint node) {
+    return nodes.computeIfAbsent(node, key -> new Entry());
+  }
+
+  private List<LinkV24> links(Fingerprint node) {
+    Entry entry = nodes.get(node);
+    return entry == null ? List.of() : entry.links;
   }
 
   private static boolean counts(LinkV24 link) {

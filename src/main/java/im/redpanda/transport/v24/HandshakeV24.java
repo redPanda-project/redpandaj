@@ -669,8 +669,9 @@ public final class HandshakeV24 {
 
   private void ref(byte[] body) throws HandshakeRejectedV24 {
     peerRef = HandshakeCodecV24.decodeBundleRef(body);
-    require(
-        pinned == null || pinned.equals(peerRef.fingerprint()), HandshakeFailureV24.PIN_MISMATCH);
+    if (pinned != null && !pinned.equals(peerRef.fingerprint())) {
+      throw new HandshakeRejectedV24(HandshakeFailureV24.PIN_MISMATCH, peerRef.fingerprint());
+    }
     transcript.append(FrameTypeV24.IDENTITY, body);
     signedHash = transcriptHash();
     BundleVerifier.Resolution resolution =

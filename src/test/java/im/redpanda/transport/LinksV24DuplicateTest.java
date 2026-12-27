@@ -4,6 +4,7 @@ import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Settings;
 import im.redpanda.transport.LinkTestNodes.Logged;
@@ -14,6 +15,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -170,8 +172,10 @@ class LinksV24DuplicateTest {
                   && settled(toA)
                   && settled(toB)
                   && oneLinkEach(a, b));
-      assertThat(a.established().get(0).isDialer()).as("round %s", round).isTrue();
-      assertThat(b.established().get(0).isDialer()).as("round %s", round).isFalse();
+      // which of the two dials it is depends on which was authenticated first
+      assertThat(a.established().get(0).isDialer())
+          .as("round %s", round)
+          .isNotEqualTo(b.established().get(0).isDialer());
       assertAlive(a, b);
       assertNothingToDial(a, toB);
       assertNothingToDial(b, toA);
@@ -204,26 +208,316 @@ class LinksV24DuplicateTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
-  void theLinkTheSmallerNodeHasDialledStaysWhicheverDialsFirst(boolean smallerFirst) {
+  void theFirstLinkStaysWhicheverNodeDials(boolean smallerFirst) {
     Node a = node(smaller);
     Node b = node(larger);
     Node first = smallerFirst ? a : b;
     Node second = smallerFirst ? b : a;
     Peer firstPeer = first.dial(second);
     await(() -> settled(firstPeer) && oneLinkEach(a, b));
+    LinkV24 link = first.established().get(0);
 
     Peer secondPeer = second.dial(first);
 
-    await(
-        () ->
-            first.accepted.get() == 1
-                && settled(secondPeer)
-                && oneLinkEach(a, b)
-                && a.established().get(0).isDialer());
+    await(() -> first.accepted.get() == 1 && settled(secondPeer) && oneLinkEach(a, b));
+    assertThat(first.established()).containsExactly(link);
+    assertThat(secondPeer.linkV24).isNull();
+    assertAlive(a, b);
+    assertNothingToDial(first, firstPeer);
+    assertNothingToDial(second, secondPeer);
+  }
+
+  /** Holds the first link a node accepts just before it is established. */
+  private static final class Hold {
+    private final CountDownLatch arrived = new CountDownLatch(1);
+    private final CountDownLatch release = new CountDownLatch(1);
+
+    void onClock() {
+      if (!Thread.currentThread().getName().startsWith("link24-worker")
+          || !LinkTestNodes.inLinkMethod("establish")
+          || arrived.getCount() == 0) {
+        return;
+      }
+      arrived.countDown();
+      try {
+        assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+      } catch (InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+  }
+
+  private Node heldNode(IdentitySpeaker identity, Hold hold) {
+    Settings24 settings = new Settings24();
+    settings.identity = identity;
+    settings.onClock = hold::onClock;
+    return nodes.node(settings);
+  }
+
+  /**
+   * The first dial is authenticated on the dialer and not yet established when the other node dials
+   * back, so both connections come to be.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void theSmallerNodeKeepsItsOwnWhenBothDialsWereUnderWay(boolean smallerFirst) {
+    Hold hold = new Hold();
+    Node a = smallerFirst ? node(smaller) : heldNode(smaller, hold);
+    Node b = smallerFirst ? heldNode(larger, hold) : node(larger);
+    Node first = smallerFirst ? a : b;
+    Node second = smallerFirst ? b : a;
+    Peer firstPeer = first.dial(second);
+    await(() -> hold.arrived.getCount() == 0);
+
+    Peer secondPeer = second.dial(first);
+    await(() -> settled(secondPeer) && first.established().size() == 1);
+    hold.release.countDown();
+
+    await(() -> settled(firstPeer) && oneLinkEach(a, b) && a.established().get(0).isDialer());
     assertThat(b.established().get(0).isDialer()).isFalse();
     assertAlive(a, b);
     assertNothingToDial(a, smallerFirst ? firstPeer : secondPeer);
     assertNothingToDial(b, smallerFirst ? secondPeer : firstPeer);
+  }
+
+  @Test
+  void aDialThatIsUnderWayRefusesASecondOneBeforeItShowsItsIdentity() throws Exception {
+    Hold hold = new Hold();
+    Node a = node(smaller);
+    Node b = heldNode(larger, hold);
+    TestRelay relay = relayTo(b);
+    Peer direct = a.dial(b);
+    await(() -> hold.arrived.getCount() == 0);
+    // whether the peer still holds the link when the attempt counted for it is taken back
+    List<Boolean> heldAtTakeBack = new CopyOnWriteArrayList<>();
+    Peer relayed =
+        new Peer("127.0.0.1", relay.port()) {
+          @Override
+          public KademliaId getKademliaId() {
+            if (StackWalker.getInstance()
+                .walk(
+                    frames ->
+                        frames.anyMatch(
+                            frame -> frame.getMethodName().equals("takeBackDialAttempt")))) {
+              heldAtTakeBack.add(linkV24 != null);
+            }
+            return super.getKademliaId();
+          }
+        };
+    a.context.getPeerList().add(relayed);
+
+    a.redial(relayed);
+
+    await(() -> settled(relayed) && relayed.linkV24 == null && b.links.links().size() == 1);
+    // the second flight has not reached the node, and no attempt stays counted
+    assertThat(b.established()).isEmpty();
+    assertThat(direct.linkV24.state()).isEqualTo(LinkV24.State.HANDSHAKING);
+    assertThat(a.links.bookedNodeLinks()).isOne();
+    assertThat(heldAtTakeBack).containsExactly(true);
+    // nor is the other address dialled again while the first dial is under way
+    assertNothingToDial(a, relayed);
+    hold.release.countDown();
+    await(() -> settled(direct) && oneLinkEach(a, b));
+  }
+
+  /** A third party that only forwards bytes offers a second way to a node that is linked. */
+  @Test
+  void aRelayCannotDisplaceTheLinkTheOtherNodeHasDialled() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    Peer honest = b.dial(a);
+    await(() -> settled(honest) && oneLinkEach(a, b));
+    LinkV24 link = a.established().get(0);
+    Peer relayed = peerAt(a, relayTo(b).port());
+
+    new OutboundHandler(a.context).runOnce();
+
+    await(() -> b.accepted.get() == 1 && settled(relayed) && oneLinkEach(a, b));
+    assertThat(a.established()).containsExactly(link);
+    assertThat(relayed.linkV24).isNull();
+    assertThat(relayed.retries).isZero();
+    assertAlive(a, b);
+    assertNothingToDial(a, relayed);
+  }
+
+  @Test
+  void aNodeWhoseOnlyLinkIsDeadIsDialledAgain() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    TestRelay relay = relayTo(a);
+    Peer old = peerAt(b, relay.port());
+    b.redial(old);
+    await(() -> settled(old) && oneLinkEach(a, b));
+    LinkV24 stale = a.established().get(0);
+    Peer direct = a.dial(b);
+    await(() -> b.accepted.get() == 1 && settled(direct) && direct.linkV24 == null);
+    freeze(relay, stale);
+    assertNothingToDial(a, direct);
+
+    nodes.advance(Duration.ofSeconds(6));
+    new OutboundHandler(a.context).runOnce();
+
+    await(() -> settled(direct) && direct.linkV24 != null && a.established().size() == 1);
+    assertThat(a.established().get(0).isDialer()).isTrue();
+    assertThat(b.accepted).hasValue(2);
+  }
+
+  @Test
+  void aNodeLinkedByItsOwnDialCountsAsAConnection() {
+    Node a = node(smaller);
+    Node b = node(larger);
+    Node c = nodes.node();
+    Peer toA = b.dial(a);
+    await(() -> settled(toA) && oneLinkEach(a, b));
+    Peer toB = a.dial(b);
+    await(() -> b.accepted.get() == 1 && settled(toB) && toB.linkV24 == null);
+    Peer toC = peerAt(a, c.port);
+    int minimum = Settings.MIN_CONNECTIONS;
+    Settings.MIN_CONNECTIONS = 1;
+    try {
+      new OutboundHandler(a.context).runOnce();
+    } finally {
+      Settings.MIN_CONNECTIONS = minimum;
+    }
+    assertThat(toC.isConnecting).isFalse();
+    assertThat(toC.retries).isZero();
+  }
+
+  /** Lets time pass while the established links of a node stay alive. */
+  private void pass(Node node, Duration time) {
+    for (long left = time.toSeconds(); left > 0; left -= 40) {
+      nodes.advance(Duration.ofSeconds(Math.min(40, left)));
+      List<LinkV24> links = node.established();
+      List<Long> pongs = links.stream().map(LinkV24::pongsReceived).toList();
+      node.links.tick();
+      await(
+          () -> {
+            for (int i = 0; i < links.size(); i++) {
+              if (links.get(i).pongsReceived() <= pongs.get(i)) {
+                return false;
+              }
+            }
+            return true;
+          });
+    }
+  }
+
+  @Test
+  void anAddressIsDialledAgainAnHourAfterItsNodeWasFoundThere() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    Node c = nodes.node();
+    Node d = nodes.node();
+    TestRelay address = relayTo(b);
+    Peer direct = a.dial(b);
+    await(() -> settled(direct) && oneLinkEach(a, b));
+    Peer other = peerAt(a, address.port());
+    a.redial(other);
+    await(() -> b.accepted.get() == 2 && settled(other) && other.linkV24 == null);
+
+    pass(a, Duration.ofMinutes(61));
+    new OutboundHandler(a.context).runOnce();
+    // the same node is still there: refused again, and left alone for another hour
+    await(() -> b.accepted.get() == 3 && settled(other) && other.linkV24 == null);
+    assertNothingToDial(a, direct, other);
+
+    pass(a, Duration.ofMinutes(59));
+    Peer third = peerAt(a, d.port);
+    int minimum = Settings.MIN_CONNECTIONS;
+    Settings.MIN_CONNECTIONS = 2;
+    try {
+      // the address whose link was made two hours ago is still the one node with the other
+      new OutboundHandler(a.context).runOnce();
+      await(() -> d.accepted.get() == 1 && settled(third));
+    } finally {
+      Settings.MIN_CONNECTIONS = minimum;
+    }
+    assertThat(b.accepted).hasValue(3);
+
+    address.retarget(c.port);
+    pass(a, Duration.ofMinutes(2));
+    new OutboundHandler(a.context).runOnce();
+
+    await(() -> c.accepted.get() == 1 && settled(other) && other.linkV24 != null);
+    assertThat(other.fingerprintV24).isEqualTo(c.speaker.fingerprint());
+  }
+
+  /** One of two nodes with one identity dials and pushes the link of the other out. */
+  private void takeOver(Node node, Node twin, Peer peer, Peer previous) {
+    List<LinkV24> before = node.established();
+    twin.redial(peer);
+    await(
+        () ->
+            settled(peer)
+                && peer.linkV24 != null
+                && previous.linkV24 == null
+                && node.links.links().size() == 1
+                && node.established().size() == 1
+                && !before.contains(node.established().get(0)));
+  }
+
+  @Test
+  void twoRunningNodesWithOneIdentityAreWarnedAboutOnceAMinute() {
+    Node node = node(smaller);
+    Node one = node(larger);
+    Node two = node(larger);
+    Peer first = one.dial(node);
+    await(() -> settled(first) && node.established().size() == 1);
+    Peer second = peerAt(two, node.port);
+    int[] turns = {0};
+    Runnable turn =
+        () -> {
+          if (turns[0]++ % 2 == 0) {
+            takeOver(node, two, second, first);
+          } else {
+            takeOver(node, one, first, second);
+          }
+        };
+    try (Logged log = new Logged(Level.WARN, LinksV24.class)) {
+      turn.run();
+      turn.run();
+      pass(node, Duration.ofSeconds(61));
+      // the third replacement, but not within a minute of the first
+      turn.run();
+      turn.run();
+      assertThat(log.messages).isEmpty();
+      turn.run();
+      assertThat(log.messages)
+          .containsExactly(
+              "protocol 24: connections of the node "
+                  + larger.fingerprint()
+                  + " keep replacing each other; two running nodes may use one identity");
+      turn.run();
+      turn.run();
+      assertThat(log.messages).hasSize(1);
+      pass(node, Duration.ofSeconds(61));
+      turn.run();
+      turn.run();
+      turn.run();
+      assertThat(log.messages).hasSize(2);
+    }
+  }
+
+  /**
+   * A connection that replaces a dead one is the way back after a restart and no sign of a twin.
+   */
+  @Test
+  void replacingDeadLinksIsNotWarnedAbout() {
+    Node node = node(smaller);
+    Node one = node(larger);
+    Node two = node(larger);
+    Peer first = one.dial(node);
+    await(() -> settled(first) && node.established().size() == 1);
+    Peer second = peerAt(two, node.port);
+    try (Logged log = new Logged(Level.WARN, LinksV24.class)) {
+      for (int i = 0; i < 2; i++) {
+        nodes.advance(Duration.ofSeconds(6));
+        takeOver(node, two, second, first);
+        nodes.advance(Duration.ofSeconds(6));
+        takeOver(node, one, first, second);
+      }
+      assertThat(log.messages).isEmpty();
+    }
   }
 
   @Test
@@ -292,10 +586,12 @@ class LinksV24DuplicateTest {
     assertThat(third.linkV24).isNotNull();
   }
 
-  @Test
-  void theAcceptorClosesTheOlderOfTwoConnectionsFromOneNode() throws Exception {
-    Node a = node(smaller);
-    Node before = node(larger);
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void theAcceptorClosesTheOlderOfTwoConnectionsFromOneNode(boolean fromTheLarger)
+      throws Exception {
+    Node a = node(fromTheLarger ? smaller : larger);
+    Node before = node(fromTheLarger ? larger : smaller);
     TestRelay relay = relayTo(a);
     Peer old = peerAt(before, relay.port());
     before.redial(old);
@@ -303,7 +599,7 @@ class LinksV24DuplicateTest {
     LinkV24 older = a.established().get(0);
     relay.freeze();
 
-    Node restarted = node(larger);
+    Node restarted = node(fromTheLarger ? larger : smaller);
     Peer peer = restarted.dial(a);
 
     await(() -> settled(peer) && older.state() == LinkV24.State.CLOSED);

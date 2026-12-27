@@ -188,7 +188,11 @@ class SeedPinsTest {
     AtomicInteger signatures = new AtomicInteger();
     Node a = dialer(signatures);
     Node b = nodes.node();
-    pin(a, b.port, nodes.speakers.node().speaker());
+    Node c = nodes.node();
+    Fingerprint expected = nodes.speakers.node().speaker().fingerprint();
+    String hex = java.util.HexFormat.of().formatHex(expected.bytes());
+    a.context.setSeedPins(
+        SeedPins.parse("127.0.0.1:" + b.port + "=" + hex + ",127.0.0.1:" + c.port + "=" + hex));
     Peer peer = new Peer(host, b.port);
     a.context.getPeerList().add(peer);
 
@@ -197,27 +201,21 @@ class SeedPinsTest {
       a.redial(peer);
       await(() -> peer.linkV24 == null && !peer.isConnecting && b.links.links().isEmpty());
 
-      assertThat(log.messages)
-          .containsExactly(
-              "protocol 24: the node at "
-                  + host
-                  + ":"
-                  + b.port
-                  + " is not the pinned one ("
-                  + a.context
-                      .getSeedPins()
-                      .at(new InetSocketAddress("127.0.0.1", b.port))
-                      .orElseThrow()
-                  + "); the connection is closed");
+      assertThat(log.messages).containsExactly(mismatch(host, b, expected));
 
       // once a minute, however often it is dialled
       a.redial(peer);
       await(() -> peer.linkV24 == null && !peer.isConnecting && b.links.links().isEmpty());
       assertThat(log.messages).hasSize(1);
+      // another pinned address has a line of its own
+      Peer second = a.dial(c);
+      await(() -> second.linkV24 == null && !second.isConnecting && c.links.links().isEmpty());
+      assertThat(log.messages)
+          .containsExactly(mismatch(host, b, expected), mismatch("127.0.0.1", c, expected));
       nodes.advance(Duration.ofSeconds(61));
       a.redial(peer);
       await(() -> peer.linkV24 == null && !peer.isConnecting && b.links.links().isEmpty());
-      assertThat(log.messages).hasSize(2);
+      assertThat(log.messages).hasSize(3);
     }
     // nothing of this node was shown, no signature was checked, and each try counts
     assertThat(signatures).hasValue(0);
@@ -225,5 +223,35 @@ class SeedPinsTest {
     assertThat(peer.retries).isEqualTo(3);
     assertThat(peer.fingerprintV24).isNull();
     assertThat(a.links.bookedNodeLinks()).isZero();
+  }
+
+  private static String mismatch(String host, Node node, Fingerprint expected) {
+    return "protocol 24: the node at "
+        + host
+        + ":"
+        + node.port
+        + " is not the pinned one (pinned "
+        + expected
+        + ", found "
+        + node.speaker.fingerprint()
+        + "); the connection is closed";
+  }
+
+  @Test
+  void aReseedReadsTheIpv6PortOfASeed() {
+    Settings24 settings = new Settings24();
+    // not ready: the seed is added and not dialled
+    settings.ready = false;
+    Node node = nodes.node(settings);
+    String[] seeds = Settings.knownNodes;
+    try {
+      Settings.knownNodes = new String[] {"[::1]:4000"};
+      new OutboundHandler(node.context).round();
+    } finally {
+      Settings.knownNodes = seeds;
+    }
+    assertThat(node.context.getPeerList().snapshot())
+        .extracting(peer -> peer.port)
+        .containsExactly(4000);
   }
 }

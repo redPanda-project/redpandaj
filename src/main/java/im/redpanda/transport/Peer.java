@@ -83,11 +83,17 @@ public class Peer implements Comparable<Peer> {
    */
   volatile LinkV24 linkV24;
 
+  /** How long the node found at an address is taken to be there without a new authentication. */
+  private static final long FINGERPRINT_V24_NANOS = TimeUnit.HOURS.toNanos(1);
+
   /**
-   * The node last authenticated at this address over protocol 24, or null. In memory only. While a
-   * link to that node stands, this peer is not dialled.
+   * The node last authenticated at this address over protocol 24, or null. In memory only; see
+   * {@link #nodeAtAddressV24}.
    */
   volatile Fingerprint fingerprintV24;
+
+  /** When that was, on the clock of the links; written before {@link #fingerprintV24}. */
+  private volatile long fingerprintV24Nanos;
 
   long lastPinged = 0;
   double ping = 0;
@@ -274,6 +280,25 @@ public class Peer implements Comparable<Peer> {
 
   public void setSocketChannel(SocketChannel socketChannel) {
     this.socketChannel = socketChannel;
+  }
+
+  /** A dial of this address has authenticated this node. */
+  void authenticatedV24(Fingerprint node, long now) {
+    fingerprintV24Nanos = now;
+    fingerprintV24 = node;
+  }
+
+  /**
+   * The node at this address, or null if that is not known: the one of the established link of this
+   * peer, or one authenticated here less than an hour ago. While a link to it stands, this peer is
+   * not dialled; after that hour it is, since another node may have taken the address over.
+   */
+  Fingerprint nodeAtAddressV24(long now) {
+    Fingerprint node = fingerprintV24;
+    if (hasEstablishedLinkV24() || now - fingerprintV24Nanos < FINGERPRINT_V24_NANOS) {
+      return node;
+    }
+    return null;
   }
 
   boolean hasEstablishedLinkV24() {

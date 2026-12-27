@@ -31,6 +31,9 @@ public final class SeedPins {
   /** The port of a bracketed seed that names none. */
   static final int DEFAULT_IPV6_SEED_PORT = 59558;
 
+  /** The identity expected at one pinned address. */
+  record Pin(InetSocketAddress address, Fingerprint fingerprint) {}
+
   private final Map<InetSocketAddress, Fingerprint> pins;
 
   private SeedPins(Map<InetSocketAddress, Fingerprint> pins) {
