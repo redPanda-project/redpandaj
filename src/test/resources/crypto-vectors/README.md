@@ -342,7 +342,8 @@ may report a different one for the same input.
   bits are dropped, not refused (`outer-tag-high-bits`, `outer-length-high-bits`,
   `outer-id-high-bits`, `suite-duplicate-high-bits`). The limits apply to what is left: an id above
   `0xFFFF` is malformed, and so is a length of 2^31 or more (negative as an `int32`). A varint of
-  more than 10 bytes is malformed (`outer-varint-11-bytes`).
+  more than 10 bytes is malformed (`outer-varint-11-bytes`): the tenth byte must not have the
+  continuation bit (`outer-varint-tenth-byte-continued`).
 - A field whose wire type is not that of its declared type is an unknown field, not a value of the
   field (`outer-wire-type-mismatch`, `unknown-kem-key`); a length-delimited value is never read into
   a numeric field. The one exception is `suites`, a repeated number: both the packed form (wire type
@@ -670,6 +671,9 @@ The protobuf messages are in `src/main/proto/crypto.proto`. A sender serializes 
 field number, omits a number or byte string that is 0 or empty (so a node's `ClientHello` has no
 `client_type` field) and packs `suites`. A receiver ignores unknown fields. How a receiver reads
 protobuf (repeated occurrences, wire types) is the comment above `ClientHello` in `crypto.proto`.
+The rule on varints of more than 10 bytes under "Reading the protobuf" of `key-bundle.json` holds
+for every handshake message too, at any nesting level and in unknown fields: such a body is
+malformed (`MALFORMED_MESSAGE`).
 
 | Message | Fields (number: type) |
 | --- | --- |
@@ -893,7 +897,7 @@ A side whose hello named the lower policy epoch also takes one `PolicyOffer` (se
 `BAD_SIGNATURE_BLOCK` (content); `MAC_MISMATCH`, `SIGNATURE_INVALID`. They are the names of
 `HandshakeFailureV24` in Java.
 
-Further names, with no case in this file (some have one in `handshake-v24-flows.json`): `MALFORMED_MESSAGE` (not protobuf), `KEM_INVALID_KEY`,
+Further names, with no case in this file (some have one in `handshake-v24-flows.json`): `MALFORMED_MESSAGE` (not protobuf, or a varint of more than 10 bytes), `KEM_INVALID_KEY`,
 `KEM_DEGENERATE_KEY`, `KEM_DECAPSULATION_REJECTED` (the KEM refuses the key or ciphertext),
 `EARLY_FRAMES_TOO_LONG` (above), `BAD_RETRY`, `BAD_ALERT`, `POLICY_REJECTED`, `NO_COMMON_SUITE`,
 `REF_OUTDATED` (the ref is older than the stored bundle),

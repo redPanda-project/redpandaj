@@ -4,17 +4,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.core.Command;
+import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,8 +58,12 @@ class ReadConnectionOwnershipHandoffTest {
   void setUpChannels() throws IOException {
     serverSocket = ServerSocketChannel.open();
     serverSocket.bind(new InetSocketAddress("127.0.0.1", 0));
-    remoteSide = SocketChannel.open(serverSocket.getLocalAddress());
-    peerSide = serverSocket.accept();
+    setUpChannels(serverSocket);
+  }
+
+  private void setUpChannels(ServerSocketChannel server) throws IOException {
+    remoteSide = SocketChannel.open(server.getLocalAddress());
+    peerSide = server.accept();
   }
 
   @AfterEach
@@ -88,6 +96,32 @@ class ReadConnectionOwnershipHandoffTest {
     // by its own send stream (loopback test trick, see PeerTest).
     byte[] key = new byte[32];
     return new GcmFramedStreams(Protocol23Suites.link().aead(), key, key);
+  }
+
+  /**
+   * Streams whose decrypt takes in the input, as the real ones do, runs {@code beforeThrow} and
+   * throws {@code failure}.
+   */
+  private static PeerChiperStreams failingStreams(Runnable beforeThrow, Throwable failure) {
+    return new PeerChiperStreams() {
+      @Override
+      public void encrypt(ByteBuffer input, ByteBuffer output) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public void decrypt(ByteBuffer input, ByteBuffer output) throws PeerProtocolException {
+        input.position(input.limit());
+        beforeThrow.run();
+        if (failure instanceof PeerProtocolException e) {
+          throw e;
+        }
+        if (failure instanceof Error e) {
+          throw e;
+        }
+        throw (RuntimeException) failure;
+      }
+    };
   }
 
   private ConnectionReaderThread newUnstartedReaderThread() {
@@ -195,6 +229,7 @@ class ReadConnectionOwnershipHandoffTest {
 
     assertThat(read).isGreaterThan(0);
     assertThat(peer.isConnected()).isFalse();
+    assertThat(peerSide.isOpen()).isFalse();
     assertThat(peer.readBuffer)
         .as("after a mid-parse disconnect nothing may be left in the field")
         .isNull();
@@ -203,6 +238,57 @@ class ReadConnectionOwnershipHandoffTest {
     assertThat(reBorrowed).isSameAs(preBorrowed);
     assertThat(reBorrowed.position()).isZero();
     ByteBufferPool.returnObject(reBorrowed);
+  }
+
+  /**
+   * A connection swapped in while the commands of a read are handled is not affected by an unknown
+   * command further back in that read, and gets none of its remaining bytes.
+   */
+  @Test
+  void unknownCommandLeavesConnectionSwappedInDuringDispatchAlone() throws Exception {
+    Runnable[] onPong = new Runnable[1];
+    Peer peer =
+        connect(
+            new Peer("127.0.0.1", 0, new NodeId()) {
+              @Override
+              public void setLastPongReceived(long lastPongReceived) {
+                super.setLastPongReceived(lastPongReceived);
+                Runnable action = onPong[0];
+                if (action != null) {
+                  onPong[0] = null;
+                  action.run();
+                }
+              }
+            });
+    PeerChiperStreams freshStreams = newStreams();
+    ByteBuffer freshReadBuffer = ByteBufferPool.borrowObject(1024);
+    try (SocketChannel fresh = SocketChannel.open()) {
+      PeerInHandshake handshake =
+          new PeerInHandshake("127.0.0.1", fresh) {
+            @Override
+            public PeerChiperStreams getPeerChiperStreams() {
+              return freshStreams;
+            }
+          };
+      handshake.lightClient = true;
+      onPong[0] =
+          () -> {
+            peer.setupConnectionForPeer(handshake);
+            peer.readBuffer = freshReadBuffer;
+          };
+      sendEncrypted(peer, new byte[] {Command.PONG, 0, Command.PONG});
+
+      newUnstartedReaderThread().readConnection(peer);
+
+      assertThat(onPong[0]).as("the swap has run").isNull();
+      assertThat(peerSide.isOpen()).isFalse();
+      assertThat(peer.isConnected()).isTrue();
+      assertThat(fresh.isOpen()).isTrue();
+      assertThat(peer.readBuffer).isSameAs(freshReadBuffer);
+      assertThat(freshReadBuffer.position()).isZero();
+
+      peer.disconnect("test cleanup");
+    }
   }
 
   /**
@@ -244,12 +330,58 @@ class ReadConnectionOwnershipHandoffTest {
   }
 
   /**
+   * Any other failure of the decrypt step closes the connection that was read, returns its buffer
+   * once and leaves the reader thread ready for the next peer.
+   */
+  @Test
+  void decryptFailureDisconnectsAndLeavesTheReaderUsable() throws Exception {
+    Peer peer = newConnectedPeer();
+    RuntimeException failure = new IllegalStateException("test");
+    peer.setPeerChiperStreams(failingStreams(() -> {}, failure));
+    ByteBuffer preBorrowed = ByteBufferPool.borrowObject(1024);
+    peer.readBuffer = preBorrowed;
+    remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
+    ConnectionReaderThread reader = newUnstartedReaderThread();
+
+    assertThatThrownBy(() -> reader.readConnection(peer)).isSameAs(failure);
+
+    assertThat(peer.isConnected()).isFalse();
+    assertThat(peerSide.isOpen()).isFalse();
+    assertThat(peer.readBuffer).isNull();
+    ByteBuffer reBorrowed = ByteBufferPool.borrowObject(1024);
+    assertThat(reBorrowed).isSameAs(preBorrowed);
+    assertThat(reBorrowed.position()).isZero();
+    ByteBufferPool.returnObject(reBorrowed);
+
+    // the next peer of this reader thread
+    remoteSide.close();
+    peerSide.close();
+    setUpChannels(serverSocket);
+    Peer next = newConnectedPeer();
+    sendEncrypted(next, new byte[] {Command.PONG});
+
+    assertThat(reader.readConnection(next)).isPositive();
+    assertThat(next.lastCommand).isEqualTo(Command.PONG);
+    assertThat(next.isConnected()).isTrue();
+  }
+
+  /**
    * A connection swapped in after the failed decrypt, before the reader loop sees the error, is not
    * affected by it.
    */
   @Test
   void protocolErrorLeavesConnectionSwappedInBeforeItIsHandledAlone() throws Exception {
+    assertSwappedInConnectionSurvives(new PeerProtocolException("test"));
+  }
+
+  @Test
+  void decryptErrorLeavesConnectionSwappedInBeforeItIsHandledAlone() throws Exception {
+    assertSwappedInConnectionSurvives(new AssertionError("test"));
+  }
+
+  private void assertSwappedInConnectionSurvives(Throwable failure) throws Exception {
     SwapOnReleaseLock lock = new SwapOnReleaseLock();
+    AtomicBoolean swapped = new AtomicBoolean();
     Peer peer =
         connect(
             new Peer("127.0.0.1", 0, new NodeId()) {
@@ -261,28 +393,22 @@ class ReadConnectionOwnershipHandoffTest {
     PeerChiperStreams freshStreams = newStreams();
     try (SocketChannel fresh = SocketChannel.open()) {
       peer.setPeerChiperStreams(
-          new PeerChiperStreams() {
-            @Override
-            public void encrypt(ByteBuffer input, ByteBuffer output) {
-              throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public void decrypt(ByteBuffer input, ByteBuffer output) throws PeerProtocolException {
-              lock.onRelease =
-                  () -> {
-                    peer.setSocketChannel(fresh);
-                    peer.setPeerChiperStreams(freshStreams);
-                    peer.setConnected(true);
-                  };
-              throw new PeerProtocolException("test");
-            }
-          });
+          failingStreams(
+              () ->
+                  lock.onRelease =
+                      () -> {
+                        peer.setSocketChannel(fresh);
+                        peer.setPeerChiperStreams(freshStreams);
+                        peer.setConnected(true);
+                        swapped.set(true);
+                      },
+              failure));
       remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
 
       runReaderLoopOnce(peer);
 
-      assertThat(lock.onRelease).as("the swap has run").isNull();
+      assertThat(swapped).as("the swap has run").isTrue();
+      assertThat(peerSide.isOpen()).isFalse();
       assertThat(peer.isConnected()).isTrue();
       assertThat(fresh.isOpen()).isTrue();
       assertThat(peer.getPeerChiperStreams()).isSameAs(freshStreams);
@@ -292,19 +418,48 @@ class ReadConnectionOwnershipHandoffTest {
   /**
    * Runs {@link ConnectionReaderThread#run()} on this thread for one queued peer. With a timeout of
    * zero the loop ends as soon as the queue is empty.
+   *
+   * <p>The loop also depends on state that other tests leave behind in this JVM: it does not read
+   * once the shutdown signal is set or too many readers are registered. Both are reset for the run.
    */
-  private void runReaderLoopOnce(Peer peer) {
+  private void runReaderLoopOnce(Peer peer) throws ReflectiveOperationException {
     BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
     String threadName = Thread.currentThread().getName();
     // a queue of its own, so that no other reader thread can take the peer
     ConnectionHandler.peersToReadAndParse = new LinkedBlockingQueue<>(List.of(peer));
+    boolean wasShuttingDown = Server.isShuttingDown();
+    List<ConnectionReaderThread> registered = registeredReaders();
+    List<ConnectionReaderThread> saved;
+    ConnectionReaderThread.threadLock.lock();
     try {
+      saved = new ArrayList<>(registered);
+      registered.clear();
+    } finally {
+      ConnectionReaderThread.threadLock.unlock();
+    }
+    try {
+      Server.setShuttingDown(false);
       ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0).run();
     } finally {
+      Server.setShuttingDown(wasShuttingDown);
+      ConnectionReaderThread.threadLock.lock();
+      try {
+        registered.addAll(saved);
+      } finally {
+        ConnectionReaderThread.threadLock.unlock();
+      }
       ConnectionHandler.peersToReadAndParse = originalQueue;
       ConnectionHandler.doneRead.remove(peer);
       Thread.currentThread().setName(threadName);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<ConnectionReaderThread> registeredReaders()
+      throws ReflectiveOperationException {
+    Field field = ConnectionReaderThread.class.getDeclaredField("threads");
+    field.setAccessible(true);
+    return (List<ConnectionReaderThread>) field.get(null);
   }
 
   /** Runs {@link #onRelease} once, as soon as the current holder has let go of the lock. */
