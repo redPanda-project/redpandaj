@@ -44,6 +44,9 @@ class UploadsV24Test {
     final AtomicInteger offers = new AtomicInteger();
     volatile boolean closed;
 
+    /** The parts the upload has counted: it looks at the backlog only after that. */
+    volatile int counted;
+
     Line(int number) {
       super("127.0.0.1", number);
       byte[] bytes = new byte[Fingerprint.LENGTH];
@@ -64,6 +67,7 @@ class UploadsV24Test {
 
     @Override
     public int backlogBytesV24() {
+      counted = parts.get();
       return room.availablePermits() > 0 ? 0 : Integer.MAX_VALUE;
     }
 
@@ -112,9 +116,7 @@ class UploadsV24Test {
   private void send(Line line, int parts, int seconds, BooleanSupplier over) {
     int target = line.parts.get() + parts;
     line.room.release(parts);
-    await(() -> line.parts.get() == target || over.getAsBoolean());
-    // the upload has asked the clock for the last part before the time moves on
-    pause(10);
+    await(() -> line.counted == target || over.getAsBoolean());
     clock.addAndGet(Duration.ofSeconds(seconds).toNanos());
     pause(10);
   }

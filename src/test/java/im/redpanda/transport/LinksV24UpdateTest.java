@@ -275,8 +275,9 @@ class LinksV24UpdateTest {
   private void deliver(Scripted sender, Node receiver, int from, int count) {
     for (int number = from; number < from + count; number++) {
       sender.send(ANSWER, endlessPart(number));
-      long written = (long) (number + 1) * PART;
-      await(() -> written(receiver) == written);
+      // answered behind the part: it is written and counted
+      sender.settle();
+      assertThat(written(receiver)).isEqualTo((long) (number + 1) * PART);
     }
   }
 
@@ -570,7 +571,7 @@ class LinksV24UpdateTest {
     Node receiver = receiver();
     Scripted slow = requested(receiver);
     slow.send(ANSWER, firstPart());
-    await(() -> written(receiver) == PART);
+    slow.settle();
 
     tick(receiver, Duration.ofSeconds(31));
     await(() -> downloadGone(receiver));
@@ -590,7 +591,7 @@ class LinksV24UpdateTest {
     Node receiver = receiver();
     Scripted slow = requested(receiver);
     slow.send(ANSWER, firstPart());
-    await(() -> written(receiver) == PART);
+    slow.settle();
 
     tick(receiver, Duration.ofSeconds(31));
     await(() -> downloadGone(receiver));
