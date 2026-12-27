@@ -103,6 +103,9 @@ final class LinkTestNodes implements AutoCloseable {
     IdentitySpeaker identity;
 
     BundleVerifier bundles;
+
+    /** Instead of a new test identity: the one of this node. */
+    TestSpeakers.Node own;
   }
 
   /** One node: its handler, its links and a listening socket that hands over to the handler. */
@@ -139,10 +142,13 @@ final class LinkTestNodes implements AutoCloseable {
         links = LinksV24.of(context, handler);
         handler.setLinksV24(links);
       } else if (protocol24) {
-        speaker =
-            settings.identity != null
-                ? settings.identity
-                : speakers.observed(speakers.node(), () -> settings.onSign.run());
+        if (settings.identity != null) {
+          speaker = settings.identity;
+        } else {
+          TestSpeakers.Node own = settings.own != null ? settings.own : speakers.node();
+          context.setOwnIdentity(own.identity());
+          speaker = speakers.observed(own, () -> settings.onSign.run());
+        }
         Optional<HandshakeV24.Environment> environment =
             settings.ready
                 ? Optional.of(

@@ -1,0 +1,359 @@
+package im.redpanda.transport;
+
+import static im.redpanda.transport.LinkTestNodes.await;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import im.redpanda.crypto.identity.TestSpeakers;
+import im.redpanda.dht.KadContent;
+import im.redpanda.dht.KademliaCommandHandler;
+import im.redpanda.dht.KademliaInsertJob;
+import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.OhAnnounceJob;
+import im.redpanda.mailbox.OhDht;
+import im.redpanda.mailbox.OhId;
+import im.redpanda.mailbox.OutboundService;
+import im.redpanda.mailbox.OutboundService.DepositResult;
+import im.redpanda.mailbox.OutboundStore;
+import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.outbound.v1.FetchResponse;
+import im.redpanda.outbound.v1.FlaschenpostPutResponse;
+import im.redpanda.outbound.v1.MailItem;
+import im.redpanda.outbound.v1.RoutingAck;
+import im.redpanda.outbound.v1.Status;
+import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.proto.KademliaGet;
+import im.redpanda.proto.KademliaGetAnswer;
+import im.redpanda.proto.KademliaIdProto;
+import im.redpanda.routing.graph.NodeConnectionPointsSeenJob;
+import im.redpanda.transport.LinkTestNodes.Logged;
+import im.redpanda.transport.LinkTestNodes.Node;
+import im.redpanda.transport.LinkTestNodes.Settings24;
+import im.redpanda.transport.v24.CommandV24;
+import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.apache.logging.log4j.Level;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/** Mailbox, DHT and forwarding between protocol-24 nodes and their light clients. */
+class LinksV24RoutingTest {
+
+  private final LinkTestNodes nodes = new LinkTestNodes();
+
+  @AfterEach
+  void tearDown() {
+    nodes.close();
+  }
+
+  private Node node(TestSpeakers.Node identity) {
+    Settings24 settings = new Settings24();
+    settings.own = identity;
+    Node node = nodes.node(settings);
+    OutboundService mailboxes = new OutboundService(OutboundStore.inMemory());
+    mailboxes.setOhRegisteredListener(
+        ohId -> OhAnnounceJob.announceNewRegistration(node.context, ohId));
+    node.context.setOutboundService(mailboxes);
+    return node;
+  }
+
+  /** Three nodes in a line: a - b - c. */
+  private record Line(Node a, Node b, Node c) {}
+
+  /**
+   * A line in which b is closer to c than a is: without a node graph that is what lets a packet of
+   * a for c go to b.
+   */
+  private Line line() {
+    TestSpeakers.Node first = nodes.speakers.node();
+    TestSpeakers.Node middle = nodes.speakers.node();
+    TestSpeakers.Node last = nodes.speakers.node();
+    while (distance(middle, last) >= distance(first, last)) {
+      first = nodes.speakers.node();
+      middle = nodes.speakers.node();
+    }
+    Node a = node(first);
+    Node b = node(middle);
+    Node c = node(last);
+    connect(a, b);
+    connect(c, b);
+    return new Line(a, b, c);
+  }
+
+  private static int distance(TestSpeakers.Node one, TestSpeakers.Node other) {
+    return KademliaId.fromFingerprint(one.speaker().fingerprint())
+        .getDistance(KademliaId.fromFingerprint(other.speaker().fingerprint()));
+  }
+
+  /** Links two nodes and lets the link count for the DHT at once. */
+  private void connect(Node from, Node to) {
+    from.awaitDialed(from.dial(to));
+    integrate(from, to);
+    integrate(to, from);
+  }
+
+  private static void integrate(Node node, Node other) {
+    await(() -> node.links.servicePeers().node(other.speaker.fingerprint()).isPresent());
+    peerOf(node, other).connectedSince -= 60_000;
+  }
+
+  private static Peer peerOf(Node node, Node other) {
+    return node.links.servicePeers().node(other.speaker.fingerprint()).orElseThrow();
+  }
+
+  private static void awaitAnnouncement(Node node, OhId ohId) {
+    await(
+        () ->
+            node.context
+                    .getKadStoreManager()
+                    .get(OhDht.announceKademliaId(ohId, System.currentTimeMillis()))
+                != null);
+  }
+
+  @Test
+  void aDepositAtOneNodeReachesTheMailboxAtAnother() throws Exception {
+    Line line = line();
+    try (LightClientV24 receiver = client(line.c());
+        LightClientV24 acks = client(line.b());
+        LightClientV24 sender = client(line.a())) {
+      assertThat(receiver.register()).isEqualTo(Status.OK);
+      assertThat(receiver.subscribe()).isEqualTo(Status.OK);
+      assertThat(acks.register()).isEqualTo(Status.OK);
+      assertThat(acks.subscribe()).isEqualTo(Status.OK);
+      // put: each host announces its mailbox to the nodes around it
+      awaitAnnouncement(line.b(), receiver.ohId());
+      awaitAnnouncement(line.c(), acks.ohId());
+      byte[] content = SecureRandoms.randomBytes(2_000);
+      ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+
+      sender.send(
+          CommandV24.FLASCHENPOST_PUT,
+          FlaschenpostPut.newBuilder()
+              .setOhId(receiver.ohId().toByteString())
+              .setContent(ByteString.copyFrom(content))
+              .setReturnPath(ByteString.copyFrom(returnPath.serialize()))
+              .setWantResponse(true)
+              .build()
+              .toByteArray());
+
+      assertThat(
+              FlaschenpostPutResponse.parseFrom(sender.next(CommandV24.FLASCHENPOST_PUT_RES))
+                  .getStatus())
+          .isEqualTo(Status.OK);
+      // get: a asks b for the host, and b passes the deposit on to c
+      assertThat(receiver.notification().getOhId()).isEqualTo(receiver.ohId().toByteString());
+      FetchResponse fetched = receiver.fetch(10, 0);
+      assertThat(fetched.getItemsList())
+          .singleElement()
+          .satisfies(item -> assertThat(item.getPayload().toByteArray()).isEqualTo(content));
+      assertThat(receiver.ack(fetched.getNextCursor())).isEqualTo(Status.OK);
+      assertThat(receiver.fetch(10, fetched.getNextCursor()).getItemsCount()).isZero();
+      // the routing ack of c finds its way back
+      acks.notification();
+      assertThat(RoutingAck.parseFrom(acks.fetch(10, 0).getItems(0).getPayload()).getStatus())
+          .isZero();
+    }
+  }
+
+  private LightClientV24 client(Node node) throws IOException, GeneralSecurityException {
+    return new LightClientV24(nodes, node, NodeId.generateWithSimpleKey());
+  }
+
+  @Test
+  void aFullMailboxIsFetchedInPagesWithoutLossOrDuplicate() throws Exception {
+    Node a = node(nodes.speakers.node());
+    try (LightClientV24 client = client(a)) {
+      assertThat(client.register()).isEqualTo(Status.OK);
+      OutboundService mailboxes = a.context.getOutboundService();
+      List<ByteString> deposited = new ArrayList<>();
+      byte[] payload = SecureRandoms.randomBytes(50_000);
+      DepositResult result;
+      do {
+        payload[0] = (byte) deposited.size();
+        result = mailboxes.depositMessage(client.ohId(), payload);
+        if (result == DepositResult.DEPOSITED) {
+          deposited.add(ByteString.copyFrom(payload));
+        }
+      } while (result == DepositResult.DEPOSITED);
+      assertThat(result).isEqualTo(DepositResult.QUOTA_EXCEEDED);
+      assertThat(deposited).hasSizeGreaterThan(50);
+
+      List<ByteString> fetched = new ArrayList<>();
+      Set<ByteString> ids = new HashSet<>();
+      long cursor = 0;
+      int pages = 0;
+      while (true) {
+        byte[] bytes = client.fetchBytes(250, cursor);
+        assertThat(bytes).hasSizeLessThanOrEqualTo(128 * 1024);
+        FetchResponse page = FetchResponse.parseFrom(bytes);
+        assertThat(page.getStatus()).isEqualTo(Status.OK);
+        if (page.getItemsCount() == 0) {
+          break;
+        }
+        for (MailItem item : page.getItemsList()) {
+          fetched.add(item.getPayload());
+          assertThat(ids.add(item.getMessageId())).isTrue();
+        }
+        assertThat(page.getNextCursor())
+            .isEqualTo(page.getItems(page.getItemsCount() - 1).getSequenceId());
+        cursor = page.getNextCursor();
+        pages++;
+      }
+
+      assertThat(fetched).containsExactlyElementsOf(deposited);
+      // two items of this size fit into an answer
+      assertThat(pages).isEqualTo((deposited.size() + 1) / 2);
+      assertThat(client.ack(cursor)).isEqualTo(Status.OK);
+      assertThat(client.fetch(250, 0).getItemsCount()).isZero();
+    }
+  }
+
+  @Test
+  void twoConnectionsOfOneAppAndAReconnect() throws Exception {
+    Node a = node(nodes.speakers.node());
+    NodeId mailbox = NodeId.generateWithSimpleKey();
+    OutboundService mailboxes = a.context.getOutboundService();
+    try (LightClientV24 first = new LightClientV24(nodes, a, mailbox)) {
+      assertThat(first.register()).isEqualTo(Status.OK);
+      assertThat(first.subscribe()).isEqualTo(Status.OK);
+      try (LightClientV24 second = new LightClientV24(nodes, a, mailbox)) {
+        assertThat(second.subscribe()).isEqualTo(Status.OK);
+        // answers go to the connection that asks
+        assertThat(first.fetch(10, 0).getItemsCount()).isZero();
+        assertThat(second.fetch(10, 0).getItemsCount()).isZero();
+        // the connection that subscribed last is told
+        mailboxes.depositMessage(second.ohId(), new byte[] {1});
+        second.notification();
+        assertThat(first.fetch(10, 0).getItemsCount()).isOne();
+      }
+      await(() -> a.established().size() == 1);
+      // no notification is left for the one that is gone; subscribing again takes over
+      assertThat(mailboxes.depositMessage(first.ohId(), new byte[] {2}))
+          .isEqualTo(DepositResult.DEPOSITED);
+      assertThat(first.subscribe()).isEqualTo(Status.OK);
+      mailboxes.depositMessage(first.ohId(), new byte[] {3});
+      first.notification();
+
+      // a reconnect whose old connection closes afterwards
+      try (LightClientV24 again = new LightClientV24(nodes, a, mailbox)) {
+        assertThat(again.subscribe()).isEqualTo(Status.OK);
+        first.close();
+        await(() -> a.established().size() == 1);
+        mailboxes.depositMessage(again.ohId(), new byte[] {4});
+        again.notification();
+        assertThat(again.fetch(10, 0).getItemsCount()).isEqualTo(4);
+      }
+    }
+  }
+
+  /** Sends a KADEMLIA_GET by hand and collects what comes back. */
+  private static List<KademliaGetAnswer> ask(Node from, Node to, KademliaId key) {
+    List<KademliaGetAnswer> answers = new CopyOnWriteArrayList<>();
+    from.links
+        .commands()
+        .register(
+            CommandV24.KADEMLIA_GET_ANSWER,
+            KademliaGetAnswer.getDefaultInstance(),
+            request -> answers.add(parsed(request.body())));
+    byte[] get =
+        KademliaGet.newBuilder()
+            .setJobId(1)
+            .setSearchedId(
+                KademliaIdProto.newBuilder().setKeyBytes(ByteString.copyFrom(key.getBytes())))
+            .build()
+            .toByteArray();
+    assertThat(peerOf(from, to).enqueueFrame(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
+    return answers;
+  }
+
+  private static KademliaGetAnswer parsed(byte[] body) {
+    try {
+      return KademliaGetAnswer.parseFrom(body);
+    } catch (InvalidProtocolBufferException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static KadContent record(int length) {
+    NodeId author = NodeId.generateWithSimpleKey();
+    KadContent content = new KadContent(author.exportPublic(), new byte[length]);
+    content.signWith(author);
+    return content;
+  }
+
+  @Test
+  void aNodeAnswersLaterWithWhatItHasFoundFurtherOn() {
+    Line line = line();
+    KadContent content = record(100);
+    line.c().context.getKadStoreManager().put(content);
+
+    List<KademliaGetAnswer> answers = ask(line.a(), line.b(), content.getId());
+
+    // b waits for its search, which ends after some seconds
+    await(() -> !answers.isEmpty());
+    assertThat(answers.get(0).getAckId()).isOne();
+    assertThat(answers.get(0).getContent().size()).isEqualTo(100);
+  }
+
+  @Test
+  void aRecordAboveTheFrameLimitIsNotSent() {
+    Node a = node(nodes.speakers.node());
+    Node b = node(nodes.speakers.node());
+    connect(a, b);
+    KadContent large = record(65_500);
+    KadContent small = record(60_000);
+    b.context.getKadStoreManager().put(large);
+    a.context.getKadStoreManager().put(small);
+    try (Logged logged =
+        new Logged(Level.WARN, KademliaCommandHandler.class, KademliaInsertJob.class)) {
+      List<KademliaGetAnswer> answers = ask(a, b, large.getId());
+      new KademliaInsertJob(b.context, large).start();
+      new KademliaInsertJob(a.context, small).start();
+
+      await(() -> logged.messages.size() >= 2);
+      await(() -> b.context.getKadStoreManager().get(small.getId()) != null);
+      assertThat(logged.messages)
+          .anyMatch(message -> message.startsWith("KADEMLIA_GET_ANSWER"))
+          .anyMatch(message -> message.startsWith("KADEMLIA_STORE"));
+      assertThat(answers).isEmpty();
+      assertThat(a.context.getKadStoreManager().get(large.getId())).isNull();
+      assertThat(peerOf(a, b).isConnected()).isTrue();
+    }
+  }
+
+  @Test
+  void aLightClientFeedsNeitherScoresNorGossip() throws Exception {
+    Node a = node(nodes.speakers.node());
+    Node b = node(nodes.speakers.node());
+    connect(a, b);
+    List<Peer> peers = a.context.getPeerList().snapshot();
+    int knownNodes = a.context.getNodeStore().size();
+    int vertices = a.context.getNodeStore().getNodeGraph().vertexSet().size();
+    try (LightClientV24 client = client(a)) {
+      assertThat(client.register()).isEqualTo(Status.OK);
+      assertThat(client.subscribe()).isEqualTo(Status.OK);
+      a.context.getOutboundService().depositMessage(client.ohId(), new byte[] {1});
+      client.notification();
+      assertThat(client.fetch(10, 0).getItemsCount()).isOne();
+      new PeerJobs(a.context).runOnce();
+      new NodeConnectionPointsSeenJob(a.context).work();
+      // the announcement of its mailbox reaches the other node
+      awaitAnnouncement(b, client.ohId());
+
+      assertThat(a.context.getPeerList().snapshot()).containsExactlyInAnyOrderElementsOf(peers);
+      assertThat(b.context.getPeerList().snapshot())
+          .allMatch(peer -> peer.isAttachedNodeV24() || peer.getNodeId() == null);
+      assertThat(a.context.getNodeStore().size()).isEqualTo(knownNodes);
+      assertThat(a.context.getNodeStore().getNodeGraph().vertexSet()).hasSize(vertices);
+      assertThat(peers).noneMatch(Peer::isLightClient).allMatch(peer -> peer.getNode() == null);
+    }
+  }
+}
