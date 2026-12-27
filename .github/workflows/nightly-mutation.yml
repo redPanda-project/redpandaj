@@ -50,28 +50,46 @@ jobs:
             args=(--base "$INPUT_BASE")
           else
             # only scheduled runs count: a manual run with its own base must not move the base
-            for attempt in 1 2 3; do
-              if last=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-mutation.yml/runs" \
-                  -f branch="$GITHUB_REF_NAME" -f event=schedule -f status=success -f per_page=1 \
-                  --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"'); then
-                break
-              fi
-              if [ "$attempt" = 3 ]; then
-                echo "::error::Could not query the last successful scheduled run."
-                exit 1
-              fi
-              sleep 20
-            done
+            retry() { # stdout of the first successful attempt in $result
+              for attempt in 1 2 3; do
+                if result=$("$@"); then return 0; fi
+                if [ "$attempt" != 3 ]; then sleep 20; fi
+              done
+              return 1
+            }
+            if ! retry gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-mutation.yml/runs" \
+                -f branch="$GITHUB_REF_NAME" -f event=schedule -f status=success -f per_page=1 \
+                --jq '.workflow_runs[0] // empty | "\(.id) \(.head_sha)"'; then
+              echo "::error::Could not query the last successful scheduled run."
+              exit 1
+            fi
             # no such run yet: no arguments, the script then takes the last 24 hours
-            if [ -n "$last" ]; then
-              read -r id sha <<<"$last"
-              previous=$(mktemp -d)
-              gh run download "$id" --repo "$GITHUB_REPOSITORY" -n mutation-reports -D "$previous"
-              if [ ! -f "$previous/pending.txt" ]; then
-                echo "::error::The reports of run $id have no pending.txt."
+            if [ -n "$result" ]; then
+              read -r id sha <<<"$result"
+              args=(--last-green "$sha")
+              if ! retry gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" -f per_page=100 \
+                  --jq '[.artifacts[] | select(.name == "mutation-reports" and (.expired | not))] | length'; then
+                echo "::error::Could not list the artifacts of run $id."
                 exit 1
               fi
-              args=(--last-green "$sha" --pending "$previous/pending.txt")
+              if [ "$result" = 0 ]; then
+                echo "::warning::The reports of run $id are expired or gone, no classes carried over from it."
+              else
+                previous=$(mktemp -d)
+                download() {
+                  rm -rf "$previous"
+                  gh run download "$id" --repo "$GITHUB_REPOSITORY" -n mutation-reports -D "$previous"
+                }
+                if ! retry download; then
+                  echo "::error::Could not download the reports of run $id."
+                  exit 1
+                fi
+                if [ ! -f "$previous/pending.txt" ]; then
+                  echo "::error::The reports of run $id have no pending.txt."
+                  exit 1
+                fi
+                args+=(--pending "$previous/pending.txt")
+              fi
             fi
           fi
           # 45 of the job's 60 minutes: the rest is for setup, summary and artifact upload

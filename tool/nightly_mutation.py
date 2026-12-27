@@ -19,11 +19,13 @@ from pathlib import Path
 MAIN, TEST = "src/main/java/", "src/test/java/"
 OUT = Path("target/nightly-mutation")
 COLUMNS = ["KILLED", "SURVIVED", "NO_COVERAGE", "TIMED_OUT"]
-BROKEN = ["RUN_ERROR", "NOT_STARTED", "STARTED"]  # PIT did not get a result: a tool error
+BROKEN = ["NOT_STARTED", "STARTED"]  # PIT did not get a result: a tool error
+CRASHED = ["RUN_ERROR", "MEMORY_ERROR"]  # a mutant may kill its JVM; an error if all executed do
 MAX_LISTED = 100
 MAX_TESTS = 40  # more naming test classes than this: only the near ones
 CLASS_SECONDS = 600
-NOT_REACHED = "not finished (time budget), carried over"
+SCHEDULED = os.environ.get("GITHUB_EVENT_NAME") == "schedule"  # only its pending.txt is read
+NOT_REACHED = "not finished (time budget), " + ("carried over" if SCHEDULED else "not reached")
 CLASS_LIMIT = "cut off by the class limit"
 
 
@@ -146,6 +148,13 @@ def run_class(fqcn, deadline):
     if broken:
         print(log[-6000:])
         return f"TOOL ERROR: {broken} mutants without a result", mutations, True, used
+    executed = [m.get("status") for m in mutations if m.get("status") != "NO_COVERAGE"]
+    crashed = sum(status in CRASHED for status in executed)
+    if executed and not {"KILLED", "SURVIVED", "TIMED_OUT"} & set(executed):
+        print(log[-6000:])
+        return f"TOOL ERROR: no result for any of {len(executed)} executed mutants", mutations, True, used
+    if crashed:
+        print(f"::warning::{fqcn}: {crashed} mutants crashed (run or memory error)")
     if re.search(r"\bRan 0 tests\b", log):  # PIT's statistics: no test reaches any mutant
         return "NOT TESTED: no test executes it", mutations, False, used
     return None, mutations, False, used
@@ -189,7 +198,7 @@ def mutate(options, carried, deadline):
         return 1
 
     rows = ["| Class | Tests used/naming | Mutants | Killed | Survived | No coverage | Timed out "
-            "| Other | Seconds |", "|---|--:|--:|--:|--:|--:|--:|--:|--:|"]
+            "| Crashed | Other | Seconds |", "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
     listed, errors, untested, limited = [], [], [], []
     tested = unmutable = 0
     for fqcn in classes:
@@ -213,10 +222,11 @@ def mutate(options, carried, deadline):
             unmutable += 1
         elif not status:
             tested += 1
-        cells = [""] * 6
+        cells = [""] * 7
         if mutations:
             counts = [sum(m.get("status") == c for m in mutations) for c in COLUMNS]
-            cells = [len(mutations), *counts, len(mutations) - sum(counts)]
+            crashed = sum(m.get("status") in CRASHED for m in mutations)
+            cells = [len(mutations), *counts, crashed, len(mutations) - sum(counts) - crashed]
         label = f"{fqcn}: {status}" if status else fqcn
         rows.append(f"| {label} | " + " | ".join(map(str, [used, *cells, seconds])) + " |")
         for m in mutations:
@@ -227,7 +237,8 @@ def mutate(options, carried, deadline):
                               f"{m.findtext('mutator').rsplit('.', 1)[-1]}: {m.findtext('description')}")
 
     head.append(f"**{tested} classes tested, {len(untested) + len(limited)} not tested, "
-                f"{len(pending)} carried over to the next run, {len(errors)} in error** "
+                f"{len(pending)} {'carried over to the next run' if SCHEDULED else 'not reached'}, "
+                f"{len(errors)} in error** "
                 f"({unmutable} not mutable).")
     lines = head + [""] + rows
     if listed:
@@ -236,7 +247,7 @@ def mutate(options, carried, deadline):
             lines.append(f"\n... and {len(listed) - MAX_LISTED} more, see the HTML reports.")
     for kind, text, names in (("warning", "Not tested, no test", untested),
                               ("warning", "Not tested, over the class limit", limited),
-                              ("warning", "Carried over (time budget)", pending),
+                              ("warning", ("Carried over" if SCHEDULED else "Not reached") + " (time budget)", pending),
                               ("error", "Mutation tool errors", errors)):
         if names:
             print(f"::{kind}::{text}: {', '.join(names)}")
