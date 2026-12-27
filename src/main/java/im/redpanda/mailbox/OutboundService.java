@@ -1,6 +1,7 @@
 package im.redpanda.mailbox;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.CodedOutputStream;
 import im.redpanda.core.Command;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundAuth.AuthResult;
@@ -388,11 +389,41 @@ public class OutboundService {
 
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
     List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor);
+    // cut by length like by a smaller limit, so before next_cursor is taken
+    items = fitting(items, peer.maxFetchResponseBytes());
     // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never the
     // raw request cursor — echoing the stale high value would defeat the heal above).
     long nextCursor = items.isEmpty() ? cursor : items.get(items.size() - 1).getSequenceId();
     boolean overflow = mailboxStore.checkAndClearOverflow(ohId);
     sendFetchResponse(peer, Status.OK, nextCursor, items, overflow);
+  }
+
+  /**
+   * The first items that fit into a FetchResponse of at most {@code maxBytes}, at least one if
+   * there is one.
+   */
+  private static List<MailItem> fitting(List<MailItem> items, int maxBytes) {
+    if (maxBytes == Integer.MAX_VALUE || items.isEmpty()) {
+      return items;
+    }
+    // every other field at its longest
+    long size =
+        FetchResponse.newBuilder()
+            .setStatus(Status.OK)
+            .setServerTimeMs(Long.MAX_VALUE)
+            .setNextCursor(Long.MAX_VALUE)
+            .setMailboxOverflow(true)
+            .build()
+            .getSerializedSize();
+    int count = 0;
+    for (MailItem item : items) {
+      size += CodedOutputStream.computeMessageSize(FetchResponse.ITEMS_FIELD_NUMBER, item);
+      if (size > maxBytes && count > 0) {
+        break;
+      }
+      count++;
+    }
+    return items.subList(0, count);
   }
 
   public void handleRevoke(Peer peer, RevokeOhRequest req) {
