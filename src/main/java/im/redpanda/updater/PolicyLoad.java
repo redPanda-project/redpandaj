@@ -10,6 +10,7 @@ import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.policy.PolicySigning;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.identity.crypt.Utils;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.FrameTypeV24;
 import im.redpanda.transport.v24.HandshakeCodecV24;
@@ -20,8 +21,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.UnknownHostException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -30,6 +33,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -43,10 +47,17 @@ import java.util.concurrent.TimeoutException;
  *
  * <p>Confirmation: for {@link #CONFIRM_WINDOW} the tool connects anew with the baseline of the root
  * as its own policy and compares the {@code PolicyOffer} (or the {@code Alert}) of the node with
- * what it sent. That holds also if the handshake fails afterwards.
+ * what it sent. Both messages are plaintext that no handshake authenticates.
  *
- * <p>With {@code --fingerprint} the policy is sent only after the node has proven that identity.
- * Every connection has a deadline, and the handshake bounds what is read from it.
+ * <p>Without {@code --fingerprint} those bytes are all there is, and the output says that the
+ * answer is not authenticated. With it, a result counts only after a finished handshake with that
+ * node: its transcript covers the epoch the node holds. Without a suite in common with the baseline
+ * a second connection with the new policy as own provides that handshake. The bytes are compared on
+ * top; they tell two policies of one epoch apart only as far as nobody has altered them on the way.
+ *
+ * <p>With {@code --fingerprint} the policy is sent only after the node has proven that identity;
+ * without a suite in common under the new policy it has proven it on the connection before the one
+ * that delivers. Every connection has a deadline, and the handshake bounds what is read from it.
  */
 final class PolicyLoad {
 
@@ -82,6 +93,9 @@ final class PolicyLoad {
     /** The identity the node has proven; null if the handshake did not get that far. */
     private Fingerprint node;
 
+    /** The policy epoch of the node's hello, authenticated once {@link #node} is set. */
+    private long epoch;
+
     /** Whether the node answered that it has no suite in common. */
     private boolean alerted;
 
@@ -103,6 +117,9 @@ final class PolicyLoad {
   private final InetSocketAddress node;
   private final PolicySigning.PublicRoot root;
   private final Timing timing;
+
+  /** Whether the policy was written to a connection, so that a node may have it. */
+  private boolean sent;
 
   private PolicyLoad(
       SuiteRegistry registry,
@@ -168,6 +185,15 @@ final class PolicyLoad {
   }
 
   private int load(AppliedPolicy policy, AppliedPolicy baseline, Fingerprint expected) {
+    try {
+      return deliver(policy, baseline, expected);
+    } catch (RuntimeException e) {
+      // only the class: what an unexpected message quotes is unknown
+      return notConfirmed(e.getClass().getSimpleName());
+    }
+  }
+
+  private int deliver(AppliedPolicy policy, AppliedPolicy baseline, Fingerprint expected) {
     try (Answer first = connect(policy, true, expected, timing.handshake())) {
       if (!first.connected) {
         return notConfirmed(first.failure);
@@ -209,28 +235,32 @@ final class PolicyLoad {
           return wrongNode(answer.node);
         }
         last = answer.failure;
-        Optional<AppliedPolicy> held =
+        Optional<AppliedPolicy> shown =
             Optional.ofNullable(answer.policy)
                 .flatMap(bytes -> PolicySigning.view(registry, root, bytes));
-        if (held.isPresent()) {
-          if (Arrays.equals(held.get().signedPolicy(), policy.signedPolicy())) {
-            out.println("the node holds the policy of epoch " + policy.epoch());
-            if (answer.node != null) {
-              out.println("node fingerprint: " + hex(answer.node));
+        OptionalInt result = OptionalInt.empty();
+        if (expected == null) {
+          if (shown.isPresent()) {
+            result = judge(policy, shown.get(), shown.get().epoch(), answer.node, false);
+          }
+        } else if (answer.node != null) {
+          result = judge(policy, shown.orElse(null), answer.epoch, answer.node, true);
+        } else if (answer.alerted && shown.isPresent()) {
+          // no suite in common with the baseline: the node is asked again under the new policy
+          Duration rest = Duration.ofNanos(deadline - System.nanoTime());
+          try (Answer proof = connect(policy, true, expected, rest)) {
+            if (proof.node != null && !proof.node.equals(expected)) {
+              return wrongNode(proof.node);
             }
-            return DONE;
+            if (proof.node != null) {
+              result = judge(policy, shown.get(), proof.epoch, proof.node, true);
+            } else {
+              last = proof.failure;
+            }
           }
-          if (held.get().epoch() == policy.epoch()) {
-            err.println(
-                "error: the node holds another policy of epoch "
-                    + policy.epoch()
-                    + "; sign a new one with a higher epoch");
-            return SAME_EPOCH_OTHER_POLICY;
-          }
-          if (held.get().epoch() > policy.epoch()) {
-            err.println("error: the node holds a policy of the higher epoch " + held.get().epoch());
-            return HIGHER_EPOCH;
-          }
+        }
+        if (result.isPresent()) {
+          return result.getAsInt();
         }
       }
       if (deadline - System.nanoTime() <= CONFIRM_PAUSE.toNanos()) {
@@ -244,22 +274,78 @@ final class PolicyLoad {
       }
     }
     return notConfirmed(
-        "the node did not show this policy"
+        (expected == null
+                ? "the node did not show this policy"
+                : "no finished handshake with the node of --fingerprint showed this policy")
             + (delivery == null ? "" : "; delivery: " + delivery)
             + (last == null ? "" : "; last check: " + last));
   }
 
+  /**
+   * The exit code an answer of the node stands for; empty if it says nothing final yet.
+   *
+   * @param shown the policy the node has shown, signed by the root; null if none
+   * @param epoch the epoch the node holds: of its hello if authenticated, else of {@code shown}
+   * @param node the identity the answering side has proven; null if none
+   * @param authenticated whether this is a finished handshake with the node of --fingerprint
+   */
+  private OptionalInt judge(
+      AppliedPolicy policy,
+      AppliedPolicy shown,
+      long epoch,
+      Fingerprint node,
+      boolean authenticated) {
+    if (epoch > policy.epoch()) {
+      err.println("error: the node holds a policy of the higher epoch " + epoch);
+      return result(HIGHER_EPOCH, err, node, authenticated);
+    }
+    if (epoch != policy.epoch() || shown == null || shown.epoch() != epoch) {
+      return OptionalInt.empty();
+    }
+    if (Arrays.equals(shown.signedPolicy(), policy.signedPolicy())) {
+      out.println("the node holds the policy of epoch " + epoch);
+      return result(DONE, out, node, authenticated);
+    }
+    err.println(
+        "error: the node holds another policy of epoch "
+            + epoch
+            + "; sign a new one with a higher epoch");
+    return result(SAME_EPOCH_OTHER_POLICY, err, node, authenticated);
+  }
+
+  private static OptionalInt result(
+      int code, PrintStream to, Fingerprint node, boolean authenticated) {
+    if (node != null) {
+      to.println("node fingerprint: " + hex(node));
+    }
+    if (!authenticated) {
+      to.println(
+          "note: this answer is not authenticated: without --fingerprint, whatever answers at"
+              + " this address is believed");
+    }
+    return OptionalInt.of(code);
+  }
+
   private int notConfirmed(String why) {
-    err.println("error: not confirmed: " + why);
+    err.println("error: not confirmed: " + why + "; " + delivered());
     return NOT_CONFIRMED;
+  }
+
+  private String delivered() {
+    return sent ? "the policy may have been delivered" : "the policy was not sent";
   }
 
   private int identityUnknown(String why) {
     return notConfirmed("the identity of the node could not be checked: " + why);
   }
 
+  /** {@link #WRONG_NODE} says that nothing was sent; after a delivery it is not that. */
   private int wrongNode(Fingerprint found) {
-    err.println("error: not the node of --fingerprint, it is " + hex(found));
+    String why = "not the node of --fingerprint, it is " + hex(found);
+    if (sent) {
+      return notConfirmed(why);
+    }
+    err.println("error: " + why + "; " + delivered());
     return WRONG_NODE;
   }
 
@@ -303,7 +389,7 @@ final class PolicyLoad {
     return answer;
   }
 
-  private static void exchange(HandshakeV24 handshake, Answer answer, Fingerprint proveFirst)
+  private void exchange(HandshakeV24 handshake, Answer answer, Fingerprint proveFirst)
       throws IOException, HandshakeRejectedV24 {
     InputStream in = answer.socket.getInputStream();
     OutputStream wire = answer.socket.getOutputStream();
@@ -332,6 +418,7 @@ final class PolicyLoad {
       }
       if (handshake.established().isPresent()) {
         answer.node = handshake.established().get().peer().orElse(null);
+        answer.epoch = handshake.terms().peerEpoch();
         if (proveFirst != null) {
           if (!proveFirst.equals(answer.node)) {
             // nothing is sent to another node
@@ -356,7 +443,9 @@ final class PolicyLoad {
     return frame[0] == FrameTypeV24.POLICY_OFFER;
   }
 
-  private static void write(OutputStream wire, List<byte[]> frames) throws IOException {
+  private void write(OutputStream wire, List<byte[]> frames) throws IOException {
+    // before the write: what a failing one has sent is unknown
+    sent |= frames.stream().anyMatch(PolicyLoad::isPolicyOffer);
     for (byte[] frame : frames) {
       wire.write(frame);
     }
@@ -395,6 +484,7 @@ final class PolicyLoad {
         () -> SecureRandoms.randomBytes(HandshakeCodecV24.NONCE_LENGTH));
   }
 
+  /** An IP literal only: a name would be looked up before any deadline runs. */
   private static InetSocketAddress address(String value) throws Failure {
     int colon = value.lastIndexOf(':');
     if (colon > 0) {
@@ -404,14 +494,16 @@ final class PolicyLoad {
       }
       try {
         int port = Integer.parseInt(value.substring(colon + 1));
-        if (!host.isEmpty() && port > 0 && port <= 0xFFFF) {
-          return new InetSocketAddress(host, port);
+        if (Utils.isIpLiteral(host) && host.indexOf('%') < 0 && port > 0 && port <= 0xFFFF) {
+          // in brackets an invalid IPv6 literal is refused without a lookup
+          String literal = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
+          return new InetSocketAddress(InetAddress.getByName(literal), port);
         }
-      } catch (NumberFormatException e) {
+      } catch (NumberFormatException | UnknownHostException e) {
         // reported below
       }
     }
-    throw new Failure("--node is not <ip:port>");
+    throw new Failure("--node is not <ip:port> with an IP address; host names are not looked up");
   }
 
   private static Fingerprint fingerprint(String value) throws Failure {

@@ -84,15 +84,17 @@ public final class PolicyTool {
         --allow-signature-break  stop accepting a node signature set, also if a weaker one takes
                                  its place
       load hands a signed policy to a running node with protocol 24 and confirms it by reading
-      back the policy of that node. It needs no private key. Exit codes of load:
+      back the policy of that node. It needs no private key. --node takes an IP address, no name.
+      With --fingerprint, 0, 3 and 4 rest on a finished handshake with that node, which proves its
+      epoch. Without it the answer is not authenticated, and the output says so. Exit codes of load:
         0  the node holds exactly this policy
-        1  the policy or a file is not usable; nothing was sent
+        1  the policy, a file or a value is not usable; nothing was sent
         2  wrong call
         3  the node holds another policy of the same epoch
         4  the node holds a policy of a higher epoch
-        5  not confirmed: the node cannot be reached, does not answer as expected or does not hold
-           the policy after 10 seconds
-        6  the node is not the one of --fingerprint; it was not given the policy
+        5  not confirmed: the node cannot be reached, does not answer as expected or does not show
+           the policy within 10 seconds; the message says whether the policy may have been delivered
+        6  the node is not the one of --fingerprint; nothing was sent
       No private key is ever printed.""";
 
   private final SuiteRegistry registry;

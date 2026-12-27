@@ -218,7 +218,10 @@ public final class TestNodeLauncher {
     }
   }
 
-  /** {@code NODE_LINKS}, the policy epoch, the own bundle and the links of {@code probe}. */
+  /**
+   * {@code NODE_LINKS}, the policy epoch, the own bundle with its ONION suites and the links of
+   * {@code probe}.
+   */
   private static String linkStatus(ServerContext serverContext, LinkStatusProbe probe) {
     var bundle = Optional.ofNullable(serverContext.getOwnIdentity()).flatMap(i -> i.current());
     return "NODE_LINKS epoch="
@@ -227,6 +230,14 @@ public final class TestNodeLauncher {
         + bundle.map(b -> b.content().seq()).orElse(0L)
         + " own="
         + bundle.map(b -> HexFormat.of().formatHex(b.fingerprint().bytes())).orElse("none")
+        + " onion="
+        + bundle
+            .map(
+                b ->
+                    b.content().suites().stream()
+                        .map(Object::toString)
+                        .collect(Collectors.joining("+")))
+            .orElse("none")
         + " "
         + probe.describe();
   }

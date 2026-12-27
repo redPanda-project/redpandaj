@@ -15,9 +15,12 @@ import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.transport.v24.FrameReaderV24;
+import im.redpanda.transport.v24.FrameTypeV24;
+import im.redpanda.transport.v24.HandshakeCodecV24;
 import im.redpanda.transport.v24.HandshakeRejectedV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -25,11 +28,15 @@ import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -103,7 +110,8 @@ class PolicyLoadTest {
     assertThat(node.service.signedPolicy()).isEqualTo(next);
     assertThat(text(out))
         .contains("the node holds the policy of epoch 2")
-        .contains("node fingerprint: " + node.fingerprint());
+        .contains("node fingerprint: " + node.fingerprint())
+        .contains("not authenticated");
   }
 
   @Test
@@ -288,6 +296,175 @@ class PolicyLoadTest {
     assertThat(text(err)).contains("PolicyTool load").contains("4  the node holds");
   }
 
+  @Test
+  void aMachineInTheMiddleCannotConfirmWhatTheNodeNeverGot() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    byte[] next = policies.signed(2, H2_FIRST);
+
+    int code = load(next, root, inTheMiddle(node, next), "--fingerprint", node.fingerprint());
+
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.NOT_CONFIRMED);
+    assertThat(text(out)).isEmpty();
+    assertThat(text(err)).contains("may have been delivered");
+    node.awaitIdle();
+    assertThat(node.offered.get()).isZero();
+    assertThat(node.service.current().epoch()).isEqualTo(1);
+  }
+
+  @Test
+  void aMachineInTheMiddleCannotClaimAHigherEpochForTheNode() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    byte[] higher = policies.signed(3, H2_FIRST);
+
+    int code =
+        load(
+            policies.signed(2, H2_FIRST),
+            root,
+            inTheMiddle(node, higher),
+            "--fingerprint",
+            node.fingerprint());
+
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.NOT_CONFIRMED);
+  }
+
+  @Test
+  void withoutAFingerprintTheOutputSaysThatTheAnswerIsNotAuthenticated() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    byte[] next = policies.signed(2, H2_FIRST);
+
+    int code = load(next, root, inTheMiddle(node, next));
+
+    assertThat(code).as(text(err)).isZero();
+    assertThat(text(out)).contains("not authenticated");
+  }
+
+  @Test
+  void anotherNodeAtTheConfirmationIsNotBelieved() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    Node other = node(BOTH);
+    byte[] next = policies.signed(2, H2_FIRST);
+    other.service.accept(next);
+    AtomicInteger count = new AtomicInteger();
+    Listener front =
+        new Listener(
+            (socket, listening) -> forward(socket, count.incrementAndGet() == 1 ? node : other));
+    open.add(front);
+
+    int code = load(next, root, front.address(), "--fingerprint", node.fingerprint());
+
+    // not 6: the policy has gone to the node of the fingerprint before
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.NOT_CONFIRMED);
+    assertThat(text(err))
+        .contains(other.fingerprint())
+        .contains("may have been delivered")
+        .doesNotContain("was not sent");
+  }
+
+  @Test
+  void theNodeOfTheFingerprintWithAHigherOrAnotherPolicySaysSo() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    node.service.accept(policies.signed(3, H2_FIRST));
+
+    assertThat(load(policies.signed(2), root, node.address(), "--fingerprint", node.fingerprint()))
+        .isEqualTo(PolicyLoad.HIGHER_EPOCH);
+    assertThat(
+            load(
+                policies.signed(3, BOTH),
+                root,
+                node.address(),
+                "--fingerprint",
+                node.fingerprint()))
+        .isEqualTo(PolicyLoad.SAME_EPOCH_OTHER_POLICY);
+    assertThat(text(err)).doesNotContain("not authenticated");
+  }
+
+  @Test
+  void anUnexpectedErrorAfterTheDeliveryIsNotReportedAsNothingSent() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    Clock broken =
+        new Clock() {
+          @Override
+          public ZoneId getZone() {
+            return ZoneOffset.UTC;
+          }
+
+          @Override
+          public Clock withZone(ZoneId zone) {
+            return this;
+          }
+
+          @Override
+          public Instant instant() {
+            throw new IllegalStateException("broken");
+          }
+        };
+    Path file = directory.resolve("policy.bin");
+    Files.write(file, policies.signed(2, H2_FIRST));
+
+    int code =
+        PolicyTool.run(
+            new String[] {
+              "load",
+              "--policy",
+              file.toString(),
+              "--root",
+              root.toString(),
+              "--node",
+              node.address()
+            },
+            registry,
+            stream(out),
+            stream(err),
+            broken);
+
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.NOT_CONFIRMED);
+    assertThat(text(err)).contains("may have been delivered");
+  }
+
+  @Test
+  void aPolicyBelowTheMinimumEpochOfTheRootIsRefused() throws Exception {
+    Path root = root(BOTH);
+    Files.writeString(
+        root, Files.readString(root).replace("\"minPolicyEpoch\":1", "\"minPolicyEpoch\":3"));
+    Node node = node(BOTH);
+
+    int code = load(policies.signed(2), root, node.address());
+
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.REFUSED);
+    assertThat(text(err)).contains("minPolicyEpoch");
+    assertThat(node.connections.get()).isZero();
+  }
+
+  @Test
+  void aPolicyWithoutAUsableLinkSuiteIsRefused() throws Exception {
+    Path root = root(BOTH);
+    Node node = node(BOTH);
+    byte[] none = policies.signed(2, rules(SuiteState.FORBIDDEN, SuiteState.FORBIDDEN));
+
+    int code = load(none, root, node.address());
+
+    assertThat(code).as(text(err)).isEqualTo(PolicyLoad.REFUSED);
+    assertThat(text(err)).contains("no link suite");
+    assertThat(node.connections.get()).isZero();
+  }
+
+  @Test
+  void onlyAnIpAddressIsTakenAsTheNode() throws Exception {
+    Path root = root(BOTH);
+    byte[] next = policies.signed(2);
+
+    for (String name : List.of("localhost:1", "node.example.org:1", "[cafe::zz]:1", "1:2:1")) {
+      assertThat(load(next, root, name)).as(name).isEqualTo(PolicyLoad.REFUSED);
+      assertThat(text(err)).contains("IP address");
+    }
+  }
+
   private int load(byte[] policy, Path root, String address, Object... more) throws IOException {
     Path file = directory.resolve("policy.bin");
     Files.write(file, policy);
@@ -368,6 +545,71 @@ class PolicyLoadTest {
     return listener.address();
   }
 
+  /**
+   * Passes the first connection on to the node without the {@code PolicyOffer} of the tool and
+   * answers every further one itself with an {@code Alert} that carries {@code claimed}.
+   */
+  private String inTheMiddle(Node node, byte[] claimed) throws IOException {
+    AtomicInteger count = new AtomicInteger();
+    Listener listener =
+        new Listener(
+            (socket, listening) -> {
+              if (count.incrementAndGet() == 1) {
+                forward(socket, node);
+                return;
+              }
+              try {
+                readFrame(new DataInputStream(socket.getInputStream()));
+                socket
+                    .getOutputStream()
+                    .write(
+                        HandshakeCodecV24.frame(
+                            FrameTypeV24.ALERT,
+                            HandshakeCodecV24.encodeAlert(
+                                HandshakeCodecV24.ALERT_NO_COMMON_SUITE, claimed)));
+                socket.getInputStream().readAllBytes();
+              } catch (IOException e) {
+                // the tool is gone
+              }
+            });
+    open.add(listener);
+    return listener.address();
+  }
+
+  /** Passes a connection on to the node, all but a {@code PolicyOffer} of the client. */
+  private static void forward(Socket client, Node node) {
+    try (Socket real = new Socket("127.0.0.1", node.port())) {
+      Listener.daemon(
+          () -> {
+            try {
+              real.getInputStream().transferTo(client.getOutputStream());
+            } catch (IOException e) {
+              // one of the two is closed
+            }
+          });
+      DataInputStream in = new DataInputStream(client.getInputStream());
+      while (true) {
+        byte[] frame = readFrame(in);
+        if (frame[0] != FrameTypeV24.POLICY_OFFER) {
+          real.getOutputStream().write(frame);
+        }
+      }
+    } catch (IOException e) {
+      // the tool is gone
+    }
+  }
+
+  /** One frame as it is on the wire: type, length, body. */
+  private static byte[] readFrame(DataInputStream in) throws IOException {
+    byte type = in.readByte();
+    int length = in.readInt();
+    return ByteBuffer.allocate(5 + length)
+        .put(type)
+        .putInt(length)
+        .put(in.readNBytes(length))
+        .array();
+  }
+
   private static final class Listener implements AutoCloseable {
     private final ServerSocket server;
     private final List<Socket> sockets = new CopyOnWriteArrayList<>();
@@ -438,6 +680,10 @@ class PolicyLoadTest {
 
     String address() {
       return listener.address();
+    }
+
+    int port() {
+      return listener.server.getLocalPort();
     }
 
     String fingerprint() {
