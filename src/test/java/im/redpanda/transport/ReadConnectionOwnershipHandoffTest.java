@@ -195,6 +195,7 @@ class ReadConnectionOwnershipHandoffTest {
 
     assertThat(read).isGreaterThan(0);
     assertThat(peer.isConnected()).isFalse();
+    assertThat(peerSide.isOpen()).isFalse();
     assertThat(peer.readBuffer)
         .as("after a mid-parse disconnect nothing may be left in the field")
         .isNull();
@@ -203,6 +204,57 @@ class ReadConnectionOwnershipHandoffTest {
     assertThat(reBorrowed).isSameAs(preBorrowed);
     assertThat(reBorrowed.position()).isZero();
     ByteBufferPool.returnObject(reBorrowed);
+  }
+
+  /**
+   * A connection swapped in while the commands of a read are handled is not affected by an unknown
+   * command further back in that read, and gets none of its remaining bytes.
+   */
+  @Test
+  void unknownCommandLeavesConnectionSwappedInDuringDispatchAlone() throws Exception {
+    Runnable[] onPong = new Runnable[1];
+    Peer peer =
+        connect(
+            new Peer("127.0.0.1", 0, new NodeId()) {
+              @Override
+              public void setLastPongReceived(long lastPongReceived) {
+                super.setLastPongReceived(lastPongReceived);
+                Runnable action = onPong[0];
+                if (action != null) {
+                  onPong[0] = null;
+                  action.run();
+                }
+              }
+            });
+    PeerChiperStreams freshStreams = newStreams();
+    ByteBuffer freshReadBuffer = ByteBufferPool.borrowObject(1024);
+    try (SocketChannel fresh = SocketChannel.open()) {
+      PeerInHandshake handshake =
+          new PeerInHandshake("127.0.0.1", fresh) {
+            @Override
+            public PeerChiperStreams getPeerChiperStreams() {
+              return freshStreams;
+            }
+          };
+      handshake.lightClient = true;
+      onPong[0] =
+          () -> {
+            peer.setupConnectionForPeer(handshake);
+            peer.readBuffer = freshReadBuffer;
+          };
+      sendEncrypted(peer, new byte[] {Command.PONG, 0, Command.PONG});
+
+      newUnstartedReaderThread().readConnection(peer);
+
+      assertThat(onPong[0]).as("the swap has run").isNull();
+      assertThat(peerSide.isOpen()).isFalse();
+      assertThat(peer.isConnected()).isTrue();
+      assertThat(fresh.isOpen()).isTrue();
+      assertThat(peer.readBuffer).isSameAs(freshReadBuffer);
+      assertThat(freshReadBuffer.position()).isZero();
+
+      peer.disconnect("test cleanup");
+    }
   }
 
   /**

@@ -535,7 +535,7 @@ public class ConnectionReaderThread implements Runnable {
       // handlers take the lock themselves (writeBuffer replies) or call disconnect(); holding
       // the lock across it would risk deadlocks and starve the outbound path. The claimed
       // buffer is exclusively ours, so no lock is needed for it.
-      inboundProcessor.loopCommands(peer, claimedReadBuffer, true);
+      inboundProcessor.loopCommands(peer, claimedReadBuffer, true, channel);
     } finally {
       lastDispatchNanos = System.nanoTime() - dispatchStartNanos;
       // Return or restore the claimed buffer under the lock (pairs with the claim above and

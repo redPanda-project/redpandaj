@@ -11,6 +11,7 @@ import im.redpanda.updater.ApkUpdateHandler;
 import im.redpanda.updater.JarUpdateHandler;
 import im.redpanda.updater.UpdateV2Handler;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -205,6 +206,16 @@ public class InboundCommandProcessor {
    *     pool's next borrower sees.
    */
   public void loopCommands(Peer peer, ByteBuffer readBuffer, boolean callerOwnsBuffer) {
+    loopCommands(peer, readBuffer, callerOwnsBuffer, null);
+  }
+
+  /**
+   * @param readFrom the channel the bytes in {@code readBuffer} were read from, or {@code null} if
+   *     there is none. A protocol desync then closes only that connection, not one swapped in
+   *     since.
+   */
+  void loopCommands(
+      Peer peer, ByteBuffer readBuffer, boolean callerOwnsBuffer, SocketChannel readFrom) {
     readBuffer.flip();
 
     int parsedBytesLocally = -1;
@@ -217,7 +228,7 @@ public class InboundCommandProcessor {
         int newPosition = readBuffer.position();
         byte b = readBuffer.get();
         Log.put("command: " + b + " " + readBuffer, 200);
-        parsedBytesLocally = parseCommand(b, readBuffer, peer);
+        parsedBytesLocally = parseCommand(b, readBuffer, peer, readFrom);
         if (!peer.isConnected()) {
           return;
         }
@@ -240,6 +251,10 @@ public class InboundCommandProcessor {
    *     disconnected
    */
   public int parseCommand(byte command, ByteBuffer readBuffer, Peer peer) {
+    return parseCommand(command, readBuffer, peer, null);
+  }
+
+  private int parseCommand(byte command, ByteBuffer readBuffer, Peer peer, SocketChannel readFrom) {
     // Framed commands get their [len:4][payload] read here, before the handler runs, so a handler
     // never sees a partial frame: readMessage() resets the buffer and we report 0 consumed bytes
     // until the whole payload has arrived. Bare commands read whatever they need straight off the
@@ -273,15 +288,20 @@ public class InboundCommandProcessor {
       // mid-stream, and previously this only threw a RuntimeException that got logged while the
       // peer stayed connected and kept re-hitting the same desynced byte on every subsequent read.
       // Disconnect like a PeerProtocolException does so the peer reconnects and re-runs the
-      // handshake, which resyncs the stream. loopCommands() sees the peer is no longer connected
-      // and stops without touching the (already returned) buffer.
+      // handshake, which resyncs the stream. loopCommands() stops here: either the peer is no
+      // longer connected, or a connection was swapped in meanwhile and the 0 below ends the loop.
       logger.warn(
           "protocol desync: unknown command {} from peer (last cmd {}, lightClient {}),"
               + " disconnecting",
           command,
           peer.lastCommand,
           peer.isLightClient());
-      peer.disconnect("unknown command " + command);
+      String reason = "unknown command " + command;
+      if (readFrom == null) {
+        peer.disconnect(reason);
+      } else {
+        peer.disconnectIfCurrent(readFrom, reason);
+      }
       return 0;
     }
   }
