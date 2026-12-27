@@ -184,6 +184,15 @@ final class LinksV24 {
 
   /** The links of a node, with its policy, bundles and identity. */
   static LinksV24 of(ServerContext serverContext, ConnectionHandler connectionHandler) {
+    return of(serverContext, connectionHandler, Config.standard(), System::nanoTime);
+  }
+
+  /** As {@link #of(ServerContext, ConnectionHandler)}, with the clock and the timer of a test. */
+  static LinksV24 of(
+      ServerContext serverContext,
+      ConnectionHandler connectionHandler,
+      Config config,
+      LongSupplier nanoClock) {
     if (serverContext.getNodePolicy() == null) {
       logger.error(
           "protocol 24 is on without a crypto policy: the node neither dials nor accepts links");
@@ -197,8 +206,8 @@ final class LinksV24 {
         () ->
             Optional.ofNullable(serverContext.getOwnIdentity())
                 .flatMap(identity -> identity.speaker()),
-        Config.standard(),
-        System::nanoTime);
+        config,
+        nanoClock);
   }
 
   private PolicyExchangeV24 policyExchangeOf(ServerContext context) {

@@ -22,6 +22,7 @@ import im.redpanda.transport.v24.EstablishedV24;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -36,9 +37,15 @@ final class LightClientV24 implements AutoCloseable {
 
   LightClientV24(LinkTestNodes nodes, LinkTestNodes.Node node, NodeId mailbox)
       throws IOException, GeneralSecurityException {
+    this(nodes, node, mailbox, 1);
+  }
+
+  /** As a client whose hello names this policy epoch. */
+  LightClientV24(LinkTestNodes nodes, LinkTestNodes.Node node, NodeId mailbox, long epoch)
+      throws IOException, GeneralSecurityException {
     this.mailbox = mailbox;
     raw = new LinkTestNodes.RawClient(node.port);
-    session = nodes.lightClient(raw, List.of(CommandV24.PING.type()));
+    session = nodes.lightClient(raw, List.of(CommandV24.PING.type()), false, epoch);
   }
 
   OhId ohId() {
@@ -64,6 +71,36 @@ final class LightClientV24 implements AutoCloseable {
         return received.body();
       }
     }
+  }
+
+  /** The next frame of any kind, with its reply already sent. */
+  EstablishedV24.Received receive() throws IOException, GeneralSecurityException {
+    EstablishedV24.Received received =
+        session.receive(raw.next(session::accepts, session.minimumLength()));
+    for (byte[] reply : received.reply()) {
+      raw.send(reply);
+    }
+    return received;
+  }
+
+  /**
+   * The types of the commands that arrive before the PONG of a PING sent now: all the node had to
+   * send after what this client has sent so far.
+   */
+  List<Byte> commandsUntilPong() throws IOException, GeneralSecurityException {
+    List<Byte> types = new ArrayList<>();
+    // twice: what the node queues for a command goes out after the PONG of a PING read with it
+    for (int round = 0; round < 2; round++) {
+      send(CommandV24.PING, new byte[0]);
+      for (EstablishedV24.Received received = receive();
+          received.kind() != EstablishedV24.Kind.PONG;
+          received = receive()) {
+        if (received.kind() == EstablishedV24.Kind.COMMAND) {
+          types.add(received.type());
+        }
+      }
+    }
+    return types;
   }
 
   Status register() throws IOException, GeneralSecurityException {

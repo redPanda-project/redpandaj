@@ -508,7 +508,12 @@ final class LinkV24 implements HalfOpenConnection {
   private List<byte[]> handshakeFrame(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
     boolean appliedBefore = handshake.appliedPolicy();
     try {
-      return handshake.receive(frame);
+      List<byte[]> send = handshake.receive(frame);
+      if (dialer && frame.type() == FrameTypeV24.ALERT) {
+        // the node's policy has been answered with the own one: what follows is its refusal
+        flightSent = true;
+      }
+      return send;
     } finally {
       if (dialer && !appliedBefore && handshake.appliedPolicy()) {
         takeBackDialAttempt();

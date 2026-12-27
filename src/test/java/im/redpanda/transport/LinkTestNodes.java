@@ -88,6 +88,9 @@ final class LinkTestNodes implements AutoCloseable {
     /** Instead of the test environment and identity: the links as the node builds them. */
     Consumer<ServerContext> production;
 
+    /** With {@link #production}: the clock of the test and no timer. */
+    boolean manualClock;
+
     Supplier<byte[]> nonces = () -> SecureRandoms.randomBytes(32);
 
     /** The per-source limit of the node's handler; wide open unless a test needs it. */
@@ -139,7 +142,14 @@ final class LinkTestNodes implements AutoCloseable {
       if (protocol24 && settings.production != null) {
         settings.production.accept(context);
         speaker = context.getOwnIdentity().speaker().orElseThrow();
-        links = LinksV24.of(context, handler);
+        links =
+            settings.manualClock
+                ? LinksV24.of(
+                    context,
+                    handler,
+                    new LinksV24.Config(2, 4, 2, 256 * 1024, 0, 1_000, 65_000),
+                    () -> System.nanoTime() + offset.get())
+                : LinksV24.of(context, handler);
         handler.setLinksV24(links);
       } else if (protocol24) {
         if (settings.identity != null) {
@@ -433,9 +443,15 @@ final class LinkTestNodes implements AutoCloseable {
    */
   EstablishedV24 lightClient(RawClient client, List<Byte> traffic, boolean inPieces)
       throws IOException, GeneralSecurityException {
+    return lightClient(client, traffic, inPieces, 1);
+  }
+
+  /** As above, with the policy epoch the client's hello names. */
+  EstablishedV24 lightClient(RawClient client, List<Byte> traffic, boolean inPieces, long epoch)
+      throws IOException, GeneralSecurityException {
     HandshakeV24 handshake =
         HandshakeV24.lightClient(
-            TestEnvironments.environment(speakers.verifier(), () -> new byte[32], () -> {}, L_H1));
+            TestEnvironments.environmentAt(epoch, speakers.verifier(), () -> new byte[32], L_H1));
     for (byte[] frame : handshake.start()) {
       if (inPieces) {
         for (byte one : frame) {

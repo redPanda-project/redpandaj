@@ -99,6 +99,16 @@ final class PolicyExchangeV24 {
       this.terms = terms;
       this.peerEpoch = terms.peerEpoch();
     }
+
+    /** The highest epoch the other side has named. */
+    synchronized long peerEpoch() {
+      return peerEpoch;
+    }
+
+    /** Whether the link takes services. */
+    synchronized boolean isAttached() {
+      return attached;
+    }
   }
 
   /** The last change of the policy. */
