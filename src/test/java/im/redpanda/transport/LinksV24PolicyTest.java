@@ -92,7 +92,10 @@ class LinksV24PolicyTest {
             context.setNodePolicy(TestNodePolicies.of(service));
             context.setOwnIdentity(own.identity());
           };
+      settings.manualClock = true;
       node = nodes.node(settings);
+      // past the time after a start, in which a refused dial is not counted
+      nodes.advance(PolicyExchangeV24.GRACE);
     }
   }
 

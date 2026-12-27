@@ -5,6 +5,7 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.PolicyResult;
 import im.redpanda.crypto.suite.HandshakeLimits;
@@ -113,6 +114,9 @@ final class LinksV24 {
 
   private final ServicePeersV24 servicePeers;
 
+  /** Null without a crypto policy. */
+  private final PolicyExchangeV24 policyExchange;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -172,6 +176,10 @@ final class LinksV24 {
     this.ownWorkers = pool(config.ownWorkers(), "link24-own-");
     this.clientWorkers = pool(config.clientWorkers(), "link24-client-");
     this.servicePeers = new ServicePeersV24(serverContext, this);
+    this.policyExchange = policyExchangeOf(serverContext);
+    if (policyExchange != null) {
+      policyExchange.start();
+    }
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -183,6 +191,15 @@ final class LinksV24 {
 
   /** The links of a node, with its policy, bundles and identity. */
   static LinksV24 of(ServerContext serverContext, ConnectionHandler connectionHandler) {
+    return of(serverContext, connectionHandler, Config.standard(), System::nanoTime);
+  }
+
+  /** As {@link #of(ServerContext, ConnectionHandler)}, with the clock and the timer of a test. */
+  static LinksV24 of(
+      ServerContext serverContext,
+      ConnectionHandler connectionHandler,
+      Config config,
+      LongSupplier nanoClock) {
     if (serverContext.getNodePolicy() == null) {
       logger.error(
           "protocol 24 is on without a crypto policy: the node neither dials nor accepts links");
@@ -196,8 +213,24 @@ final class LinksV24 {
         () ->
             Optional.ofNullable(serverContext.getOwnIdentity())
                 .flatMap(identity -> identity.speaker()),
-        Config.standard(),
-        System::nanoTime);
+        config,
+        nanoClock);
+  }
+
+  private PolicyExchangeV24 policyExchangeOf(ServerContext context) {
+    NodePolicy policy = context.getNodePolicy();
+    BundleVerifier bundles = context.getBundleVerifier();
+    if (policy == null || bundles == null) {
+      return null;
+    }
+    return new PolicyExchangeV24(
+        this,
+        policy,
+        bundles,
+        () -> {
+          OwnIdentity identity = context.getOwnIdentity();
+          return identity != null && identity.isPublishedForCurrentPolicy();
+        });
   }
 
   private static Supplier<Optional<HandshakeV24.Environment>> environmentOf(
@@ -468,7 +501,10 @@ final class LinksV24 {
     }
   }
 
-  /** One round of the timer: the handshake deadline and the liveness of every link. */
+  /**
+   * One round of the timer: the handshake deadline and the liveness of every link, and what the
+   * exchange of the crypto policy has due.
+   */
   void tick() {
     long now = nanoClock.getAsLong();
     for (LinkV24 link : links) {
@@ -479,6 +515,13 @@ final class LinksV24 {
       } catch (Throwable e) {
         // the timer must go on for the other links; a task that throws is never run again
         logger.warn("protocol 24 timer failed for a link", e);
+      }
+    }
+    if (policyExchange != null) {
+      try {
+        policyExchange.tick(now);
+      } catch (Throwable e) {
+        logger.warn("protocol 24 timer failed for the crypto policy", e);
       }
     }
   }
@@ -535,7 +578,11 @@ final class LinksV24 {
     if (current == null) {
       synchronized (this) {
         if (commands == null) {
-          commands = new CommandDispatcherV24(serverContext);
+          CommandDispatcherV24 built = new CommandDispatcherV24(serverContext);
+          if (policyExchange != null) {
+            policyExchange.register(built);
+          }
+          commands = built;
         }
         current = commands;
       }
@@ -546,6 +593,38 @@ final class LinksV24 {
   /** The link has shown that the other side takes services. */
   void attach(LinkV24 link) {
     servicePeers.attach(link);
+    if (policyExchange != null && !link.isDuplicate()) {
+      policyExchange.attached(link);
+    }
+  }
+
+  /** Whether a dial refused for bundle, suite or policy does not count as failed now. */
+  boolean inPolicyGrace() {
+    return policyExchange != null && policyExchange.inGrace();
+  }
+
+  /** Null without a crypto policy. */
+  PolicyExchangeV24 policyExchange() {
+    return policyExchange;
+  }
+
+  /**
+   * The other side delivered a policy that is at fault: the link is closed, the source of an
+   * accepted one pays for it, and a dialled one counts as a failed dial. Held in memory only.
+   */
+  void penalizePolicy(LinkV24 link) {
+    if (link.isDialer()) {
+      // such a link does not keep its address in the list
+      link.markAtFault();
+      OutboundHandler.countFailedDial(link.dialedPeer(), link.dialAttempts(), nanoTime());
+    } else {
+      failedHandshake(link);
+    }
+    link.close("delivered a policy that is at fault");
+    if (link.isDialer()) {
+      // the link may have ended before the fault was found
+      link.dialedPeer().forgetLinkedV24();
+    }
   }
 
   ServicePeersV24 servicePeers() {

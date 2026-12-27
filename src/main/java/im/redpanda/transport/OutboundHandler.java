@@ -87,6 +87,22 @@ public class OutboundHandler extends Thread {
     }
   }
 
+  /**
+   * Counts a dial as failed although it had connected, and so cleared the counter of the peer. In
+   * memory only: the known node is not touched.
+   *
+   * @param attempts what the counter stood at when the dial succeeded
+   */
+  static void countFailedDial(Peer peer, int attempts, long now) {
+    peer.getWriteBufferLock().lock();
+    try {
+      peer.retries = Math.max(peer.retries, Math.max(1, attempts));
+      peer.foundAtFaultV24(peer.retries, now);
+    } finally {
+      peer.getWriteBufferLock().unlock();
+    }
+  }
+
   static boolean connectTo(ServerContext serverContext, final Peer peer) {
 
     // null with the protocol 24 switch off
@@ -109,6 +125,14 @@ public class OutboundHandler extends Thread {
       if (byKademliaId != null) {
         peer.retries = byKademliaId.incrRetry(peer.getIp(), peer.getPort());
         // todo if retries to high disconnect?
+      }
+      // the known node's count starts anew with every dial that connects, also one that was at
+      // fault afterwards
+      if (links != null) {
+        peer.fadeFaultsV24(links.nanoTime());
+      }
+      if (peer.faultAttempts > 0) {
+        peer.retries = Math.max(peer.retries, peer.faultAttempts + 1);
       }
     } catch (RuntimeException | Error e) {
       // the retry count is only bookkeeping; the dial itself must still happen

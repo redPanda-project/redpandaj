@@ -203,6 +203,9 @@ public final class HandshakeV24 {
 
   private boolean policyReceived;
 
+  /** The suites of the other side's hello. */
+  private List<Integer> peerSuites = List.of();
+
   /** Whether an answer of the other side left a newer policy in force than the held one. */
   private boolean appliedPolicy;
 
@@ -403,6 +406,25 @@ public final class HandshakeV24 {
   }
 
   /**
+   * What the two sides of a finished handshake agreed on, to be judged again under a later policy.
+   *
+   * @throws IllegalStateException before the handshake is done
+   */
+  public LinkTermsV24 terms() {
+    if (state != State.DONE) {
+      throw new IllegalStateException("the handshake is not done");
+    }
+    return new LinkTermsV24(
+        environment.registry,
+        negotiator,
+        suite,
+        peerBundle,
+        peerEpoch,
+        held.view().epoch(),
+        peerSuites);
+  }
+
+  /**
    * Why the handshake failed; empty if it has not, or was given up by {@link #abort}. {@link
    * HandshakeFailureV24#INTERNAL_ERROR} stands for an unchecked exception that came out of {@link
    * #start} or {@link #receive}.
@@ -478,6 +500,7 @@ public final class HandshakeV24 {
     HandshakeCodecV24.Offer received = HandshakeCodecV24.decodeClientHello(body);
     peerEpoch = received.policyEpoch();
     peerIsLightClient = received.lightClient();
+    peerSuites = received.suites();
     Optional<NegotiatedSuite> selected = select(received.suites());
     if (selected.isEmpty()) {
       send.add(
@@ -593,6 +616,7 @@ public final class HandshakeV24 {
     transcript.append(FrameTypeV24.SERVER_HELLO, body);
     deriveHandshakeKeys(secret);
     peerEpoch = answer.policyEpoch();
+    peerSuites = answer.suites();
     offerPolicyIfNewer(send);
     state = State.WAIT_IDENTITY;
   }

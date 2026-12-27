@@ -177,6 +177,15 @@ final class LinkV24 implements HalfOpenConnection {
 
   private volatile Fingerprint peerFingerprint;
 
+  /** What the exchange of the crypto policy knows of this link; set with the handshake done. */
+  private volatile PolicyExchangeV24.State policyState;
+
+  /** Whether this dialer has shown the other side all it judges: identity or suite refusal. */
+  private volatile boolean flightSent;
+
+  /** The attempts counted for the peer when its dial succeeded, that one included. */
+  private volatile int dialAttempts;
+
   /**
    * The node this link is in {@link NodeLinksV24} with: a dialled link from its reservation on, an
    * accepted one once established. Null for a light client.
@@ -206,6 +215,9 @@ final class LinkV24 implements HalfOpenConnection {
   private final AtomicLong pingsSkipped = new AtomicLong();
   private final AtomicBoolean pingQueued = new AtomicBoolean();
   private final AtomicBoolean attemptTakenBack = new AtomicBoolean();
+
+  /** Set for a dialled link closed because the other side is at fault. */
+  private volatile boolean atFault;
 
   /** A link this node dials for {@code peer}. */
   LinkV24(LinksV24 links, SocketChannel channel, Peer peer, String ip, int port) {
@@ -282,6 +294,7 @@ final class LinkV24 implements HalfOpenConnection {
         flush(selected);
       }
     } catch (IOException e) {
+      sparedIfRefused();
       close("I/O error: " + e.getMessage());
     } catch (CancelledKeyException e) {
       close("selection key cancelled");
@@ -301,6 +314,7 @@ final class LinkV24 implements HalfOpenConnection {
     ByteBuffer buffer = ByteBuffer.allocate(READ_CHUNK);
     int read = channel.read(buffer);
     if (read < 0) {
+      sparedIfRefused();
       close("closed by the other side");
       return;
     }
@@ -537,7 +551,12 @@ final class LinkV24 implements HalfOpenConnection {
   private List<byte[]> handshakeFrame(FrameReaderV24.Frame frame) throws HandshakeRejectedV24 {
     boolean appliedBefore = handshake.appliedPolicy();
     try {
-      return handshake.receive(frame);
+      List<byte[]> send = handshake.receive(frame);
+      if (dialer && frame.type() == FrameTypeV24.ALERT) {
+        // the node's policy has been answered with the own one: what follows is its refusal
+        flightSent = true;
+      }
+      return send;
     } finally {
       if (dialer && !appliedBefore && handshake.appliedPolicy()) {
         takeBackDialAttempt();
@@ -553,6 +572,7 @@ final class LinkV24 implements HalfOpenConnection {
     }
     established = result;
     tagLength = result.minimumLength();
+    policyState = new PolicyExchangeV24.State(handshake.terms());
     handshake = null;
     if (dialer) {
       if (!reserve(result.peer().orElseThrow())) {
@@ -560,6 +580,7 @@ final class LinkV24 implements HalfOpenConnection {
         return;
       }
       // the other side has not judged this one yet: traffic() establishes the link
+      flightSent = true;
       send.forEach(this::write);
       // the answer is due at once, also from a node that had nothing to send of its own
       write(established.seal(FrameTypeV24.PING, new byte[0]));
@@ -673,6 +694,7 @@ final class LinkV24 implements HalfOpenConnection {
       if (peer.linkV24 != this) {
         return;
       }
+      dialAttempts = peer.retries;
       peer.retries = 0;
       peer.isConnecting = false;
       peer.setLastPongReceived(System.currentTimeMillis());
@@ -891,7 +913,35 @@ final class LinkV24 implements HalfOpenConnection {
     if (rejection.failure() == HandshakeFailureV24.PIN_MISMATCH) {
       links.reportPinMismatch(ip, port, pin, rejection.found());
     }
+    if (dialer && refusedByPolicy(rejection.failure())) {
+      spare();
+    }
     close(rejection.failure().name());
+  }
+
+  /** What a change of the policy can cause between two honest nodes. */
+  private static boolean refusedByPolicy(HandshakeFailureV24 failure) {
+    return failure == HandshakeFailureV24.NO_COMMON_SUITE
+        || failure == HandshakeFailureV24.SUITE_NOT_ACCEPTED
+        || failure == HandshakeFailureV24.BUNDLE_UNACCEPTABLE
+        || failure == HandshakeFailureV24.REF_OUTDATED;
+  }
+
+  /**
+   * The other side has ended a dial after it had all to judge it by, without saying why: shortly
+   * after a change of the policy that is taken for a refusal because of it.
+   */
+  private void sparedIfRefused() {
+    if (dialer && flightSent && !wasEstablished && state.get() != State.CLOSED) {
+      spare();
+    }
+  }
+
+  /** Does not count this dial as failed if the policy changed a short while ago. */
+  private void spare() {
+    if (links.inPolicyGrace()) {
+      takeBackDialAttempt();
+    }
   }
 
   private void eraseKeys() {
@@ -969,8 +1019,13 @@ final class LinkV24 implements HalfOpenConnection {
     if (peer != null) {
       // before the peer is released, so that no new attempt is counted in between
       takeBackIfDuplicate();
-      if (wasEstablished) {
-        peer.linkedV24(links.nanoTime());
+      if (atFault) {
+        // also what has been noted since the fault was found, while the link still stood
+        peer.forgetLinkedV24();
+      } else if (wasEstablished) {
+        long now = links.nanoTime();
+        peer.linkedV24(now);
+        peer.linkEndedV24(now - createdNanos);
       }
       peer.writeBufferLock.lock();
       try {
@@ -1015,6 +1070,11 @@ final class LinkV24 implements HalfOpenConnection {
   }
 
   // ---------------------------------------------------------------------------------------------
+
+  /** The other side is at fault: the end of this link does not keep its address. */
+  void markAtFault() {
+    atFault = true;
+  }
 
   void markDuplicate() {
     duplicate = true;
@@ -1078,6 +1138,25 @@ final class LinkV24 implements HalfOpenConnection {
   /** The peer that sends on this link only; null before it is attached. */
   ServicePeerV24 answerPeer() {
     return answerPeer;
+  }
+
+  /** Null before the handshake is done. */
+  PolicyExchangeV24.State policyState() {
+    return policyState;
+  }
+
+  /** A command its handler has not taken, such as an answer nobody asked for. */
+  void countSkipped() {
+    commandsSkipped.incrementAndGet();
+  }
+
+  /** The peer this link was dialled for, and the attempts its success has cleared. */
+  Peer dialedPeer() {
+    return peer;
+  }
+
+  int dialAttempts() {
+    return dialAttempts;
   }
 
   /** Commands without a handler or with a body that could not be read. */
