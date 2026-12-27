@@ -1178,6 +1178,22 @@
       "reason": "TOO_LARGE",
       "beforeSignatures": true,
       "description": "one byte over the size limit, through an unknown field 15 behind anchor_sigs"
+    },
+    {
+      "name": "outer-varint-tenth-byte-continued",
+      "bundle": 0,
+      "edits": [
+        {
+          "offset": 39927,
+          "delete": 0,
+          "insert": "7880808080808080808081"
+        }
+      ],
+      "now": 1800000000,
+      "expect": "reject",
+      "reason": "MALFORMED",
+      "beforeSignatures": true,
+      "description": "the unknown field 15 behind anchor_sigs with a varint whose tenth byte has the continuation bit and nothing behind it"
     }
   ]
 }
