@@ -189,12 +189,12 @@ public class App {
     serverContext.setOutboundStore(outboundStore);
     serverContext.setOutboundService(new OutboundService(outboundStore));
 
-    // with protocol 24 the identity is not loaded yet
-    logger.info(
-        "started node with KademliaId: "
-            + serverContext.getOwnNodeId()
-            + " port: "
-            + serverContext.getPort());
+    // with protocol 24 the node has its id only with its key bundle, when it serves its socket
+    if (serverContext.isProtocol24()) {
+      connectionHandler.whenServing().thenRun(() -> logStarted(serverContext));
+    } else {
+      logStarted(serverContext);
+    }
 
     // until Server.startUpRoutines has restored them, a shutdown must not write the peers file
     serverContext.getPeerList().setRestorePending(true);
@@ -215,6 +215,14 @@ public class App {
     Log.init(serverContext);
 
     startPermanentJobsWithServerContext(serverContext);
+  }
+
+  private static void logStarted(ServerContext serverContext) {
+    logger.info(
+        "started node with KademliaId: "
+            + serverContext.getOwnNodeId()
+            + " port: "
+            + serverContext.getPort());
   }
 
   /** The JVM shutdown hook and the watchdog which ends the process if the shutdown hangs. */

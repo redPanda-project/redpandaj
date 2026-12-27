@@ -12,4 +12,12 @@ public interface SigSetPolicy {
 
   /** Whether a bundle whose {@code sig_keys} have these algorithms, ascending, is acceptable. */
   boolean acceptsSigSet(List<AlgId> algIds);
+
+  /**
+   * Accepts every set, for a caller to which only the signatures of the other side matter and not
+   * what they are made with.
+   */
+  static SigSetPolicy any() {
+    return algIds -> true;
+  }
 }

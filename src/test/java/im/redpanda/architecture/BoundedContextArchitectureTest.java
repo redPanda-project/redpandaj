@@ -81,6 +81,7 @@ import im.redpanda.crypto.identity.IdentityLibraryFixture;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.SigSetPolicy;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.AppliedPolicy;
@@ -2376,6 +2377,13 @@ class BoundedContextArchitectureTest {
                   if (owner.equals(RootProfile.class.getName()) && access.getName().equals("of")) {
                     return !origin.equals("im.redpanda.core.PolicyRootFile")
                         && !origin.equals(PolicySigning.class.getName());
+                  }
+                  // a view that judges no signature set is for the operator's tool alone
+                  if ((owner.equals(SigSetPolicy.class.getName()) && access.getName().equals("any"))
+                      || (owner.equals(PolicySigning.class.getName())
+                          && access.getName().equals("view"))) {
+                    return !access.getOriginOwner().getPackageName().equals("im.redpanda.updater")
+                        && !resideInAPackage(CRYPTO_CORE).test(access.getOriginOwner());
                   }
                   return constructor
                       && owner.equals(TrustedRoot.class.getName())
@@ -4840,6 +4848,12 @@ class BoundedContextArchitectureTest {
                   "setFingerprint(ByteString)",
                   "setSignedKeyBundle(ByteString)",
                   "build()"),
+              // T223: the operator's tool hands a policy to a node as a light client that has it as
+              // its own, and judges no signature set of that node
+              members(PolicySigning.class, "view(SuiteRegistry, PublicRoot, byte[])"),
+              members(PolicyResult.class, "<init>(PolicyDecision, long)"),
+              members(PolicyDecision.class, "SAME"),
+              members(SigSetPolicy.class, "any()"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),

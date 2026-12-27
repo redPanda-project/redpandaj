@@ -223,6 +223,30 @@ public final class PolicySigning {
   }
 
   /**
+   * The view of a policy signed by the root of these public keys, as a node with that root applies
+   * it: {@link AppliedPolicy#signedPolicy()} are the bytes such a node passes on, encoded anew.
+   * Empty if it is not such a policy.
+   *
+   * @throws IllegalArgumentException if the keys are not those of the root profile
+   */
+  public static Optional<AppliedPolicy> view(
+      SuiteRegistry registry, PublicRoot publicRoot, byte[] signedPolicy) {
+    RootProfile root = root(registry, publicRoot);
+    try {
+      PolicyEnvelope envelope = envelope(registry, signedPolicy, "the policy");
+      PolicyContent content = content(registry, envelope, "the policy");
+      if (content.rootProfile() != root.id()
+          || !root.verify(RootPurpose.POLICY, envelope.policy(), envelope.rootSigs())) {
+        return Optional.empty();
+      }
+      byte[] encoded = PolicyEnvelope.encode(registry, content.bytes(), envelope.rootSigs());
+      return Optional.of(new AppliedPolicy(registry, content, encoded, root.testnet()));
+    } catch (IllegalArgumentException e) {
+      return Optional.empty();
+    }
+  }
+
+  /**
    * Whether the policy is signed by the root of these public keys.
    *
    * @throws IllegalArgumentException if the keys or the policy cannot be read

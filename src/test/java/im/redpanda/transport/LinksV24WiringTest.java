@@ -126,7 +126,7 @@ class LinksV24WiringTest {
   private boolean isAccepted(IdentitySpeaker speaker) throws IOException, GeneralSecurityException {
     try (RawClient client = new RawClient(node.port)) {
       try {
-        return awaitsPing(client, speaker);
+        return awaitsPing(client, speaker, nodes.speakers);
       } catch (SocketTimeoutException e) {
         throw e;
       } catch (IOException | HandshakeRejectedV24 e) {
@@ -136,12 +136,12 @@ class LinksV24WiringTest {
     }
   }
 
-  private boolean awaitsPing(RawClient client, IdentitySpeaker speaker)
+  static boolean awaitsPing(RawClient client, IdentitySpeaker speaker, TestSpeakers speakers)
       throws IOException, GeneralSecurityException {
     HandshakeV24 handshake =
         HandshakeV24.dialer(
             TestEnvironments.environmentAt(
-                1, nodes.speakers.verifier(), () -> new byte[32], LinkTestNodes.L_H1),
+                1, speakers.verifier(), () -> new byte[32], LinkTestNodes.L_H1),
             speaker,
             0);
     for (byte[] frame : handshake.start()) {

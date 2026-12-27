@@ -24,9 +24,15 @@ public final class AppliedPolicy implements PolicyView {
   private final Map<SuiteId, SuiteState> states = new LinkedHashMap<>();
 
   AppliedPolicy(SuiteRegistry registry, PolicyVerifier.Verified verified, boolean testnetRoot) {
+    this(registry, verified.content(), verified.signedPolicy(), testnetRoot);
+  }
+
+  /** Of a policy whose root signatures the caller has verified. */
+  AppliedPolicy(
+      SuiteRegistry registry, PolicyContent content, byte[] signedPolicy, boolean testnetRoot) {
     this.registry = registry;
-    this.content = verified.content();
-    this.signedPolicy = verified.signedPolicy();
+    this.content = content;
+    this.signedPolicy = signedPolicy.clone();
     this.testnetRoot = testnetRoot;
     for (SuiteRule rule : content.rules()) {
       if (usable(rule.suite())) {

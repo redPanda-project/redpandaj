@@ -47,7 +47,7 @@ import org.apache.logging.log4j.Logger;
  * with the protocol 24 switch on.
  *
  * <p>The node is ready once it has a crypto policy and a key bundle of its own. Until then it does
- * not dial and closes what it accepts.
+ * not dial and closes what it accepts. Its listening socket is not served before it has the bundle.
  */
 final class LinksV24 {
 
@@ -523,6 +523,14 @@ final class LinksV24 {
    */
   void tick() {
     long now = nanoClock.getAsLong();
+    // the bundle alone: a node without a crypto policy serves its socket too, and closes on accept
+    try {
+      if (!connectionHandler.whenServing().isDone() && speaker.get().isPresent()) {
+        connectionHandler.serveListeningSocket();
+      }
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the listening socket", e);
+    }
     for (LinkV24 link : links) {
       try {
         // here too, so that the deadline does not depend on the pace of PeerJobs
