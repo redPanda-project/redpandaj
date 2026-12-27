@@ -18,8 +18,6 @@
         <maven.compiler.target>21</maven.compiler.target>
 
         <bcprov.version>1.85</bcprov.version>
-        <commons-text.version>1.15.0</commons-text.version>
-        <commons-lang3.version>3.21.0</commons-lang3.version>
         <!-- Deliberately overrides mapdb 3.1.0's own range [1.9.22,1.9.999) (TD070). -->
         <kotlin.version>2.4.10</kotlin.version>
         <!-- One version for every org.apache.logging.log4j artifact, bumps stay atomic (TD069). -->
@@ -50,16 +48,6 @@
     <dependencyManagement>
         <dependencies>
             <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-text</artifactId>
-                <version>${commons-text.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-lang3</artifactId>
-                <version>${commons-lang3.version}</version>
-            </dependency>
-            <dependency>
                 <groupId>org.jetbrains.kotlin</groupId>
                 <artifactId>kotlin-stdlib</artifactId>
                 <version>${kotlin.version}</version>
@@ -81,11 +69,6 @@
         <dependency>
             <groupId>org.jgrapht</groupId>
             <artifactId>jgrapht-core</artifactId>
-            <version>1.5.3</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jgrapht</groupId>
-            <artifactId>jgrapht-io</artifactId>
             <version>1.5.3</version>
         </dependency>
 
