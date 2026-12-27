@@ -292,6 +292,21 @@ class LinksV24HintTest {
   }
 
   @Test
+  void hintsThatAreBorneOutCostTheirSourceNothing() {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    sender.connect(node);
+
+    for (int i = 0; i <= BundleExchangeV24.UNBORNE_PER_SOURCE; i++) {
+      sender.renew();
+      nodes.advance(BundleExchangeV24.SELF_REFETCH);
+      deliver(sender, node, List.of(self(sender.fingerprint(), sender.seq()).build()));
+      await(() -> node.heldSeq(sender) == sender.seq());
+      settle(node, sender);
+    }
+  }
+
+  @Test
   void aFalseHintDoesNotHoldBackTheTrueOneOfAnotherSender() throws Exception {
     Side node = nodes.side();
     Side liar = nodes.side();
