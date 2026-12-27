@@ -116,6 +116,16 @@ class CommandV24Test {
         });
   }
 
+  @Test
+  void theNeverAssignedTypeStaysUnknown() throws IllegalAccessException {
+    int never = CommandV24.NEVER_ASSIGNED;
+
+    assertThat(never).isEqualTo(0xFE);
+    assertThat(CommandV24.of((byte) never)).isEmpty();
+    assertThat(bytes(Command.class).values()).doesNotContain(never);
+    assertThat(bytes(FrameTypeV24.class).values()).doesNotContain(never);
+  }
+
   /** The failure of the reader for a header of this length, or the empty string. */
   private static String read(byte type, int length) {
     FrameReaderV24 reader = new FrameReaderV24();
