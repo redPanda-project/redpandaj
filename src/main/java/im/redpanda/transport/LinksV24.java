@@ -187,12 +187,7 @@ final class LinksV24 {
       return Optional::empty;
     }
     NodePolicy policy = serverContext.getNodePolicy();
-    // the one verifier of this node: it follows the policy in effect and stays in memory
-    BundleVerifier bundles =
-        new BundleVerifier(
-            serverContext.getSuiteRegistry(),
-            () -> System.currentTimeMillis() / 1000,
-            policy.view());
+    BundleVerifier bundles = serverContext.getBundleVerifier();
     Optional<HandshakeV24.Environment> shared =
         Optional.of(
             new HandshakeV24.Environment(

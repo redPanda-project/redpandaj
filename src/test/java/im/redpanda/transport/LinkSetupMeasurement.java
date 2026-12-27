@@ -195,7 +195,8 @@ class LinkSetupMeasurement {
               public void save(IdentityState next) {
                 state = next;
               }
-            });
+            },
+            null);
     identity.refresh();
     return identity.speaker().orElseThrow();
   }

@@ -699,7 +699,7 @@ class OwnIdentityTest {
   /** The real algorithms; the one test that signs with SLH-DSA. */
   @Test
   void onlySeedsAreStoredAndTheyRebuildTheSameIdentity() throws Exception {
-    OwnIdentity identity = OwnIdentity.forNode(() -> now, store);
+    OwnIdentity identity = OwnIdentity.forNode(() -> now, store, null);
     identity.refresh();
 
     List<byte[]> stored = new ArrayList<>(store.state.anchorKeys());
@@ -722,10 +722,243 @@ class OwnIdentityTest {
         .isEqualTo(content(identity).kemKeys().get(0));
     assertThat(ByteBuffer.wrap(store.state.kemKeys().get(0)).getShort()).isEqualTo((short) 0x0181);
 
-    OwnIdentity restarted = OwnIdentity.forNode(() -> now, store);
+    OwnIdentity restarted = OwnIdentity.forNode(() -> now, store, null);
     assertThat(restarted.refresh()).isEmpty();
     assertThat(content(restarted).anchor().tlv()).isEqualTo(content(identity).anchor().tlv());
     assertThat(restarted.current().orElseThrow().fingerprint())
         .isEqualTo(identity.current().orElseThrow().fingerprint());
+  }
+
+  private static final List<AlgId> ED_ONLY = List.of(AlgId.of(0x0201));
+  private static final List<AlgId> HYBRID = List.of(AlgId.of(0x0201), AlgId.of(0x0203));
+  private static final SuiteId O_C1 = SuiteId.of(0x0201);
+  private static final SuiteId O_C2 = SuiteId.of(0x0202);
+
+  /** The policy in effect, as the identity sees it. */
+  private OwnBundlePolicy.Demand demand;
+
+  /** Puts a new policy into effect that accepts these signature sets. */
+  private void apply(long epoch, List<SuiteId> suites, List<List<AlgId>> accepted) {
+    demand =
+        new OwnBundlePolicy.Demand(new Object(), epoch, accepted::contains, List.copyOf(suites));
+  }
+
+  @SafeVarargs
+  private void apply(long epoch, List<AlgId>... accepted) {
+    apply(epoch, List.of(O_C1, O_C2), List.of(accepted));
+  }
+
+  private OwnIdentity following() {
+    return new OwnIdentity(
+        counting.registry,
+        counting.registry.anchorSet("anchor-node-v1").orElseThrow(),
+        Protocol24Suites.nodeOperationalSet(),
+        () -> now,
+        store,
+        () -> demand);
+  }
+
+  private static List<AlgId> sigSet(OwnIdentity identity) {
+    return content(identity).sigKeys().stream().map(PublicKey::algId).toList();
+  }
+
+  @Test
+  void theSignatureSetGrowsAndShrinksWithThePolicyAndNoKeyIsDeleted() throws Exception {
+    apply(1, ED_ONLY);
+    OwnIdentity identity = following();
+    identity.refresh();
+    assertThat(sigSet(identity)).isEqualTo(ED_ONLY);
+    assertThat(store.state.sigKeys()).hasSize(1);
+    byte[] first = store.state.sigKeys().get(0);
+    long seq = content(identity).seq();
+
+    // of the two that are accepted, the one with more algorithms
+    apply(2, ED_ONLY, HYBRID);
+    assertThat(identity.refresh()).isPresent();
+    assertThat(sigSet(identity)).isEqualTo(HYBRID);
+    assertThat(store.state.sigKeys()).hasSize(2);
+    assertThat(content(identity).seq()).isGreaterThan(seq);
+    seq = content(identity).seq();
+    List<byte[]> both = store.state.sigKeys();
+
+    apply(3, ED_ONLY);
+    assertThat(identity.refresh()).isPresent();
+    assertThat(sigSet(identity)).isEqualTo(ED_ONLY);
+    assertThat(store.state.sigKeys()).containsExactlyElementsOf(both);
+    assertThat(store.state.sigKeys().get(0)).isEqualTo(first);
+    assertThat(content(identity).seq()).isGreaterThan(seq);
+    assertThat(identity.speaker().orElseThrow().sign(new byte[1], new byte[1]).algIds())
+        .isEqualTo(ED_ONLY);
+    assertNoSeqSignedTwice();
+  }
+
+  @Test
+  void everyAppliedPolicyGetsANewSeqAlsoWithTheSameContent() throws Exception {
+    apply(1, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+    BundleContent before = content(identity);
+
+    apply(2, HYBRID);
+    assertThat(identity.refresh()).isPresent();
+
+    assertThat(content(identity).seq()).isGreaterThan(before.seq());
+    assertThat(content(identity).sigKeys()).isEqualTo(before.sigKeys());
+    assertThat(content(identity).suites()).isEqualTo(before.suites());
+    assertThat(identity.refresh()).isEmpty();
+  }
+
+  @Test
+  void aPolicyWithoutAnAcceptedSignatureSetLeavesTheOneInUse() throws Exception {
+    apply(1, ED_ONLY);
+    OwnIdentity identity = following();
+    identity.refresh();
+    assertThat(identity.epochWithoutSignatureSet()).isEqualTo(-1);
+
+    apply(2, List.of(AlgId.of(0x0203)));
+    assertThat(identity.refresh()).isPresent();
+
+    assertThat(sigSet(identity)).isEqualTo(ED_ONLY);
+    assertThat(identity.epochWithoutSignatureSet()).isEqualTo(2);
+  }
+
+  @Test
+  void theSuitesFollowThePolicyAndStayIfItAcceptsNone() throws Exception {
+    apply(1, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+
+    apply(2, List.of(O_C2, O_C1), List.of(HYBRID));
+    identity.refresh();
+    assertThat(content(identity).suites()).containsExactly(O_C2, O_C1);
+
+    apply(3, List.of(), List.of(HYBRID));
+    identity.refresh();
+    assertThat(content(identity).suites()).containsExactly(O_C2, O_C1);
+  }
+
+  @Test
+  void itTellsForWhichPolicyTheBundleIsPublished() throws Exception {
+    apply(4, HYBRID);
+    OwnIdentity identity = following();
+    assertThat(identity.isPublishedFor(4)).isFalse();
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+
+    identity.refresh();
+    assertThat(identity.isPublishedFor(4)).isTrue();
+    assertThat(identity.isPublishedFor(5)).isFalse();
+    assertThat(identity.isPublishedForCurrentPolicy()).isTrue();
+
+    apply(5, ED_ONLY);
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+    assertThat(identity.isPublishedFor(5)).isFalse();
+
+    identity.refresh();
+    assertThat(identity.isPublishedFor(5)).isTrue();
+    assertThat(identity.isPublishedForCurrentPolicy()).isTrue();
+  }
+
+  @Test
+  void aPolicyAppliedWhileSigningGetsABundleOfItsOwn() throws Exception {
+    apply(1, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+
+    apply(2, HYBRID);
+    // the save of the reserved seq, between reading the policy and publishing
+    store.duringNextSave = () -> apply(3, HYBRID);
+    assertThat(identity.refresh()).isPresent();
+    long seq = content(identity).seq();
+
+    assertThat(identity.isPublishedFor(2)).isTrue();
+    assertThat(identity.isPublishedFor(3)).isFalse();
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+    assertThat(identity.refresh()).isPresent();
+    assertThat(content(identity).seq()).isGreaterThan(seq);
+    assertThat(identity.isPublishedFor(3)).isTrue();
+  }
+
+  /**
+   * At the start the node speaks with the stored bundle until the new one is signed, also if the
+   * policy does not accept its signature set any more, and also if creating the keys of the new one
+   * fails.
+   */
+  @Test
+  void theStoredBundleIsPublishedBeforeKeysForTheNewOneAreCreated() throws Exception {
+    apply(1, ED_ONLY);
+    following().refresh();
+    byte[] old = store.state.signedBundle();
+
+    apply(2, HYBRID);
+    OwnIdentity restarted = following();
+    store.failAtNextSave(1, false);
+    assertThatThrownBy(restarted::refresh).isInstanceOf(StoreException.class);
+    assertThat(restarted.speaker().orElseThrow().bundle().signedBundle()).isEqualTo(old);
+    assertThat(restarted.isPublishedFor(2)).isFalse();
+
+    List<byte[]> spokenWhileRenewing = new ArrayList<>();
+    store.duringNextSave =
+        () -> spokenWhileRenewing.add(restarted.current().orElseThrow().signedBundle());
+    assertThat(restarted.refresh()).isPresent();
+    assertThat(spokenWhileRenewing).containsExactly(old);
+    assertThat(sigSet(restarted)).isEqualTo(HYBRID);
+  }
+
+  /**
+   * A crash at each save that follows a policy change, which are the new keys, the reserved seq and
+   * the signed bundle, before or after it was kept: the restarted node ends up with the bundle the
+   * policy demands, under a seq that was never signed before.
+   */
+  @Test
+  void aCrashAtAnySaveAfterAPolicyChangeIsMadeUpForAtTheStart() throws Exception {
+    for (int nth = 1; nth <= 3; nth++) {
+      for (boolean kept : new boolean[] {false, true}) {
+        store.state = null;
+        store.failAtSave = 0;
+        apply(1, ED_ONLY);
+        OwnIdentity identity = following();
+        identity.refresh();
+        long seq = content(identity).seq();
+
+        apply(2, HYBRID);
+        store.failAtNextSave(nth, kept);
+        assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+        // the old bundle is still the published one
+        assertThat(sigSet(identity)).isEqualTo(ED_ONLY);
+
+        OwnIdentity restarted = following();
+        restarted.refresh();
+
+        assertThat(sigSet(restarted)).as("save %d, kept %s", nth, kept).isEqualTo(HYBRID);
+        assertThat(content(restarted).seq()).isGreaterThan(seq);
+        assertThat(restarted.isPublishedFor(2)).isTrue();
+        assertNoSeqSignedTwice();
+      }
+    }
+  }
+
+  /** The policy was stored and the node stopped before or after it signed for it. */
+  @Test
+  void aRestartSignsOnlyIfTheContentDiffers() throws Exception {
+    apply(1, HYBRID);
+    following().refresh();
+    int signed = counting.signedByFake.size();
+
+    // stopped before signing for epoch 2, which demands the same content
+    apply(2, HYBRID);
+    OwnIdentity restarted = following();
+    assertThat(restarted.refresh()).isEmpty();
+    assertThat(restarted.isPublishedFor(2)).isTrue();
+    assertThat(counting.signedByFake).hasSize(signed);
+
+    apply(3, ED_ONLY);
+    restarted = following();
+    assertThat(restarted.refresh()).isPresent();
+    assertThat(sigSet(restarted)).isEqualTo(ED_ONLY);
+
+    // signed for epoch 3 already
+    assertThat(following().refresh()).isEmpty();
   }
 }

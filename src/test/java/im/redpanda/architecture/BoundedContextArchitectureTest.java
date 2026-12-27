@@ -71,6 +71,7 @@ import im.redpanda.crypto.Signer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
+import im.redpanda.crypto.identity.BundleCacheStore;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.BundleException;
 import im.redpanda.crypto.identity.BundleVerifier;
@@ -1218,6 +1219,11 @@ class BoundedContextArchitectureTest {
                     .or(
                         classesNamed(
                             "SigSetPolicy", Set.of("im.redpanda.crypto.identity.SigSetPolicy")))
+                    // T223: and what it demands of the node's own bundle
+                    .or(
+                        classesNamed(
+                            "OwnBundlePolicy$Demand",
+                            Set.of("im.redpanda.crypto.identity.OwnBundlePolicy$Demand")))
                     .or(classesNamed("ByteString", Set.of(PROTOBUF_BYTE_STRING))))
             .because(
                 "the policy is a format and rules over the ports and the registry (MS-CA §8.1):"
@@ -2080,14 +2086,18 @@ class BoundedContextArchitectureTest {
               "class im.redpanda.updater.UpdateTool$RecordWriter extends - implements []",
               "im.redpanda.core.PolicyStartup$RootChoice.apply(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): void",
+              "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore, im.redpanda.crypto.identity.OwnBundlePolicy): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
+              "im.redpanda.crypto.identity.OwnIdentity.epochWithoutSignatureSet(): long",
+              "im.redpanda.crypto.identity.OwnIdentity.isPublishedFor(long): boolean",
+              "im.redpanda.crypto.identity.OwnIdentity.isPublishedForCurrentPolicy(): boolean",
               "im.redpanda.crypto.identity.OwnIdentity.refresh(): java.util.Optional<java.lang.String> throws java.security.GeneralSecurityException",
               "im.redpanda.crypto.identity.OwnIdentity.speaker(): java.util.Optional<im.redpanda.crypto.identity.IdentitySpeaker>",
               "im.redpanda.updater.UpdateTool$RecordWriter.write(int, boolean, im.redpanda.core.UpdateRecord): void throws java.io.IOException",
               "static im.redpanda.core.PolicyStartup.chooseByTheSwitch(java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>, java.util.function.Supplier<java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>>): java.util.Optional<im.redpanda.crypto.policy.TrustedRoot>",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext): void",
               "static im.redpanda.core.PolicyStartup.start(im.redpanda.core.ServerContext, java.io.File, java.util.function.Supplier<im.redpanda.crypto.suite.SuiteRegistry>, java.util.function.Supplier<java.lang.String>, im.redpanda.core.PolicyStartup$RootChoice): void",
-              "static im.redpanda.crypto.identity.OwnIdentity.forNode(im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore): im.redpanda.crypto.identity.OwnIdentity",
+              "static im.redpanda.crypto.identity.OwnIdentity.forNode(im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore, im.redpanda.crypto.identity.OwnBundlePolicy): im.redpanda.crypto.identity.OwnIdentity",
               "static im.redpanda.crypto.identity.OwnIdentity.nextSeq(long, long): long",
               "static im.redpanda.updater.PolicyTool.BASELINE: java.lang.String",
               "static im.redpanda.updater.PolicyTool.BASELINE_RESOURCE: java.lang.String",
@@ -4646,9 +4656,23 @@ class BoundedContextArchitectureTest {
               // KademliaId.fromFingerprint cuts the routing id from a fingerprint
               members(Fingerprint.class, "bytes()"),
               members(BcProviderRegistration.class, "ensureRegistered()"),
+              // T223: the node's own bundle follows the policy, and BundleCacheKeeper keeps the
+              // verified bundles of other nodes on disk
+              members(
+                  OwnIdentity.class,
+                  "forNode(UnixClock, IdentityStore, OwnBundlePolicy)",
+                  "epochWithoutSignatureSet()"),
+              members(AppliedPolicy.class, "bundleDemand()"),
+              members(
+                  BundleVerifier.class,
+                  "restore(BundleCacheSnapshot)",
+                  "snapshot()",
+                  "changeCount()"),
+              members(BundleCacheStore.class, "load()", "save(BundleCacheSnapshot)"),
+              members(StoreException.class, "getMessage()"),
               // T218: OwnIdentityStartup runs the node's own identity; the two state file adapters
               // in core map the port types, whose keys are opaque bytes, to JSON and back
-              members(OwnIdentity.class, "forNode(UnixClock, IdentityStore)", "refresh()"),
+              members(OwnIdentity.class, "refresh()"),
               members(
                   IdentityState.class,
                   "<init>(List, byte[], long, List, List, byte[])",

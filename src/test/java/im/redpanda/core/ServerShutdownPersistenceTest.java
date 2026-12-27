@@ -2,11 +2,14 @@ package im.redpanda.core;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.Saver;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -70,6 +73,21 @@ class ServerShutdownPersistenceTest {
     Files.deleteIfExists(Path.of("data/nodecache" + PORT + ".mapdb"));
     Files.deleteIfExists(LocalSettings.settingsFile(PORT).toPath());
     Files.deleteIfExists(Path.of("data/nodeGraph" + PORT + ".json"));
+  }
+
+  @Test
+  void theBundleCacheIsSavedAtShutdown(@TempDir File directory) throws Exception {
+    TestSpeakers speakers = new TestSpeakers();
+    BundleVerifier verifier = speakers.verifier();
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    BundleCacheKeeper cache = new BundleCacheKeeper(verifier, file);
+    cache.restore();
+    verifier.verify(speakers.node().speaker().bundle().signedBundle());
+    serverContext.setBundleCache(cache);
+
+    Server.shutdown(serverContext);
+
+    assertThat(file.load().entries()).hasSize(1);
   }
 
   @Test

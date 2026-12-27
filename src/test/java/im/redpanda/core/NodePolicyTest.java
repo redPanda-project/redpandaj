@@ -6,13 +6,16 @@ import static im.redpanda.crypto.policy.TestPolicies.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.PolicyTestSupport.LogCapture;
+import im.redpanda.crypto.policy.AppliedPolicy;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.PolicyDecision;
 import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 
@@ -260,5 +263,74 @@ class NodePolicyTest {
           .asString()
           .contains("not supported", "TOO_LARGE");
     }
+  }
+
+  @Test
+  void aListenerHearsEveryChangeOnceInOrderAndOutsideTheLock() {
+    NodePolicy policy = new NodePolicy(service());
+    List<Long> first = new ArrayList<>();
+    List<Long> second = new ArrayList<>();
+    AtomicBoolean locked = new AtomicBoolean();
+    assertThat(
+            policy
+                .addListener(
+                    applied -> {
+                      locked.set(locked.get() || Thread.holdsLock(policy));
+                      first.add(applied.epoch());
+                      throw new IllegalStateException("a broken listener");
+                    })
+                .epoch())
+        .isEqualTo(1);
+    policy.addListener(applied -> second.add(applied.epoch()));
+
+    policy.accept(policies.signed(2));
+    // neither of these changes anything
+    policy.accept(policies.signed(2));
+    policy.accept(policies.signed(1));
+    policy.accept(policies.signed(5));
+
+    assertThat(first).containsExactly(2L, 5L);
+    assertThat(second).containsExactly(2L, 5L);
+    assertThat(locked).isFalse();
+  }
+
+  @Test
+  void aPendingPolicyIsToldWhenItTakesEffect() {
+    NodePolicy policy = new NodePolicy(service());
+    List<AppliedPolicy> told = new ArrayList<>();
+    policy.addListener(told::add);
+    store.failSave = true;
+    policy.accept(policies.signed(2));
+    assertThat(told).isEmpty();
+
+    store.failSave = false;
+    policy.retryPending();
+
+    assertThat(told).containsExactly(policy.current());
+  }
+
+  /** A change made by a listener, or while one runs, comes after the one being told. */
+  @Test
+  void aChangeWhileListenersRunKeepsTheOrder() {
+    NodePolicy policy = new NodePolicy(service());
+    List<String> told = new ArrayList<>();
+    List<AppliedPolicy> late = new ArrayList<>();
+    policy.addListener(
+        applied -> {
+          told.add("first " + applied.epoch());
+          if (applied.epoch() == 2) {
+            policy.accept(policies.signed(3));
+            // registered while epoch 3 waits to be told: it starts from it
+            assertThat(policy.addListener(late::add).epoch()).isEqualTo(3);
+          }
+        });
+    policy.addListener(applied -> told.add("second " + applied.epoch()));
+
+    policy.accept(policies.signed(2));
+
+    assertThat(told).containsExactly("first 2", "second 2", "first 3", "second 3");
+    assertThat(late).isEmpty();
+    policy.accept(policies.signed(4));
+    assertThat(late).extracting(AppliedPolicy::epoch).containsExactly(4L);
   }
 }

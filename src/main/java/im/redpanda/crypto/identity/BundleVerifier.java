@@ -77,6 +77,7 @@ public final class BundleVerifier {
               .thenComparing(Expiry::serial, Comparator.naturalOrder()));
   private final LinkedHashMap<ByteBuffer, Expiry> failed = new LinkedHashMap<>();
   private long serials;
+  private long changes;
 
   public BundleVerifier(SuiteRegistry registry, UnixClock clock, SigSetPolicy policy) {
     this.registry = registry;
@@ -143,10 +144,9 @@ public final class BundleVerifier {
       Known previous = current(fingerprint);
       if (previous != null) {
         sameAsKnown = previous.bundleHash.equals(bundleHash);
+        checkSeq(previous, content.seq(), sameAsKnown);
         if (sameAsKnown) {
           cached = cache.get(fingerprint);
-        } else if (content.seq() <= previous.seq) {
-          throw new BundleException(Reason.SEQ_NOT_HIGHER);
         }
       }
     }
@@ -301,6 +301,7 @@ public final class BundleVerifier {
       return;
     }
     Fingerprint fingerprint = new Fingerprint(fingerprintBytes);
+    changes++;
     Known entry = current(fingerprint);
     boolean newer = entry == null || stored.seq() > entry.seq;
     if (entry == null) {
@@ -426,13 +427,13 @@ public final class BundleVerifier {
     if (entry == null) {
       entry = new Known(fingerprint);
       known.put(fingerprint, entry);
-    } else if (entry.bundleHash.equals(bundleHash)) {
-      VerifiedBundle cached = cache.get(fingerprint);
+    } else {
+      boolean sameAsKnown = entry.bundleHash.equals(bundleHash);
+      checkSeq(entry, content.seq(), sameAsKnown);
+      VerifiedBundle cached = sameAsKnown ? cache.get(fingerprint) : null;
       if (cached != null) {
         return cached;
       }
-    } else if (content.seq() <= entry.seq) {
-      throw new BundleException(Reason.SEQ_NOT_HIGHER);
     }
     entry.seq = content.seq();
     entry.bundleHash = bundleHash;
@@ -442,10 +443,29 @@ public final class BundleVerifier {
       entry.keepUntil = content.notAfter();
     }
     cache.put(fingerprint, verified);
+    changes++;
     if (cache.size() > limits.bundleCacheEntries()) {
       evict(cache.keySet().iterator().next());
     }
     return verified;
+  }
+
+  /**
+   * A lower {@code seq} than the known one is refused, also with the known hash, which a restored
+   * entry may carry with another {@code seq}; an equal one only with the known hash.
+   */
+  private static void checkSeq(Known known, long seq, boolean sameAsKnown) throws BundleException {
+    if (seq < known.seq || seq == known.seq && !sameAsKnown) {
+      throw new BundleException(Reason.SEQ_NOT_HIGHER);
+    }
+  }
+
+  /**
+   * Rises whenever a bundle is taken into the stores, so that a caller can tell whether a {@link
+   * #snapshot()} differs from an earlier one. Use of a bundle does not count.
+   */
+  public synchronized long changeCount() {
+    return changes;
   }
 
   /** Drops the bytes and keeps the tombstone. */
