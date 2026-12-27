@@ -37,7 +37,7 @@ public final class OwnIdentityAccessFixture {
   }
 
   public static OwnIdentity create(UnixClock clock, IdentityStore store) {
-    return OwnIdentity.forNode(clock, store);
+    return OwnIdentity.forNode(clock, store, null);
   }
 
   public static void sign(OwnIdentity identity) throws GeneralSecurityException {

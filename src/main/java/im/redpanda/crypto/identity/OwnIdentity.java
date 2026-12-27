@@ -30,6 +30,12 @@ import java.util.Optional;
  * {@code seq} is signed twice and nothing is published that is not stored. The one exception: after
  * an older copy of the state was restored while the clock is behind the lost {@code seq}, that
  * number can be assigned again.
+ *
+ * <p>With an {@link OwnBundlePolicy} the bundle follows the policy (§6.2): it is signed with the
+ * registered signature set of most algorithms that the policy accepts and names the ONION suites
+ * the policy accepts. Missing keys are created, none is deleted. Every policy applied while this
+ * instance lives gets a bundle with a higher {@code seq}; at the start the stored bundle stays
+ * unless its content differs from what the policy demands.
  */
 public final class OwnIdentity {
 
@@ -38,9 +44,15 @@ public final class OwnIdentity {
 
   private final SuiteRegistry registry;
   private final SignatureSet anchorSet;
-  private final SignatureSet operationalSet;
+
+  /** The set without a policy, and if a policy accepts none and there is no bundle yet. */
+  private final SignatureSet defaultSet;
+
   private final UnixClock clock;
   private final IdentityStore store;
+
+  /** Null without a crypto policy. */
+  private final OwnBundlePolicy policy;
 
   /** Serialises {@link #refresh()}. */
   private final Object refreshLock = new Object();
@@ -49,35 +61,63 @@ public final class OwnIdentity {
   private IdentityState state;
 
   /**
-   * The keys of {@link #state} once it is complete, checked and stored, so that they are derived
-   * once only; guarded by {@link #refreshLock}.
+   * The keys of {@link #state} for the signature set in use, once it is complete, checked and
+   * stored, so that they are derived once only; guarded by {@link #refreshLock}.
    */
   private Keys keys;
+
+  /** The applied policy the bundle follows; guarded by {@link #refreshLock}. */
+  private Object followedPolicy;
+
+  /** The last policy a successful {@link #refresh()} has seen the bundle to fit. */
+  private volatile Followed followed;
+
+  private volatile long epochWithoutSignatureSet = -1;
+
+  private record Followed(Object policy, long epoch) {}
 
   /** The published bundle with the keys that sign for it, replaced as a whole. */
   private volatile IdentitySpeaker published;
 
-  /** The identity of a node with the algorithms of this build. */
-  public static OwnIdentity forNode(UnixClock clock, IdentityStore store) {
+  /**
+   * The identity of a node with the algorithms of this build. The policy in effect now is the one
+   * the stored bundle is compared with; any later one gets a new bundle.
+   *
+   * @param policy the policy to follow, or null
+   */
+  public static OwnIdentity forNode(UnixClock clock, IdentityStore store, OwnBundlePolicy policy) {
     return new OwnIdentity(
         Protocol24Suites.registry(),
         Protocol24Suites.nodeAnchorSet(),
         Protocol24Suites.nodeOperationalSet(),
         clock,
-        store);
+        store,
+        policy);
   }
 
   OwnIdentity(
       SuiteRegistry registry,
       SignatureSet anchorSet,
-      SignatureSet operationalSet,
+      SignatureSet defaultSet,
       UnixClock clock,
       IdentityStore store) {
+    this(registry, anchorSet, defaultSet, clock, store, null);
+  }
+
+  OwnIdentity(
+      SuiteRegistry registry,
+      SignatureSet anchorSet,
+      SignatureSet defaultSet,
+      UnixClock clock,
+      IdentityStore store,
+      OwnBundlePolicy policy) {
     this.registry = registry;
     this.anchorSet = anchorSet;
-    this.operationalSet = operationalSet;
+    this.defaultSet = defaultSet;
     this.clock = clock;
     this.store = store;
+    this.policy = policy;
+    this.followedPolicy = policy == null ? null : policy.current().policy();
   }
 
   /**
@@ -100,8 +140,37 @@ public final class OwnIdentity {
     return Optional.of(speaker);
   }
 
-  private void publish(VerifiedBundle bundle) {
-    published = new IdentitySpeaker(bundle, operationalSet, keys.sigPrivateKeys());
+  /**
+   * Whether the published bundle was made for the policy of this epoch or a later one. Never
+   * blocks. Without a crypto policy: false.
+   */
+  public boolean isPublishedFor(long epoch) {
+    Followed seen = followed;
+    return seen != null && seen.epoch() >= epoch && speaker().isPresent();
+  }
+
+  /**
+   * Whether the published bundle was made for the policy in effect now. Never blocks. Without a
+   * crypto policy: whether there is a bundle.
+   */
+  public boolean isPublishedForCurrentPolicy() {
+    if (policy == null) {
+      return speaker().isPresent();
+    }
+    Followed seen = followed;
+    return seen != null && seen.policy() == policy.current().policy() && speaker().isPresent();
+  }
+
+  /**
+   * The epoch of the policy that, at the last {@link #refresh()}, accepted no registered signature
+   * set, so that the bundle keeps the one it has; -1 if it accepted one.
+   */
+  public long epochWithoutSignatureSet() {
+    return epochWithoutSignatureSet;
+  }
+
+  private void publish(VerifiedBundle bundle, Keys signing) {
+    published = new IdentitySpeaker(bundle, signing.set(), signing.sigPrivateKeys());
   }
 
   private boolean isAcceptedAt(BundleContent content, long now) {
@@ -112,8 +181,8 @@ public final class OwnIdentity {
   }
 
   /**
-   * Makes sure there is a stored bundle that is not due for renewal. Blocks while it signs; never
-   * call it on the selector thread.
+   * Makes sure there is a stored bundle that is not due for renewal and fits the policy. Blocks
+   * while it signs; never call it on the selector thread.
    *
    * @return fingerprint and {@code seq} of a newly signed bundle, or empty if nothing was due
    * @throws StoreException if the stored state cannot be read, used or written
@@ -126,20 +195,24 @@ public final class OwnIdentity {
   }
 
   private Optional<String> refreshLocked() throws GeneralSecurityException {
-    if (keys == null) {
-      load();
+    OwnBundlePolicy.Demand demand = policy == null ? null : policy.current();
+    IdentityState read = state != null ? state : store.load().orElse(null);
+    BundleContent present = present(read);
+    SignatureSet set = signatureSet(demand, present);
+    if (keys == null || !keys.set().equals(set)) {
+      take(read, set);
     }
+    List<SuiteId> suites = suites(demand, present);
 
     IdentitySpeaker speaking = published;
     VerifiedBundle stored = speaking == null ? null : speaking.bundle();
     if (stored == null) {
-      stored = verified(state.signedBundle()).filter(b -> matches(b.content(), keys)).orElse(null);
-      if (stored != null) {
-        publish(stored);
-      }
+      stored = publishStored().orElse(null);
     }
     long now = clock.unixSeconds();
-    if (stored != null && !isDue(stored.content(), keys, now)) {
+    boolean newPolicy = demand != null && demand.policy() != followedPolicy;
+    if (!newPolicy && stored != null && !isDue(stored.content(), keys, suites, now)) {
+      follow(demand);
       return Optional.empty();
     }
 
@@ -152,29 +225,120 @@ public final class OwnIdentity {
     store.save(reserved);
     state = reserved;
 
-    byte[] signed = sign(keys, seq, now + registry.bundleLimits().maxLifetimeSeconds());
+    byte[] signed = sign(keys, suites, seq, now + registry.bundleLimits().maxLifetimeSeconds());
     VerifiedBundle next = verifier().verify(signed);
     IdentityState complete = state.withSignedBundle(signed);
     store.save(complete);
     state = complete;
-    publish(next);
+    publish(next, keys);
+    follow(demand);
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
   }
 
+  private void follow(OwnBundlePolicy.Demand demand) {
+    if (demand != null) {
+      followedPolicy = demand.policy();
+      followed = new Followed(demand.policy(), demand.epoch());
+    }
+  }
+
   /**
-   * Loads the state, creates what it lacks and derives its keys. Nothing is kept unless all of that
-   * works, so the next attempt reads the store again.
+   * Takes over a state for a signature set: creates what it lacks and derives its keys. Nothing is
+   * kept unless all of that works, so the next attempt tries again.
    */
-  private void load() throws GeneralSecurityException {
-    IdentityState stored = store.load().orElse(null);
-    IdentityState complete = complete(stored);
-    // checks everything that is kept, so a damaged state is never written back
-    Keys checked = keys(complete);
-    if (complete != stored) {
+  private void take(IdentityState read, SignatureSet set) throws GeneralSecurityException {
+    IdentityState complete = complete(read, set);
+    // checks everything that is used, so a damaged state is never written back
+    Keys checked = keys(complete, set);
+    if (complete != read) {
       store.save(complete);
     }
     state = complete;
     keys = checked;
+  }
+
+  /** What the bundle in use says, or the stored one; null if there is none that can be read. */
+  private BundleContent present(IdentityState read) {
+    IdentitySpeaker speaking = published;
+    if (speaking != null) {
+      return speaking.bundle().content();
+    }
+    if (read == null || read.signedBundle() == null) {
+      return null;
+    }
+    try {
+      return BundleContent.decode(
+          registry, SignedBundle.decode(registry, read.signedBundle()).bundle());
+    } catch (BundleException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Without a policy the default set. Otherwise the registered set with the most algorithms that
+   * the policy accepts, of equal ones the first; if it accepts none, the set of the present bundle.
+   */
+  private SignatureSet signatureSet(OwnBundlePolicy.Demand demand, BundleContent present) {
+    if (demand == null) {
+      return defaultSet;
+    }
+    Optional<SignatureSet> accepted =
+        registry.signatureSetsInOrder().stream()
+            .filter(set -> demand.sigSets().acceptsSigSet(set.algIds()))
+            .reduce((best, set) -> set.members().size() > best.members().size() ? set : best);
+    epochWithoutSignatureSet = accepted.isPresent() ? -1 : demand.epoch();
+    return accepted
+        .or(() -> Optional.ofNullable(present).flatMap(content -> setOf(content.sigKeys())))
+        .orElse(defaultSet);
+  }
+
+  private Optional<SignatureSet> setOf(List<PublicKey> sigKeys) {
+    return registry.signatureSetOf(sigKeys.stream().map(PublicKey::algId).toList());
+  }
+
+  /**
+   * The ONION suites of the bundle: those the policy accepts. If it accepts none, or without a
+   * policy, those of the present bundle resp. all that are shipped.
+   */
+  private List<SuiteId> suites(OwnBundlePolicy.Demand demand, BundleContent present) {
+    if (demand != null) {
+      if (!demand.onionSuites().isEmpty()) {
+        return demand.onionSuites();
+      }
+      if (present != null) {
+        return present.suites();
+      }
+    }
+    return registry.shipped(Layer.ONION);
+  }
+
+  /**
+   * Publishes the stored bundle if it verifies and is made of keys of this state, also if it is not
+   * what would be signed now.
+   */
+  private Optional<VerifiedBundle> publishStored() throws StoreException {
+    VerifiedBundle bundle = verified(state.signedBundle()).orElse(null);
+    if (bundle == null) {
+      return Optional.empty();
+    }
+    BundleContent content = bundle.content();
+    Optional<SignatureSet> set = setOf(content.sigKeys());
+    if (set.isEmpty()) {
+      return Optional.empty();
+    }
+    for (SignatureSet.Member member : set.get().members()) {
+      if (find(state.sigKeys(), member.algId()) == null) {
+        return Optional.empty();
+      }
+    }
+    Keys own = set.get().equals(keys.set()) ? keys : keys(state, set.get());
+    if (!content.anchor().fingerprint().equals(own.anchor().fingerprint())
+        || !content.sigKeys().equals(own.sigKeys())
+        || !content.kemKeys().equals(own.kemKeys())) {
+      return Optional.empty();
+    }
+    publish(bundle, own);
+    return Optional.of(bundle);
   }
 
   /**
@@ -188,21 +352,21 @@ public final class OwnIdentity {
     return highest + 1 > nowSeconds ? highest + 1 : nowSeconds;
   }
 
-  /** The keys of a state in use: the anchor and, of the others, those the bundle carries. */
+  /** The keys of a state in use: the anchor and, of the others, those a bundle of a set carries. */
   private record Keys(
+      SignatureSet set,
       IdentityAnchor anchor,
       Map<AlgId, PrivateKey> anchorKeys,
       byte[] powNonce,
       List<PublicKey> sigKeys,
       Map<AlgId, PrivateKey> sigPrivateKeys,
-      List<PublicKey> kemKeys,
-      List<SuiteId> suites) {}
+      List<PublicKey> kemKeys) {}
 
   /**
    * The state with every key this build needs; keys that are there stay. The same instance if
    * nothing was missing.
    */
-  private IdentityState complete(IdentityState stored) throws StoreException {
+  private IdentityState complete(IdentityState stored, SignatureSet set) throws StoreException {
     List<byte[]> anchorKeys = new ArrayList<>();
     List<byte[]> sigKeys = new ArrayList<>();
     List<byte[]> kemKeys = new ArrayList<>();
@@ -219,7 +383,7 @@ public final class OwnIdentity {
       kemKeys.addAll(stored.kemKeys());
       nonce = stored.powNonce();
     }
-    for (SignatureSet.Member member : operationalSet.members()) {
+    for (SignatureSet.Member member : set.members()) {
       if (find(sigKeys, member.algId()) == null) {
         sigKeys.add(encode(member.signer().generateKeyPair(), member.signer().seedLength()));
         added = true;
@@ -243,7 +407,7 @@ public final class OwnIdentity {
         stored == null ? null : stored.signedBundle());
   }
 
-  private Keys keys(IdentityState from) throws StoreException {
+  private Keys keys(IdentityState from, SignatureSet set) throws StoreException {
     Map<AlgId, PrivateKey> anchorKeys = new LinkedHashMap<>();
     IdentityAnchor anchor = anchorOf(from.anchorKeys());
     for (SignatureSet.Member member : anchorSet.members()) {
@@ -254,7 +418,7 @@ public final class OwnIdentity {
     }
     List<PublicKey> sigKeys = new ArrayList<>();
     Map<AlgId, PrivateKey> sigPrivateKeys = new LinkedHashMap<>();
-    for (SignatureSet.Member member : operationalSet.members()) {
+    for (SignatureSet.Member member : set.members()) {
       byte[] key = find(from.sigKeys(), member.algId());
       sigKeys.add(
           publicKey(key, member.signer().seedLength(), member.signer()::keyPairFromPrivate));
@@ -265,14 +429,7 @@ public final class OwnIdentity {
       byte[] key = find(from.kemKeys(), port.algId());
       kemKeys.add(publicKey(key, port.seedLength(), port::keyPairFromPrivate));
     }
-    return new Keys(
-        anchor,
-        anchorKeys,
-        from.powNonce(),
-        sigKeys,
-        sigPrivateKeys,
-        kemKeys,
-        registry.shipped(Layer.ONION));
+    return new Keys(set, anchor, anchorKeys, from.powNonce(), sigKeys, sigPrivateKeys, kemKeys);
   }
 
   private IdentityAnchor anchorOf(List<byte[]> anchorKeys) throws StoreException {
@@ -363,21 +520,22 @@ public final class OwnIdentity {
     }
   }
 
-  private static boolean matches(BundleContent content, Keys keys) {
+  private static boolean matches(BundleContent content, Keys keys, List<SuiteId> suites) {
     return content.anchor().fingerprint().equals(keys.anchor().fingerprint())
         && content.sigKeys().equals(keys.sigKeys())
         && content.kemKeys().equals(keys.kemKeys())
-        && content.suites().equals(keys.suites());
+        && content.suites().equals(suites);
   }
 
-  private boolean isDue(BundleContent content, Keys keys, long now) {
+  private boolean isDue(BundleContent content, Keys keys, List<SuiteId> suites, long now) {
     BundleLimits limits = registry.bundleLimits();
     return !isAcceptedAt(content, now)
         || content.notAfter() - now <= limits.maxLifetimeSeconds() - limits.renewAfterSeconds()
-        || !matches(content, keys);
+        || !matches(content, keys, suites);
   }
 
-  private byte[] sign(Keys keys, long seq, long notAfter) throws InvalidKeyException {
+  private byte[] sign(Keys keys, List<SuiteId> suites, long seq, long notAfter)
+      throws InvalidKeyException {
     byte[] bundle =
         BundleContent.encode(
                 registry,
@@ -387,7 +545,7 @@ public final class OwnIdentity {
                 notAfter,
                 keys.sigKeys(),
                 keys.kemKeys(),
-                keys.suites())
+                suites)
             .bytes();
     return SignedBundle.encode(
         registry, bundle, anchorSet.sign(keys.anchorKeys(), SIGNATURE_CONTEXT, bundle));

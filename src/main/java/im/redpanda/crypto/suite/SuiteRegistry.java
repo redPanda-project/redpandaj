@@ -104,6 +104,11 @@ public final class SuiteRegistry {
     return Optional.ofNullable(signatureSets.get(Objects.requireNonNull(name, "name")));
   }
 
+  /** Every signature set, in registry order. */
+  public List<SignatureSet> signatureSetsInOrder() {
+    return List.copyOf(signatureSets.values());
+  }
+
   /**
    * The anchor set of SPEC-crypto-agility §3.1 with this name, or empty if this registry does not
    * ship it.

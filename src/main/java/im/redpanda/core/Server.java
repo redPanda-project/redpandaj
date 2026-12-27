@@ -249,6 +249,10 @@ public class Server {
         () -> serverContext.getLocalSettings().save(serverContext.getPort()));
     runStep(attempt, "peers", () -> Saver.savePeers(serverContext.getPeerList()));
     runStep(attempt, "node graph", () -> serverContext.getNodeStore().saveGraph());
+    BundleCacheKeeper bundleCache = serverContext.getBundleCache();
+    if (bundleCache != null) {
+      runStep(attempt, "key bundle cache", bundleCache::saveIfChanged);
+    }
     runStep(
         attempt,
         "node cache",

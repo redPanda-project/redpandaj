@@ -8,8 +8,14 @@ import com.tngtech.archunit.core.importer.ClassFileImporter;
 import im.redpanda.App;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
 import im.redpanda.crypto.identity.BundleContent;
+import im.redpanda.crypto.identity.BundleException;
+import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.StoreException;
+import im.redpanda.crypto.identity.TestSpeakers;
+import im.redpanda.crypto.policy.MemoryPolicyStore;
+import im.redpanda.crypto.policy.TestPolicies;
+import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.ops.Job;
 import java.io.File;
 import java.io.IOException;
@@ -18,10 +24,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -416,5 +426,229 @@ class OwnIdentityStartupTest {
     assertThat(file.load().entries()).isEmpty();
     Files.writeString(file.file().toPath(), "not json");
     assertThat(file.load().entries()).isEmpty();
+  }
+
+  /** Takes the tasks of a job, for the test to run when it likes. */
+  private static final class Scheduled implements OwnIdentityStartup.Later {
+    final Deque<Runnable> tasks = new ArrayDeque<>();
+    final List<Long> delays = new ArrayList<>();
+
+    @Override
+    public void run(Runnable task, long delayMillis) {
+      tasks.add(task);
+      delays.add(delayMillis);
+    }
+
+    void runNext() {
+      tasks.remove().run();
+    }
+  }
+
+  private static OwnIdentityStartup.Refresh counting(AtomicInteger runs, AtomicBoolean failing) {
+    return () -> {
+      runs.incrementAndGet();
+      if (failing.get()) {
+        throw new StoreException("disk full");
+      }
+      return Optional.of("signed");
+    };
+  }
+
+  @Test
+  void aWakeUpRunsAtOnceAfterFailedTicks() {
+    AtomicInteger runs = new AtomicInteger();
+    AtomicBoolean failing = new AtomicBoolean(true);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context(true), counting(runs, failing), later);
+    run(job, 3);
+    assertThat(runs).hasValue(2);
+
+    failing.set(false);
+    job.wake();
+    assertThat(runs).as("not on the thread that wakes").hasValue(2);
+    later.runNext();
+    assertThat(runs).hasValue(3);
+    // and the ticks are not held back any more
+    job.run();
+    assertThat(runs).hasValue(4);
+  }
+
+  @Test
+  void aWakeUpSignsAlsoWhenTheTicksHaveUsedUpTheirSignatures() {
+    AtomicInteger runs = new AtomicInteger();
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context(true), counting(runs, new AtomicBoolean()), later);
+    run(job, 10);
+    assertThat(runs).hasValue(4);
+
+    for (int wake = 1; wake <= 10; wake++) {
+      job.wake();
+      later.runNext();
+      assertThat(runs).hasValue(4 + wake);
+    }
+    // the wake-ups neither used up the ticks' signatures nor counted as ticks
+    run(job, 50);
+    assertThat(runs).hasValue(14);
+    job.run();
+    assertThat(runs).hasValue(15);
+  }
+
+  @Test
+  void aWokenRunThatFailsIsRepeatedThreeTimes() {
+    AtomicInteger runs = new AtomicInteger();
+    AtomicBoolean failing = new AtomicBoolean(true);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context(true), counting(runs, failing), later);
+
+    job.wake();
+    while (!later.tasks.isEmpty()) {
+      later.runNext();
+    }
+    assertThat(runs).hasValue(4);
+    assertThat(later.delays).containsExactly(0L, 5_000L, 30_000L, 120_000L);
+
+    // a new wake-up starts afresh and makes a repetition that still waits pointless
+    job.wake();
+    later.runNext();
+    Runnable stale = later.tasks.remove();
+    job.wake();
+    failing.set(false);
+    later.runNext();
+    stale.run();
+    assertThat(runs).hasValue(6);
+    assertThat(later.tasks).isEmpty();
+  }
+
+  @Test
+  void wakeUpsDuringARunLeadToExactlyOneMore() throws Exception {
+    for (boolean wokenFirst : new boolean[] {false, true}) {
+      CountDownLatch inside = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      AtomicInteger runs = new AtomicInteger();
+      AtomicInteger running = new AtomicInteger();
+      AtomicInteger most = new AtomicInteger();
+      List<Thread> woken = new CopyOnWriteArrayList<>();
+      OwnIdentityStartup.RefreshJob job =
+          OwnIdentityStartup.refreshJob(
+              context(true),
+              () -> {
+                most.accumulateAndGet(running.incrementAndGet(), Math::max);
+                if (runs.incrementAndGet() == 1) {
+                  inside.countDown();
+                  await(release);
+                }
+                running.decrementAndGet();
+                return Optional.empty();
+              },
+              (task, delay) -> woken.add(Thread.ofPlatform().start(task)));
+      Thread first;
+      if (wokenFirst) {
+        job.wake();
+        first = woken.get(0);
+      } else {
+        first = Thread.ofPlatform().start(job);
+      }
+      await(inside);
+
+      job.wake();
+      job.wake();
+      job.wake();
+      release.countDown();
+      first.join();
+      for (Thread thread : woken) {
+        thread.join();
+      }
+
+      assertThat(runs).hasValue(2);
+      assertThat(most).hasValue(1);
+    }
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /**
+   * The node as it starts: under the baseline its bundle says what it says without a policy, and an
+   * applied policy wakes the job. Signs twice with the real algorithms.
+   */
+  @Test
+  void theBundleFollowsThePolicyOfTheNode() throws Exception {
+    List<Job> jobs = new ArrayList<>();
+    ServerContext plain = context(true);
+    OwnIdentityStartup.start(plain, directory, () -> NOW, jobs::add);
+    assertThat(jobs).hasSize(1);
+    jobs.get(0).run();
+    BundleContent withoutPolicy = content(plain);
+
+    TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
+    ServerContext context = context(true);
+    context.setSuiteRegistry(TestPolicies.SUITES);
+    context.setNodePolicy(TestNodePolicies.of(policies.service(1, new MemoryPolicyStore())));
+    jobs.clear();
+    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add);
+    assertThat(jobs).hasSize(2);
+    jobs.get(0).run();
+
+    // the same seq: the content under the baseline is the same, so nothing was signed
+    BundleContent underBaseline = content(context);
+    assertThat(underBaseline.seq()).isEqualTo(withoutPolicy.seq());
+    assertThat(underBaseline.suites()).isEqualTo(withoutPolicy.suites());
+    assertThat(context.getOwnIdentity().isPublishedFor(1)).isTrue();
+
+    context.getNodePolicy().accept(policies.signed(2));
+
+    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (!context.getOwnIdentity().isPublishedFor(2) && System.nanoTime() < end) {
+      Thread.onSpinWait();
+    }
+    assertThat(context.getOwnIdentity().isPublishedForCurrentPolicy()).isTrue();
+    assertThat(content(context).seq()).isGreaterThan(underBaseline.seq());
+    assertThat(content(context).sigKeys()).isEqualTo(withoutPolicy.sigKeys());
+  }
+
+  /** The highest seq of another node is still known after a restart. */
+  @Test
+  void theBundleCacheKeepsTheHighestSeqAcrossARestart() throws Exception {
+    TestSpeakers speakers = new TestSpeakers();
+    TestSpeakers.Node other = speakers.node();
+    byte[] older = other.speaker().bundle().signedBundle();
+    // half a lifetime later the other node renews
+    speakers.now += Duration.ofDays(16).toSeconds();
+    other.renew();
+    byte[] newer = other.speaker().bundle().signedBundle();
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    BundleVerifier verifier = speakers.verifier();
+    BundleCacheKeeper cache = new BundleCacheKeeper(verifier, file);
+
+    verifier.verify(older);
+    cache.saveIfChanged();
+    assertThat(file.file()).as("not before what is stored was taken over").doesNotExist();
+    cache.restore();
+    verifier.verify(newer);
+    cache.saveIfChanged();
+    assertThat(file.file()).exists();
+    Files.delete(file.file().toPath());
+    cache.saveIfChanged();
+    assertThat(file.file()).as("unchanged").doesNotExist();
+    verifier.verify(speakers.node().speaker().bundle().signedBundle());
+    cache.saveIfChanged();
+
+    BundleVerifier restarted = speakers.verifier();
+    new BundleCacheKeeper(restarted, file).restore();
+    assertThatThrownBy(() -> restarted.verify(older)).isInstanceOf(BundleException.class);
+    assertThat(restarted.find(other.speaker().fingerprint())).isPresent();
+
+    Files.writeString(file.file().toPath(), "damaged");
+    BundleVerifier empty = speakers.verifier();
+    new BundleCacheKeeper(empty, file).restore();
+    assertThat(empty.snapshot().entries()).isEmpty();
   }
 }

@@ -1,5 +1,6 @@
 package im.redpanda.core;
 
+import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.suite.SuiteRegistry;
@@ -16,6 +17,7 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerList;
 import im.redpanda.updater.UpdateV2State;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -36,6 +38,17 @@ public class ServerContext {
 
   /** The crypto policy in effect; only set with {@link #protocol24} and a trusted root. */
   private NodePolicy nodePolicy;
+
+  /**
+   * The one verifier of the key bundles of other nodes, which follows {@link #nodePolicy}; only
+   * with such a policy.
+   */
+  @Setter(AccessLevel.NONE)
+  @Getter(AccessLevel.NONE)
+  private BundleVerifier bundleVerifier;
+
+  /** Keeps what {@link #bundleVerifier} knows on disk; only set once the node has started it. */
+  private volatile BundleCacheKeeper bundleCache;
 
   /**
    * Verifies updates of format v2; only {@link UpdateStartup} sets it, in a build with an embedded
@@ -94,6 +107,16 @@ public class ServerContext {
 
   private OutboundService outboundService;
   private OutboundStore outboundStore;
+
+  /** Built at the first call, once the policy and the suites are set; null without them. */
+  public synchronized BundleVerifier getBundleVerifier() {
+    if (bundleVerifier == null && nodePolicy != null && suiteRegistry != null) {
+      bundleVerifier =
+          new BundleVerifier(
+              suiteRegistry, () -> System.currentTimeMillis() / 1000, nodePolicy.view());
+    }
+    return bundleVerifier;
+  }
 
   public static ServerContext buildDefaultServerContext() {
     ServerContext serverContext = new ServerContext();

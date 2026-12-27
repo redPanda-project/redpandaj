@@ -3,6 +3,7 @@ package im.redpanda.crypto.policy;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.crypto.identity.OwnBundlePolicy;
 import im.redpanda.crypto.suite.LinkSuite;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.util.ArrayList;
@@ -101,6 +102,11 @@ public final class AppliedPolicy implements PolicyView {
     return content.sigSets().stream().anyMatch(algIds::containsAll)
         && algIds.stream()
             .allMatch(id -> content.sigSets().stream().anyMatch(set -> set.contains(id)));
+  }
+
+  /** What this policy demands of the node's own key bundle. */
+  public OwnBundlePolicy.Demand bundleDemand() {
+    return new OwnBundlePolicy.Demand(this, epoch(), this, acceptanceOrder(Layer.ONION));
   }
 
   @Override

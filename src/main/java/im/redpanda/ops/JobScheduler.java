@@ -99,6 +99,11 @@ public class JobScheduler extends ScheduledThreadPoolExecutor {
   @Override
   protected void terminated() {}
 
+  /** Runs {@code command} once, on the threads of the jobs, after the delay. */
+  public static void runLater(Runnable command, long delayInMS) {
+    jobScheduler.schedule(command, delayInMS, TimeUnit.MILLISECONDS);
+  }
+
   public static void runNow(Runnable command) {
     jobScheduler.execute(command);
   }
