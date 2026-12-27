@@ -110,6 +110,12 @@ final class ServicePeerV24 extends Peer {
   }
 
   @Override
+  public int backlogBytesV24() {
+    LinkV24 current = link;
+    return current == null ? 0 : current.backlog();
+  }
+
+  @Override
   public SocketChannel getSocketChannel() {
     LinkV24 current = link;
     return current == null ? null : current.channel();

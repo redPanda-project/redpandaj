@@ -993,6 +993,11 @@ public class Peer implements Comparable<Peer> {
     return true;
   }
 
+  /** The bytes waiting to go out on the protocol-24 link of this peer; 0 without one. */
+  public int backlogBytesV24() {
+    return 0;
+  }
+
   /** How long a FETCH_RES to this peer is to be at most; protocol 23 has no such limit. */
   public int maxFetchResponseBytes() {
     return Integer.MAX_VALUE;
