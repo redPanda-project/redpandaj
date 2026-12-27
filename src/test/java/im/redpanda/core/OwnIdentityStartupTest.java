@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assumptions.assumeThat;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import im.redpanda.App;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
+import im.redpanda.crypto.identity.BundleCacheStore;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.BundleException;
 import im.redpanda.crypto.identity.BundleVerifier;
@@ -22,10 +23,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
@@ -117,7 +120,7 @@ class OwnIdentityStartupTest {
     job.run();
     long seq = content(context).seq();
 
-    for (long time : new long[] {NOW, NOW + Duration.ofDays(200).toSeconds(), NOW}) {
+    for (long time : new long[] {NOW + Duration.ofDays(200).toSeconds(), NOW}) {
       clock.set(time);
       job.run();
 
@@ -147,18 +150,25 @@ class OwnIdentityStartupTest {
     return context.getOwnIdentity().current().orElseThrow().content();
   }
 
-  /** The messages the wiring logs from this thread while the capture is open. */
+  /** The messages a class logs from this thread while the capture is open. */
   private static final class LogCapture extends AbstractAppender implements AutoCloseable {
     final List<String> messages = new CopyOnWriteArrayList<>();
     private final long thread = Thread.currentThread().threadId();
     private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
 
+    private final String logger;
+
     LogCapture() {
+      this(OwnIdentityStartup.class);
+    }
+
+    LogCapture(Class<?> type) {
       super("OwnIdentityStartupTestAppender", null, null, true, Property.EMPTY_ARRAY);
+      logger = type.getName();
       start();
-      LoggerConfig config = new LoggerConfig(OwnIdentityStartup.class.getName(), Level.ALL, false);
+      LoggerConfig config = new LoggerConfig(logger, Level.ALL, false);
       config.addAppender(this, Level.ALL, null);
-      context.getConfiguration().addLogger(OwnIdentityStartup.class.getName(), config);
+      context.getConfiguration().addLogger(logger, config);
       context.updateLoggers();
     }
 
@@ -171,7 +181,7 @@ class OwnIdentityStartupTest {
 
     @Override
     public void close() {
-      context.getConfiguration().removeLogger(OwnIdentityStartup.class.getName());
+      context.getConfiguration().removeLogger(logger);
       context.updateLoggers();
       stop();
     }
@@ -182,25 +192,22 @@ class OwnIdentityStartupTest {
     File file = new IdentityAnchorFile(directory, PORT).file();
     Files.writeString(file.toPath(), "not an identity");
     List<Job> jobs = new ArrayList<>();
-    ServerContext context = context(true);
-    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add);
+    OwnIdentityStartup.start(context(true), directory, () -> NOW, jobs::add);
     Job job = jobs.get(0);
     try (LogCapture log = new LogCapture()) {
       job.run();
       job.run();
       assertThat(log.messages).hasSize(2);
 
-      // repaired, but the next attempt is an hour after the second failure
-      Files.delete(file.toPath());
+      // the next attempt is an hour after the second failure; signing is left to other tests
       for (int tick = 1; tick < 60; tick++) {
         job.run();
       }
       assertThat(log.messages).hasSize(2);
-      assertThat(file).doesNotExist();
 
       job.run();
+      assertThat(log.messages).hasSize(3);
     }
-    assertThat(context.getOwnIdentity().current()).isPresent();
   }
 
   @Test
@@ -428,6 +435,78 @@ class OwnIdentityStartupTest {
     assertThat(file.load().entries()).isEmpty();
   }
 
+  @Test
+  void aCacheFileThatIsTooLargeIsNotRead() throws Exception {
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    BundleCacheSnapshot snapshot =
+        new BundleCacheSnapshot(
+            List.of(new BundleCacheSnapshot.Entry(new byte[] {1}, 2, new byte[] {3}, 4, null)));
+    file.save(snapshot);
+    // still a valid document, only longer
+    byte[] blanks = new byte[(int) KeyBundleCacheFile.MAX_FILE_BYTES];
+    Arrays.fill(blanks, (byte) ' ');
+    Files.write(file.file().toPath(), blanks, StandardOpenOption.APPEND);
+
+    try (LogCapture log = new LogCapture(KeyBundleCacheFile.class)) {
+      assertThat(file.load().entries()).isEmpty();
+      assertThat(log.messages).hasSize(1);
+    }
+    file.save(snapshot);
+    assertThat(file.load().entries()).hasSize(1);
+  }
+
+  @Test
+  void anErrorWhileRestoringLeavesAnEmptyCacheThatIsStillSaved() throws Exception {
+    TestSpeakers speakers = new TestSpeakers();
+    List<BundleCacheSnapshot> saved = new ArrayList<>();
+    BundleVerifier verifier = speakers.verifier();
+    BundleCacheKeeper cache =
+        new BundleCacheKeeper(
+            verifier,
+            new BundleCacheStore() {
+              @Override
+              public BundleCacheSnapshot load() {
+                throw new StackOverflowError("too deep");
+              }
+
+              @Override
+              public void save(BundleCacheSnapshot snapshot) {
+                saved.add(snapshot);
+              }
+            });
+
+    try (LogCapture log = new LogCapture(BundleCacheKeeper.class)) {
+      cache.restore();
+      cache.restore();
+      assertThat(log.messages).hasSize(1);
+    }
+    verifier.verify(speakers.node().speaker().bundle().signedBundle());
+    cache.saveIfChanged();
+
+    assertThat(saved).hasSize(1);
+  }
+
+  /** A clock far ahead drops every entry: the node says so and leaves the file as it is. */
+  @Test
+  void aStartThatDropsAllEntriesWarnsAndKeepsTheFile() throws Exception {
+    TestSpeakers speakers = new TestSpeakers();
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    BundleVerifier before = speakers.verifier();
+    before.verify(speakers.node().speaker().bundle().signedBundle());
+    file.save(before.snapshot());
+    byte[] stored = Files.readAllBytes(file.file().toPath());
+    speakers.now += Duration.ofDays(365).toSeconds();
+    BundleCacheKeeper cache = new BundleCacheKeeper(speakers.verifier(), file);
+
+    try (LogCapture log = new LogCapture(BundleCacheKeeper.class)) {
+      cache.restore();
+      assertThat(log.messages).singleElement().asString().contains("dropped all 1 entries");
+    }
+    cache.saveIfChanged();
+
+    assertThat(Files.readAllBytes(file.file().toPath())).isEqualTo(stored);
+  }
+
   /** Takes the tasks of a job, for the test to run when it likes. */
   private static final class Scheduled implements OwnIdentityStartup.Later {
     final Deque<Runnable> tasks = new ArrayDeque<>();
@@ -496,7 +575,7 @@ class OwnIdentityStartupTest {
   }
 
   @Test
-  void aWokenRunThatFailsIsRepeatedThreeTimes() {
+  void aWokenRunThatFailsIsRepeatedUntilItSucceeds() {
     AtomicInteger runs = new AtomicInteger();
     AtomicBoolean failing = new AtomicBoolean(true);
     Scheduled later = new Scheduled();
@@ -504,11 +583,17 @@ class OwnIdentityStartupTest {
         OwnIdentityStartup.refreshJob(context(true), counting(runs, failing), later);
 
     job.wake();
-    while (!later.tasks.isEmpty()) {
+    for (int i = 0; i < 6; i++) {
       later.runNext();
     }
-    assertThat(runs).hasValue(4);
-    assertThat(later.delays).containsExactly(0L, 5_000L, 30_000L, 120_000L);
+    assertThat(runs).hasValue(6);
+    assertThat(later.delays)
+        .containsExactly(0L, 5_000L, 30_000L, 120_000L, 600_000L, 600_000L, 600_000L);
+    failing.set(false);
+    later.runNext();
+    assertThat(runs).hasValue(7);
+    assertThat(later.tasks).isEmpty();
+    failing.set(true);
 
     // a new wake-up starts afresh and makes a repetition that still waits pointless
     job.wake();
@@ -518,8 +603,104 @@ class OwnIdentityStartupTest {
     failing.set(false);
     later.runNext();
     stale.run();
-    assertThat(runs).hasValue(6);
+    assertThat(runs).hasValue(9);
     assertThat(later.tasks).isEmpty();
+  }
+
+  @Test
+  void anErrorInAWokenRunIsLoggedAndTheRunRepeated() {
+    AtomicInteger runs = new AtomicInteger();
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(
+            context(true),
+            () -> {
+              if (runs.incrementAndGet() == 1) {
+                throw new StackOverflowError("deep");
+              }
+              return Optional.of("signed");
+            },
+            later);
+
+    job.wake();
+    try (LogCapture log = new LogCapture()) {
+      later.runNext();
+      assertThat(log.messages).hasSize(1);
+    }
+    later.runNext();
+    assertThat(runs).hasValue(2);
+    assertThat(later.tasks).isEmpty();
+  }
+
+  /**
+   * Through the start of the node: the cache file is taken over before the first run, into the
+   * verifier that the node verifies with, and saved by a job. The identity file is unreadable, so
+   * that nothing is signed.
+   */
+  @Test
+  void theStartOfTheNodeRestoresAndSavesTheBundleCache() throws Exception {
+    TestSpeakers speakers = new TestSpeakers();
+    long today = System.currentTimeMillis() / 1000;
+    TestSpeakers.Node other = speakers.node();
+    speakers.now = today - Duration.ofDays(16).toSeconds();
+    TestSpeakers.Node renewing = speakers.node();
+    byte[] older = renewing.speaker().bundle().signedBundle();
+    speakers.now = today;
+    other.renew();
+    renewing.renew();
+    KeyBundleCacheFile file = new KeyBundleCacheFile(directory, PORT);
+    BundleVerifier before = speakers.verifier();
+    before.verify(renewing.speaker().bundle().signedBundle());
+    file.save(before.snapshot());
+    Files.writeString(new IdentityAnchorFile(directory, PORT).file().toPath(), "unreadable");
+
+    ServerContext context = context(true);
+    context.setSuiteRegistry(speakers.linkRegistry());
+    context.setNodePolicy(
+        TestNodePolicies.of(
+            new TestPolicies(TestRoots.TESTNET).service(1, new MemoryPolicyStore())));
+    List<Job> jobs = new ArrayList<>();
+    OwnIdentityStartup.start(context, directory, () -> today, jobs::add);
+    jobs.get(0).run();
+
+    BundleVerifier verifier = context.getBundleVerifier();
+    assertThatThrownBy(() -> verifier.verify(older)).isInstanceOf(BundleException.class);
+    verifier.verify(other.speaker().bundle().signedBundle());
+    jobs.get(1).run();
+    assertThat(file.load().entries()).hasSize(2);
+  }
+
+  /** A policy that accepts no signature set is reported, also while the refresh fails. */
+  @Test
+  void aPolicyWithoutASignatureSetOfThisBuildIsReportedOnce() throws Exception {
+    // no temporary file can be made over a directory that is not empty: every save fails
+    File identity = new IdentityAnchorFile(directory, PORT).file();
+    Files.createDirectories(directory.toPath().resolve(identity.getName() + ".tmp").resolve("x"));
+    TestPolicies policies = new TestPolicies(TestRoots.TESTNET);
+    ServerContext context = context(true);
+    context.setSuiteRegistry(TestPolicies.SUITES);
+    context.setNodePolicy(TestNodePolicies.of(policies.service(1, new MemoryPolicyStore())));
+    context
+        .getNodePolicy()
+        .accept(
+            policies.signed(
+                policies.bytes(
+                    2,
+                    0,
+                    TestPolicies.baselineRules(),
+                    List.of(List.of(TestPolicies.ED25519, TestPolicies.SLH_DSA)))));
+    List<Job> jobs = new ArrayList<>();
+    OwnIdentityStartup.start(context, directory, () -> NOW, jobs::add);
+
+    try (LogCapture log = new LogCapture()) {
+      jobs.get(0).run();
+      jobs.get(0).run();
+
+      assertThat(log.messages).filteredOn(line -> line.contains("could not refresh")).hasSize(2);
+      assertThat(log.messages)
+          .filteredOn(line -> line.contains("epoch 2 accepts no signature set"))
+          .hasSize(1);
+    }
   }
 
   @Test

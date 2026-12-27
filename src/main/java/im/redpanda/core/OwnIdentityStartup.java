@@ -41,6 +41,9 @@ public final class OwnIdentityStartup {
   /** When a run woken by a policy change is repeated after it has failed. */
   private static final long[] RETRY_DELAYS_MILLIS = {5_000, 30_000, 120_000};
 
+  /** How long apart such a run is repeated after that, until it succeeds. */
+  private static final long LATE_RETRY_DELAY_MILLIS = 10L * 60L * 1000L;
+
   private OwnIdentityStartup() {}
 
   public static void start(ServerContext serverContext) {
@@ -93,15 +96,18 @@ public final class OwnIdentityStartup {
   private static Refresh reporting(OwnIdentity identity) {
     AtomicLong reported = new AtomicLong(-1);
     return () -> {
-      Optional<String> signed = identity.refresh();
-      long epoch = identity.epochWithoutSignatureSet();
-      if (epoch >= 0 && reported.getAndSet(epoch) != epoch) {
-        log.error(
-            "the crypto policy of epoch {} accepts no signature set of this build; the key bundle"
-                + " keeps its signature set",
-            epoch);
+      try {
+        return identity.refresh();
+      } finally {
+        // also when the refresh fails: the signature set is chosen before anything is written
+        long epoch = identity.epochWithoutSignatureSet();
+        if (epoch >= 0 && reported.getAndSet(epoch) != epoch) {
+          log.error(
+              "the crypto policy of epoch {} accepts no signature set of this build; the key bundle"
+                  + " keeps its signature set",
+              epoch);
+        }
       }
-      return signed;
     };
   }
 
@@ -145,9 +151,9 @@ public final class OwnIdentityStartup {
    * per hour. Both are counted in ticks, not with that clock.
    *
    * <p>A policy change wakes the job: it runs at once, whatever the ticks have used up, and repeats
-   * a failed run after 5, 30 and 120 seconds. Only the root of the policy can cause one. Such a run
-   * is no tick, ends the back-off of the ticks and never overlaps another run; wake-ups that arrive
-   * before it starts are one.
+   * a failed run after 5, 30 and 120 seconds and then every ten minutes until a run succeeds. Only
+   * the root of the policy can cause one. Such a run is no tick, ends the back-off of the ticks and
+   * never overlaps another run; wake-ups that arrive before it starts are one.
    */
   static final class RefreshJob extends Job {
 
@@ -251,12 +257,15 @@ public final class OwnIdentityStartup {
         refreshOnce();
         failuresInARow = 0;
         ticksToSkip = 0;
-      } catch (GeneralSecurityException | RuntimeException e) {
+      } catch (GeneralSecurityException | RuntimeException | Error e) {
+        // an Error too: what a scheduled task throws is seen by nobody
         log.error(
             "could not renew the identity key bundle after a policy change: {}", e.getMessage(), e);
-        if (failed < RETRY_DELAYS_MILLIS.length) {
-          later.run(() -> retry(wake, failed + 1), RETRY_DELAYS_MILLIS[failed]);
-        }
+        long delay =
+            failed < RETRY_DELAYS_MILLIS.length
+                ? RETRY_DELAYS_MILLIS[failed]
+                : LATE_RETRY_DELAY_MILLIS;
+        later.run(() -> retry(wake, Math.min(failed + 1, RETRY_DELAYS_MILLIS.length)), delay);
       }
     }
 
