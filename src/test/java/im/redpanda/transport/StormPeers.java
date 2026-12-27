@@ -93,7 +93,8 @@ final class StormPeers {
               public void save(IdentityState next) {
                 state = next;
               }
-            });
+            },
+            null);
     try {
       identity.refresh();
     } catch (GeneralSecurityException e) {
