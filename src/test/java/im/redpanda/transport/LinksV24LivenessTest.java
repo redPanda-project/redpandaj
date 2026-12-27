@@ -140,6 +140,7 @@ class LinksV24LivenessTest {
 
   @Test
   void aLightClientIsPingedOnlyAfterTwentyFiveSecondsOfSilence() throws Exception {
+    nodes.freezeClock();
     Node a = nodes.node();
     try (RawClient client = new RawClient(a.port)) {
       EstablishedV24 session = nodes.lightClient(client, List.of());
@@ -162,6 +163,7 @@ class LinksV24LivenessTest {
 
   @Test
   void pingsAreAnsweredTenAtOnceThenOneASecond() throws Exception {
+    nodes.freezeClock();
     Node a = nodes.node();
     try (RawClient client = new RawClient(a.port)) {
       EstablishedV24 session = nodes.lightClient(client, List.of());
@@ -170,7 +172,7 @@ class LinksV24LivenessTest {
 
       client.send(pings(session, 25));
       await(() -> link.pingsReceived() == 25);
-      assertThat(link.pingsSkipped()).isBetween(14L, 15L);
+      assertThat(link.pingsSkipped()).isEqualTo(15);
       for (long i = link.pingsSkipped(); i < 25; i++) {
         assertThat(next(client, session)).isEqualTo(EstablishedV24.Kind.PONG);
       }

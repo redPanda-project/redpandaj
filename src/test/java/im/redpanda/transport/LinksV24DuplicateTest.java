@@ -71,7 +71,10 @@ class LinksV24DuplicateTest {
           onNonce.run();
           return SecureRandoms.randomBytes(32);
         };
-    return nodes.node(settings);
+    Node node = nodes.node(settings);
+    // these tests give the nodes the addresses to dial themselves
+    node.links.peerLists().learnsInboundAddresses = false;
+    return node;
   }
 
   private TestRelay relayTo(Node node) throws IOException {
@@ -447,6 +450,34 @@ class LinksV24DuplicateTest {
     assertThat(peer.retries).isZero();
   }
 
+  /** The only address the other side has of a node is the one it learned from its connection. */
+  @Test
+  void aDeadLinkIsReplacedOverALearnedAddress() throws Exception {
+    Node a = node(smaller);
+    Node b = node(larger);
+    b.links.peerLists().learnsInboundAddresses = true;
+    TestRelay relay = relayTo(b);
+    Peer peer = peerAt(a, relay.port());
+    a.redial(peer);
+    await(() -> settled(peer) && oneLinkEach(a, b));
+    await(() -> b.context.getPeerList().getByAddress("127.0.0.1", a.port) != null);
+    Peer learned = b.context.getPeerList().getByAddress("127.0.0.1", a.port);
+    LinkV24 stale = a.established().get(0);
+    // both ends, so that nothing under way makes one of them fresh again
+    freeze(relay, stale, b.established().get(0));
+    nodes.advance(Duration.ofSeconds(6));
+
+    new OutboundHandler(b.context).runOnce();
+
+    await(() -> settled(learned) && learned.linkV24 != null);
+    await(
+        () -> a.links.isAliveTo(larger.fingerprint()) && b.links.isAliveTo(smaller.fingerprint()));
+    assertThat(stale.state()).isEqualTo(LinkV24.State.CLOSED);
+    assertThat(learned.fingerprintV24).isEqualTo(smaller.fingerprint());
+    assertNothingToDial(a, peer);
+    assertNothingToDial(b, learned);
+  }
+
   @Test
   void aNodeLinkedByItsOwnDialCountsAsAConnection() {
     Node a = node(smaller);
@@ -791,7 +822,8 @@ class LinksV24DuplicateTest {
     Peer peer = a.dial(b);
     await(() -> closed.get() && a.links.links().isEmpty() && b.links.links().isEmpty());
 
-    assertThat(watched.links.bookedNodeLinks()).isZero();
+    // the worker may still be on its way out of the books
+    await(() -> watched.links.bookedNodeLinks() == 0);
     assertThat(peer.linkV24).isNull();
     a.redial(peer);
     await(() -> settled(peer) && oneLinkEach(a, b));

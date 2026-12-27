@@ -99,6 +99,15 @@ public final class BundleVerifier {
   }
 
   /**
+   * {@link #verify(byte[])} for a bundle that was asked for by fingerprint: the bundle of another
+   * identity is rejected right after decoding and is not cached.
+   */
+  public VerifiedBundle verify(byte[] signedBundle, Fingerprint expectedFingerprint)
+      throws BundleException {
+    return verifyAnnounced(signedBundle, Objects.requireNonNull(expectedFingerprint), 0, null);
+  }
+
+  /**
    * {@link #verify(byte[])} for a bundle that a ref announced, together with the signature its
    * sender has to prove itself with. Another fingerprint or {@code seq}, or {@code sig_keys} of
    * other algorithms than the entries of {@code signature}, are rejected right after decoding,
@@ -115,7 +124,10 @@ public final class BundleVerifier {
         Objects.requireNonNull(signature));
   }
 
-  /** Without a ref, {@code expected} and {@code signature} are null. */
+  /**
+   * {@code expected} is null if any identity will do; {@code signature} is null without a ref, and
+   * {@code seq} counts only with one.
+   */
   private VerifiedBundle verifyAnnounced(
       byte[] signedBundle, Fingerprint expected, long seq, SignatureBlock signature)
       throws BundleException {
@@ -129,7 +141,8 @@ public final class BundleVerifier {
     byte[] bundle = signed.bundle();
     BundleContent content = BundleContent.decode(registry, bundle);
     Fingerprint fingerprint = content.anchor().fingerprint();
-    if (expected != null && (!expected.equals(fingerprint) || content.seq() != seq)) {
+    if (expected != null
+        && (!expected.equals(fingerprint) || signature != null && content.seq() != seq)) {
       throw new BundleException(Reason.UNEXPECTED_REF);
     }
     if (signature != null
@@ -248,6 +261,33 @@ public final class BundleVerifier {
       return Optional.empty();
     }
     return Optional.of(cached);
+  }
+
+  /**
+   * {@link #find} without counting as a use: it changes neither which bundle is evicted next nor
+   * what is kept of an identity.
+   */
+  public Optional<VerifiedBundle> peek(Fingerprint fingerprint) {
+    VerifiedBundle cached = null;
+    synchronized (this) {
+      // a get() would reorder this access-ordered map, a walk over its values does not
+      for (VerifiedBundle verified : cache.values()) {
+        if (verified.fingerprint().equals(fingerprint)) {
+          cached = verified;
+          break;
+        }
+      }
+    }
+    return Optional.ofNullable(cached).filter(this::isAcceptable);
+  }
+
+  /**
+   * The highest {@code seq} still remembered of this identity, whether or not its bundle is
+   * acceptable now or its bytes are cached; 0 if nothing is remembered.
+   */
+  public synchronized long knownSeq(Fingerprint fingerprint) {
+    Known entry = known.get(fingerprint);
+    return entry == null ? 0 : entry.seq;
   }
 
   /** What is known about other identities now, for a {@link BundleCacheStore}. */

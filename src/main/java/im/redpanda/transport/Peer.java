@@ -95,6 +95,21 @@ public class Peer implements Comparable<Peer> {
   /** When that was, on the clock of the links; written before {@link #fingerprintV24}. */
   private volatile long fingerprintV24Nanos;
 
+  /**
+   * The node that has connected to this one and named this address as its own, or null. A claim: it
+   * is passed on in peer lists while no node was authenticated here and plays no part in dialling.
+   */
+  volatile Fingerprint claimedFingerprintV24;
+
+  /** When the claim of an inbound node made this an address, as a running number; 0 if none did. */
+  volatile long claimOrderV24;
+
+  /** The node whose peer list this address was read from, or null. */
+  volatile Fingerprint namedByV24;
+
+  /** Set when the address is removed from a full list: it is not dialled any more. */
+  volatile boolean droppedV24;
+
   /** How long after its last established link a peer is not removed for its retries. */
   private static final long KEPT_AFTER_LINK_V24_NANOS = TimeUnit.HOURS.toNanos(1);
 
