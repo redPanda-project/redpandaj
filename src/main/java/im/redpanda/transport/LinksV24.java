@@ -13,7 +13,9 @@ import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
+import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.HandshakeV24;
+import im.redpanda.updater.UpdateExchangeV24;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -121,6 +123,7 @@ final class LinksV24 {
   private final BundleExchangeV24 bundleExchange;
 
   private final PeerListExchangeV24 peerLists;
+  private final UpdateExchangeV24 updates;
 
   private final AddressBookV24 addresses;
 
@@ -192,6 +195,7 @@ final class LinksV24 {
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
     this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo);
     this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
+    this.updates = new UpdateExchangeV24(serverContext, this::nanoTime);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -536,6 +540,11 @@ final class LinksV24 {
         logger.warn("protocol 24 timer failed for the crypto policy", e);
       }
     }
+    try {
+      updates.tick();
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the updates", e);
+    }
     if (bundleExchange != null) {
       try {
         bundleExchange.tick(now);
@@ -609,12 +618,35 @@ final class LinksV24 {
             bundleExchange.register(built);
           }
           peerLists.register(built);
+          registerUpdates(built);
           commands = built;
         }
         current = commands;
       }
     }
     return current;
+  }
+
+  /** The update commands come from nodes only; a light client's are skipped before. */
+  private void registerUpdates(CommandDispatcherV24 built) {
+    built.register(
+        CommandV24.UPDATE_V2_OFFER,
+        null,
+        command -> skippedUnless(updates.offered(command.answer(), command.body()), command));
+    built.register(
+        CommandV24.UPDATE_V2_REQUEST,
+        null,
+        command -> skippedUnless(updates.requested(command.answer(), command.body()), command));
+    built.register(
+        CommandV24.UPDATE_V2_ANSWER,
+        null,
+        command -> skippedUnless(updates.received(command.answer(), command.body()), command));
+  }
+
+  private static void skippedUnless(boolean taken, CommandDispatcherV24.Request command) {
+    if (!taken) {
+      command.link().countSkipped();
+    }
   }
 
   /** The link has shown that the other side takes services. */
@@ -630,6 +662,10 @@ final class LinksV24 {
       policyExchange.attached(link);
     }
     peerLists.attached(link);
+    Peer answer = link.answerPeer();
+    if (answer != null && !link.isLightClient()) {
+      updates.attached(answer);
+    }
   }
 
   PeerListExchangeV24 peerLists() {
@@ -741,6 +777,9 @@ final class LinksV24 {
       nodeLinks.remove(link, link.node());
     }
     servicePeers.detach(link);
+    if (link.answerPeer() != null) {
+      updates.closed(link.answerPeer());
+    }
   }
 
   /** See {@link NodeLinksV24#isLinked}; such a node is not dialled. */

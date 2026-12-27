@@ -11,6 +11,7 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -1034,6 +1035,11 @@ public class Peer implements Comparable<Peer> {
     return null;
   }
 
+  /** The address (IPv4) or /64 (IPv6) of the other end of a connection of protocol 24, or null. */
+  public SourceRateLimiter.Source sourceV24() {
+    return null;
+  }
+
   public boolean hasNode() {
     return getNode() != null;
   }
@@ -1049,6 +1055,11 @@ public class Peer implements Comparable<Peer> {
    */
   public boolean fitsFrame(byte command, int bodyLength) {
     return true;
+  }
+
+  /** The bytes waiting to go out on the protocol-24 link of this peer; 0 without one. */
+  public int backlogBytesV24() {
+    return 0;
   }
 
   /** How long a FETCH_RES to this peer is to be at most; protocol 23 has no such limit. */

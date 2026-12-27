@@ -28,7 +28,8 @@ import org.apache.logging.log4j.Logger;
  * Software distribution in update format v2, for both artifacts: commands 17–19 and what a node
  * with an update verifier does instead of commands 9–16. Offer (17), request (18) and answer (19)
  * are each sent only in reply to the step before; the first offer follows the marker behind command
- * 10. Light clients take no part.
+ * 10. Light clients take no part. Protocol 24 carries the same three commands in {@link
+ * UpdateExchangeV24}, which shares what is known of the files and how one is installed.
  */
 public class UpdateV2Handler {
 
@@ -411,7 +412,7 @@ public class UpdateV2Handler {
    * Stages, moves and records a verified file; the old timestamp and signature stay. A new jar
    * restarts the node.
    */
-  private void install(Artifact artifact, UpdateRecord record, byte[] data) {
+  void install(Artifact artifact, UpdateRecord record, byte[] data) {
     boolean jar = artifact == Artifact.NODE_JAR;
     UpdateTransfer.updateInstallLock.lock();
     try {
@@ -460,7 +461,7 @@ public class UpdateV2Handler {
    * only something above it is taken. A stored v2 record from the future does not count: no offer
    * of such a time is taken.
    */
-  private long floor(Artifact artifact) {
+  long floor(Artifact artifact) {
     LocalSettings settings = serverContext.getLocalSettings();
     boolean jar = artifact == Artifact.NODE_JAR;
     UpdateRecord record = record(artifact);
@@ -474,13 +475,13 @@ public class UpdateV2Handler {
         Updater.MIN_UPDATE_TIMESTAMP_MS);
   }
 
-  private UpdateRecord record(Artifact artifact) {
+  UpdateRecord record(Artifact artifact) {
     LocalSettings settings = serverContext.getLocalSettings();
     return artifact == Artifact.NODE_JAR ? settings.getUpdateV2() : settings.getUpdateAndroidV2();
   }
 
   /** The file of an artifact that we run or serve. */
-  private static Path file(Artifact artifact) {
+  static Path file(Artifact artifact) {
     return artifact == Artifact.NODE_JAR
         ? UpdateTransfer.updateJarPath()
         : UpdateTransfer.updateApkPath();

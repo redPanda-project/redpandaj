@@ -4,10 +4,16 @@ import im.redpanda.core.Command;
 import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateVerifier;
 import java.nio.ByteBuffer;
+import java.util.Optional;
 
 /**
  * The frames of {@link Command#UPDATE_V2_OFFER}, {@link Command#UPDATE_V2_REQUEST} and {@link
  * Command#UPDATE_V2_ANSWER}, big-endian.
+ *
+ * <p>Protocol 24 takes type and body apart, {@link #body}, and sends the file of an answer in
+ * parts, {@link #part}: {@code u8 artifact, u16 profile, u64 ts, u32 fileLen, u32 offset}, then at
+ * most {@link #PART_BYTES} of the file. The parts of a file follow each other from offset 0 without
+ * a gap, each of {@link #PART_BYTES} but the last, which holds the rest.
  *
  * <p>Building returns a buffer ready to be sent, command byte included. Reading takes a buffer
  * positioned behind the command byte and never moves its position. It reports a {@link Head} as
@@ -30,6 +36,11 @@ final class UpdateV2Codec {
   static final int OFFER_HEAD_BYTES = REQUEST_BYTES + UpdateStatement.DIGEST_LENGTH + 4;
 
   static final int ANSWER_HEAD_BYTES = REQUEST_BYTES + 4;
+
+  static final int PART_HEAD_BYTES = ANSWER_HEAD_BYTES + 4;
+
+  /** The most of the file in one part; the frame stays within the limit of protocol 24. */
+  static final int PART_BYTES = 60 * 1024;
 
   /** What reading found at the position of the buffer. */
   sealed interface Read {}
@@ -79,7 +90,46 @@ final class UpdateV2Codec {
     }
   }
 
+  /** One part of the file of an answer of protocol 24. */
+  record Part(int artifact, int profile, long timestamp, int fileLength, int offset, byte[] data) {}
+
   private UpdateV2Codec() {}
+
+  /** The body of a built frame: all behind its command byte. */
+  static byte[] body(ByteBuffer frame) {
+    byte[] body = new byte[frame.remaining() - 1];
+    frame.slice(frame.position() + 1, body.length).get(body);
+    return body;
+  }
+
+  static byte[] part(
+      int artifact, int profile, long timestamp, int fileLength, int offset, ByteBuffer data) {
+    requireLength(data.remaining(), PART_BYTES);
+    requireLength(fileLength, UpdateStatement.MAX_FILE_BYTES);
+    ByteBuffer frame =
+        start(Command.UPDATE_V2_ANSWER, PART_HEAD_BYTES + data.remaining(), artifact, profile);
+    return body(frame.putLong(timestamp).putInt(fileLength).putInt(offset).put(data).flip());
+  }
+
+  /** Empty for a body that is no part: a length outside its limits. */
+  static Optional<Part> readPart(byte[] body) {
+    int length = body.length - PART_HEAD_BYTES;
+    if (!within(length, PART_BYTES)) {
+      return Optional.empty();
+    }
+    ByteBuffer head = ByteBuffer.wrap(body);
+    int artifact = Byte.toUnsignedInt(head.get());
+    int profile = Short.toUnsignedInt(head.getShort());
+    long timestamp = head.getLong();
+    int fileLength = head.getInt();
+    int offset = head.getInt();
+    if (!within(fileLength, UpdateStatement.MAX_FILE_BYTES)) {
+      return Optional.empty();
+    }
+    byte[] data = new byte[length];
+    head.get(data);
+    return Optional.of(new Part(artifact, profile, timestamp, fileLength, offset, data));
+  }
 
   static ByteBuffer offer(int artifact, int profile, long timestamp, byte[] digest, byte[] block) {
     if (digest.length != UpdateStatement.DIGEST_LENGTH) {
