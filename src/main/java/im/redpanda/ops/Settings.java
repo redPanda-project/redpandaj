@@ -138,8 +138,10 @@ public class Settings {
    * Runtime switch for protocol 24 (T218). On: the node speaks protocol 24 only. Off (the default):
    * protocol 23 only. There is no per-connection choice between the two.
    *
-   * <p>So far it only makes the node create and maintain its own identity anchor and key bundle;
-   * the wire protocol follows later. Do not turn it on in operation.
+   * <p>On, the node creates and maintains its own identity anchor and key bundle and dials and
+   * accepts protocol-24 links only, so it has no connection with a node or client that speaks
+   * protocol 23. Without a crypto policy it neither dials nor accepts. Do not turn it on in
+   * operation.
    *
    * <p>Set via the system property {@code redpanda.protocol24} or the environment variable {@code
    * REDPANDA_PROTOCOL24} ({@code true} or {@code false}), with the same precedence as {@link
@@ -269,6 +271,10 @@ public class Settings {
    * blank values fall back to the defaults. The literal value {@code none} (case-insensitive)
    * disables bootstrapping entirely — the node starts without any seed peers, which isolated test
    * setups rely on.
+   *
+   * <p>An IPv6 address is written in brackets and has {@link #DEFAULT_PORT}. With {@link
+   * #PROTOCOL_24} on, {@code [address]:port} names another port; with it off such an entry is
+   * ignored.
    */
   public static String[] knownNodes =
       parseKnownNodes(
