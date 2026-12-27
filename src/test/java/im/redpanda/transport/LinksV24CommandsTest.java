@@ -15,6 +15,7 @@ import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaIdProto;
 import im.redpanda.proto.KademliaStore;
+import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
@@ -32,6 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -583,10 +585,48 @@ class LinksV24CommandsTest {
             .build()
             .toByteArray();
 
-    assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
+    try (Logged logged = new Logged(Level.WARN, CommandDispatcherV24.class)) {
+      assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
 
-    await(() -> link.commandsSkipped() == 1 || !link.isEstablished());
-    assertThat(link.isEstablished()).isTrue();
+      await(() -> link.commandsSkipped() == 1 || !link.isEstablished());
+      assertThat(link.isEstablished()).isTrue();
+      assertThat(logged.messages).isEmpty();
+    }
+  }
+
+  @Test
+  void anotherRefusedValueIsWarnedAboutOnceWithItsTraceAndWithoutItsMessage() throws Exception {
+    Node a = node();
+    Node b = node();
+    a.links
+        .commands()
+        .register(
+            ANSWER,
+            null,
+            request -> {
+              throw new IllegalArgumentException("secret bytes");
+            });
+    LinkV24 fromB = b.awaitDialed(b.dial(a));
+    LinkV24 link = a.awaitLink();
+    await(() -> fromB.servicePeer() != null && link.servicePeer() != null);
+
+    try (Logged logged = new Logged(Level.WARN, CommandDispatcherV24.class)) {
+      for (int i = 0; i < 2; i++) {
+        assertThat(fromB.send(ANSWER.type(), new byte[1])).isTrue();
+      }
+
+      await(() -> link.commandsSkipped() == 2);
+      assertThat(logged.messages).singleElement().asString().doesNotContain("secret");
+      assertThat(logged.thrown)
+          .singleElement()
+          .satisfies(
+              e -> {
+                assertThat(e.getMessage()).doesNotContain("secret");
+                assertThat(e.getStackTrace()[0].getClassName())
+                    .contains(LinksV24CommandsTest.class.getSimpleName());
+              });
+      assertThat(link.isEstablished()).isTrue();
+    }
   }
 
   @Test

@@ -389,13 +389,13 @@ public class GMParser {
         }
       }
 
-    } else {
-      sendFpToPeer(peerToSendFP, content);
+    } else if (!sendFpToPeer(peerToSendFP, content)) {
+      RoutingDrops.FORWARD_NOT_QUEUED.record(serverContext);
     }
   }
 
-  private static void sendFpToPeer(Peer peerToSendFP, byte[] content) {
-    sendFpToPeer(peerToSendFP, content, null, 0, null);
+  private static boolean sendFpToPeer(Peer peerToSendFP, byte[] content) {
+    return sendFpToPeer(peerToSendFP, content, null, 0, null);
   }
 
   /**
@@ -406,17 +406,20 @@ public class GMParser {
    * the reverse-garlic session tag when a tagged deliver is forwarded to the OH host node; {@code
    * null}/empty for untagged deposits.
    */
-  public static void sendFpToPeer(
+  public static boolean sendFpToPeer(
       Peer peerToSendFP, byte[] content, OhId ohId, int hopCount, byte[] sessionTag) {
-    sendFpToPeer(peerToSendFP, content, ohId, hopCount, sessionTag, null);
+    return sendFpToPeer(peerToSendFP, content, ohId, hopCount, sessionTag, null);
   }
 
   /**
    * Writes a FlaschenpostPut that additionally preserves an MS06 return-path block ({@code
    * null}/empty when no R-ACK was requested), so the node making the final deposit decision can
    * send the {@code RoutingAck}.
+   *
+   * @return {@code false} if the packet was not queued: the peer is gone or, on protocol 24, too
+   *     much waits on its link
    */
-  public static void sendFpToPeer(
+  public static boolean sendFpToPeer(
       Peer peerToSendFP,
       byte[] content,
       OhId ohId,
@@ -442,8 +445,12 @@ public class GMParser {
     // TD110: same best-effort drop as GarlicRouter.sendToPeer — the peer can disconnect between
     // the route selection and this write, and before T115 this was an NPE. All sendFpToPeer
     // overloads funnel through here, so one log line covers every garlic/flaschenpost forward.
-    if (!peerToSendFP.enqueueFrame(Command.FLASCHENPOST_PUT, builder.build().toByteArray())) {
-      log.debug("peer {} is gone, dropping flaschenpost put (ohId {})", peerToSendFP, ohId);
+    boolean queued =
+        peerToSendFP.enqueueForwarded(Command.FLASCHENPOST_PUT, builder.build().toByteArray());
+    if (!queued) {
+      log.debug(
+          "peer {} is gone or backed up, dropping flaschenpost put (ohId {})", peerToSendFP, ohId);
     }
+    return queued;
   }
 }

@@ -554,6 +554,7 @@ final class LinkTestNodes implements AutoCloseable {
   /** What some classes log at a level or above while it is open. */
   static final class Logged extends AbstractAppender implements AutoCloseable {
     final List<String> messages = new CopyOnWriteArrayList<>();
+    final List<Throwable> thrown = new CopyOnWriteArrayList<>();
     private final LoggerContext context = (LoggerContext) LogManager.getContext(false);
     private final List<String> loggers = new ArrayList<>();
 
@@ -572,6 +573,9 @@ final class LinkTestNodes implements AutoCloseable {
     @Override
     public void append(LogEvent event) {
       messages.add(event.getMessage().getFormattedMessage());
+      if (event.getThrown() != null) {
+        thrown.add(event.getThrown());
+      }
     }
 
     @Override
