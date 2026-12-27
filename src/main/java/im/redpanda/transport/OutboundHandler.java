@@ -93,11 +93,11 @@ public class OutboundHandler extends Thread {
    *
    * @param attempts what the counter stood at when the dial succeeded
    */
-  static void countFailedDial(Peer peer, int attempts) {
+  static void countFailedDial(Peer peer, int attempts, long now) {
     peer.getWriteBufferLock().lock();
     try {
       peer.retries = Math.max(peer.retries, Math.max(1, attempts));
-      peer.faultAttempts = peer.retries;
+      peer.foundAtFaultV24(peer.retries, now);
     } finally {
       peer.getWriteBufferLock().unlock();
     }
@@ -128,6 +128,9 @@ public class OutboundHandler extends Thread {
       }
       // the known node's count starts anew with every dial that connects, also one that was at
       // fault afterwards
+      if (links != null) {
+        peer.fadeFaultsV24(links.nanoTime());
+      }
       if (peer.faultAttempts > 0) {
         peer.retries = Math.max(peer.retries, peer.faultAttempts + 1);
       }
