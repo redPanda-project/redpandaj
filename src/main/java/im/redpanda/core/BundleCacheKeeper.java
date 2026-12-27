@@ -1,5 +1,6 @@
 package im.redpanda.core;
 
+import im.redpanda.crypto.identity.BundleCacheSnapshot;
 import im.redpanda.crypto.identity.BundleCacheStore;
 import im.redpanda.crypto.identity.BundleVerifier;
 import im.redpanda.crypto.identity.StoreException;
@@ -32,9 +33,19 @@ public final class BundleCacheKeeper {
       return;
     }
     try {
-      verifier.restore(store.load());
-    } catch (RuntimeException e) {
-      log.warn("could not restore the key bundle cache", e);
+      BundleCacheSnapshot stored = store.load();
+      long before = verifier.changeCount();
+      verifier.restore(stored);
+      if (!stored.entries().isEmpty() && verifier.changeCount() == before) {
+        // the store is left as it is until a bundle is verified
+        log.warn(
+            "dropped all {} entries of the key bundle cache: their retention has passed or they are"
+                + " malformed; check the clock of this node",
+            stored.entries().size());
+      }
+    } catch (RuntimeException | Error e) {
+      // also out of memory or stack: the cache can be fetched again, and saving has to work
+      log.warn("could not restore the key bundle cache, starting with an empty one", e);
     }
     saved = verifier.changeCount();
     restored = true;

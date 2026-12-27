@@ -18,6 +18,11 @@ import org.apache.logging.log4j.Logger;
  * one before when that closes. Each link has a second peer of its own for answers, so that they go
  * out where the request came in. A light client has one peer per link, never in the peer list.
  *
+ * <p><b>Gaps.</b> A link is attached with the first traffic frame of the other side, but the links
+ * it replaces are closed when it is established: in between, the peer of the node stays in the list
+ * while it is not connected. A frame sent then, or between the closing of the carrying link and its
+ * detachment, is dropped, also if another link to the node is alive.
+ *
  * <p><b>Lock order.</b> {@code Peer.writeBufferLock} before the lock of this object before the
  * locks of {@link PeerList} and {@link NodeLinksV24}. Under the lock of this object nothing else is
  * taken, in particular no {@code writeBufferLock}.

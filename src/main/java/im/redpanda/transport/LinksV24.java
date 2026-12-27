@@ -56,6 +56,7 @@ final class LinksV24 {
   /**
    * @param workers threads that parse and compute for accepted links that are not established
    * @param ownWorkers threads that do so for established and dialled links
+   * @param clientWorkers threads that do so for established light clients
    * @param writeQueueBytes bytes one link may have waiting for the socket
    * @param tickMillis period of the timer; 0 for no timer
    * @param pingAfterMillis silence after which a PING is sent
@@ -767,6 +768,7 @@ final class LinksV24 {
   boolean isTerminated() {
     return workers.isTerminated()
         && ownWorkers.isTerminated()
+        && clientWorkers.isTerminated()
         && (timer == null || timer.isTerminated());
   }
 }
