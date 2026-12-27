@@ -14,7 +14,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 final class TestRelay implements AutoCloseable {
 
-  private final ServerSocket server;
+  private volatile ServerSocket server;
   private final List<Forwarded> forwarded = new CopyOnWriteArrayList<>();
 
   private static final class Forwarded {
@@ -27,12 +27,17 @@ final class TestRelay implements AutoCloseable {
 
   TestRelay(int target) throws IOException {
     this.target = target;
-    server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+    listen(0);
+  }
+
+  private void listen(int port) throws IOException {
+    ServerSocket listening = new ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"));
+    server = listening;
     start(
         () -> {
-          while (!server.isClosed()) {
+          while (!listening.isClosed()) {
             try {
-              Socket in = server.accept();
+              Socket in = listening.accept();
               Socket out = new Socket("127.0.0.1", this.target);
               sockets.add(in);
               sockets.add(out);
@@ -59,6 +64,20 @@ final class TestRelay implements AutoCloseable {
   /** Freezes the connections that stand now; later ones are forwarded. */
   void freeze() {
     forwarded.forEach(connection -> connection.frozen = true);
+  }
+
+  /**
+   * The network is gone: the connections that stand freeze and new ones are refused until {@link
+   * #up()}.
+   */
+  void down() throws IOException {
+    freeze();
+    server.close();
+  }
+
+  /** New connections are taken again, at the same port. */
+  void up() throws IOException {
+    listen(server.getLocalPort());
   }
 
   private static void start(Runnable task) {
