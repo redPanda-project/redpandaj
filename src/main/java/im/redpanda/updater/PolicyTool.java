@@ -19,11 +19,12 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Command line tool of the operator: signs a policy with root keys from a file and shows signed
- * policies. It generates no keys and never prints one; no message repeats the content of a file or
- * the value of an option.
+ * Command line tool of the operator: signs a policy with root keys from a file, shows signed
+ * policies and loads one into a running node. It generates no root keys and never prints a key; no
+ * message repeats the content of a file or the value of an option.
  *
- * <p>The options of {@code sign} and {@code show} are listed in the usage text.
+ * <p>The options of {@code sign}, {@code show} and {@code load} are listed in the usage text.
+ * {@code load} needs no private key, see {@link PolicyLoad}.
  *
  * <p><b>The log.</b> Every signed policy is recorded in {@code policy-log-<profile>-<hash of the
  * public keys>.bin} before it is written to {@code --out}, in the {@code --log} directory, else
@@ -41,7 +42,8 @@ import java.util.Set;
  * <p>The key file is {@code {"format":"redpanda-root-keys","version":1,"rootProfile":32769,
  * "privateKeys":["..."],"publicKeys":["..."]}} with one Base64 key per algorithm of the profile,
  * ascending by algorithm. Of a {@code redpanda-policy-root} file only the profile, the public keys
- * and {@code minPolicyEpoch} are read. Exit codes: 0 done, 1 refused or failed, 2 wrong call.
+ * and {@code minPolicyEpoch} are read, and by {@code load} the {@code signedBaseline}. Exit codes:
+ * 0 done, 1 refused or failed, 2 wrong call; {@code load} has further ones, see {@link PolicyLoad}.
  */
 public final class PolicyTool {
 
@@ -67,6 +69,8 @@ public final class PolicyTool {
                  [--root <root file>] [--log <directory>]
                  [--allow-reserve-set] [--allow-signature-break]
              PolicyTool show --policy <file> [--root <root file>]
+             PolicyTool load --policy <file> --root <root file> --node <ip:port>
+                 [--fingerprint <64 hex digits>]
       sign records each policy before writing --out, in policy-log-<profile>-<key hash>.bin in
       --log, else beside the key file. Keep that log: it stops a second policy of an epoch. A
       repeated run hands out the recorded policy again. --first or --previous is needed while there
@@ -79,6 +83,16 @@ public final class PolicyTool {
         --allow-reserve-set      accept a weaker node signature set beside the present ones
         --allow-signature-break  stop accepting a node signature set, also if a weaker one takes
                                  its place
+      load hands a signed policy to a running node with protocol 24 and confirms it by reading
+      back the policy of that node. It needs no private key. Exit codes of load:
+        0  the node holds exactly this policy
+        1  the policy or a file is not usable; nothing was sent
+        2  wrong call
+        3  the node holds another policy of the same epoch
+        4  the node holds a policy of a higher epoch
+        5  not confirmed: the node cannot be reached, does not answer as expected or does not hold
+           the policy after 10 seconds
+        6  the node is not the one of --fingerprint; it was not given the policy
       No private key is ever printed.""";
 
   private final SuiteRegistry registry;
@@ -108,6 +122,9 @@ public final class PolicyTool {
       }
       if (options.isPresent() && command.equals("show") && isShow(options.get())) {
         return tool.show(options.get());
+      }
+      if (options.isPresent() && command.equals("load") && PolicyLoad.isCall(options.get())) {
+        return PolicyLoad.run(options.get(), registry, out, err, clock, PolicyLoad.Timing.STANDARD);
       }
       err.println(USAGE);
       return WRONG_CALL;

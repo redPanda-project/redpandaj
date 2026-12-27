@@ -81,6 +81,7 @@ import im.redpanda.crypto.identity.IdentityLibraryFixture;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.SigSetPolicy;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.AppliedPolicy;
@@ -4835,6 +4836,12 @@ class BoundedContextArchitectureTest {
                   "setFingerprint(ByteString)",
                   "setSignedKeyBundle(ByteString)",
                   "build()"),
+              // T223: the operator's tool hands a policy to a node as a light client that has it as
+              // its own, and judges no signature set of that node
+              members(PolicySigning.class, "view(SuiteRegistry, PublicRoot, byte[])"),
+              members(PolicyResult.class, "<init>(PolicyDecision, long)"),
+              members(PolicyDecision.class, "SAME"),
+              members(SigSetPolicy.class, "any()"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),
