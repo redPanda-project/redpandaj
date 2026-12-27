@@ -5,6 +5,7 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
 import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
+import im.redpanda.routing.RoutingDrops;
 import im.redpanda.routing.graph.GraphAdjacentMatrixPrinter;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.transport.ByteBufferPool;
@@ -125,6 +126,10 @@ public class ListenConsole extends Thread {
                   + " kb / "
                   + Server.getOutBytes() / 1024.
                   + " kb.");
+
+          if (serverContext.isProtocol24()) {
+            System.out.println("Dropped: " + RoutingDrops.summary());
+          }
 
           // System.out.println("Services last run: ConnectionHandler: " +
           // (System.currentTimeMillis() - ConnectionHandler.lastRun) + "

@@ -3,7 +3,9 @@ package im.redpanda.dht;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
+import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.transport.Peer;
@@ -47,6 +49,90 @@ class DhtProtocol24Test {
     search.work();
 
     assertThat(sent).isEmpty();
+  }
+
+  /** A node with a link: a new {@link Peer} for every link of the same node. */
+  private static Peer linked(NodeId id, boolean integrated, List<Byte> sent) {
+    Peer peer =
+        new Peer("127.0.0.1", 1, id) {
+          @Override
+          public boolean isIntegrated() {
+            return integrated;
+          }
+
+          @Override
+          public Fingerprint fingerprintOfNodeV24() {
+            return new Fingerprint(new byte[Fingerprint.LENGTH]);
+          }
+
+          @Override
+          public boolean tryEnqueueFrame(byte command, byte[] payload, long time, TimeUnit unit) {
+            return sent.add(command);
+          }
+        };
+    peer.setConnected(true);
+    return peer;
+  }
+
+  @Test
+  void aStoreGoesToTheNewLinkOfANodeThatReconnected() {
+    ServerContext serverContext = ServerContext.buildDefaultServerContext();
+    serverContext.setProtocol24(true);
+    NodeId node = NodeId.generateWithSimpleKey();
+    List<Byte> first = new CopyOnWriteArrayList<>();
+    List<Byte> second = new CopyOnWriteArrayList<>();
+    Peer before = linked(node, false, first);
+    serverContext.getPeerList().add(before);
+    NodeId author = NodeId.generateWithSimpleKey();
+    KadContent content = new KadContent(author.exportPublic(), new byte[1]);
+    content.signWith(author);
+    KademliaInsertJob insert = new KademliaInsertJob(serverContext, content);
+    insert.init();
+    // too fresh a link to be asked yet
+    insert.work();
+
+    serverContext.getPeerList().removeExact(before);
+    before.setConnected(false);
+    Peer after = linked(node, true, second);
+    serverContext.getPeerList().add(after);
+    insert.work();
+
+    assertThat(first).isEmpty();
+    assertThat(second).containsExactly(Command.KADEMLIA_STORE);
+  }
+
+  @Test
+  void anAnswerAboveTheFrameLimitDoesNotStopTheSmallerOnesAfterIt() {
+    ServerContext serverContext = ServerContext.buildDefaultServerContext();
+    serverContext.setProtocol24(true);
+    List<Integer> sent = new CopyOnWriteArrayList<>();
+    Peer asker =
+        new Peer("127.0.0.1", 1) {
+          @Override
+          public boolean fitsFrame(byte command, int bodyLength) {
+            return bodyLength < 1_000;
+          }
+
+          // as a link does: what does not fit is refused
+          @Override
+          public boolean enqueueFrame(byte command, byte[] payload) {
+            return fitsFrame(command, payload.length) && sent.add(payload.length);
+          }
+        };
+    asker.setConnected(true);
+    NodeId author = NodeId.generateWithSimpleKey();
+    KadContent large = new KadContent(1_000, author.exportPublic(), new byte[2_000]);
+    large.signWith(author);
+    KadContent small = new KadContent(2_000, author.exportPublic(), new byte[1]);
+    small.signWith(author);
+    KademliaSearchJobAnswerPeer answer =
+        new KademliaSearchJobAnswerPeer(serverContext, large.getId(), asker, 1);
+    answer.ack(large, asker);
+    answer.ack(small, asker);
+
+    answer.success();
+
+    assertThat(sent).hasSize(1);
   }
 
   @Test

@@ -1,6 +1,7 @@
 package im.redpanda.transport;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -15,6 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 final class TestRelay implements AutoCloseable {
 
   private volatile ServerSocket server;
+  private volatile Thread acceptor;
   private final List<Forwarded> forwarded = new CopyOnWriteArrayList<>();
 
   private static final class Forwarded {
@@ -33,23 +35,36 @@ final class TestRelay implements AutoCloseable {
   private void listen(int port) throws IOException {
     ServerSocket listening = new ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"));
     server = listening;
-    start(
-        () -> {
-          while (!listening.isClosed()) {
-            try {
-              Socket in = listening.accept();
-              Socket out = new Socket("127.0.0.1", this.target);
-              sockets.add(in);
-              sockets.add(out);
-              Forwarded connection = new Forwarded();
-              forwarded.add(connection);
-              start(() -> pump(in, out, connection));
-              start(() -> pump(out, in, connection));
-            } catch (IOException e) {
-              return;
-            }
-          }
-        });
+    acceptor =
+        start(
+            () -> {
+              while (!listening.isClosed()) {
+                try {
+                  Socket in = listening.accept();
+                  if (listening.isClosed()) {
+                    // taken while the relay was closing
+                    in.close();
+                    return;
+                  }
+                  Socket out;
+                  try {
+                    out = new Socket("127.0.0.1", this.target);
+                  } catch (IOException e) {
+                    // the node behind refuses: this connection ends, later ones are still taken
+                    in.close();
+                    continue;
+                  }
+                  sockets.add(in);
+                  sockets.add(out);
+                  Forwarded connection = new Forwarded();
+                  forwarded.add(connection);
+                  start(() -> pump(in, out, connection));
+                  start(() -> pump(out, in, connection));
+                } catch (IOException e) {
+                  return;
+                }
+              }
+            });
   }
 
   int port() {
@@ -71,8 +86,8 @@ final class TestRelay implements AutoCloseable {
    * #up()}.
    */
   void down() throws IOException {
+    stopListening();
     freeze();
-    server.close();
   }
 
   /** New connections are taken again, at the same port. */
@@ -80,10 +95,29 @@ final class TestRelay implements AutoCloseable {
     listen(server.getLocalPort());
   }
 
-  private static void start(Runnable task) {
+  /**
+   * Returns once the thread that takes connections has ended: each one is forwarded by then or
+   * dropped, and no further one can be made. Closing the server socket alone does not wait for
+   * that, and a connection could still be taken afterwards.
+   */
+  private void stopListening() throws IOException {
+    server.close();
+    try {
+      acceptor.join(10_000);
+      if (acceptor.isAlive()) {
+        throw new IOException("the relay has not stopped taking connections");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException();
+    }
+  }
+
+  private static Thread start(Runnable task) {
     Thread thread = new Thread(task, "test-relay");
     thread.setDaemon(true);
     thread.start();
+    return thread;
   }
 
   private static void pump(Socket from, Socket to, Forwarded connection) {
@@ -110,7 +144,7 @@ final class TestRelay implements AutoCloseable {
 
   @Override
   public void close() throws IOException {
-    server.close();
+    stopListening();
     for (Socket socket : sockets) {
       socket.close();
     }

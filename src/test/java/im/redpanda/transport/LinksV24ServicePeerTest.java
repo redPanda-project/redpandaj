@@ -3,12 +3,19 @@ package im.redpanda.transport;
 import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.google.protobuf.ByteString;
+import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
+import im.redpanda.dht.KadContent;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.NodeId;
+import im.redpanda.ops.Settings;
+import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.CommandV24;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -22,8 +29,13 @@ class LinksV24ServicePeerTest {
 
   private final LinkTestNodes nodes = new LinkTestNodes();
 
+  private final int minConnections = Settings.MIN_CONNECTIONS;
+  private final String[] knownNodes = Settings.knownNodes;
+
   @AfterEach
   void tearDown() {
+    Settings.MIN_CONNECTIONS = minConnections;
+    Settings.knownNodes = knownNodes;
     nodes.close();
   }
 
@@ -166,12 +178,6 @@ class LinksV24ServicePeerTest {
     Node first = nodes.node(shared);
     Node second = nodes.node(shared);
     List<String> answered = new CopyOnWriteArrayList<>();
-    a.links
-        .commands()
-        .register(
-            CommandV24.KADEMLIA_GET,
-            null,
-            request -> request.answer().enqueueFrame(CommandV24.JOB_ACK.type(), new byte[0]));
     first.links.commands().register(CommandV24.JOB_ACK, null, request -> answered.add("first"));
     second.links.commands().register(CommandV24.JOB_ACK, null, request -> answered.add("second"));
 
@@ -189,7 +195,7 @@ class LinksV24ServicePeerTest {
     assertThat(peer.getSocketChannel()).isSameAs(newer.channel());
 
     // asked on the link that does not carry what the node starts
-    assertThat(first.established().get(0).send(CommandV24.KADEMLIA_GET.type(), new byte[0]))
+    assertThat(first.established().get(0).send(CommandV24.KADEMLIA_STORE.type(), store(77)))
         .isTrue();
     await(() -> answered.equals(List.of("first")));
 
@@ -204,5 +210,104 @@ class LinksV24ServicePeerTest {
     left.close("test");
     await(() -> servicePeers(a).isEmpty());
     assertThat(peer.isConnected()).isFalse();
+  }
+
+  /** A store of signed content that asks for a {@code JOB_ACK}. */
+  private static byte[] store(int jobId) {
+    NodeId author = NodeId.generateWithSimpleKey();
+    KadContent content =
+        new KadContent(System.currentTimeMillis(), author.exportPublic(), new byte[] {1});
+    content.signWith(author);
+    return KademliaStore.newBuilder()
+        .setJobId(jobId)
+        .setTimestamp(content.getTimestamp())
+        .setPublicKey(ByteString.copyFrom(content.getPubkey()))
+        .setContent(ByteString.copyFrom(content.getContent()))
+        .setSignature(ByteString.copyFrom(content.getSignature()))
+        .build()
+        .toByteArray();
+  }
+
+  @Test
+  void aLinkThatIsOneTooManyIsNotAttached() throws Exception {
+    Node a = nodes.node();
+    try (RawClient client = new RawClient(a.port)) {
+      nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+
+      link.markDuplicate();
+      a.links.attach(link);
+
+      assertThat(link.servicePeer()).isNull();
+      assertThat(link.answerPeer()).isNull();
+    }
+  }
+
+  @Test
+  void aPongIsTheLastAnswerOfThePeer() {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    a.dial(b);
+    Peer peer = awaitServicePeer(a, b);
+    LinkV24 link = a.awaitLink();
+    // the answer to the first PING
+    await(() -> link.pongsReceived() > 0);
+    peer.setLastPongReceived(1);
+
+    nodes.advance(Duration.ofSeconds(2));
+    a.links.tick();
+
+    await(() -> peer.getLastPongReceived() > 1);
+  }
+
+  /** Nodes that have dialled this one are connections too: no further one is needed then. */
+  @Test
+  void anOutboundRoundCountsTheNodesThatDialledThisOne() {
+    Node a = nodes.node();
+    Node b = nodes.node();
+    Node other = nodes.node();
+    b.dial(a);
+    awaitServicePeer(a, b);
+    Peer address = new Peer("127.0.0.1", other.port);
+    a.context.getPeerList().add(address);
+    Settings.MIN_CONNECTIONS = 1;
+
+    new OutboundHandler(a.context).runOnce();
+
+    assertThat(address.isConnecting).isFalse();
+    assertThat(address.linkV24).isNull();
+  }
+
+  /** Service peers are no addresses: a list full of them still needs the seeds. */
+  @Test
+  void servicePeersDoNotCountAsKnownAddresses() {
+    Node a = nodes.node();
+    Node seed = nodes.node();
+    for (int i = 0; i < 5; i++) {
+      a.context.getPeerList().add(unlinkedServicePeer(i));
+    }
+    Settings.knownNodes = new String[] {"127.0.0.1:" + seed.port};
+
+    new OutboundHandler(a.context).round();
+
+    assertThat(a.context.getPeerList().snapshot())
+        .anyMatch(peer -> !(peer instanceof ServicePeerV24) && peer.getPort() == seed.port);
+  }
+
+  /** A node's peer between two links: it leaves with its last link, not with the clean-up. */
+  @Test
+  void theCleanUpKeepsAServicePeerWithoutALink() {
+    Node a = nodes.node();
+    Peer peer = unlinkedServicePeer(1);
+    a.context.getPeerList().add(peer);
+
+    new PeerJobs(a.context).runOnce();
+
+    assertThat(servicePeers(a)).containsExactly(peer);
+  }
+
+  private Peer unlinkedServicePeer(int number) {
+    Fingerprint fingerprint = nodes.speakers.node().speaker().fingerprint();
+    return new ServicePeerV24("10.0.0." + number, fingerprint, reason -> {});
   }
 }

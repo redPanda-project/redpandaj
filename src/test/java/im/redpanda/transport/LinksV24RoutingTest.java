@@ -19,6 +19,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundService.DepositResult;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
 import im.redpanda.outbound.v1.MailItem;
@@ -28,13 +29,16 @@ import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
 import im.redpanda.proto.KademliaIdProto;
+import im.redpanda.routing.RoutingDrops;
 import im.redpanda.routing.graph.NodeConnectionPointsSeenJob;
 import im.redpanda.transport.LinkTestNodes.Logged;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.Settings24;
 import im.redpanda.transport.v24.CommandV24;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.security.GeneralSecurityException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -43,6 +47,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Mailbox, DHT and forwarding between protocol-24 nodes and their light clients. */
 class LinksV24RoutingTest {
@@ -68,15 +74,19 @@ class LinksV24RoutingTest {
   /** Three nodes in a line: a - b - c. */
   private record Line(Node a, Node b, Node c) {}
 
-  /**
-   * A line in which b is closer to c than a is: without a node graph that is what lets a packet of
-   * a for c go to b.
-   */
   private Line line() {
+    return line(true);
+  }
+
+  /**
+   * A line in which b is closer to c than a is, or is not: without a node graph the way from a to c
+   * goes through b in both cases.
+   */
+  private Line line(boolean middleCloser) {
     TestSpeakers.Node first = nodes.speakers.node();
     TestSpeakers.Node middle = nodes.speakers.node();
     TestSpeakers.Node last = nodes.speakers.node();
-    while (distance(middle, last) >= distance(first, last)) {
+    while ((distance(middle, last).compareTo(distance(first, last)) < 0) != middleCloser) {
       first = nodes.speakers.node();
       middle = nodes.speakers.node();
     }
@@ -88,9 +98,10 @@ class LinksV24RoutingTest {
     return new Line(a, b, c);
   }
 
-  private static int distance(TestSpeakers.Node one, TestSpeakers.Node other) {
+  private static BigInteger distance(TestSpeakers.Node one, TestSpeakers.Node other) {
     return KademliaId.fromFingerprint(one.speaker().fingerprint())
-        .getDistance(KademliaId.fromFingerprint(other.speaker().fingerprint()));
+        .getInt()
+        .xor(KademliaId.fromFingerprint(other.speaker().fingerprint()).getInt());
   }
 
   /** Links two nodes and lets the link count for the DHT at once. */
@@ -118,9 +129,10 @@ class LinksV24RoutingTest {
                 != null);
   }
 
-  @Test
-  void aDepositAtOneNodeReachesTheMailboxAtAnother() throws Exception {
-    Line line = line();
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aDepositAtOneNodeReachesTheMailboxAtAnother(boolean middleCloser) throws Exception {
+    Line line = line(middleCloser);
     try (LightClientV24 receiver = client(line.c());
         LightClientV24 acks = client(line.b());
         LightClientV24 sender = client(line.a())) {
@@ -313,20 +325,108 @@ class LinksV24RoutingTest {
     b.context.getKadStoreManager().put(large);
     a.context.getKadStoreManager().put(small);
     try (Logged logged =
-        new Logged(Level.WARN, KademliaCommandHandler.class, KademliaInsertJob.class)) {
+        new Logged(Level.DEBUG, KademliaCommandHandler.class, KademliaInsertJob.class)) {
       List<KademliaGetAnswer> answers = ask(a, b, large.getId());
       new KademliaInsertJob(b.context, large).start();
       new KademliaInsertJob(a.context, small).start();
 
-      await(() -> logged.messages.size() >= 2);
+      for (String command : List.of("KADEMLIA_GET_ANSWER", "KADEMLIA_STORE")) {
+        await(() -> logged.messages.stream().anyMatch(message -> message.startsWith(command)));
+      }
       await(() -> b.context.getKadStoreManager().get(small.getId()) != null);
-      assertThat(logged.messages)
-          .anyMatch(message -> message.startsWith("KADEMLIA_GET_ANSWER"))
-          .anyMatch(message -> message.startsWith("KADEMLIA_STORE"));
       assertThat(answers).isEmpty();
       assertThat(a.context.getKadStoreManager().get(large.getId())).isNull();
       assertThat(peerOf(a, b).isConnected()).isTrue();
     }
+  }
+
+  /** The host of a mailbox is in no list: the deposit ends at the hop limit, with one answer. */
+  @Test
+  void aDepositForAHostThatCannotBeReachedEndsAndItsSenderIsTold() throws Exception {
+    Node a = node(nodes.speakers.node());
+    Node b = node(nodes.speakers.node());
+    Node c = node(nodes.speakers.node());
+    connect(a, b);
+    connect(b, c);
+    connect(c, a);
+    OhId ohId = OhId.fromBytes(NodeId.generateWithSimpleKey().getKademliaId().getBytes());
+    KadContent announcement =
+        OhDht.buildAnnounceContent(ohId, new KademliaId(), System.currentTimeMillis());
+    for (Node node : List.of(a, b, c)) {
+      node.context.getKadStoreManager().put(announcement);
+    }
+    try (LightClientV24 acks = client(a);
+        LightClientV24 sender = client(a)) {
+      assertThat(acks.register()).isEqualTo(Status.OK);
+      assertThat(acks.subscribe()).isEqualTo(Status.OK);
+      ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+      long dropped = RoutingDrops.FORWARD_HOP_LIMIT.count();
+
+      sender.send(
+          CommandV24.FLASCHENPOST_PUT,
+          FlaschenpostPut.newBuilder()
+              .setOhId(ohId.toByteString())
+              .setContent(ByteString.copyFrom(new byte[100]))
+              .setReturnPath(ByteString.copyFrom(returnPath.serialize()))
+              .build()
+              .toByteArray());
+
+      acks.notification();
+      // the deposit ran to its hop limit, and no further
+      assertThat(RoutingDrops.FORWARD_HOP_LIMIT.count()).isEqualTo(dropped + 1);
+      FetchResponse answers = acks.fetch(10, 0);
+      assertThat(answers.getItemsCount()).isOne();
+      assertThat(RoutingAck.parseFrom(answers.getItems(0).getPayload()).getStatus())
+          .isEqualTo(RoutingAckSender.STATUS_HANDLE_EXPIRED);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void manyStoresAtOnceCloseNoLink(boolean hourlyRefresh) {
+    Node a = node(nodes.speakers.node());
+    Node b = node(nodes.speakers.node());
+    connect(a, b);
+    List<KadContent> records = new ArrayList<>();
+    for (int i = 0; i < 3_000; i++) {
+      // an author each: the key of a record comes from its author
+      KadContent content = record(256);
+      records.add(content);
+      a.context.getKadStoreManager().put(content);
+    }
+    LinkV24 link = a.established().get(0);
+    long start = System.nanoTime();
+
+    if (hourlyRefresh) {
+      a.context.getKadStoreManager().maintain();
+    } else {
+      records.forEach(content -> new KademliaInsertJob(a.context, content).start());
+    }
+
+    await(
+        () ->
+            records.stream().allMatch(r -> b.context.getKadStoreManager().get(r.getId()) != null));
+    assertThat(link.isEstablished()).isTrue();
+    if (hourlyRefresh) {
+      // spread over time: 3000 starts, 2 ms apart
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThan(Duration.ofSeconds(5));
+    }
+  }
+
+  @Test
+  void aRecordReachesANodeThatLinksUpAfterTheJobHasStarted() throws InterruptedException {
+    Node a = node(nodes.speakers.node());
+    Node b = node(nodes.speakers.node());
+    KadContent content = record(100);
+    KademliaInsertJob job = new KademliaInsertJob(a.context, content);
+    job.start();
+    // the job has its first candidates, none, before the link comes up
+    await(() -> a.context.getKadStoreManager().get(content.getId()) != null);
+
+    connect(a, b);
+
+    await(() -> b.context.getKadStoreManager().get(content.getId()) != null);
+    job.done();
   }
 
   @Test

@@ -30,9 +30,9 @@ import java.util.concurrent.TimeUnit;
 final class NodeLinksV24 {
 
   /**
-   * A link without a PONG for this long is dead for the choice between two links. It does not keep
-   * its node from being dialled either: the outbound thread closes a dialled one to a node without
-   * a live link and dials again.
+   * A link from which nothing was heard for this long ({@link LinkV24#lastHeardNanos}) is dead for
+   * the choice between two links. It does not keep its node from being dialled either: the outbound
+   * thread closes a dialled one to a node without a live link and dials again.
    */
   static final long DEAD_AFTER_NANOS = TimeUnit.SECONDS.toNanos(5);
 
@@ -165,7 +165,7 @@ final class NodeLinksV24 {
   }
 
   private static boolean isDead(LinkV24 link, long now) {
-    return link.isEstablished() && now - link.lastPongNanos() >= DEAD_AFTER_NANOS;
+    return link.isEstablished() && now - link.lastHeardNanos() >= DEAD_AFTER_NANOS;
   }
 
   /** The youngest link of one direction, or null. */

@@ -124,7 +124,8 @@ public final class MailboxDepositPolicy {
                 content,
                 putMsg.getHopCount(),
                 sessionTag,
-                returnPathBytes.isEmpty() ? null : returnPathBytes.toByteArray());
+                returnPathBytes.isEmpty() ? null : returnPathBytes.toByteArray(),
+                peer == null ? null : peer.getKademliaId());
         if (!accepted && returnPath != null) {
           // final station for this packet (hop limit) and the OH is unknown here — tell the
           // sender the handle could not be resolved instead of leaving it to the timeout

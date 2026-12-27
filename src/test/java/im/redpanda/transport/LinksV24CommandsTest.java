@@ -12,6 +12,8 @@ import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.proto.JobAck;
+import im.redpanda.proto.KademliaGet;
+import im.redpanda.proto.KademliaIdProto;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.LinkTestNodes.RawClient;
@@ -20,12 +22,15 @@ import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.EstablishedV24;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +40,8 @@ class LinksV24CommandsTest {
 
   private static final byte FETCH_REQ = CommandV24.OUTBOUND_FETCH_REQ.type();
   private static final byte FETCH_RES = CommandV24.OUTBOUND_FETCH_RES.type();
+
+  private static final CommandV24 ANSWER = CommandV24.KADEMLIA_GET_ANSWER;
 
   private final LinkTestNodes nodes = new LinkTestNodes();
   private final CountDownLatch release = new CountDownLatch(1);
@@ -386,5 +393,238 @@ class LinksV24CommandsTest {
       assertThat(failing.closedByNode()).isTrue();
       await(() -> a.established().size() == 1);
     }
+  }
+
+  /** Both nodes always have more waiting than a light client's link would take. */
+  @Test
+  void twoNodesThatAreBothBackedUpKeepReading() throws Exception {
+    Node a = node();
+    Node b = node();
+    AtomicInteger ofA = new AtomicInteger();
+    AtomicInteger ofB = new AtomicInteger();
+    a.links.commands().register(ANSWER, null, request -> ofA.incrementAndGet());
+    b.links.commands().register(ANSWER, null, request -> ofB.incrementAndGet());
+    LinkV24 fromA = a.awaitDialed(a.dial(b));
+    LinkV24 fromB = b.awaitLink();
+    await(() -> fromA.servicePeer() != null && fromB.servicePeer() != null);
+    AtomicBoolean stop = new AtomicBoolean();
+    List<Thread> senders = new ArrayList<>();
+    for (LinkV24 link : List.of(fromA, fromB)) {
+      Thread sender =
+          new Thread(
+              () -> {
+                while (!stop.get() && link.isEstablished()) {
+                  if (link.backlog() < 150 * 1024) {
+                    link.send(ANSWER.type(), new byte[60 * 1024]);
+                  } else {
+                    Thread.onSpinWait();
+                  }
+                }
+              });
+      sender.start();
+      senders.add(sender);
+    }
+    try {
+      await(() -> ofA.get() >= 200 && ofB.get() >= 200);
+    } finally {
+      stop.set(true);
+      for (Thread sender : senders) {
+        sender.join();
+      }
+    }
+    assertThat(fromA.isEstablished()).isTrue();
+    assertThat(fromB.isEstablished()).isTrue();
+  }
+
+  /** Small requests that are read at once, each answered with a large frame. */
+  @Test
+  void theAnswersOfPipelinedRequestsOfANodeGoOutOneByOne() throws Exception {
+    Node a = node();
+    Node b = node();
+    AtomicInteger answers = new AtomicInteger();
+    AtomicInteger run = new AtomicInteger();
+    a.links.commands().register(ANSWER, null, request -> answers.incrementAndGet());
+    b.links
+        .commands()
+        .register(
+            CommandV24.KADEMLIA_GET,
+            null,
+            request -> {
+              if (run.incrementAndGet() == 1) {
+                block();
+              }
+              request.answer().enqueueFrame(ANSWER.type(), new byte[60 * 1024]);
+            });
+    LinkV24 fromA = a.awaitDialed(a.dial(b));
+    LinkV24 fromB = b.awaitLink();
+    await(() -> fromA.servicePeer() != null && fromB.servicePeer() != null);
+
+    for (int i = 0; i < 21; i++) {
+      assertThat(fromA.send(CommandV24.KADEMLIA_GET.type(), new byte[20])).isTrue();
+    }
+    // all of them are on the way while the first one is still running
+    await(() -> run.get() == 1 && fromA.backlog() == 0);
+    release.countDown();
+
+    await(() -> answers.get() == 21 || !fromA.isEstablished());
+    assertThat(answers).hasValue(21);
+    assertThat(fromB.isEstablished()).isTrue();
+  }
+
+  @Test
+  void theWriteQueueOfANodeHasALimit() {
+    Settings24 settings = new Settings24();
+    settings.writeQueueBytes = 16 * 1024;
+    Node a = node(settings);
+    Node b = node();
+    AtomicInteger run = new AtomicInteger();
+    a.links
+        .commands()
+        .register(
+            CommandV24.KADEMLIA_GET,
+            null,
+            request -> {
+              run.incrementAndGet();
+              block();
+            });
+    LinkV24 fromB = b.awaitDialed(b.dial(a));
+    LinkV24 link = a.awaitLink();
+    await(() -> fromB.servicePeer() != null && link.servicePeer() != null);
+    // while a handler runs nothing is sealed: all that is sent waits
+    assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), new byte[20])).isTrue();
+    await(() -> run.get() == 1);
+
+    assertThat(link.send(ANSWER.type(), new byte[60 * 1024])).isTrue();
+    int waiting = link.backlog();
+    assertThat(waiting).isBetween(60 * 1024, 61 * 1024);
+    assertThat(link.send(ANSWER.type(), new byte[1])).isFalse();
+
+    assertThat(link.isEstablished()).isFalse();
+    assertThat(link.backlog()).isZero();
+  }
+
+  @Test
+  void theWriteQueueOfALightClientThatDoesNotReadHasALimit() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.writeQueueBytes = 16 * 1024;
+    settings.sendBuffer = 4096;
+    Node a = node(settings);
+    try (RawClient client = new RawClient(a.port, 4096)) {
+      nodes.lightClient(client, List.of(CommandV24.PING.type()));
+      LinkV24 link = a.awaitLink();
+      await(() -> link.servicePeer() != null);
+
+      assertThat(link.send(FETCH_RES, new byte[120 * 1024])).isTrue();
+      assertThat(link.backlog()).isBetween(16 * 1024 + 1, 121 * 1024);
+      assertThat(link.send(FETCH_RES, new byte[1])).isFalse();
+
+      assertThat(link.isEstablished()).isFalse();
+    }
+  }
+
+  @Test
+  void aLightClientThatStillTakesItsDataIsNotClosedForAMissingPong() throws Exception {
+    Settings24 settings = new Settings24();
+    settings.sendBuffer = 4096;
+    Node a = node(settings);
+    a.links
+        .commands()
+        .register(
+            CommandV24.OUTBOUND_FETCH_REQ,
+            null,
+            request -> request.answer().enqueueFrame(FETCH_RES, new byte[120 * 1024]));
+    try (RawClient client = new RawClient(a.port, 4096)) {
+      EstablishedV24 session = nodes.lightClient(client, List.of());
+      LinkV24 link = a.awaitLink();
+      client.send(session.seal(FETCH_REQ, new byte[0]));
+      await(() -> link.backlog() > LinkV24.BACKPRESSURE_BYTES);
+      awaitSteadyBacklog(link);
+
+      nodes.advance(Duration.ofSeconds(40));
+      int before = link.backlog();
+      // reads a part of what waits, less than it takes to drain below the back-pressure limit
+      byte[] part = client.socket.getInputStream().readNBytes(24 * 1024);
+      client.reader.feed(part);
+      await(() -> link.backlog() < before);
+      awaitSteadyBacklog(link);
+      assertThat(link.backlog()).isGreaterThan(LinkV24.BACKPRESSURE_BYTES);
+      nodes.advance(Duration.ofSeconds(40));
+      a.links.tick();
+
+      // 80 s without a PONG, but 40 s since the socket took something
+      assertThat(link.isEstablished()).isTrue();
+
+      nodes.advance(Duration.ofSeconds(26));
+      a.links.tick();
+      assertThat(link.isEstablished()).isFalse();
+    }
+  }
+
+  /** Waits until the socket takes nothing more. */
+  private static void awaitSteadyBacklog(LinkV24 link) throws InterruptedException {
+    int last = -1;
+    while (link.backlog() != last) {
+      last = link.backlog();
+      Thread.sleep(100);
+    }
+  }
+
+  @Test
+  void anIdOfTheWrongLengthIsSkipped() throws Exception {
+    Node a = node();
+    Node b = node();
+    LinkV24 fromB = b.awaitDialed(b.dial(a));
+    LinkV24 link = a.awaitLink();
+    await(() -> fromB.servicePeer() != null && link.servicePeer() != null);
+    byte[] get =
+        KademliaGet.newBuilder()
+            .setJobId(1)
+            .setSearchedId(KademliaIdProto.newBuilder().setKeyBytes(copyFrom(new byte[3])))
+            .build()
+            .toByteArray();
+
+    assertThat(fromB.send(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
+
+    await(() -> link.commandsSkipped() == 1 || !link.isEstablished());
+    assertThat(link.isEstablished()).isTrue();
+  }
+
+  @Test
+  void severalThreadsSendOverOneLink() throws Exception {
+    int threads = 8;
+    int each = 500;
+    Node a = node();
+    Node b = node();
+    List<ByteBuffer> received = new CopyOnWriteArrayList<>();
+    b.links
+        .commands()
+        .register(ANSWER, null, request -> received.add(ByteBuffer.wrap(request.body())));
+    LinkV24 link = a.awaitDialed(a.dial(b));
+    await(() -> link.servicePeer() != null);
+    List<Thread> senders = new ArrayList<>();
+    for (int t = 0; t < threads; t++) {
+      int id = t;
+      Thread sender =
+          new Thread(
+              () -> {
+                for (int i = 0; i < each; i++) {
+                  link.send(ANSWER.type(), ByteBuffer.allocate(8).putInt(id).putInt(i).array());
+                }
+              });
+      sender.start();
+      senders.add(sender);
+    }
+    for (Thread sender : senders) {
+      sender.join();
+    }
+
+    await(() -> received.size() == threads * each);
+    int[] next = new int[threads];
+    for (ByteBuffer body : received) {
+      int id = body.getInt(0);
+      assertThat(body.getInt(4)).isEqualTo(next[id]++);
+    }
+    await(() -> link.backlog() == 0);
+    assertThat(link.isEstablished()).isTrue();
   }
 }

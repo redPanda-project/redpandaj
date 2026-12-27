@@ -9,6 +9,7 @@ import im.redpanda.core.UpdateStartup;
 import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.crypto.policy.TrustedRoot;
 import im.redpanda.dht.KadRefreshJob;
+import im.redpanda.mailbox.OhAnnounceJob;
 import im.redpanda.mailbox.OutboundCleanupJob;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
@@ -142,6 +143,10 @@ public final class TestNodeLauncher {
   }
 
   private static void initServerNode(ServerContext serverContext) {
+    // as in App: the graph and its jobs need node ids with keys, which protocol 24 lacks
+    if (serverContext.isProtocol24()) {
+      return;
+    }
     Node serverNode = serverContext.getNodeStore().get(serverContext.getNodeId().getKademliaId());
     if (serverNode == null) {
       serverNode = new Node(serverContext, serverContext.getNodeId());
@@ -157,9 +162,14 @@ public final class TestNodeLauncher {
       Server.setOutboundHandler(new OutboundHandler(serverContext));
     }
     Server.getOutboundHandler().start();
-    new PeerPerformanceTestSchedulerJob(serverContext).start();
+    boolean graph = !serverContext.isProtocol24();
+    if (graph) {
+      new PeerPerformanceTestSchedulerJob(serverContext).start();
+    }
     new RequestPeerListJob(serverContext).start();
-    new NodeStoreMaintainJob(serverContext).start();
+    if (graph) {
+      new NodeStoreMaintainJob(serverContext).start();
+    }
   }
 
   private static void startPermanentJobs(ServerContext serverContext) {
@@ -167,12 +177,21 @@ public final class TestNodeLauncher {
     new SaveJobs(serverContext).start();
     new GMManagerCleanJobs(serverContext).start();
     new KadRefreshJob(serverContext).start();
-    new NodeInfoSetRefreshJob(serverContext).start();
+    if (!serverContext.isProtocol24()) {
+      new NodeInfoSetRefreshJob(serverContext).start();
+    }
     new NodeConnectionPointsSeenJob(serverContext).start();
     new UpTimeReporterJob(serverContext).start();
     new ServerRestartJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
     OwnIdentityStartup.start(serverContext);
+    if (serverContext.isProtocol24()) {
+      new OhAnnounceJob(serverContext).start();
+      serverContext
+          .getOutboundService()
+          .setOhRegisteredListener(
+              ohId -> OhAnnounceJob.announceNewRegistration(serverContext, ohId));
+    }
   }
 
   /** Reads commands until {@code stop}; {@code peers} prints the connected peers. */

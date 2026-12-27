@@ -30,6 +30,9 @@ final class ServicePeerV24 extends Peer {
 
   private volatile LinkV24 link;
 
+  /** Makes the look at what waits and the queueing of {@link #tryEnqueueFrame} one step. */
+  private final Object bulkLock = new Object();
+
   /**
    * @param fingerprint of the node, or null for a light client
    * @param closer what {@link #disconnect} does
@@ -73,10 +76,19 @@ final class ServicePeerV24 extends Peer {
     return send(command, payload);
   }
 
-  /** Queueing on a link never waits, so the timeout plays no part. */
+  /**
+   * For the Kademlia jobs, which queue many frames at once and try again: nothing is queued while
+   * much waits already, so that they do not fill the queue of the link, which would close it.
+   * Queueing never waits, so the timeout plays no part.
+   */
   @Override
   public boolean tryEnqueueFrame(byte command, byte[] payload, long timeout, TimeUnit unit) {
-    return send(command, payload);
+    synchronized (bulkLock) {
+      LinkV24 current = link;
+      return current != null
+          && current.backlog() <= LinkV24.BACKPRESSURE_BYTES
+          && current.send(command, payload);
+    }
   }
 
   /** Protocol 24 has no command of this shape. */

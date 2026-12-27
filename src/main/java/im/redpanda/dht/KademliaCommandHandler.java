@@ -65,7 +65,8 @@ public class KademliaCommandHandler {
               .build();
       byte[] answer = answerMsg.toByteArray();
       if (!peer.fitsFrame(Command.KADEMLIA_GET_ANSWER, answer.length)) {
-        logger.warn(
+        // debug: whoever asks decides how often this is reached
+        logger.debug(
             "KADEMLIA_GET_ANSWER of {} bytes is above the frame limit, not sent to {}",
             answer.length,
             peer);
