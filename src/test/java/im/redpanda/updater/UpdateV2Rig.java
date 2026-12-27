@@ -66,6 +66,7 @@ final class UpdateV2Rig implements AutoCloseable {
   private final long holdBefore = UpdateTransfer.downloadHoldMillis;
   private final long uploadHoldBefore = UpdateTransfer.uploadHoldMillis;
   private final boolean loadUpdatesBefore = Settings.loadUpdates;
+  private final long restartDelayBefore = UpdateTransfer.restartDelayMillis;
 
   /** Tasks run on the calling thread and a request is not waited for. */
   UpdateV2Rig(File directory) {
@@ -73,6 +74,8 @@ final class UpdateV2Rig implements AutoCloseable {
     UpdateTransfer.updateTaskPool = UpdateTransfer.SAME_THREAD_TASK_POOL;
     UpdateTransfer.downloadHoldMillis = 0;
     UpdateTransfer.restartAction = restart::countDown;
+    // on the installing thread: once an install has returned, a restart has happened or never will
+    UpdateTransfer.restartDelayMillis = 0;
     Settings.loadUpdates = true;
     ByteBufferPool.init();
   }
@@ -144,6 +147,7 @@ final class UpdateV2Rig implements AutoCloseable {
     UpdateTransfer.updateTaskPool = poolBefore;
     UpdateTransfer.downloadHoldMillis = holdBefore;
     UpdateTransfer.uploadHoldMillis = uploadHoldBefore;
+    UpdateTransfer.restartDelayMillis = restartDelayBefore;
     // never System.exit: a straggling restart must not end the test JVM
     UpdateTransfer.restartAction = () -> {};
     Updater.resetPublicUpdaterKeyForTests();
