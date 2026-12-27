@@ -124,7 +124,13 @@ There is also an integration/E2E profile:
 mvn -Pe2e verify
 ```
 
-Mutation tests (PIT, Maven profile `mutation`) run nightly in `.github/workflows/nightly-mutation.yml`, only for the production classes changed since the last successful run (without one: in the last 24 hours), with the tests that name the class. Surviving mutants are listed in the run summary and do not fail the run; tool errors do. Start it by hand with **Actions → Nightly mutation tests → Run workflow** (optional `base` commit), or locally with `python3 tool/nightly_mutation.py --base <sha> [--budget-minutes N]`; reports are written to `target/nightly-mutation/`.
+Mutation tests (PIT, Maven profile `mutation`) run nightly in `.github/workflows/nightly-mutation.yml` for the production classes changed since the last successful **scheduled** run (manual runs never move that base; after a history rewrite the merge base counts; with no earlier run or no common commit: the last 24 hours). If GitHub cannot be asked for that run, or its report cannot be downloaded, the run fails.
+
+- Tests: those that name the class; above 40 of them only the ones in the same package or below plus `<Class>*Test`; if none names it, the tests of its package. A class that no test executes is listed as `NOT TESTED` with a warning.
+- Time: 45 minutes in total, 10 per class. What the total limit leaves out goes to `pending.txt` in the `mutation-reports` artifact and is taken first in the next run; a class over its own limit is only reported.
+- Result: surviving mutants are listed in the run summary (the first 100, all of them in the HTML reports) and do not fail the run. Tool errors do, including mutants PIT got no result for.
+
+Start it by hand with **Actions → Nightly mutation tests → Run workflow** (an optional `base` must be an ancestor commit), or locally with `python3 tool/nightly_mutation.py [--base <sha>] [--pending <file>] [--budget-minutes N]`; reports are written to `target/nightly-mutation/`.
 
 Protocol/test notes live under [`docs/protocol/`](docs/protocol/).
 
