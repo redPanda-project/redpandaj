@@ -45,7 +45,8 @@ class ReadConnectionStaleChannelGuardTest {
   }
 
   private ConnectionReaderThread newReaderThread() {
-    return new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+    return ConnectionReaderThread.newUnstartedForTest(
+        new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
   }
 
   private Peer newConnectedPeer() {

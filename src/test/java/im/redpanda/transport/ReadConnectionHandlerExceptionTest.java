@@ -104,7 +104,8 @@ class ReadConnectionHandlerExceptionTest {
   private ConnectionReaderThread newReaderThreadWithThrowingPingHandler(RuntimeException toThrow)
       throws Exception {
     ConnectionReaderThread readerThread =
-        new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+        ConnectionReaderThread.newUnstartedForTest(
+            new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
 
     Field inboundProcessorField = ConnectionReaderThread.class.getDeclaredField("inboundProcessor");
     inboundProcessorField.setAccessible(true);

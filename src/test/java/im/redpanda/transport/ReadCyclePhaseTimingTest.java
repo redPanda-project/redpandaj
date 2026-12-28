@@ -85,7 +85,8 @@ class ReadCyclePhaseTimingTest {
   void everyPhaseIsMeasuredAndResetOnTheNextCycle() throws Exception {
     Peer peer = newConnectedPeer();
     ConnectionReaderThread reader =
-        new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+        ConnectionReaderThread.newUnstartedForTest(
+            new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
 
     sendEncrypted(peer, new byte[] {Command.PONG, Command.PONG, Command.PONG});
     assertThat(reader.readConnection(peer)).isGreaterThan(0);
@@ -120,7 +121,8 @@ class ReadCyclePhaseTimingTest {
   void aContendedReadBufferLockIsReportedAsLockWait() throws Exception {
     Peer peer = newConnectedPeer();
     ConnectionReaderThread reader =
-        new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+        ConnectionReaderThread.newUnstartedForTest(
+            new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
     sendEncrypted(peer, new byte[] {Command.PONG});
 
     peer.getWriteBufferLock().lock();

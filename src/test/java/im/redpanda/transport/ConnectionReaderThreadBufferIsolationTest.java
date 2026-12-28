@@ -97,7 +97,8 @@ class ConnectionReaderThreadBufferIsolationTest {
   }
 
   private ConnectionReaderThread newReaderThread() {
-    return new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
+    return ConnectionReaderThread.newUnstartedForTest(
+        new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
   }
 
   private void sendEncrypted(PeerFixture fixture, byte[] plaintext) throws IOException {
