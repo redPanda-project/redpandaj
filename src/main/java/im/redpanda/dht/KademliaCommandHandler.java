@@ -71,7 +71,9 @@ public class KademliaCommandHandler {
             answer.length,
             peer);
       } else if (!peer.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answer)) {
-        logger.debug("could not queue KADEMLIA_GET_ANSWER for {}: peer already disconnected", peer);
+        logger.debug(
+            "could not queue KADEMLIA_GET_ANSWER for {}: peer disconnected or its write buffer is full",
+            peer);
       }
     } else {
       new KademliaSearchJobAnswerPeer(serverContext, searchedId, peer, jobId).start();
@@ -92,7 +94,9 @@ public class KademliaCommandHandler {
       if (jobId != 0) {
         var ackMsg = JobAck.newBuilder().setJobId(jobId).build();
         if (!peer.enqueueFrame(Command.JOB_ACK, ackMsg.toByteArray())) {
-          logger.debug("could not queue JOB_ACK for {}: peer already disconnected", peer);
+          logger.debug(
+              "could not queue JOB_ACK for {}: peer disconnected or its write buffer is full",
+              peer);
         }
       }
     } else {

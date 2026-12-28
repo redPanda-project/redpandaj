@@ -59,10 +59,10 @@ public class ApkUpdateHandler {
     }
     long timestamp = serverContext.getLocalSettings().getUpdateAndroidTimestamp();
     if (!peer.enqueueTimestamp(Command.ANDROID_UPDATE_ANSWER_TIMESTAMP, timestamp)) {
-      // Peer gone between its request and our answer; it will ask again after reconnecting. The
-      // drop used to be silent, which is indistinguishable from a node refusing to answer.
+      // Peer gone between its request and our answer, or its write buffer is full. The drop used
+      // to be silent, which is indistinguishable from a node refusing to answer.
       logger.debug(
-          "could not queue ANDROID_UPDATE_ANSWER_TIMESTAMP for {}: peer already disconnected",
+          "could not queue ANDROID_UPDATE_ANSWER_TIMESTAMP for {}: peer disconnected or its write buffer is full",
           peer);
     }
     return 1;

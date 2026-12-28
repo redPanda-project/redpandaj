@@ -128,7 +128,8 @@ public class KademliaInsertJob extends Job {
 
         byte[] body = storeMsg.toByteArray();
         if (!p.fitsFrame(Command.KADEMLIA_STORE, body.length)) {
-          logger.warn(
+          // debug: one record meets this at every peer
+          logger.debug(
               "KADEMLIA_STORE of {} bytes is above the frame limit, not sent to {}",
               body.length,
               p);

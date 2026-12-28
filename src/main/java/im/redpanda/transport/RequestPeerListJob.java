@@ -37,11 +37,13 @@ public class RequestPeerListJob extends Job {
         logger.debug("no peer available to request a peer list from");
         return;
       }
-      // TD110: enqueueCommand reports "peer is gone" instead of throwing (T115). Without this
-      // branch a peer that disconnected between getGoodPeer() and here silently swallowed the
-      // request and we simply never refreshed the peer list this round.
+      // TD110: enqueueCommand returns false instead of throwing (T115): the peer disconnected
+      // since it was picked, or its write buffer is full. Without this branch the request is lost
+      // silently and the peer list is not refreshed this round.
       if (!peer.enqueueCommand(Command.REQUEST_PEERLIST)) {
-        logger.debug("could not queue REQUEST_PEERLIST for {}: peer already disconnected", peer);
+        logger.debug(
+            "could not queue REQUEST_PEERLIST for {}: peer disconnected or its write buffer is full",
+            peer);
       }
     } catch (Exception e) {
       // Keep the legacy line (log level 100 -> debug) and add the cause, which was dropped.

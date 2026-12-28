@@ -52,7 +52,8 @@ class PeerExchangeHandler {
       serverContext.getPeerList().add(peer);
     }
     if (!peer.enqueueCommand(Command.PONG)) {
-      logger.debug("could not queue PONG for {}: peer already disconnected", peer);
+      logger.debug(
+          "could not queue PONG for {}: peer disconnected or its write buffer is full", peer);
     }
     return 1;
   }
@@ -105,7 +106,9 @@ class PeerExchangeHandler {
     }
     byte[] data = builder.build().toByteArray();
     if (!peer.enqueueFrame(Command.SEND_PEERLIST, data)) {
-      logger.debug("could not queue SEND_PEERLIST for {}: peer already disconnected", peer);
+      logger.debug(
+          "could not queue SEND_PEERLIST for {}: peer disconnected or its write buffer is full",
+          peer);
     }
     return 1;
   }
