@@ -8,6 +8,7 @@ import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.BundleLimits;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureSet;
 import im.redpanda.crypto.suite.SuiteRegistry;
@@ -20,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 /**
  * The node's own identity anchor and key bundle (SPEC-crypto-agility §3.1, §3.2).
@@ -36,11 +38,23 @@ import java.util.Optional;
  * the policy accepts. Missing keys are created, none is deleted. Every policy applied while this
  * instance lives gets a bundle with a higher {@code seq}; at the start the stored bundle stays
  * unless its content differs from what the policy demands.
+ *
+ * <p>The onion hop keys ({@code kem_keys}) are replaced when a bundle is renewed because of its
+ * age, not for any other new bundle. A replaced private key is kept until the latest {@code
+ * not_after} of any bundle that carried it plus the longest lifetime of a return path, and is
+ * dropped by the first {@link #refresh()} after that. The new key, the kept one and the bundle are
+ * stored in one write before the bundle is published, so a key of a failed attempt is never kept.
  */
 public final class OwnIdentity {
 
   private static final byte[] SIGNATURE_CONTEXT =
       SignedBundle.SIGNATURE_CONTEXT.getBytes(StandardCharsets.US_ASCII);
+
+  /**
+   * With this many replaced keys held, renewals keep the key in use. Regular renewal holds one, for
+   * a short time two; more only come from a clock that jumps. No kept key is dropped for it.
+   */
+  private static final int MAX_RETIRED_HOP_KEYS = 8;
 
   private final SuiteRegistry registry;
   private final SignatureSet anchorSet;
@@ -76,8 +90,13 @@ public final class OwnIdentity {
 
   private record Followed(Object policy, long epoch) {}
 
-  /** The published bundle with the keys that sign for it, replaced as a whole. */
-  private volatile IdentitySpeaker published;
+  /** The published bundle with the keys that belong to it, replaced as a whole. */
+  private volatile Published published;
+
+  private record Published(
+      IdentitySpeaker speaker, List<PrivateKey> hopKeys, List<RetiredHopKey> retired) {}
+
+  private record RetiredHopKey(PrivateKey key, long keepUntil) {}
 
   /**
    * The identity of a node with the algorithms of this build. The policy in effect now is the one
@@ -133,11 +152,38 @@ public final class OwnIdentity {
    * blocks, also not while {@link #refresh()} runs; empty while there is no such bundle.
    */
   public Optional<IdentitySpeaker> speaker() {
-    IdentitySpeaker speaker = published;
+    IdentitySpeaker speaker = publishedSpeaker();
     if (speaker == null || !isAcceptedAt(speaker.bundle().content(), clock.unixSeconds())) {
       return Optional.empty();
     }
     return Optional.of(speaker);
+  }
+
+  private IdentitySpeaker publishedSpeaker() {
+    Published now = published;
+    return now == null ? null : now.speaker();
+  }
+
+  /**
+   * The private hop keys to try on an onion layer of this suite, for its key agreement: the one of
+   * the latest published bundle first, then the replaced ones that are still needed by the clock,
+   * newest first. Also while that bundle has expired. Never blocks; empty before a bundle was
+   * published.
+   */
+  public List<PrivateKey> hopKeys(OnionSuite suite) {
+    Published snapshot = published;
+    if (snapshot == null) {
+      return List.of();
+    }
+    AlgId algId = suite.keyAgreement().algId();
+    long now = clock.unixSeconds();
+    return Stream.concat(
+            snapshot.hopKeys().stream(),
+            snapshot.retired().stream()
+                .filter(old -> now <= old.keepUntil())
+                .map(RetiredHopKey::key))
+        .filter(key -> key.algId().equals(algId))
+        .toList();
   }
 
   /**
@@ -169,8 +215,14 @@ public final class OwnIdentity {
     return epochWithoutSignatureSet;
   }
 
-  private void publish(VerifiedBundle bundle, Keys signing) {
-    published = new IdentitySpeaker(bundle, signing.set(), signing.sigPrivateKeys());
+  private void publish(VerifiedBundle bundle, Keys own, IdentityState stored) {
+    published =
+        new Published(
+            new IdentitySpeaker(bundle, own.set(), own.sigPrivateKeys()),
+            own.kemPrivateKeys(),
+            stored.retiredKemKeys().stream()
+                .map(old -> new RetiredHopKey(privateKey(old.key()), old.keepUntil()))
+                .toList());
   }
 
   private boolean isAcceptedAt(BundleContent content, long now) {
@@ -208,11 +260,20 @@ public final class OwnIdentity {
     }
     List<SuiteId> suites = suites(demand, present);
 
-    IdentitySpeaker speaking = published;
+    IdentitySpeaker speaking = publishedSpeaker();
     VerifiedBundle stored = speaking == null ? null : speaking.bundle();
     long now = clock.unixSeconds();
     boolean newPolicy = demand != null && demand.policy() != followedPolicy;
+    List<IdentityState.RetiredKey> retired =
+        state.retiredKemKeys().stream().filter(old -> now <= old.keepUntil()).toList();
+    boolean expired = retired.size() < state.retiredKemKeys().size();
     if (!newPolicy && stored != null && !isDue(stored.content(), keys, suites, now)) {
+      if (expired) {
+        IdentityState pruned = state.withHopKeys(state.kemKeys(), state.hopKeyNotAfter(), retired);
+        store.save(pruned);
+        state = pruned;
+        publish(stored, keys, pruned);
+      }
       follow(demand);
       return Optional.empty();
     }
@@ -222,18 +283,63 @@ public final class OwnIdentity {
       highest = stored.content().seq();
     }
     long seq = nextSeq(highest, now);
-    IdentityState reserved = state.withSeq(seq);
+    IdentityState reserved =
+        state.withSeq(seq).withHopKeys(state.kemKeys(), state.hopKeyNotAfter(), retired);
     store.save(reserved);
     state = reserved;
 
-    byte[] signed = sign(keys, suites, seq, now + registry.bundleLimits().maxLifetimeSeconds());
+    // of every bundle so far that carried the keys in use
+    boolean carried = present != null && carriesAny(present, keys);
+    long carriedUntil =
+        carried ? later(reserved.hopKeyNotAfter(), present.notAfter()) : reserved.hopKeyNotAfter();
+    long notAfter = now + registry.bundleLimits().maxLifetimeSeconds();
+    boolean replace = carried && isOfAge(present, now) && retired.size() < MAX_RETIRED_HOP_KEYS;
+    // the new keys exist only here until the bundle that carries them is stored with them
+    IdentityState prepared =
+        replace
+            ? replaceHopKeys(reserved, carriedUntil)
+            : reserved.withHopKeys(reserved.kemKeys(), carriedUntil, retired);
+    Keys signing = replace ? keys.withKemKeys(prepared, kemPorts()) : keys;
+
+    byte[] signed = sign(signing, suites, seq, notAfter);
     VerifiedBundle next = verifier().verify(signed);
-    IdentityState complete = state.withSignedBundle(signed);
+    IdentityState complete =
+        prepared
+            .withSignedBundle(signed)
+            .withHopKeys(
+                prepared.kemKeys(),
+                replace ? notAfter : later(carriedUntil, notAfter),
+                prepared.retiredKemKeys());
     store.save(complete);
     state = complete;
-    publish(next, keys);
+    keys = signing;
+    publish(next, signing, complete);
     follow(demand);
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
+  }
+
+  private static long later(long one, long other) {
+    return one > other ? one : other;
+  }
+
+  private static boolean carriesAny(BundleContent content, Keys own) {
+    return own.kemKeys().stream().anyMatch(content.kemKeys()::contains);
+  }
+
+  /** New keys for the shipped ONION suites; the replaced ones are kept, the newest first. */
+  private IdentityState replaceHopKeys(IdentityState from, long carriedUntil)
+      throws StoreException {
+    long keepUntil = carriedUntil + registry.maxReturnPathLifetimeSeconds();
+    List<byte[]> kemKeys = new ArrayList<>(from.kemKeys());
+    List<IdentityState.RetiredKey> retired = new ArrayList<>();
+    for (DiffieHellman port : kemPorts()) {
+      byte[] old = find(kemKeys, port.algId());
+      retired.add(new IdentityState.RetiredKey(old, keepUntil));
+      kemKeys.set(kemKeys.indexOf(old), encode(port.generateKeyPair(), port.seedLength()));
+    }
+    retired.addAll(from.retiredKemKeys());
+    // the caller records the not_after of the bundle that carries the new keys
+    return from.withHopKeys(kemKeys, 0, retired);
   }
 
   private void follow(OwnBundlePolicy.Demand demand) {
@@ -260,7 +366,7 @@ public final class OwnIdentity {
 
   /** What the bundle in use says, or the stored one; null if there is none that can be read. */
   private BundleContent present(IdentityState read) {
-    IdentitySpeaker speaking = published;
+    IdentitySpeaker speaking = publishedSpeaker();
     if (speaking != null) {
       return speaking.bundle().content();
     }
@@ -344,7 +450,7 @@ public final class OwnIdentity {
         || !content.kemKeys().equals(own.kemKeys())) {
       return;
     }
-    publish(bundle, own);
+    publish(bundle, own, from);
   }
 
   /**
@@ -366,7 +472,22 @@ public final class OwnIdentity {
       byte[] powNonce,
       List<PublicKey> sigKeys,
       Map<AlgId, PrivateKey> sigPrivateKeys,
-      List<PublicKey> kemKeys) {}
+      List<PublicKey> kemKeys,
+      List<PrivateKey> kemPrivateKeys) {
+
+    /** The same with the KEM keys of another state. */
+    Keys withKemKeys(IdentityState from, List<DiffieHellman> ports) throws StoreException {
+      List<PublicKey> publicKeys = new ArrayList<>();
+      List<PrivateKey> privateKeys = new ArrayList<>();
+      for (DiffieHellman port : ports) {
+        byte[] key = find(from.kemKeys(), port.algId());
+        publicKeys.add(publicKey(key, port.seedLength(), port::keyPairFromPrivate));
+        privateKeys.add(privateKey(key));
+      }
+      return new Keys(
+          set, anchor, anchorKeys, powNonce, sigKeys, sigPrivateKeys, publicKeys, privateKeys);
+    }
+  }
 
   /**
    * The state with every key this build needs; keys that are there stay. The same instance if
@@ -410,7 +531,9 @@ public final class OwnIdentity {
         stored == null ? 0 : stored.seq(),
         sigKeys,
         kemKeys,
-        stored == null ? null : stored.signedBundle());
+        stored == null ? null : stored.signedBundle(),
+        stored == null ? 0 : stored.hopKeyNotAfter(),
+        stored == null ? List.of() : stored.retiredKemKeys());
   }
 
   private Keys keys(IdentityState from, SignatureSet set) throws StoreException {
@@ -430,12 +553,20 @@ public final class OwnIdentity {
           publicKey(key, member.signer().seedLength(), member.signer()::keyPairFromPrivate));
       sigPrivateKeys.put(member.algId(), privateKey(key));
     }
-    List<PublicKey> kemKeys = new ArrayList<>();
-    for (DiffieHellman port : kemPorts()) {
-      byte[] key = find(from.kemKeys(), port.algId());
-      kemKeys.add(publicKey(key, port.seedLength(), port::keyPairFromPrivate));
+    for (IdentityState.RetiredKey old : from.retiredKemKeys()) {
+      byte[] key = old.key();
+      if (key.length <= AlgId.ENCODED_LENGTH) {
+        throw new StoreException("a stored key is too short");
+      }
+      Optional<DiffieHellman> port =
+          registry.onionKeyAgreement(AlgId.readFrom(ByteBuffer.wrap(key)));
+      if (port.isPresent()) {
+        publicKey(key, port.get().seedLength(), port.get()::keyPairFromPrivate);
+      }
     }
-    return new Keys(set, anchor, anchorKeys, from.powNonce(), sigKeys, sigPrivateKeys, kemKeys);
+    return new Keys(
+            set, anchor, anchorKeys, from.powNonce(), sigKeys, sigPrivateKeys, List.of(), List.of())
+        .withKemKeys(from, kemPorts());
   }
 
   private IdentityAnchor anchorOf(List<byte[]> anchorKeys) throws StoreException {
@@ -534,10 +665,13 @@ public final class OwnIdentity {
   }
 
   private boolean isDue(BundleContent content, Keys keys, List<SuiteId> suites, long now) {
+    return !isAcceptedAt(content, now) || isOfAge(content, now) || !matches(content, keys, suites);
+  }
+
+  /** Whether the bundle has reached the age of renewal, or is past its {@code not_after}. */
+  private boolean isOfAge(BundleContent content, long now) {
     BundleLimits limits = registry.bundleLimits();
-    return !isAcceptedAt(content, now)
-        || content.notAfter() - now <= limits.maxLifetimeSeconds() - limits.renewAfterSeconds()
-        || !matches(content, keys, suites);
+    return content.notAfter() - now <= limits.maxLifetimeSeconds() - limits.renewAfterSeconds();
   }
 
   private byte[] sign(Keys keys, List<SuiteId> suites, long seq, long notAfter)

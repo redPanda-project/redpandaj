@@ -55,7 +55,9 @@ public final class IdentityAnchorFile implements IdentityStore {
               StateFormat.optLong(json, "seq", -1),
               keys(json, "sigKeys"),
               keys(json, "kemKeys"),
-              StateFormat.optBase64(json, "signedBundle")));
+              StateFormat.optBase64(json, "signedBundle"),
+              StateFormat.optLong(json, "hopKeyNotAfter", 0),
+              retired(json)));
     } catch (IOException | RuntimeException e) {
       // the cause is not attached: a parser message may quote the content, which holds keys
       throw new StoreException(
@@ -72,6 +74,15 @@ public final class IdentityAnchorFile implements IdentityStore {
     json.add("sigKeys", array(state.sigKeys()));
     json.add("kemKeys", array(state.kemKeys()));
     json.addProperty("signedBundle", StateFormat.base64(state.signedBundle()));
+    json.addProperty("hopKeyNotAfter", state.hopKeyNotAfter());
+    JsonArray retired = new JsonArray();
+    for (IdentityState.RetiredKey old : state.retiredKemKeys()) {
+      JsonObject entry = new JsonObject();
+      entry.addProperty("key", StateFormat.base64(old.key()));
+      entry.addProperty("keepUntil", old.keepUntil());
+      retired.add(entry);
+    }
+    json.add("retiredKemKeys", retired);
     try {
       Files.createDirectories(Objects.requireNonNull(file.toPath().toAbsolutePath().getParent()));
       StateFormat.writeOwnerOnly(file, new Gson().toJson(json).getBytes(StandardCharsets.UTF_8));
@@ -98,6 +109,25 @@ public final class IdentityAnchorFile implements IdentityStore {
       keys.add(required(StateFormat.optBase64(holder, member)));
     }
     return keys;
+  }
+
+  /** Empty for a file written before keys were replaced. */
+  private static List<IdentityState.RetiredKey> retired(JsonObject json) throws IOException {
+    JsonElement element = json.get("retiredKemKeys");
+    List<IdentityState.RetiredKey> retired = new ArrayList<>();
+    if (element == null) {
+      return retired;
+    }
+    for (JsonElement item : element.getAsJsonArray()) {
+      JsonObject entry = item.getAsJsonObject();
+      long keepUntil = StateFormat.optLong(entry, "keepUntil", -1);
+      if (keepUntil < 0) {
+        throw new IOException("missing value");
+      }
+      retired.add(
+          new IdentityState.RetiredKey(required(StateFormat.optBase64(entry, "key")), keepUntil));
+    }
+    return retired;
   }
 
   private static byte[] required(byte[] value) throws IOException {

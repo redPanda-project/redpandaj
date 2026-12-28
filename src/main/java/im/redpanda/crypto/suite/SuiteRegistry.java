@@ -45,6 +45,7 @@ public final class SuiteRegistry {
   private final BundleLimits bundleLimits;
   private final Map<Integer, RootSignatureSet> rootProfiles;
   private final PolicyLimits policyLimits;
+  private final long maxReturnPathLifetimeSeconds;
   private final List<Suite> suites;
 
   private SuiteRegistry(Builder builder) {
@@ -59,6 +60,7 @@ public final class SuiteRegistry {
     this.bundleLimits = builder.bundleLimits;
     this.rootProfiles = Collections.unmodifiableMap(new LinkedHashMap<>(builder.rootProfiles));
     this.policyLimits = builder.policyLimits;
+    this.maxReturnPathLifetimeSeconds = builder.maxReturnPathLifetimeSeconds;
     List<Suite> all = new ArrayList<>();
     all.addAll(link.values());
     all.addAll(onion.values());
@@ -180,6 +182,19 @@ public final class SuiteRegistry {
   }
 
   /**
+   * The longest time, in seconds, a return path may live after it was built. A hop keeps a replaced
+   * onion key that long beyond the last bundle that carried it.
+   *
+   * @throws IllegalStateException if this registry was built without it
+   */
+  public long maxReturnPathLifetimeSeconds() {
+    if (maxReturnPathLifetimeSeconds <= 0) {
+      throw new IllegalStateException("crypto registry: no return path lifetime registered");
+    }
+    return maxReturnPathLifetimeSeconds;
+  }
+
+  /**
    * The algorithms of the root profile with this id, or empty if this registry does not ship it
    * (the id comes from a policy, so this is an ordinary outcome).
    */
@@ -257,14 +272,15 @@ public final class SuiteRegistry {
     private BundleLimits bundleLimits;
     private final Map<Integer, RootSignatureSet> rootProfiles = new LinkedHashMap<>();
     private PolicyLimits policyLimits;
+    private long maxReturnPathLifetimeSeconds;
     private boolean testOnlySuitesAllowed;
 
     private Builder() {}
 
     /**
      * Takes over every row, the signature scheme, the signature and anchor sets, the fixed-purpose
-     * digests, the algorithm names, the bundle and policy limits and the root profiles of another
-     * registry.
+     * digests, the algorithm names, the bundle and policy limits, the return path lifetime and the
+     * root profiles of another registry.
      */
     public Builder from(SuiteRegistry registry) {
       registry.signatureSets.values().forEach(this::signatureSet);
@@ -277,6 +293,7 @@ public final class SuiteRegistry {
       this.bundleLimits = registry.bundleLimits;
       registry.rootProfiles.values().forEach(this::rootProfile);
       this.policyLimits = registry.policyLimits;
+      this.maxReturnPathLifetimeSeconds = registry.maxReturnPathLifetimeSeconds;
       return signature(registry.signature);
     }
 
@@ -310,6 +327,15 @@ public final class SuiteRegistry {
     /** Sets the limits and lifetimes of key bundles. */
     public Builder bundleLimits(BundleLimits limits) {
       this.bundleLimits = Objects.requireNonNull(limits, "limits");
+      return this;
+    }
+
+    /** Sets the longest lifetime of a return path, in seconds; positive. */
+    public Builder maxReturnPathLifetimeSeconds(long seconds) {
+      if (seconds <= 0) {
+        throw new IllegalArgumentException("the return path lifetime must be positive: " + seconds);
+      }
+      this.maxReturnPathLifetimeSeconds = seconds;
       return this;
     }
 

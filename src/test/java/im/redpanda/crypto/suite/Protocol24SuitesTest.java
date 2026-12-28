@@ -34,6 +34,21 @@ class Protocol24SuitesTest {
   }
 
   @Test
+  void returnPathLifetime() {
+    assertThat(registry.maxReturnPathLifetimeSeconds()).isEqualTo(86400);
+    assertThat(TestSuites.registry().maxReturnPathLifetimeSeconds()).isEqualTo(86400);
+    SuiteRegistry without =
+        SuiteRegistry.builder()
+            .signature(registry.signature())
+            .algorithm(registry.signature().signer().algId(), "Ed25519 (RFC 8032)")
+            .build();
+    assertThatThrownBy(without::maxReturnPathLifetimeSeconds)
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> SuiteRegistry.builder().maxReturnPathLifetimeSeconds(0))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
   void bundleLimits() {
     BundleLimits limits = registry.bundleLimits();
     assertThat(limits.maxSignedBundleBytes()).isEqualTo(57344);

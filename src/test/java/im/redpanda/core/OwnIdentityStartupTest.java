@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import im.redpanda.App;
 import im.redpanda.crypto.identity.BundleCacheSnapshot;
@@ -56,6 +58,47 @@ class OwnIdentityStartupTest {
   private static final int PORT = 4711;
 
   @TempDir File directory;
+
+  @Test
+  void theIdentityFileKeepsReplacedHopKeysAndReadsAFileWithoutThem() throws Exception {
+    IdentityAnchorFile file = new IdentityAnchorFile(directory, PORT);
+    IdentityState state = state();
+    file.save(
+        new IdentityState(
+            state.anchorKeys(),
+            state.powNonce(),
+            state.seq(),
+            state.sigKeys(),
+            state.kemKeys(),
+            null,
+            123,
+            List.of(
+                new IdentityState.RetiredKey(new byte[] {11, 12}, 45),
+                new IdentityState.RetiredKey(new byte[] {13}, 44))));
+
+    IdentityState loaded = file.load().orElseThrow();
+    assertThat(loaded.hopKeyNotAfter()).isEqualTo(123);
+    assertThat(loaded.retiredKemKeys())
+        .extracting(IdentityState.RetiredKey::keepUntil)
+        .containsExactly(45L, 44L);
+    assertThat(loaded.retiredKemKeys().get(0).key()).containsExactly(11, 12);
+    assertThat(loaded.retiredKemKeys().get(0)).hasToString("RetiredKey[keepUntil=45]");
+
+    // as a build without replaced keys writes it
+    JsonObject json =
+        JsonParser.parseString(Files.readString(file.file().toPath())).getAsJsonObject();
+    json.remove("hopKeyNotAfter");
+    json.remove("retiredKemKeys");
+    Files.writeString(file.file().toPath(), json.toString());
+    IdentityState old = file.load().orElseThrow();
+    assertThat(old.hopKeyNotAfter()).isZero();
+    assertThat(old.retiredKemKeys()).isEmpty();
+    assertThat(old.kemKeys()).containsExactly(new byte[] {8, 9, 10});
+
+    json.add("retiredKemKeys", JsonParser.parseString("[{\"keepUntil\":1}]"));
+    Files.writeString(file.file().toPath(), json.toString());
+    assertThatThrownBy(file::load).isInstanceOf(StoreException.class);
+  }
 
   private static ServerContext context(boolean protocol24) {
     ServerContext context = new ServerContext();

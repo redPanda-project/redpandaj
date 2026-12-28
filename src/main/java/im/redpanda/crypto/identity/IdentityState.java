@@ -19,6 +19,45 @@ public final class IdentityState {
   private final transient List<byte[]> sigKeys;
   private final transient List<byte[]> kemKeys;
   private final byte[] signedBundle;
+  private final long hopKeyNotAfter;
+  private final transient List<RetiredKey> retiredKemKeys;
+
+  /** A replaced private key behind {@code kem_keys} and the last second it is still needed. */
+  public static final class RetiredKey {
+
+    private final transient byte[] key;
+    private final long keepUntil;
+
+    public RetiredKey(byte[] key, long keepUntil) {
+      this.key = key.clone();
+      this.keepUntil = keepUntil;
+    }
+
+    public byte[] key() {
+      return key.clone();
+    }
+
+    public long keepUntil() {
+      return keepUntil;
+    }
+
+    /** No key material. */
+    @Override
+    public String toString() {
+      return "RetiredKey[keepUntil=" + keepUntil + "]";
+    }
+  }
+
+  /** A state without replaced keys, in which no {@code not_after} of the keys is recorded. */
+  public IdentityState(
+      List<byte[]> anchorKeys,
+      byte[] powNonce,
+      long seq,
+      List<byte[]> sigKeys,
+      List<byte[]> kemKeys,
+      byte[] signedBundle) {
+    this(anchorKeys, powNonce, seq, sigKeys, kemKeys, signedBundle, 0, List.of());
+  }
 
   /**
    * @param anchorKeys the private keys of the anchor
@@ -27,6 +66,9 @@ public final class IdentityState {
    * @param sigKeys the private operational signature keys
    * @param kemKeys the private keys behind {@code kem_keys}
    * @param signedBundle the latest {@code SignedKeyBundle}, or {@code null}
+   * @param hopKeyNotAfter the latest {@code not_after} of any stored bundle that carried the {@code
+   *     kemKeys}, 0 if it is not recorded
+   * @param retiredKemKeys replaced {@code kemKeys} that are still needed, newest first
    */
   public IdentityState(
       List<byte[]> anchorKeys,
@@ -34,13 +76,17 @@ public final class IdentityState {
       long seq,
       List<byte[]> sigKeys,
       List<byte[]> kemKeys,
-      byte[] signedBundle) {
+      byte[] signedBundle,
+      long hopKeyNotAfter,
+      List<RetiredKey> retiredKemKeys) {
     this.anchorKeys = copy(anchorKeys);
     this.powNonce = powNonce.clone();
     this.seq = seq;
     this.sigKeys = copy(sigKeys);
     this.kemKeys = copy(kemKeys);
     this.signedBundle = signedBundle == null ? null : signedBundle.clone();
+    this.hopKeyNotAfter = hopKeyNotAfter;
+    this.retiredKemKeys = List.copyOf(retiredKemKeys);
   }
 
   private static List<byte[]> copy(List<byte[]> keys) {
@@ -72,12 +118,34 @@ public final class IdentityState {
     return signedBundle == null ? null : signedBundle.clone();
   }
 
+  public long hopKeyNotAfter() {
+    return hopKeyNotAfter;
+  }
+
+  public List<RetiredKey> retiredKemKeys() {
+    return retiredKemKeys;
+  }
+
   IdentityState withSeq(long newSeq) {
-    return new IdentityState(anchorKeys, powNonce, newSeq, sigKeys, kemKeys, signedBundle);
+    return new IdentityState(
+        anchorKeys,
+        powNonce,
+        newSeq,
+        sigKeys,
+        kemKeys,
+        signedBundle,
+        hopKeyNotAfter,
+        retiredKemKeys);
   }
 
   IdentityState withSignedBundle(byte[] bundle) {
-    return new IdentityState(anchorKeys, powNonce, seq, sigKeys, kemKeys, bundle);
+    return new IdentityState(
+        anchorKeys, powNonce, seq, sigKeys, kemKeys, bundle, hopKeyNotAfter, retiredKemKeys);
+  }
+
+  IdentityState withHopKeys(List<byte[]> keys, long notAfter, List<RetiredKey> retired) {
+    return new IdentityState(
+        anchorKeys, powNonce, seq, sigKeys, keys, signedBundle, notAfter, retired);
   }
 
   /** No key material. */

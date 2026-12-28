@@ -46,13 +46,14 @@ import java.util.stream.IntStream;
  * algorithm ids are {@code 0xNNNN} strings. Integers in {@code limits} are counts, bytes or bits
  * and in {@code lifetimes} seconds, as the name says; they hold the registry's {@link
  * BundleLimits}, in {@code limits} also its {@link PolicyLimits}, and the build's {@link
- * HandshakeLimits} and {@link BundleFetchLimits}. A name that starts with {@code node} is the
- * node's default for its own stores, not a rule both sides must share. A mirror compares {@code
- * values} exactly and fails on a key it does not know; a new key inside {@code values} does not
- * raise {@link #FORMAT_VERSION} but needs a mirror sync. {@code signatureSets} and {@code
- * anchorSets} map a set name to the list of its algorithm ids (ascending). {@code rootProfiles}
- * maps a profile name to its {@code id} (written like other ids), its {@code algorithms}
- * (ascending) and its {@code use}: {@code rotation} or {@code testnet}.
+ * HandshakeLimits} and {@link BundleFetchLimits}, and in {@code lifetimes} the registry's longest
+ * return path lifetime. A name that starts with {@code node} is the node's default for its own
+ * stores, not a rule both sides must share. A mirror compares {@code values} exactly and fails on a
+ * key it does not know; a new key inside {@code values} does not raise {@link #FORMAT_VERSION} but
+ * needs a mirror sync. {@code signatureSets} and {@code anchorSets} map a set name to the list of
+ * its algorithm ids (ascending). {@code rootProfiles} maps a profile name to its {@code id}
+ * (written like other ids), its {@code algorithms} (ascending) and its {@code use}: {@code
+ * rotation} or {@code testnet}.
  *
  * <p><b>Ids are never redefined</b> (a statement of the notes). The hand-maintained ledger {@value
  * #PUBLISHED_PATH} has one line per published row with its composition: for an algorithm role, id,
@@ -631,6 +632,9 @@ public final class CryptoRegistry {
             "nodeBundleNegativeCacheSeconds", String.valueOf(limits.negativeCacheSeconds()));
         entries.put(
             "handshakeDeadlineSeconds", String.valueOf(HandshakeLimits.STANDARD.deadlineSeconds()));
+        entries.put(
+            "returnPathMaxLifetimeSeconds",
+            String.valueOf(registry.maxReturnPathLifetimeSeconds()));
       }
       case "fixedPurpose" ->
           registry

@@ -6,16 +6,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.gson.Gson;
 import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.PrivateKey;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.BundleLimits;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SignatureSet;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -291,7 +294,7 @@ class OwnIdentityTest {
   }
 
   @Test
-  void theBundleIsRenewedAtTheThresholdWithTheSameKeys() throws Exception {
+  void theBundleIsRenewedAtTheThresholdWithANewHopKey() throws Exception {
     OwnIdentity identity = identity();
     identity.refresh();
     BundleContent first = content(identity);
@@ -306,7 +309,198 @@ class OwnIdentityTest {
     assertThat(second.notAfter()).isEqualTo(now + 30 * DAY);
     assertThat(second.anchor().fingerprint()).isEqualTo(first.anchor().fingerprint());
     assertThat(second.sigKeys()).isEqualTo(first.sigKeys());
-    assertThat(second.kemKeys()).isEqualTo(first.kemKeys());
+    assertThat(second.kemKeys()).hasSize(1).isNotEqualTo(first.kemKeys());
+  }
+
+  private static final OnionSuite ONION = Protocol23Suites.onion();
+
+  /** The public halves of the offered hop keys, in order. */
+  private static List<PublicKey> hopKeys(OwnIdentity identity) throws InvalidKeyException {
+    List<PublicKey> keys = new ArrayList<>();
+    for (PrivateKey key : identity.hopKeys(ONION)) {
+      keys.add(ONION.keyAgreement().keyPairFromPrivate(key.bytes()).publicKey());
+    }
+    return keys;
+  }
+
+  private static PublicKey hopKey(OwnIdentity identity) {
+    return content(identity).kemKeys().get(0);
+  }
+
+  @Test
+  void aReplacedHopKeyStillGivesTheSameSharedSecret() throws Exception {
+    OwnIdentity identity = identity();
+    assertThat(identity.hopKeys(ONION)).isEmpty();
+    identity.refresh();
+    PublicKey first = hopKey(identity);
+    KeyPair sender = ONION.keyAgreement().generateKeyPair();
+    byte[] secret = ONION.keyAgreement().agree(sender.privateKey(), first);
+
+    now = START + 15 * DAY;
+    identity.refresh();
+
+    PublicKey second = hopKey(identity);
+    assertThat(second).isNotEqualTo(first);
+    assertThat(hopKeys(identity)).containsExactly(second, first);
+    assertThat(ONION.keyAgreement().agree(identity.hopKeys(ONION).get(1), sender.publicKey()))
+        .isEqualTo(secret);
+  }
+
+  @Test
+  void aReplacedHopKeyIsKeptUntilItsBundleExpiredPlusTheReturnPathLifetime() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    PublicKey first = hopKey(identity);
+    now = START + 15 * DAY;
+    identity.refresh();
+    PublicKey second = hopKey(identity);
+    long keepUntil = START + 30 * DAY + DAY;
+
+    now = keepUntil;
+    assertThat(hopKeys(identity)).containsExactly(second, first);
+    OwnIdentity restarted = identity();
+    restarted.refresh();
+    // by now the second bundle is of age as well
+    assertThat(hopKeys(restarted)).containsExactly(hopKey(restarted), second, first);
+
+    now = keepUntil + 1;
+    assertThat(hopKeys(identity)).containsExactly(second);
+    assertThat(hopKeys(restarted)).containsExactly(hopKey(restarted), second);
+    restarted.refresh();
+    assertThat(store.state.retiredKemKeys()).hasSize(1);
+  }
+
+  @Test
+  void expiredHopKeysAreDroppedByARefreshWithNothingElseDue() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    now = START + 28 * DAY;
+    identity.refresh();
+    // the old key is no longer needed, the new bundle is not yet of age
+    now = START + 31 * DAY + 1;
+    int signatures = counting.signedByFake.size();
+
+    assertThat(identity.refresh()).isEmpty();
+
+    assertThat(counting.signedByFake).hasSize(signatures);
+    assertThat(store.state.retiredKemKeys()).isEmpty();
+    assertThat(identity.hopKeys(ONION)).hasSize(1);
+  }
+
+  @Test
+  void theLatestNotAfterOfAllBundlesThatCarriedAHopKeyCounts() throws Exception {
+    apply(1, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+    PublicKey first = hopKey(identity);
+    now = START + 10 * DAY;
+    apply(2, HYBRID);
+    identity.refresh();
+    // the clock goes back: this bundle ends before the one it replaces
+    now = START + 9 * DAY;
+    apply(3, HYBRID);
+    identity.refresh();
+    assertThat(hopKey(identity)).isEqualTo(first);
+    assertThat(store.state.retiredKemKeys()).isEmpty();
+
+    OwnIdentity restarted = following();
+    now = START + 9 * DAY + 15 * DAY;
+    restarted.refresh();
+
+    assertThat(hopKey(restarted)).isNotEqualTo(first);
+    assertThat(store.state.retiredKemKeys())
+        .extracting(IdentityState.RetiredKey::keepUntil)
+        .containsExactly(START + 40 * DAY + DAY);
+  }
+
+  @Test
+  void aStateOfAnEarlierBuildKeepsItsHopKeyAtTheNextRenewal() throws Exception {
+    identity().refresh();
+    IdentityState full = store.state;
+    PublicKey first =
+        BundleContent.decode(counting.registry, storedBundle().bundle()).kemKeys().get(0);
+    store.state =
+        new IdentityState(
+            full.anchorKeys(),
+            full.powNonce(),
+            full.seq(),
+            full.sigKeys(),
+            full.kemKeys(),
+            full.signedBundle());
+    now = START + 20 * DAY;
+
+    OwnIdentity identity = identity();
+    identity.refresh();
+
+    assertThat(hopKeys(identity)).containsExactly(hopKey(identity), first);
+    assertThat(store.state.retiredKemKeys())
+        .extracting(IdentityState.RetiredKey::keepUntil)
+        .containsExactly(START + 30 * DAY + DAY);
+  }
+
+  @Test
+  void aCrashAtAnySaveOfARotationLosesNoPublishedHopKey() throws Exception {
+    for (boolean kept : new boolean[] {false, true}) {
+      for (int crash = 1; crash <= 2; crash++) {
+        now = START;
+        MemoryStore disk = new MemoryStore();
+        OwnIdentity identity = identity(disk);
+        identity.refresh();
+        PublicKey first = hopKey(identity);
+        now = START + 15 * DAY;
+        disk.failAtNextSave(crash, kept);
+
+        assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+
+        assertThat(hopKey(identity)).isEqualTo(first);
+        assertThat(hopKeys(identity)).containsExactly(first);
+        OwnIdentity restarted = identity(disk);
+        now += 5;
+        restarted.refresh();
+        assertThat(hopKeys(restarted)).containsExactly(hopKey(restarted), first);
+        identity.refresh();
+        assertThat(hopKeys(identity)).containsExactly(hopKey(identity), first);
+      }
+    }
+  }
+
+  @Test
+  void attemptsThatNeverPublishLeaveNoHopKeysBehind() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    PublicKey first = hopKey(identity);
+    byte[] stored = store.state.kemKeys().get(0);
+    now = START + 15 * DAY;
+    for (int attempt = 0; attempt < 5; attempt++) {
+      store.failAtNextSave(2, false);
+      assertThatThrownBy(identity::refresh).isInstanceOf(StoreException.class);
+      assertThat(store.state.kemKeys()).containsExactly(stored);
+      assertThat(store.state.retiredKemKeys()).isEmpty();
+      assertThat(hopKeys(identity)).containsExactly(first);
+    }
+
+    identity.refresh();
+
+    assertThat(store.state.retiredKemKeys()).hasSize(1);
+    assertThat(hopKeys(identity)).containsExactly(hopKey(identity), first);
+  }
+
+  @Test
+  void aClockThatKeepsJumpingAheadStopsTheReplacingAndDropsNothing() throws Exception {
+    OwnIdentity identity = identity();
+    identity.refresh();
+    List<PublicKey> published = new ArrayList<>(List.of(hopKey(identity)));
+    for (int jump = 0; jump < 12; jump++) {
+      // of age at every turn, and nothing expires: the clock goes forth and back
+      now = START + 15 * DAY;
+      identity.refresh();
+      now = START - 15 * DAY;
+      identity.refresh();
+      published.add(hopKey(identity));
+    }
+
+    assertThat(store.state.retiredKemKeys()).hasSize(8);
+    assertThat(hopKeys(identity)).hasSize(9).containsAll(published);
   }
 
   @Test
@@ -523,7 +717,7 @@ class OwnIdentityTest {
     identity().refresh();
 
     assertThat(JsonParser.parseString(new Gson().toJson(store.state)).getAsJsonObject().keySet())
-        .containsExactlyInAnyOrder("powNonce", "seq", "signedBundle");
+        .containsExactlyInAnyOrder("powNonce", "seq", "signedBundle", "hopKeyNotAfter");
   }
 
   @Test

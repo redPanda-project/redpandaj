@@ -2147,6 +2147,7 @@ class BoundedContextArchitectureTest {
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore, im.redpanda.crypto.identity.OwnBundlePolicy): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
               "im.redpanda.crypto.identity.OwnIdentity.epochWithoutSignatureSet(): long",
+              "im.redpanda.crypto.identity.OwnIdentity.hopKeys(im.redpanda.crypto.suite.OnionSuite): java.util.List<im.redpanda.crypto.PrivateKey>",
               "im.redpanda.crypto.identity.OwnIdentity.isPublishedFor(long): boolean",
               "im.redpanda.crypto.identity.OwnIdentity.isPublishedForCurrentPolicy(): boolean",
               "im.redpanda.crypto.identity.OwnIdentity.refresh(): java.util.Optional<java.lang.String> throws java.security.GeneralSecurityException",
@@ -4744,13 +4745,17 @@ class BoundedContextArchitectureTest {
               members(OwnIdentity.class, "refresh()"),
               members(
                   IdentityState.class,
-                  "<init>(List, byte[], long, List, List, byte[])",
+                  "<init>(List, byte[], long, List, List, byte[], long, List)",
+                  "hopKeyNotAfter()",
+                  "retiredKemKeys()",
                   "anchorKeys()",
                   "powNonce()",
                   "seq()",
                   "sigKeys()",
                   "kemKeys()",
                   "signedBundle()"),
+              members(
+                  IdentityState.RetiredKey.class, "<init>(byte[], long)", "key()", "keepUntil()"),
               members(BundleCacheSnapshot.class, "<init>(List)", "entries()"),
               members(
                   BundleCacheSnapshot.Entry.class,

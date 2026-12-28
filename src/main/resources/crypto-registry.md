@@ -60,7 +60,7 @@
 ## Values
 
 - limits: signedKeyBundleMaxBytes 57344, powNonceBytes 8, powLeadingZeroBits 8, bundleMaxKemKeys 8, bundleMaxSigKeys 8, bundleMaxAnchorSigs 8, bundleMaxSuites 16, nodeBundleCacheMaxEntries 256, nodeBundleTombstoneMaxEntries 65536, nodeBundleNegativeCacheMaxEntries 4096, signedPolicyMaxBytes 40960, policyMaxRules 64, policyMaxSigSets 8, policyMaxSigSetAlgorithms 8, handshakeIdentityMaxBytes 65536, handshakeVerifyMaxBytes 65536, handshakeOfferMaxBytes 49152, handshakeAlertMaxBytes 49152, handshakeMessageMaxBytes 4096, handshakeEarlyFramesMaxBytes 65536, bundleFetchesPerConnectionAndDay 256
-- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600, handshakeDeadlineSeconds 10
+- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600, handshakeDeadlineSeconds 10, returnPathMaxLifetimeSeconds 86400
 - signatureSets: S-C [`0x0201`], S-H [`0x0201` `0x0203`]
 - anchorSets: anchor-node-v1 [`0x0201` `0x0203` `0x0210`]
 - fixedPurpose: fingerprint `0x0501`, proofOfWork `0x0501`, negativeCache `0x0501`, updateDigest `0x0502`, nodeSeedExpansion `0x0501`
