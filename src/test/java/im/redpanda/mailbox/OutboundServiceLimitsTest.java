@@ -1083,4 +1083,18 @@ class OutboundServiceLimitsTest {
       return n;
     }
   }
+
+  @Test
+  void connectionRateLimiterRefusesSettingsThatLetNothingOrEverythingThrough() {
+    for (double capacity : new double[] {0.5, Double.NaN}) {
+      assertThatThrownBy(() -> new ConnectionRateLimiter(capacity, 1, nanos::get))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    for (double refill : new double[] {0, -1, Double.NaN, Double.POSITIVE_INFINITY}) {
+      assertThatThrownBy(() -> new ConnectionRateLimiter(1, refill, nanos::get))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    assertThat(new ConnectionRateLimiter(1, 0.1, nanos::get).tryAcquire(connect("10.0.5.9")))
+        .isTrue();
+  }
 }

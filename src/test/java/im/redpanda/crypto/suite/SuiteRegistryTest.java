@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import im.redpanda.crypto.AlgId;
+import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.SuiteId;
@@ -288,5 +289,46 @@ class SuiteRegistryTest {
         TestSuites.FAKE_AEAD,
         TestSuites.FAKE_KDF,
         "Test-only fake suite");
+  }
+
+  @Test
+  void theBuilderRefusesASecondSetOfANameAndASecondDigestForAPurpose() {
+    SuiteRegistry shipped = Protocol24Suites.registry();
+    SignatureSet signatures = shipped.signatureSetsInOrder().get(0);
+    SignatureSet anchor = shipped.anchorSet("anchor-node-v1").orElseThrow();
+    SuiteRegistry.Builder builder =
+        SuiteRegistry.builder().signatureSet(signatures).anchorSet(anchor);
+
+    for (SignatureSet set : new SignatureSet[] {signatures, anchor}) {
+      assertThatThrownBy(() -> builder.signatureSet(set))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(set.name());
+      assertThatThrownBy(() -> builder.anchorSet(set))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(set.name());
+    }
+
+    Digest digest = shipped.fixedPurposeDigest("fingerprint").orElseThrow();
+    builder.fixedPurpose("fingerprint", digest).fixedPurpose("fingerprint", digest);
+    Digest other =
+        new Digest() {
+          @Override
+          public AlgId algId() {
+            return AlgId.of(0xFF22);
+          }
+
+          @Override
+          public int length() {
+            return digest.length();
+          }
+
+          @Override
+          public byte[] hash(byte[] data) {
+            return digest.hash(data);
+          }
+        };
+    assertThatThrownBy(() -> builder.fixedPurpose("fingerprint", other))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("fingerprint");
   }
 }

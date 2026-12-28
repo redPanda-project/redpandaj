@@ -397,4 +397,34 @@ class MailboxDepositPolicyTest {
         .as("no outbound service ⇒ no response, and no new rejection either")
         .isZero();
   }
+
+  @Test
+  void aForwardedDepositKeepsItsReturnPathAndIsNotAcknowledgedHere() throws Exception {
+    node.getKadStoreManager()
+        .put(
+            OhDht.buildAnnounceContent(
+                ohId, hostNode.getNodeId().getKademliaId(), System.currentTimeMillis()));
+    Peer hostPeer = new Peer("127.0.0.1", 9417, hostNode.getNodeId());
+    hostPeer.setConnected(true);
+    PeerTestSupport.initWriteBuffer(hostPeer, 65536);
+    node.getPeerList().add(hostPeer);
+    ReturnPath ackPath = localAckPath();
+    ByteString returnPath = ByteString.copyFrom(ackPath.serialize());
+
+    MailboxDepositPolicy.handlePut(
+        node,
+        outboundService,
+        put(new byte[8]).setOhId(ohId.toByteString()).setReturnPath(returnPath).build(),
+        lightClient(9418));
+
+    ByteBuffer out = PeerTestSupport.writeBuffer(hostPeer);
+    out.flip();
+    assertThat(out.get()).isEqualTo(Command.FLASCHENPOST_PUT);
+    byte[] forwarded = new byte[out.getInt()];
+    out.get(forwarded);
+    assertThat(FlaschenpostPut.parseFrom(forwarded).getReturnPath()).isEqualTo(returnPath);
+    assertThat(mailboxStore.fetchMessages(ackPath.ackOhId(), 10, 0))
+        .as("the host decides about the deposit, so the host acknowledges it")
+        .isEmpty();
+  }
 }

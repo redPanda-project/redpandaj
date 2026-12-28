@@ -511,6 +511,12 @@ class OwnIdentityStartupTest {
         new BundleCacheSnapshot(
             List.of(new BundleCacheSnapshot.Entry(new byte[] {1}, 2, new byte[] {3}, 4, null)));
     file.save(snapshot);
+    // exactly the limit is read
+    byte[] filling = new byte[(int) (KeyBundleCacheFile.MAX_FILE_BYTES - file.file().length())];
+    Arrays.fill(filling, (byte) ' ');
+    Files.write(file.file().toPath(), filling, StandardOpenOption.APPEND);
+    assertThat(file.load().entries()).hasSize(1);
+    file.save(snapshot);
     // still a valid document, only longer
     byte[] blanks = new byte[(int) KeyBundleCacheFile.MAX_FILE_BYTES];
     Arrays.fill(blanks, (byte) ' ');
@@ -732,6 +738,8 @@ class OwnIdentityStartupTest {
     OwnIdentityStartup.start(context, directory, () -> today, jobs::add);
     jobs.get(0).run();
 
+    // the shutdown saves the cache it finds here
+    assertThat(context.getBundleCache()).isNotNull();
     BundleVerifier verifier = context.getBundleVerifier();
     assertThatThrownBy(() -> verifier.verify(older)).isInstanceOf(BundleException.class);
     verifier.verify(other.speaker().bundle().signedBundle());
@@ -807,6 +815,15 @@ class OwnIdentityStartupTest {
       job.wake();
       job.wake();
       job.wake();
+      // the woken run waits for the one in progress
+      Thread queued = woken.get(woken.size() - 1);
+      long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (queued.getState() != Thread.State.WAITING
+          && queued.getState() != Thread.State.TERMINATED
+          && System.nanoTime() < end) {
+        Thread.onSpinWait();
+      }
+      assertThat(runs).hasValue(1);
       release.countDown();
       first.join();
       for (Thread thread : woken) {
@@ -901,5 +918,45 @@ class OwnIdentityStartupTest {
     BundleVerifier empty = speakers.verifier();
     new BundleCacheKeeper(empty, file).restore();
     assertThat(empty.snapshot().entries()).isEmpty();
+  }
+
+  /** A repetition gives the lock back: the next tick runs on another thread. */
+  @Test
+  void aTickRunsAfterARepetitionOnAnotherThread() throws Exception {
+    AtomicInteger runs = new AtomicInteger();
+    AtomicBoolean failing = new AtomicBoolean(true);
+    Scheduled later = new Scheduled();
+    OwnIdentityStartup.RefreshJob job =
+        OwnIdentityStartup.refreshJob(context(true), counting(runs, failing), later);
+    job.wake();
+    later.runNext();
+    failing.set(false);
+    later.runNext();
+
+    Thread tick = Thread.ofPlatform().daemon().start(job);
+
+    assertThat(tick.join(Duration.ofSeconds(10))).isTrue();
+    assertThat(runs).hasValue(3);
+  }
+
+  /** The limit on signatures holds for the job as the node starts it. Signs with real keys. */
+  @Test
+  void theStartedJobStopsSigningAfterABurst() {
+    ServerContext context = context(true);
+    AtomicLong clock = new AtomicLong(NOW);
+    List<Job> jobs = new ArrayList<>();
+    OwnIdentityStartup.start(context, directory, clock::get, jobs::add);
+    long later = NOW + Duration.ofDays(200).toSeconds();
+    for (long time : new long[] {NOW, later, NOW, later}) {
+      clock.set(time);
+      jobs.get(0).run();
+    }
+    long seq = content(context).seq();
+
+    clock.set(NOW);
+    jobs.get(0).run();
+
+    clock.set(later);
+    assertThat(content(context).seq()).isEqualTo(seq);
   }
 }

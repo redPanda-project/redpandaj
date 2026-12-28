@@ -1236,4 +1236,65 @@ class BundleVerifierTest {
     verifier.verify(a.bundle(6));
     assertThat(verifier.changeCount()).isGreaterThan(changes);
   }
+
+  @Test
+  void aSignatureOfTheIdentityNeedsItsKeysItsMessageAndAnAcceptedSet() throws Exception {
+    VerifiedBundle bundle = verifier.verify(new Identity(1).bundle(5));
+    SignatureSet set =
+        counting.registry.signatureSetOf(SIG_KEYS.stream().map(PublicKey::algId).toList()).get();
+    Map<AlgId, PrivateKey> keys = new LinkedHashMap<>();
+    for (SignatureSet.Member member : set.members()) {
+      byte[] seed = new byte[member.signer().seedLength()];
+      Arrays.fill(seed, (byte) 2);
+      keys.put(member.algId(), member.signer().deriveKeyPair(seed, new byte[0]).privateKey());
+    }
+    byte[] context = {1};
+    SignatureBlock block = set.sign(keys, context, new byte[] {2});
+
+    assertThat(verifier.verifySignature(bundle, context, new byte[] {2}, block)).isTrue();
+    assertThat(verifier.verifySignature(bundle, context, new byte[] {3}, block)).isFalse();
+    assertThat(verifier.acceptsSignatureSet(bundle)).isTrue();
+    policyAccepts = false;
+    assertThat(verifier.acceptsSignatureSet(bundle)).isFalse();
+  }
+
+  @Test
+  void thePolicyForAnySetAcceptsABundle() throws Exception {
+    BundleVerifier open = new BundleVerifier(counting.registry, () -> now, SigSetPolicy.any());
+
+    assertThat(open.verify(new Identity(1).bundle(5)).content().seq()).isEqualTo(5);
+  }
+
+  @Test
+  void restoreDropsAMalformedEntryAndTheBytesOfAnExpiredBundle() throws Exception {
+    verifier.verify(new Identity(1).bundle(5));
+    BundleCacheSnapshot.Entry good = verifier.snapshot().entries().get(0);
+    byte[] shortHash = Arrays.copyOf(good.bundleHash(), good.bundleHash().length - 1);
+    for (BundleCacheSnapshot.Entry malformed :
+        List.of(
+            new BundleCacheSnapshot.Entry(
+                good.fingerprint(), 0, good.bundleHash(), NOT_AFTER, null),
+            new BundleCacheSnapshot.Entry(good.fingerprint(), 5, shortHash, NOT_AFTER, null))) {
+      limits(8, 8, 8);
+      verifier.restore(new BundleCacheSnapshot(List.of(malformed)));
+      assertThat(verifier.snapshot().entries()).isEmpty();
+      assertThat(verifier.changeCount()).isZero();
+    }
+
+    limits(8, 8, 8);
+    now = NOT_AFTER;
+    verifier.restore(
+        new BundleCacheSnapshot(
+            List.of(
+                new BundleCacheSnapshot.Entry(
+                    good.fingerprint(),
+                    5,
+                    good.bundleHash(),
+                    NOT_AFTER + DAY,
+                    good.signedBundle()))));
+
+    assertThat(verifier.snapshot().entries()).hasSize(1);
+    assertThat(verifier.snapshot().entries().get(0).signedBundle()).isNull();
+    assertThat(verifier.changeCount()).isPositive();
+  }
 }

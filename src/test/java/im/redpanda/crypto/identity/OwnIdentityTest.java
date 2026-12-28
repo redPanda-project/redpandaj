@@ -961,4 +961,29 @@ class OwnIdentityTest {
     // signed for epoch 3 already
     assertThat(following().refresh()).isEmpty();
   }
+
+  @Test
+  void withoutAPolicyItIsPublishedOnlyWhileTheBundleIsAccepted() throws Exception {
+    OwnIdentity identity = identity();
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+
+    identity.refresh();
+    assertThat(identity.isPublishedForCurrentPolicy()).isTrue();
+    assertThat(identity.isPublishedFor(0)).isFalse();
+
+    now += 31 * DAY;
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+  }
+
+  @Test
+  void anExpiredBundleIsPublishedForNoPolicy() throws Exception {
+    apply(4, HYBRID);
+    OwnIdentity identity = following();
+    identity.refresh();
+
+    now += 31 * DAY;
+
+    assertThat(identity.isPublishedFor(4)).isFalse();
+    assertThat(identity.isPublishedForCurrentPolicy()).isFalse();
+  }
 }
