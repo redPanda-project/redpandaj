@@ -148,6 +148,15 @@ public class Peer implements Comparable<Peer> {
   /** How long a connection has to be up before DHT searches and stores use it. */
   private static final long INTEGRATION_DELAY_MS = 2_000;
 
+  /** The size of each of the two write buffers of a connection. */
+  static final int WRITE_BUFFER_BYTES = 300 * 1024;
+
+  /**
+   * Items go into a FETCH_RES up to this length. The write buffer (protocol 23) and the frame limit
+   * (protocol 24) leave room above it.
+   */
+  private static final int FETCH_RESPONSE_BYTES = 128 * 1024;
+
   // new variables since redpanda2.0
   private PeerChiperStreams peerChiperStreams;
 
@@ -981,8 +990,8 @@ public class Peer implements Comparable<Peer> {
 
       /** setup the buffers */
       try {
-        writeBuffer = ByteBuffer.allocate(300 * 1024);
-        writeBufferCrypted = ByteBuffer.allocate(300 * 1024);
+        writeBuffer = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
+        writeBufferCrypted = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
       } catch (Exception | OutOfMemoryError e) {
         // ByteBuffer.allocate throws OutOfMemoryError (an Error, not an Exception) on genuine
         // allocation failure -- the case this handler's log message and disconnect() call are
@@ -1075,8 +1084,12 @@ public class Peer implements Comparable<Peer> {
     return 0;
   }
 
-  /** How long a FETCH_RES to this peer is to be at most; protocol 23 has no such limit. */
+  /**
+   * How long a FETCH_RES to this peer is to be at most. One that does not fit the write buffer is
+   * never sent, and the client would ask for the same items again and again; cut shorter, it goes
+   * on from the last item it got.
+   */
   public int maxFetchResponseBytes() {
-    return Integer.MAX_VALUE;
+    return FETCH_RESPONSE_BYTES;
   }
 }

@@ -27,6 +27,11 @@ public final class PeerTestSupport {
     return buffer;
   }
 
+  /** A write buffer of the size a connection gets. */
+  public static ByteBuffer initWriteBuffer(Peer peer) {
+    return initWriteBuffer(peer, Peer.WRITE_BUFFER_BYTES);
+  }
+
   /** The peer's live write buffer, for asserting on the bytes a production call queued. */
   public static ByteBuffer writeBuffer(Peer peer) {
     return peer.getWriteBuffer();
