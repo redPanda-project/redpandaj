@@ -1321,7 +1321,9 @@ The plaintext of the last hop is the innermost one above; that of each hop befor
 `01 | id of the next hop | body of the next hop`.
 
 An X25519 shared secret of all zeros is refused, when sealing as well as when opening: the layer is
-not built, or the packet is dropped, whatever its ciphertext says. A relay that opens such a layer sends on
+not built, or the packet is dropped, whatever its ciphertext says.
+
+A relay that opens a `01` layer sends on
 `03 | suite_id | packetId | next id | body | padding` with a `packetId` and padding of its own; in
 this file these are those of `packets[i + 1]`. `packetId` and padding are not authenticated.
 
