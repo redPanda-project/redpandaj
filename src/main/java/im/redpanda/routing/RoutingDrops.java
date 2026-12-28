@@ -13,7 +13,6 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public enum RoutingDrops {
-  GARLIC_NOT_CONNECTED("garlic target not connected"),
   FORWARD_NO_ROUTE("deposit without next hop"),
   FORWARD_HOP_LIMIT("deposit at hop limit"),
   ONION_NO_ROUTE("onion without next hop"),
