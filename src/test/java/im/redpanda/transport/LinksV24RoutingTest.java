@@ -5,7 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import im.redpanda.core.TestNodePolicies;
 import im.redpanda.crypto.identity.TestSpeakers;
+import im.redpanda.crypto.policy.MemoryPolicyStore;
+import im.redpanda.crypto.policy.TestPolicies;
+import im.redpanda.crypto.policy.TestRoots;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaCommandHandler;
 import im.redpanda.dht.KademliaInsertJob;
@@ -18,7 +22,7 @@ import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundService.DepositResult;
 import im.redpanda.mailbox.OutboundStore;
-import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
@@ -71,6 +75,11 @@ class LinksV24RoutingTest {
     mailboxes.setOhRegisteredListener(
         ohId -> OhAnnounceJob.announceNewRegistration(node.context, ohId));
     node.context.setOutboundService(mailboxes);
+    // return paths are read and checked against these, as in a started node
+    node.context.setSuiteRegistry(TestPolicies.SUITES);
+    node.context.setNodePolicy(
+        TestNodePolicies.of(
+            new TestPolicies(TestRoots.TESTNET).service(1, new MemoryPolicyStore())));
     return node;
   }
 
@@ -147,7 +156,7 @@ class LinksV24RoutingTest {
       awaitAnnouncement(line.b(), receiver.ohId());
       awaitAnnouncement(line.c(), acks.ohId());
       byte[] content = SecureRandoms.randomBytes(2_000);
-      ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+      ReturnPathV24 returnPath = returnPathTo(acks);
 
       sender.send(
           CommandV24.FLASCHENPOST_PUT,
@@ -176,6 +185,17 @@ class LinksV24RoutingTest {
       assertThat(RoutingAck.parseFrom(acks.fetch(10, 0).getItems(0).getPayload()).getStatus())
           .isZero();
     }
+  }
+
+  /** A path without hops to the mailbox of this client, valid for an hour. */
+  private static ReturnPathV24 returnPathTo(LightClientV24 client) {
+    long now = System.currentTimeMillis() / 1000;
+    return new ReturnPathV24(
+        TestPolicies.SUITES.onion(TestPolicies.O_C1).orElseThrow(),
+        now + 3600,
+        client.ohId(),
+        new byte[16],
+        List.of());
   }
 
   private LightClientV24 client(Node node) throws IOException, GeneralSecurityException {
@@ -362,7 +382,7 @@ class LinksV24RoutingTest {
         LightClientV24 sender = client(a)) {
       assertThat(acks.register()).isEqualTo(Status.OK);
       assertThat(acks.subscribe()).isEqualTo(Status.OK);
-      ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+      ReturnPathV24 returnPath = returnPathTo(acks);
       long dropped = RoutingDrops.FORWARD_HOP_LIMIT.count();
 
       sender.send(
@@ -407,7 +427,7 @@ class LinksV24RoutingTest {
         assertThat(acks.register()).isEqualTo(Status.OK);
         awaitAnnouncement(a, receiver.ohId());
         awaitAnnouncement(b, acks.ohId());
-        ReturnPath returnPath = new ReturnPath(acks.ohId(), new byte[16], List.of());
+        ReturnPathV24 returnPath = returnPathTo(acks);
         long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count();
         int deposits = 12;
 
