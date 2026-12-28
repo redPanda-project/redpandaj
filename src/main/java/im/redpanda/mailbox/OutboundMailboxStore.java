@@ -3,13 +3,16 @@ package im.redpanda.mailbox;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.outbound.v1.MailItem;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -221,42 +224,69 @@ public class OutboundMailboxStore {
    * As above, but reads no further once the items read are longer than {@code maxBytes}. Entries
    * that cannot be read count against neither limit: a page of them alone would leave the caller's
    * cursor where it is, with readable items behind it.
+   *
+   * <p>The unreadable entries this call reads are removed: nobody can ever read them, and they
+   * would count against the limits of the mailbox for good. So only for a fetch of the mailbox's
+   * owner.
    */
   List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence, int maxBytes) {
     String ohKey = ohId.toHex();
-    return owner.read(
-        () -> {
-          String fromKey = itemKey(ohKey, afterSequence + 1);
-          NavigableMap<String, byte[]> sub =
-              mailboxItems.subMap(fromKey, true, ohCeiling(ohKey), false);
+    Map<String, byte[]> unreadable = new LinkedHashMap<>();
+    List<MailItem> items =
+        owner.read(() -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put));
+    if (!unreadable.isEmpty()) {
+      removeUnreadable(ohKey, unreadable);
+    }
+    return items;
+  }
 
-          List<MailItem> result = new ArrayList<>();
-          long read = 0;
-          int unreadable = 0;
-          String firstUnreadable = null;
-          String lastUnreadable = null;
-          for (Map.Entry<String, byte[]> entry : sub.entrySet()) {
-            if (result.size() >= limit || read > maxBytes) break;
-            try {
-              result.add(MailItem.parseFrom(entry.getValue()));
-              read += entry.getValue().length;
-            } catch (InvalidProtocolBufferException e) {
-              unreadable++;
-              lastUnreadable = entry.getKey();
-              if (firstUnreadable == null) {
-                firstUnreadable = lastUnreadable;
-              }
+  private List<MailItem> readMessages(
+      String ohKey,
+      int limit,
+      long afterSequence,
+      int maxBytes,
+      BiConsumer<String, byte[]> unreadable) {
+    String fromKey = itemKey(ohKey, afterSequence + 1);
+    NavigableMap<String, byte[]> sub = mailboxItems.subMap(fromKey, true, ohCeiling(ohKey), false);
+
+    List<MailItem> result = new ArrayList<>();
+    long read = 0;
+    for (Map.Entry<String, byte[]> entry : sub.entrySet()) {
+      if (result.size() >= limit || read > maxBytes) break;
+      try {
+        result.add(MailItem.parseFrom(entry.getValue()));
+        read += entry.getValue().length;
+      } catch (InvalidProtocolBufferException e) {
+        unreadable.accept(entry.getKey(), entry.getValue());
+      }
+    }
+    return result;
+  }
+
+  /** Removes these entries, those that still hold the bytes that were read. */
+  private void removeUnreadable(String ohKey, Map<String, byte[]> entries) {
+    owner.tx(
+        () -> {
+          long freedBytes = 0;
+          List<String> removed = new ArrayList<>();
+          for (Map.Entry<String, byte[]> entry : entries.entrySet()) {
+            if (Arrays.equals(mailboxItems.get(entry.getKey()), entry.getValue())) {
+              mailboxItems.remove(entry.getKey());
+              freedBytes += entry.getValue().length;
+              removed.add(entry.getKey());
             }
           }
-          if (unreadable > 0) {
-            // the sequence ids only: the rest of the key names the mailbox
-            logger.error(
-                "Skipped {} unreadable MailItem(s), sequence ids {} to {}",
-                unreadable,
-                sequenceOf(firstUnreadable),
-                sequenceOf(lastUnreadable));
+          if (removed.isEmpty()) {
+            return;
           }
-          return result;
+          subtractBytes(ohKey, freedBytes);
+          owner.markDirty();
+          // the sequence ids only: the rest of the key names the mailbox
+          logger.error(
+              "Removed {} unreadable MailItem(s), sequence ids {} to {}",
+              removed.size(),
+              sequenceOf(removed.get(0)),
+              sequenceOf(removed.get(removed.size() - 1)));
         });
   }
 

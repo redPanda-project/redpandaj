@@ -183,10 +183,21 @@ public abstract class Job implements Runnable {
   public void start() {
 
     // the registry draws the id under its own lock, so it cannot collide with a running job
-    serverContext.getJobRegistry().registerWithFreshId(this);
+    JobRegistry registry = serverContext.getJobRegistry();
+    registry.registerWithFreshId(this);
 
-    // run delayed recurrent
-    future = JobScheduler.insert(this, reRunDelay, jittersInitialDelay());
+    // under the lock of done(): a job that is over gets no schedule, as nobody would cancel it
+    registry.lock();
+    try {
+      if (done) {
+        registry.removeLocked(jobId);
+      } else {
+        // run delayed recurrent
+        future = JobScheduler.insert(this, reRunDelay, jittersInitialDelay());
+      }
+    } finally {
+      registry.unlock();
+    }
 
     // run immediately
     JobScheduler.runNow(this);
@@ -233,13 +244,28 @@ public abstract class Job implements Runnable {
     }
   }
 
+  /** Changes the period. Without a schedule, before start() or after done(), none is made. */
   public void setReRunDelay(long newDelay) {
-    if (this.reRunDelay == newDelay) {
-      return;
+    JobRegistry registry = serverContext.getJobRegistry();
+    registry.lock();
+    try {
+      if (this.reRunDelay == newDelay) {
+        return;
+      }
+      this.reRunDelay = newDelay;
+      if (done || future == null) {
+        return;
+      }
+      future.cancel(false);
+      future = JobScheduler.insert(this, reRunDelay, jittersInitialDelay());
+    } finally {
+      registry.unlock();
     }
-    this.reRunDelay = newDelay;
-    future.cancel(false);
-    future = JobScheduler.insert(this, reRunDelay, jittersInitialDelay());
+  }
+
+  /** The periodic schedule, null if there never was one; for tests. */
+  ScheduledFuture<?> schedule() {
+    return future;
   }
 
   /**

@@ -2148,6 +2148,7 @@ class BoundedContextArchitectureTest {
               "im.redpanda.crypto.identity.OwnIdentity.<init>(im.redpanda.crypto.suite.SuiteRegistry, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.suite.SignatureSet, im.redpanda.crypto.identity.UnixClock, im.redpanda.crypto.identity.IdentityStore, im.redpanda.crypto.identity.OwnBundlePolicy): void",
               "im.redpanda.crypto.identity.OwnIdentity.current(): java.util.Optional<im.redpanda.crypto.identity.VerifiedBundle>",
               "im.redpanda.crypto.identity.OwnIdentity.epochWithoutSignatureSet(): long",
+              "im.redpanda.crypto.identity.OwnIdentity.hopKeyChangeLeftOut(): java.util.Optional<java.lang.String>",
               "im.redpanda.crypto.identity.OwnIdentity.hopKeys(im.redpanda.crypto.suite.OnionSuite): java.util.List<im.redpanda.crypto.PrivateKey>",
               "im.redpanda.crypto.identity.OwnIdentity.isPublishedFor(long): boolean",
               "im.redpanda.crypto.identity.OwnIdentity.isPublishedForCurrentPolicy(): boolean",
@@ -4753,7 +4754,7 @@ class BoundedContextArchitectureTest {
               members(StoreException.class, "getMessage()"),
               // T218: OwnIdentityStartup runs the node's own identity; the two state file adapters
               // in core map the port types, whose keys are opaque bytes, to JSON and back
-              members(OwnIdentity.class, "refresh()"),
+              members(OwnIdentity.class, "refresh()", "hopKeyChangeLeftOut()"),
               members(
                   IdentityState.class,
                   "<init>(List, byte[], long, List, List, byte[], long, List)",

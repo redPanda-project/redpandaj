@@ -982,6 +982,32 @@ class OwnIdentityStartupTest {
     assertThat(runs).hasValue(3);
   }
 
+  /** Eight changes of the hop key are kept; the renewals that would make more say so. */
+  @Test
+  void aHopKeyChangeThatIsLeftOutIsWarnedAbout() {
+    ServerContext context = context(true);
+    AtomicLong clock = new AtomicLong(NOW);
+    List<Job> jobs = new ArrayList<>();
+    OwnIdentityStartup.start(
+        context, directory, clock::get, jobs::add, (task, delay) -> task.run());
+    OwnIdentityStartup.RefreshJob job = (OwnIdentityStartup.RefreshJob) jobs.get(0);
+    job.run();
+
+    try (LogCapture log = new LogCapture()) {
+      for (int jump = 0; jump < 9; jump++) {
+        // the clock goes forth and back, so that nothing expires
+        clock.set(NOW + Duration.ofDays(15).toSeconds());
+        job.wake();
+        assertThat(log.messages)
+            .filteredOn(line -> line.contains("keeps its hop keys"))
+            .hasSize(jump < 8 ? 0 : 1);
+        clock.set(NOW - Duration.ofDays(15).toSeconds());
+        job.wake();
+      }
+      assertThat(log.messages).filteredOn(line -> line.contains("keeps its hop keys")).hasSize(1);
+    }
+  }
+
   /** The limit on signatures holds for the job as the node starts it. Signs with real keys. */
   @Test
   void theStartedJobStopsSigningAfterABurst() {

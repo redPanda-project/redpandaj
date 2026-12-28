@@ -104,12 +104,19 @@ public final class OwnIdentityStartup {
     }
   }
 
-  /** {@link OwnIdentity#refresh()} with one error line per policy that leaves no signature set. */
+  /**
+   * {@link OwnIdentity#refresh()} with one error line per policy that leaves no signature set, and
+   * a warning for every new bundle that leaves out a due change of the hop keys.
+   */
   private static Refresh reporting(OwnIdentity identity) {
     AtomicLong reported = new AtomicLong(-1);
     return () -> {
       try {
-        return identity.refresh();
+        Optional<String> signed = identity.refresh();
+        identity
+            .hopKeyChangeLeftOut()
+            .ifPresent(why -> log.warn("the new key bundle keeps its hop keys: {}", why));
+        return signed;
       } finally {
         // also when the refresh fails: the signature set is chosen before anything is written
         long epoch = identity.epochWithoutSignatureSet();
