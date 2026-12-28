@@ -104,11 +104,28 @@ class ServerContextOwnNodeIdTest {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
   void withProtocol24TheGraphJobsDoNotStart() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     serverContext.setProtocol24(true);
 
+    List<Job> jobs = startNetworkJobs(serverContext);
+
+    assertThat(jobs).hasSize(1).allMatch(RequestPeerListJob.class::isInstance);
+  }
+
+  @Test
+  void withProtocol23TheGraphJobsStart() throws Exception {
+    List<Job> jobs = startNetworkJobs(ServerContext.buildDefaultServerContext());
+
+    assertThat(jobs)
+        .extracting(job -> job.getClass().getSimpleName())
+        .containsExactlyInAnyOrder(
+            "PeerPerformanceTestSchedulerJob", "RequestPeerListJob", "NodeStoreMaintainJob");
+  }
+
+  /** Starts the network jobs, ends them again and returns them. */
+  @SuppressWarnings("unchecked")
+  private static List<Job> startNetworkJobs(ServerContext serverContext) throws Exception {
     Server.startNetworkJobs(serverContext);
 
     var running = JobRegistry.class.getDeclaredField("runningJobs");
@@ -116,6 +133,6 @@ class ServerContextOwnNodeIdTest {
     List<Job> jobs =
         List.copyOf(((Map<Integer, Job>) running.get(serverContext.getJobRegistry())).values());
     jobs.forEach(Job::done);
-    assertThat(jobs).hasSize(1).allMatch(RequestPeerListJob.class::isInstance);
+    return jobs;
   }
 }
