@@ -140,7 +140,7 @@ A test fork that runs longer than `surefire.timeout` (unit tests) or `failsafe.t
 
 `.github/workflows/maven.yml` runs `build` and `e2e` side by side, then `publish`. `build` runs the unit tests once; the Sonar analysis reuses their results. How much `e2e` runs depends on the event:
 
-- **Pull requests:** a short selection (`E2E_PR_SELECTION` in the workflow). The job fails if a selected class or method did not run.
+- **Pull requests:** only the tests marked `@Tag("pr")`. To add one, tag the class or method. The job fails if none ran or one was skipped.
 - **Push to `main`/`develop`, nightly (01:23 UTC) and manual runs:** the full E2E suite.
 
 `publish` only runs on pushes to `main`/`develop` and only after both `build` and `e2e` passed, so the `latest` release is always a commit that passed the E2E suite. It rebuilds the jar, runs `FatJarCryptoProviderIT` against exactly that jar and uploads it.

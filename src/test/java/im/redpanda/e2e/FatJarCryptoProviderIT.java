@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
  * jar. The test code reaches the suites by reflection; tests are not imported by the architecture
  * rules.
  */
+@Tag("pr")
 class FatJarCryptoProviderIT {
 
   private static final String SERVICE_FILE =

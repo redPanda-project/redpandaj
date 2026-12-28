@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -41,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
  *       (MS03 Decision 10) — clean disconnect, no server exception, reject counter increments.
  * </ul>
  */
+@Tag("pr")
 public class HandshakeVersionsE2EIT {
 
   private static final String MAGIC = "k3gV";

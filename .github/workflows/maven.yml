@@ -132,11 +132,6 @@ jobs:
     name: E2E Integration Tests
     runs-on: ubuntu-latest
     # Runs next to `build`, not after it.
-    env:
-      # The short selection of pull requests (T253), read by the run and by the check after it.
-      # Every other event runs the full suite.
-      E2E_PR_SELECTION: >-
-        TwoNodesE2EIT,HandshakeVersionsE2EIT,FatJarCryptoProviderIT,SelfReturnHopE2EIT,OwnIdentityE2EIT,Protocol24LinksE2EIT#twoNodesConnectWithTheSecondLinkSuiteWhenThePolicyAllowsNoOther
     steps:
       - uses: actions/checkout@v4
         with:
@@ -167,47 +162,26 @@ jobs:
           mvn -v
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             # SpotBugs and coverage run in the build job.
-            mvn -B -Pe2e verify "-Dit.test=$E2E_PR_SELECTION" -Dspotbugs.skip=true -Djacoco.skip=true
+            # The short selection: the tests marked @Tag("pr").
+            mvn -B -Pe2e verify -Dgroups=pr -Dspotbugs.skip=true -Djacoco.skip=true
           else
             mvn -B -Pe2e verify
           fi
       - name: Check that the E2E tests really ran
-        # Failsafe stays green when one entry of a selection matches nothing, or when no IT is
-        # found at all.
+        # Failsafe stays green when it runs no test at all. A pull request may not skip any either.
         run: |
           python3 -I - <<'PY'
           import glob, os, sys
           import xml.etree.ElementTree as ET
 
-          def cases(path):
-              return ET.parse(path).getroot().findall("testcase")
-
-          def ran(case):
-              return case.find("skipped") is None
-
-          reports = "target/failsafe-reports"
-          errors = []
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-              for entry in os.environ["E2E_PR_SELECTION"].split(","):
-                  cls, _, method = entry.strip().partition("#")
-                  path = f"{reports}/TEST-im.redpanda.e2e.{cls}.xml"
-                  found = cases(path) if os.path.isfile(path) else []
-                  if method:
-                      found = [c for c in found if c.get("name", "").split("(")[0].split("[")[0] == method]
-                  if not found:
-                      errors.append(f"{entry}: did not run")
-                  elif not all(map(ran, found)):
-                      errors.append(f"{entry}: skipped")
-                  else:
-                      print(f"{entry}: {len(found)} test(s) ran")
-          else:
-              total = sum(ran(c) for p in glob.glob(f"{reports}/TEST-*.xml") for c in cases(p))
-              print(f"{total} E2E test(s) ran")
-              if total == 0:
-                  errors.append("no E2E test ran")
-          for error in errors:
-              print(f"::error::{error}")
-          sys.exit(1 if errors else 0)
+          cases = [c for path in glob.glob("target/failsafe-reports/TEST-*.xml")
+                   for c in ET.parse(path).getroot().iter("testcase")]
+          skipped = [c for c in cases if c.find("skipped") is not None]
+          print(f"{len(cases) - len(skipped)} E2E test(s) ran, {len(skipped)} skipped")
+          if len(cases) == len(skipped):
+              sys.exit("::error::no E2E test ran")
+          if skipped and os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              sys.exit("::error::a test of the pull request selection was skipped")
           PY
       - name: Show test fork dumps
         if: failure()

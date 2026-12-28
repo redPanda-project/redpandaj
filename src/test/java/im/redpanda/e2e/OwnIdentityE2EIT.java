@@ -12,10 +12,12 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /** The protocol 24 switch on a running node: only with it, the identity anchor file appears. */
+@Tag("pr")
 class OwnIdentityE2EIT {
 
   private static final String SWITCH = "redpanda.protocol24";

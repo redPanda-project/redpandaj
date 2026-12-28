@@ -32,6 +32,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -83,6 +84,7 @@ class Protocol24LinksE2EIT {
   }
 
   @Test
+  @Tag("pr")
   void twoNodesConnectWithTheSecondLinkSuiteWhenThePolicyAllowsNoOther() throws Exception {
     System.setProperty(TEST_ROOT, onlySecondSuiteRoot().toString());
 
