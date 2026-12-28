@@ -32,6 +32,11 @@ public final class PeerTestSupport {
     return initWriteBuffer(peer, Peer.WRITE_BUFFER_BYTES);
   }
 
+  /** The lock of the write buffer, for reading it while another thread may be writing. */
+  public static java.util.concurrent.locks.Lock writeBufferLock(Peer peer) {
+    return peer.writeBufferLock;
+  }
+
   /** The peer's live write buffer, for asserting on the bytes a production call queued. */
   public static ByteBuffer writeBuffer(Peer peer) {
     return peer.getWriteBuffer();

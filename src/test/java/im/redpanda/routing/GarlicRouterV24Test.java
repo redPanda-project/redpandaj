@@ -1,6 +1,7 @@
 package im.redpanda.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
@@ -118,6 +119,53 @@ class GarlicRouterV24Test {
     GarlicRouter.handle(node, packet);
 
     assertThat(sent()).containsExactly(packet);
+  }
+
+  @Test
+  void theSameForeignPacketIsSentOnOnce() throws Exception {
+    byte[] packet = packet(O_C1, otherId(), deliver(O_C1, identity));
+
+    GarlicRouter.handle(node, packet);
+    GarlicRouter.handle(node, packet);
+
+    assertThat(sent()).containsExactly(packet);
+  }
+
+  @Test
+  void aRefusedSuiteDoesNotUseUpThePacketId() throws Exception {
+    ServerContext strict = node(identity, SuiteState.FORBIDDEN);
+    strict.getPeerList().add(toOther);
+    int packetId = RANDOM.nextInt();
+    byte[] refused = OnionPacketV24.buildPacket(O_C2, packetId, otherId(), deliver(O_C2, identity));
+    byte[] accepted =
+        OnionPacketV24.buildPacket(O_C1, packetId, otherId(), deliver(O_C1, identity));
+
+    GarlicRouter.handle(strict, refused);
+    GarlicRouter.handle(strict, accepted);
+
+    assertThat(sent()).containsExactly(accepted);
+  }
+
+  @Test
+  void aRouterThatIsNotFullyWiredDrops() throws Exception {
+    byte[] body = deliver(O_C1, identity);
+    List<java.util.function.Consumer<ServerContext>> missing =
+        List.of(
+            context -> context.setNodePolicy(null),
+            context -> context.setSuiteRegistry(null),
+            context -> context.setOwnIdentity(null));
+    for (var removal : missing) {
+      ServerContext bare = node(identity, SuiteState.ACTIVE);
+      bare.setOutboundService(node.getOutboundService());
+      // taken first: the id of a node comes from its identity
+      KademliaId own = bare.getOwnNodeId();
+      removal.accept(bare);
+      byte[] packet = packet(O_C1, own, body);
+
+      assertThatCode(() -> GarlicRouter.handle(bare, packet)).doesNotThrowAnyException();
+    }
+
+    assertThat(payloads(ohId)).isEmpty();
   }
 
   @Test
@@ -332,7 +380,7 @@ class GarlicRouterV24Test {
     assertThat(node.getKadStoreManager().put(record)).isTrue();
     KademliaId key = ChannelDht.rendezvousKademliaId(secret, now);
 
-    for (long ttl : new long[] {-1, 3600}) {
+    for (long ttl : new long[] {-1, 2 * DAY, 3600}) {
       byte[] path = path(O_C1, ttl, 0).serialize();
       byte[] lookup =
           ByteBuffer.allocate(1 + 20 + path.length)
