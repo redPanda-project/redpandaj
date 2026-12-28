@@ -5,6 +5,7 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.mailbox.RoutingAckSender;
@@ -74,11 +75,10 @@ public final class ReverseGarlic {
       ServerContext serverContext, ReturnPath returnPath, byte[] payload) {
     List<ReturnPath.Hop> hops = returnPath.hops();
     if (hops.isEmpty()) {
-      deliverLocally(serverContext, returnPath, payload);
+      deliverLocally(serverContext, returnPath.ackOhId(), returnPath.ackSessionTag(), payload);
       return;
     }
-    if (!reflectionRateLimiter.tryAcquire(System.currentTimeMillis())) {
-      log.debug("reverse-garlic emission rate limit reached, dropping payload");
+    if (!tryAcquireReflection()) {
       return;
     }
     byte[] packet;
@@ -91,18 +91,26 @@ public final class ReverseGarlic {
     GarlicRouter.routeToNextHop(serverContext, hops.get(0).kademliaId(), packet, 0);
   }
 
+  /** Takes a token of the reflection rate limit, for a payload that goes out to a hop. */
+  static boolean tryAcquireReflection() {
+    boolean admitted = reflectionRateLimiter.tryAcquire(System.currentTimeMillis());
+    if (!admitted) {
+      log.debug("reverse-garlic emission rate limit reached, dropping payload");
+    }
+    return admitted;
+  }
+
   /** Deposits the payload on this node (hop_count = 0), MS02b-forwarding if the OH is remote. */
-  private static void deliverLocally(
-      ServerContext serverContext, ReturnPath returnPath, byte[] payload) {
+  static void deliverLocally(
+      ServerContext serverContext, OhId ackOhId, byte[] ackSessionTag, byte[] payload) {
     OutboundService outboundService = serverContext.getOutboundService();
     if (outboundService == null) {
       return;
     }
     OutboundService.DepositResult result =
-        outboundService.depositMessage(returnPath.ackOhId(), payload, returnPath.ackSessionTag());
+        outboundService.depositMessage(ackOhId, payload, ackSessionTag);
     if (result == OutboundService.DepositResult.NOT_FOUND) {
-      OhForwarder.forward(
-          serverContext, returnPath.ackOhId(), payload, 0, returnPath.ackSessionTag());
+      OhForwarder.forward(serverContext, ackOhId, payload, 0, ackSessionTag);
     } else if (result != OutboundService.DepositResult.DEPOSITED) {
       log.debug("reverse-garlic payload not stored locally: {}", result);
     }
@@ -118,36 +126,46 @@ public final class ReverseGarlic {
     List<ReturnPath.Hop> hops = returnPath.hops();
     ReturnPath.Hop last = hops.get(hops.size() - 1);
 
-    ByteBuffer deliver =
-        ByteBuffer.allocate(
-            1 + KademliaId.ID_LENGTH_BYTES + FlaschenpostV2.SESSION_TAG_LEN + 4 + payload.length);
-    deliver.put(FlaschenpostV2.CMD_DELIVER_TAGGED);
-    returnPath.ackOhId().writeTo(deliver);
-    deliver.put(returnPath.ackSessionTag());
-    deliver.putInt(payload.length);
-    deliver.put(payload);
-
     byte[] body =
         FlaschenpostV2.encryptLayer(
             suite,
             suite.keyAgreement().publicKey(last.encryptionPub()),
             last.kademliaId(),
-            deliver.array());
+            deliverTaggedLayer(returnPath.ackOhId(), returnPath.ackSessionTag(), payload));
 
     for (int i = hops.size() - 2; i >= 0; i--) {
       ReturnPath.Hop hop = hops.get(i);
-      ByteBuffer forward = ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + body.length);
-      forward.put(FlaschenpostV2.CMD_FORWARD);
-      forward.put(hops.get(i + 1).kademliaId().getBytes());
-      forward.put(body);
+      byte[] forward = forwardLayer(hops.get(i + 1).kademliaId(), body);
       body =
           FlaschenpostV2.encryptLayer(
               suite,
               suite.keyAgreement().publicKey(hop.encryptionPub()),
               hop.kademliaId(),
-              forward.array());
+              forward);
     }
     return FlaschenpostV2.buildPacket(
         suite, SecureRandoms.nextInt(), hops.get(0).kademliaId(), body);
+  }
+
+  /** The innermost layer plaintext: {@code CMD_DELIVER_TAGGED} into the sender's mailbox. */
+  static byte[] deliverTaggedLayer(OhId ackOhId, byte[] ackSessionTag, byte[] payload) {
+    ByteBuffer deliver =
+        ByteBuffer.allocate(
+            1 + KademliaId.ID_LENGTH_BYTES + FlaschenpostV2.SESSION_TAG_LEN + 4 + payload.length);
+    deliver.put(FlaschenpostV2.CMD_DELIVER_TAGGED);
+    ackOhId.writeTo(deliver);
+    deliver.put(ackSessionTag);
+    deliver.putInt(payload.length);
+    deliver.put(payload);
+    return deliver.array();
+  }
+
+  /** A relay's layer plaintext: {@code CMD_FORWARD} of the body to the next hop. */
+  static byte[] forwardLayer(KademliaId nextHop, byte[] body) {
+    ByteBuffer forward = ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + body.length);
+    forward.put(FlaschenpostV2.CMD_FORWARD);
+    forward.put(nextHop.getBytes());
+    forward.put(body);
+    return forward.array();
   }
 }
