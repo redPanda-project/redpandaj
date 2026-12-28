@@ -106,7 +106,7 @@
         <dependency>
             <groupId>io.sentry</groupId>
             <artifactId>sentry</artifactId>
-            <version>8.53.0</version>
+            <version>8.69.1</version>
         </dependency>
 
         <dependency>
