@@ -2,15 +2,21 @@ package im.redpanda.routing;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
+import im.redpanda.core.NodePolicy;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.AeadAuthenticationException;
+import im.redpanda.crypto.PrivateKey;
+import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.dht.ChannelDht;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
 import im.redpanda.dht.RecordLookupJob;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.AckPath;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
@@ -20,6 +26,7 @@ import im.redpanda.transport.Peer;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +41,12 @@ import lombok.extern.slf4j.Slf4j;
  *       packet_id, but their length is physically bounded by the layer count: every layer costs 85
  *       bytes of the fixed 2048-byte packet, so a sender cannot construct unbounded relay loops.
  *       The packet intentionally carries no hop counter (it would leak the position in the path).
+ *   <li>On protocol 24 only {@link OnionPacketV24} packets are taken. A packet whose suite this
+ *       build does not ship or the policy does not accept is dropped before anything else. A layer
+ *       is opened with a hop key of the node's identity ({@link #MAX_HOP_KEYS} at most) and
+ *       forwarded under the suite of the packet. Per layer a suite costs {@code 21 + body header +
+ *       tag} bytes, so its cell size bounds the chain: 24 layers for the 2048-byte cells of O-C1
+ *       and O-C2.
  *   <li>Layer dedup (T210): a layer addressed to us is additionally deduplicated on its ephemeral
  *       public key + nonce, which the AEAD binds. The key is recorded after the layer authenticated
  *       and before its command runs.
@@ -57,9 +70,13 @@ public final class GarlicRouter {
    * Most layers of one packet this node peels in a row, the one that arrived included. Every layer
    * costs a key agreement and a layer-dedup entry, so this bounds the compute time and dedup memory
    * that one arriving packet, plus its return path, can use here. Four is what a return path of
-   * {@link ReturnPath#MAX_HOPS} hops needs when all of them are this node.
+   * {@link ReturnPath#MAX_HOPS} hops needs when all of them are this node. It holds on both
+   * protocols.
    */
   static final int MAX_LOCAL_LAYERS = 4;
+
+  /** Most hop keys tried on one layer of protocol 24: the current one and eight replaced ones. */
+  static final int MAX_HOP_KEYS = 9;
 
   /**
    * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
@@ -118,6 +135,10 @@ public final class GarlicRouter {
    * @param peeledHere the number of layers this node has already peeled from this packet in a row
    */
   private static void handle(ServerContext serverContext, byte[] packet, int peeledHere) {
+    if (serverContext.isProtocol24()) {
+      handleV24(serverContext, packet, peeledHere);
+      return;
+    }
     OnionSuite suite = Protocol23Suites.onion();
     FlaschenpostV2 fp = FlaschenpostV2.parse(suite, packet);
     if (fp == null) {
@@ -146,10 +167,80 @@ public final class GarlicRouter {
       return;
     }
 
+    runCommand(
+        serverContext,
+        plaintext,
+        () -> handleForward(suite, serverContext, plaintext, peeledHere + 1));
+  }
+
+  /** {@link #handle} of protocol 24. */
+  private static void handleV24(ServerContext serverContext, byte[] packet, int peeledHere) {
+    SuiteRegistry suites = serverContext.getSuiteRegistry();
+    NodePolicy policy = serverContext.getNodePolicy();
+    if (suites == null || policy == null) {
+      log.debug("no crypto policy, dropping flaschenpost v2 packet");
+      return;
+    }
+    OnionPacketV24.Parsed parsed = OnionPacketV24.parse(suites, packet);
+    if (!(parsed instanceof OnionPacketV24.Readable(OnionPacketV24 onion))) {
+      log.debug("dropping flaschenpost v2 packet: {}", parsed);
+      return;
+    }
+    OnionSuite suite = onion.getSuite();
+    if (!policy.view().accepts(suite)) {
+      log.debug("dropping flaschenpost v2 packet of a suite the policy does not accept");
+      return;
+    }
+    if (GMStoreManager.putV2(onion.getPacketId())) {
+      log.debug("dropping duplicate flaschenpost v2 packet {}", onion.getPacketId());
+      return;
+    }
+    if (!onion.getNextHop().equals(serverContext.getOwnNodeId())) {
+      routeToNextHop(serverContext, onion.getNextHop(), packet, peeledHere);
+      return;
+    }
+
+    OwnIdentity identity = serverContext.getOwnIdentity();
+    byte[] plaintext = identity == null ? null : openWithAny(onion, identity.hopKeys(suite));
+    if (plaintext == null) {
+      log.debug("flaschenpost v2 layer authentication failed, dropping packet");
+      return;
+    }
+    if (GMStoreManager.putV2Layer(onion.layerReplayKey())) {
+      log.debug(
+          "dropping already processed flaschenpost v2 layer (packet {})", onion.getPacketId());
+      return;
+    }
+    runCommand(
+        serverContext,
+        plaintext,
+        () -> handleForwardV24(suite, serverContext, plaintext, peeledHere + 1));
+  }
+
+  /**
+   * Opens the layer with the first of the keys that fits, trying {@link #MAX_HOP_KEYS} at most.
+   *
+   * @return the plaintext, or {@code null} if none of them opens it
+   */
+  static byte[] openWithAny(OnionPacketV24 onion, List<PrivateKey> keys) {
+    for (PrivateKey key : keys.subList(0, Math.min(keys.size(), MAX_HOP_KEYS))) {
+      try {
+        return onion.decryptLayer(key);
+      } catch (AeadAuthenticationException e) {
+        // sealed to another of our keys, or not to us
+      } catch (GeneralSecurityException e) {
+        // a degenerate ephemeral key fails with every key alike
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** Runs the command of an opened layer; {@code forward} is the CMD_FORWARD of its protocol. */
+  private static void runCommand(ServerContext serverContext, byte[] plaintext, Runnable forward) {
     byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
-      case FlaschenpostV2.CMD_FORWARD ->
-          handleForward(suite, serverContext, plaintext, peeledHere + 1);
+      case FlaschenpostV2.CMD_FORWARD -> forward.run();
       case FlaschenpostV2.CMD_DELIVER -> handleDeliver(serverContext, plaintext, false);
       case FlaschenpostV2.CMD_DELIVER_TAGGED -> handleDeliver(serverContext, plaintext, true);
       case FlaschenpostV2.CMD_DELIVER_ACKED -> handleDeliverAcked(serverContext, plaintext);
@@ -157,6 +248,40 @@ public final class GarlicRouter {
       case FlaschenpostV2.CMD_RECORD_LOOKUP -> handleRecordLookup(serverContext, plaintext);
       default -> log.debug("unknown flaschenpost v2 layer command {}, dropping", cmd);
     }
+  }
+
+  /**
+   * CMD_FORWARD of protocol 24, laid out as in {@link #handleForward}: the packet is rebuilt under
+   * the suite of the one that carried the layer.
+   */
+  private static void handleForwardV24(
+      OnionSuite suite, ServerContext serverContext, byte[] plaintext, int peeledHere) {
+    int minLen =
+        1
+            + KademliaId.ID_LENGTH_BYTES
+            + OnionPacketV24.bodyHeaderLength(suite)
+            + OnionPacketV24.minCiphertextLength(suite);
+    if (plaintext.length < minLen) {
+      log.debug("flaschenpost v2 forward layer too short, dropping");
+      return;
+    }
+    KademliaId innerNextHop =
+        KademliaId.fromBuffer(ByteBuffer.wrap(plaintext, 1, KademliaId.ID_LENGTH_BYTES));
+    byte[] body = Arrays.copyOfRange(plaintext, 1 + KademliaId.ID_LENGTH_BYTES, plaintext.length);
+
+    byte[] rebuilt;
+    try {
+      rebuilt = OnionPacketV24.buildPacket(suite, SecureRandoms.nextInt(), innerNextHop, body);
+    } catch (IllegalArgumentException e) {
+      log.debug("flaschenpost v2 inner packet invalid, dropping: {}", e.getMessage());
+      return;
+    }
+    if (!(OnionPacketV24.parse(serverContext.getSuiteRegistry(), rebuilt)
+        instanceof OnionPacketV24.Readable)) {
+      log.debug("rebuilt flaschenpost v2 packet invalid, dropping");
+      return;
+    }
+    routeToNextHop(serverContext, innerNextHop, rebuilt, peeledHere);
   }
 
   /** CMD_FORWARD: [1 cmd][20 next_hop][body = nonce|ephemeral_pub|ct_len|ct]. */
@@ -236,11 +361,12 @@ public final class GarlicRouter {
    * [return_path][4 payload_len][payload][ignored padding]} — a deliver that requests an R-ACK.
    *
    * <p>The deposit semantics match {@link #handleDeliver}; additionally the node that makes the
-   * final deposit decision sends a {@code RoutingAck} back through the return path. If the OH is
-   * hosted elsewhere, the return path rides along on the MS02b {@code FlaschenpostPut} (like the
-   * MS05 session tag) and the host node acks. Malformed layers are dropped silently — the return
-   * path is only structurally validated (lengths, hop bounds), its contents are the sender's
-   * responsibility (an unreachable ack path just means no R-ACK arrives).
+   * final deposit decision sends a {@code RoutingAck} back through the return path (on protocol 24
+   * a {@code ReturnPathV24}, and only while it is usable). If the OH is hosted elsewhere, the
+   * return path rides along on the MS02b {@code FlaschenpostPut} (like the MS05 session tag) and
+   * the host node acks. Malformed layers are dropped silently — the return path is only
+   * structurally validated (lengths, hop bounds), its contents are the sender's responsibility (an
+   * unreachable ack path just means no R-ACK arrives).
    */
   private static void handleDeliverAcked(ServerContext serverContext, byte[] plaintext) {
     // minimum: cmd + oh_id + tag_len byte + empty tag + fixed return path + payload_len
@@ -262,7 +388,7 @@ public final class GarlicRouter {
     }
     byte[] sessionTag = new byte[tagLen];
     buffer.get(sessionTag);
-    ReturnPath returnPath = ReturnPath.parse(buffer);
+    AckPath returnPath = AckPath.parse(serverContext, buffer);
     if (returnPath == null || buffer.remaining() < 4) {
       log.debug("flaschenpost v2 acked deliver return path invalid, dropping");
       return;
@@ -435,10 +561,13 @@ public final class GarlicRouter {
     ByteBuffer buffer = ByteBuffer.wrap(plaintext);
     buffer.get(); // command byte
     KademliaId searchedKey = KademliaId.fromBuffer(buffer);
-    ReturnPath returnPath = ReturnPath.parse(buffer);
+    AckPath returnPath = AckPath.parse(serverContext, buffer);
     if (returnPath == null) {
       log.debug("flaschenpost v2 record lookup return path invalid, dropping");
       return;
+    }
+    if (!ReverseGarlic.isUsable(serverContext, returnPath)) {
+      return; // nobody could be answered; no token taken
     }
     if (!recordLookupRateLimiter.tryAcquire(System.currentTimeMillis())) {
       log.debug("channel record lookup rate limit hit, dropping");

@@ -4634,6 +4634,8 @@ class BoundedContextArchitectureTest {
               members(BundleVerifier.class, "<init>(SuiteRegistry, UnixClock, SigSetPolicy)"),
               members(PolicyService.class, "current()"),
               members(OwnIdentity.class, "speaker()"),
+              // the router of protocol 24 opens a layer with the node's hop keys
+              members(OwnIdentity.class, "hopKeys(OnionSuite)"),
               members(Fingerprint.class, "equals(Object)"),
               members(
                   Kem.class,

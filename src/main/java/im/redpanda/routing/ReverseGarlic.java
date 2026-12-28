@@ -5,9 +5,11 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.AckPath;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
@@ -89,6 +91,19 @@ public final class ReverseGarlic {
       return;
     }
     GarlicRouter.routeToNextHop(serverContext, hops.get(0).kademliaId(), packet, 0);
+  }
+
+  /** Sends {@code payload} back along a return path of either protocol. */
+  public static void answer(ServerContext serverContext, AckPath path, byte[] payload) {
+    switch (path) {
+      case ReturnPath old -> sendTaggedPayload(serverContext, old, payload);
+      case ReturnPathV24 v24 -> ReverseGarlicV24.sendTaggedPayload(serverContext, v24, payload);
+    }
+  }
+
+  /** Whether an answer can go along {@code path} now; a path of protocol 23 always can. */
+  static boolean isUsable(ServerContext serverContext, AckPath path) {
+    return !(path instanceof ReturnPathV24 v24) || ReverseGarlicV24.isUsable(serverContext, v24);
   }
 
   /** Takes a token of the reflection rate limit, for a payload that goes out to a hop. */

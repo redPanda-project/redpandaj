@@ -26,7 +26,7 @@ import java.util.Objects;
  * {@code hop_count = 0} the depositing node delivers the R-ACK directly (local deposit or MS02b
  * forward toward the ack OH host).
  */
-public record ReturnPath(OhId ackOhId, byte[] ackSessionTag, List<Hop> hops) {
+public record ReturnPath(OhId ackOhId, byte[] ackSessionTag, List<Hop> hops) implements AckPath {
 
   /** One return-path relay: its KademliaId and X25519 encryption public key. */
   public record Hop(KademliaId kademliaId, byte[] encryptionPub) {}

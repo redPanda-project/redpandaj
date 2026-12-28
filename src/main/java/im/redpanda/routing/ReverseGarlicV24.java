@@ -13,7 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * {@link ReverseGarlic} of protocol 24: sends a payload back along a {@link ReturnPathV24} as an
- * {@link OnionPacketV24} under the suite of the path. It has no caller yet.
+ * {@link OnionPacketV24} under the suite of the path.
  *
  * <p>Both formats share the reflection rate limit of {@link ReverseGarlic}.
  */
@@ -29,18 +29,7 @@ public final class ReverseGarlicV24 {
    */
   public static void sendTaggedPayload(
       ServerContext serverContext, ReturnPathV24 returnPath, byte[] payload) {
-    SuiteRegistry suites = serverContext.getSuiteRegistry();
-    NodePolicy policy = serverContext.getNodePolicy();
-    if (suites == null || policy == null) {
-      log.debug("no crypto policy, dropping reverse-garlic payload");
-      return;
-    }
-    if (!returnPath.isValidAt(suites, System.currentTimeMillis() / 1000)) {
-      log.debug("return path expired or too far ahead, dropping payload");
-      return;
-    }
-    if (!policy.view().accepts(returnPath.suite())) {
-      log.debug("suite of the return path not accepted, dropping payload");
+    if (!isUsable(serverContext, returnPath)) {
       return;
     }
     List<ReturnPath.Hop> hops = returnPath.hops();
@@ -60,6 +49,25 @@ public final class ReverseGarlicV24 {
       return;
     }
     GarlicRouter.routeToNextHop(serverContext, hops.get(0).kademliaId(), packet, 0);
+  }
+
+  /** Whether, at this moment, the path is valid and the policy accepts its suite. */
+  static boolean isUsable(ServerContext serverContext, ReturnPathV24 returnPath) {
+    SuiteRegistry suites = serverContext.getSuiteRegistry();
+    NodePolicy policy = serverContext.getNodePolicy();
+    if (suites == null || policy == null) {
+      log.debug("no crypto policy, return path not used");
+      return false;
+    }
+    if (!returnPath.isValidAt(suites, System.currentTimeMillis() / 1000)) {
+      log.debug("return path expired or too far ahead, not used");
+      return false;
+    }
+    if (!policy.view().accepts(returnPath.suite())) {
+      log.debug("suite of the return path not accepted, not used");
+      return false;
+    }
+    return true;
   }
 
   /** The layers of {@link ReverseGarlic#buildOnion}, sealed and framed for protocol 24. */

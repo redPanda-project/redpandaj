@@ -98,13 +98,13 @@ public final class MailboxDepositPolicy {
       // by a non-host final garlic hop (OhForwarder, like the MS05 session tag). Structurally
       // invalid blocks reject the deposit like an invalid session tag.
       ByteString returnPathBytes = putMsg.getReturnPath();
-      ReturnPath returnPath = null;
+      AckPath returnPath = null;
       if (!returnPathBytes.isEmpty()) {
-        if (returnPathBytes.size() > ReturnPath.MAX_SERIALIZED_LEN) {
+        if (returnPathBytes.size() > AckPath.maxSerializedLength(serverContext)) {
           respondToDeposit(outboundService, peer, putMsg, Status.BAD_REQUEST);
           return;
         }
-        returnPath = ReturnPath.parseExact(returnPathBytes.toByteArray());
+        returnPath = AckPath.parseExact(serverContext, returnPathBytes.toByteArray());
         if (returnPath == null) {
           respondToDeposit(outboundService, peer, putMsg, Status.BAD_REQUEST);
           return;

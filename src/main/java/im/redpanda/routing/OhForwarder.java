@@ -3,6 +3,7 @@ package im.redpanda.routing;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.PeerComparator;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.mailbox.AckPath;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OhResolveJob;
 import im.redpanda.mailbox.OutboundService;
@@ -64,7 +65,7 @@ public final class OhForwarder {
       int hopCount,
       byte[] sessionTag,
       byte[] returnPath,
-      ReturnPath ackPath,
+      AckPath ackPath,
       KademliaId from) {
 
     /** A deposit that no node passed to us. */
@@ -74,7 +75,7 @@ public final class OhForwarder {
         int hopCount,
         byte[] sessionTag,
         byte[] returnPath,
-        ReturnPath ackPath) {
+        AckPath ackPath) {
       this(ohId, content, hopCount, sessionTag, returnPath, ackPath, null);
     }
   }
@@ -141,7 +142,7 @@ public final class OhForwarder {
     // Parse the MS06 return path once for the R-ACK. The raw bytes are still forwarded verbatim on
     // the wire (routeToNode below); this parsed copy only decides whether an async drop can ack.
     // A malformed/absent block yields null → keep the pre-MS06 silent-drop behavior.
-    ReturnPath ackPath = parseAckPath(returnPath);
+    AckPath ackPath = ackPathOf(serverContext, returnPath);
     PendingDeposit deposit =
         new PendingDeposit(ohId, content, hopCount, sessionTag, returnPath, ackPath, from);
     OhResolveJob.resolve(
@@ -151,6 +152,21 @@ public final class OhForwarder {
             routeToNode(serverContext, new KademliaId(record.getNodeId().toByteArray()), deposit),
         () -> onResolveFailed(serverContext, deposit, false));
     return true;
+  }
+
+  /**
+   * The path to ack along. On protocol 24 it is null as well if the path is not usable at this
+   * moment, when the put is taken: the deposit goes on without an ack.
+   */
+  static AckPath ackPathOf(ServerContext serverContext, byte[] returnPath) {
+    if (!serverContext.isProtocol24()) {
+      return parseAckPath(returnPath);
+    }
+    if (returnPath == null || returnPath.length == 0) {
+      return null;
+    }
+    AckPath path = AckPath.parseExact(serverContext, returnPath);
+    return path != null && ReverseGarlic.isUsable(serverContext, path) ? path : null;
   }
 
   /**

@@ -1,7 +1,7 @@
 package im.redpanda.dht;
 
 import im.redpanda.identity.KademliaId;
-import im.redpanda.mailbox.ReturnPath;
+import im.redpanda.mailbox.AckPath;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -35,7 +35,7 @@ public final class RecordLookupCoalescer {
 
   /** The return paths waiting for one not-yet-started search. */
   static final class Window {
-    private final List<ReturnPath> returnPaths = new ArrayList<>();
+    private final List<AckPath> returnPaths = new ArrayList<>();
     private final long openedAtMs;
     private boolean taken = false;
 
@@ -53,7 +53,7 @@ public final class RecordLookupCoalescer {
    * caller opened it and must schedule the delayed search for it (and later {@link #close} it), or
    * {@code null} if the return path was attached to a window that is already scheduled.
    */
-  Window join(KademliaId key, ReturnPath returnPath, long nowMs) {
+  Window join(KademliaId key, AckPath returnPath, long nowMs) {
     synchronized (lock) {
       Window current = open.get(key);
       if (current != null && nowMs - current.openedAtMs < MAX_OPEN_MS) {
@@ -79,7 +79,7 @@ public final class RecordLookupCoalescer {
    * Closes {@code window} when its search starts: no caller can attach any more. Returns the return
    * paths to answer — empty if the window was taken over by a newer one meanwhile.
    */
-  List<ReturnPath> close(KademliaId key, Window window) {
+  List<AckPath> close(KademliaId key, Window window) {
     synchronized (lock) {
       open.remove(key, window);
       if (window.taken) {
