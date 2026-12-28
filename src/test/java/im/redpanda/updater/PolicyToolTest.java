@@ -1867,4 +1867,35 @@ class PolicyToolTest {
     assertThat(PolicyTool.run(args, registry, stream(out), stream(err), earlier)).isZero();
     assertThat(text(err)).contains("sunsetHint on a suite that is not SUNSET", "check the clock");
   }
+
+  /** The tool records a newer previous policy first; the signing rules refuse it on their own. */
+  @Test
+  void theSigningRulesRefuseAPreviousPolicyNewerThanTheRecord() throws Exception {
+    Path one = first(registry, draftJson(1, BASE, "S-H"));
+    Path five = directory.resolve("five.bin");
+    assertThat(signNext(registry, draftJson(5, BASE, "S-H"), one, five)).as(text(err)).isZero();
+    TestRoots.TestRoot root = TestRoots.TESTNET;
+    PolicyDraft baseline = PolicyTool.draft("baseline");
+    PolicySigning.Request request =
+        new PolicySigning.Request(
+            new PolicyDraft(6, baseline.rules(), baseline.signatureSets()),
+            NOW,
+            Optional.of(Files.readAllBytes(five)),
+            Optional.empty(),
+            Optional.of(Files.readAllBytes(one)),
+            false,
+            baseline,
+            0,
+            false,
+            false);
+    PolicySigning.RootKeys keys =
+        new PolicySigning.RootKeys(
+            root.profileId(),
+            root.privateKeys().values().stream().map(PrivateKey::bytes).toList(),
+            root.encodedPublicKeys());
+
+    assertThatThrownBy(() -> PolicySigning.sign(registry, keys, request))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("the record is older than the previous policy");
+  }
 }

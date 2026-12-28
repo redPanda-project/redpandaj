@@ -255,4 +255,33 @@ class CryptoProtoCodecTest {
     }
     return builder.build();
   }
+
+  @Test
+  void aPolicyAnnounceNeedsAnEpochOfAtLeastOne() throws Exception {
+    for (long epoch : new long[] {0, -1}) {
+      byte[] bytes = PolicyAnnounce.newBuilder().setEpoch(epoch).build().toByteArray();
+      assertThatThrownBy(() -> CryptoProtoCodec.parsePolicyAnnounce(bytes))
+          .isInstanceOf(MalformedCryptoMessageException.class);
+    }
+    byte[] first = PolicyAnnounce.newBuilder().setEpoch(1).build().toByteArray();
+    assertThat(CryptoProtoCodec.parsePolicyAnnounce(first).getEpoch()).isEqualTo(1);
+  }
+
+  @Test
+  void aBundleRequestAndItsAnswerNeedAFingerprintOf32Bytes() throws Exception {
+    for (int length : new int[] {0, 31, 33}) {
+      ByteString wrong = ByteString.copyFrom(new byte[length]);
+      byte[] request = KeyBundleRequest.newBuilder().setFingerprint(wrong).build().toByteArray();
+      byte[] answer = KeyBundleAnswer.newBuilder().setFingerprint(wrong).build().toByteArray();
+      assertThatThrownBy(() -> CryptoProtoCodec.parseKeyBundleRequest(request))
+          .isInstanceOf(MalformedCryptoMessageException.class);
+      assertThatThrownBy(() -> CryptoProtoCodec.parseKeyBundleAnswer(answer))
+          .isInstanceOf(MalformedCryptoMessageException.class);
+    }
+    ByteString right = ByteString.copyFrom(new byte[32]);
+    CryptoProtoCodec.parseKeyBundleRequest(
+        KeyBundleRequest.newBuilder().setFingerprint(right).build().toByteArray());
+    CryptoProtoCodec.parseKeyBundleAnswer(
+        KeyBundleAnswer.newBuilder().setFingerprint(right).build().toByteArray());
+  }
 }

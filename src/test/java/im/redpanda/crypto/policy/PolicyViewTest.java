@@ -16,6 +16,7 @@ import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /** What a policy allows, and the suite selection on top of it. */
@@ -143,5 +144,28 @@ class PolicyViewTest {
     assertThat(view.accepts(O_C1)).isTrue();
     assertThat(SuiteSelector.stillAcceptable(O_C1, view, Layer.ONION)).isTrue();
     assertThat(SuiteSelector.stillAcceptable(O_C1, view, Layer.LINK)).isFalse();
+  }
+
+  @Test
+  void theViewOfASignedPolicyNeedsTheRootOfThePublicKeys() {
+    byte[] signed = testnet.signed(3);
+
+    assertThat(viewOf(TestRoots.TESTNET, signed))
+        .hasValueSatisfying(
+            view -> {
+              assertThat(view.epoch()).isEqualTo(3);
+              assertThat(view.testnetRoot()).isTrue();
+            });
+    assertThat(viewOf(TestRoots.PRODUCTION, signed)).isEmpty();
+    byte[] policy = testnet.bytes(3, 0, TestPolicies.baselineRules(), TestPolicies.SIG_SETS);
+    assertThat(viewOf(TestRoots.TESTNET, testnet.withBadSignature(policy, SLH_DSA))).isEmpty();
+    assertThat(viewOf(TestRoots.TESTNET, new byte[] {1, 2, 3})).isEmpty();
+  }
+
+  private Optional<AppliedPolicy> viewOf(TestRoots.TestRoot root, byte[] signed) {
+    return PolicySigning.view(
+        testnet.counting.registry,
+        new PolicySigning.PublicRoot(root.profileId(), root.encodedPublicKeys()),
+        signed);
   }
 }
