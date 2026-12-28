@@ -128,8 +128,6 @@ class LinksV24UpdateTest {
 
   /** A node that takes updates. */
   private Node updating(Settings24 settings) {
-    // settle() pings after each part, faster than a node answers by default
-    settings.pingBurst = 10_000;
     Node node = node(settings);
     UpdateStartup.start(node.context, UpdateV24Fixture.root());
     return node;

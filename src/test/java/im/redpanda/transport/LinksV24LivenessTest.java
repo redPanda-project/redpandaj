@@ -164,7 +164,9 @@ class LinksV24LivenessTest {
   @Test
   void pingsAreAnsweredTenAtOnceThenOneASecond() throws Exception {
     nodes.freezeClock();
-    Node a = nodes.node();
+    Settings24 limited = new Settings24();
+    limited.pingBurst = LinksV24.Config.standard().pingBurst();
+    Node a = nodes.node(limited);
     try (RawClient client = new RawClient(a.port)) {
       EstablishedV24 session = nodes.lightClient(client, List.of());
       LinkV24 link = a.awaitLink();
