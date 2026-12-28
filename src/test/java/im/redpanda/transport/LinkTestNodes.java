@@ -75,7 +75,13 @@ final class LinkTestNodes implements AutoCloseable {
     int clientWorkers = 2;
     int writeQueueBytes = 256 * 1024;
     long tickMillis = 0;
-    int pingBurst = LinksV24.Config.standard().pingBurst();
+
+    /**
+     * Wide open: a test that steps by PING and PONG with the clock held would use up the burst of a
+     * node and only fail as a condition not reached. A test of the limit sets the standard one.
+     */
+    int pingBurst = 10_000;
+
     Runnable onKem = () -> {};
     Runnable onSign = () -> {};
 
