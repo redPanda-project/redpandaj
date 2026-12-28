@@ -10,9 +10,11 @@ import im.redpanda.outbound.v1.FetchRequest;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.RegisterOhRequest;
 import im.redpanda.transport.Peer;
+import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -65,6 +67,38 @@ class OutboundFetchLengthTest {
     }
   }
 
+  /**
+   * On a real connection buffer. An answer larger than the buffer is never sent, and the client
+   * asks for the same items for ever.
+   */
+  @Test
+  void aMailboxLargerThanTheWriteBufferIsReadInParts() throws Exception {
+    fill(20, 60_000);
+    Peer connection = new Peer("127.0.0.1", 2);
+    ByteBuffer buffer = PeerTestSupport.initWriteBuffer(connection);
+
+    long cursor = 0;
+    List<Long> read = new ArrayList<>();
+    while (read.size() < 20) {
+      request(connection, cursor);
+      buffer.flip();
+      assertThat(buffer.remaining()).as("an answer after item %d", cursor).isPositive();
+      assertThat(buffer.get()).isEqualTo(Command.OUTBOUND_FETCH_RES);
+      byte[] body = new byte[buffer.getInt()];
+      buffer.get(body);
+      assertThat(buffer.hasRemaining()).isFalse();
+      buffer.clear();
+      FetchResponse response = FetchResponse.parseFrom(body);
+      assertThat(response.getItemsCount()).isPositive();
+      response.getItemsList().forEach(item -> read.add(item.getSequenceId()));
+      cursor = response.getNextCursor();
+    }
+
+    assertThat(read)
+        .as("every item once and in order")
+        .isEqualTo(LongStream.rangeClosed(1, 20).boxed().toList());
+  }
+
   @Test
   void theStoreReadsNoFurtherThanTheFirstItemAboveTheLength() {
     OutboundStore store = OutboundStore.inMemory();
@@ -103,21 +137,26 @@ class OutboundFetchLengthTest {
   private byte nonces;
 
   private FetchResponse fetch() throws InvalidProtocolBufferException {
+    request(peer, 0);
+    return FetchResponse.parseFrom(sent.getLast());
+  }
+
+  private void request(Peer from, long cursor) {
     long now = System.currentTimeMillis();
     byte[] nonce = new byte[16];
     nonce[0] = ++nonces;
     ByteBuffer signed = signing(Command.OUTBOUND_FETCH_REQ, 8 + nonce.length + 4 + 8);
-    signed.putLong(now).put(nonce).putInt(100).putLong(0);
+    signed.putLong(now).put(nonce).putInt(100).putLong(cursor);
     service.handleFetch(
-        peer,
+        from,
         FetchRequest.newBuilder()
             .setOhId(ohId.toByteString())
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
             .setLimit(100)
+            .setCursor(cursor)
             .setSignature(ByteString.copyFrom(mailbox.sign(signed.array())))
             .build());
-    return FetchResponse.parseFrom(sent.getLast());
   }
 
   private ByteBuffer signing(byte command, int length) {

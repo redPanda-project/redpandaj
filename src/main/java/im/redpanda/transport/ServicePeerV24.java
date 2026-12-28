@@ -25,9 +25,6 @@ final class ServicePeerV24 extends Peer {
   /** A passed-on frame is queued only while, with it, no more than this waits on the link. */
   private static final int FORWARD_BACKLOG_BYTES = 128 * 1024;
 
-  /** Items go into a FETCH_RES up to this length; the frame limit leaves room above it. */
-  private static final int FETCH_RESPONSE_BYTES = 128 * 1024;
-
   /** Null for a light client. */
   private final Fingerprint fingerprint;
 
@@ -157,11 +154,6 @@ final class ServicePeerV24 extends Peer {
   public boolean fitsFrame(byte command, int bodyLength) {
     LinkV24 current = link;
     return current == null || current.fits(command, bodyLength);
-  }
-
-  @Override
-  public int maxFetchResponseBytes() {
-    return FETCH_RESPONSE_BYTES;
   }
 
   /** The links ping on their own. */

@@ -34,9 +34,9 @@ import lombok.Getter;
  * {@code im.redpanda.core} queues bytes through the small frame API — {@link
  * #enqueueCommand(byte)}, {@link #enqueueFrame(byte, byte[])}, {@link #tryEnqueueFrame(byte,
  * byte[], long, TimeUnit)} and {@link #enqueueGrowingFrame(ByteBuffer)} (plus the package-private
- * {@link #writeBufferLocked(Consumer)} for the two frames that are not length-prefixed) — all of
- * which take {@link #writeBufferLock} themselves, re-read and null-check {@code writeBuffer} under
- * it, release it in a {@code finally} and then register the peer for writing.
+ * {@link #writeBufferLocked(int, Consumer)} for the two frames that are not length-prefixed) — all
+ * of which take {@link #writeBufferLock} themselves, re-read and null-check {@code writeBuffer}
+ * under it, release it in a {@code finally} and then register the peer for writing.
  *
  * <p>That contract used to be a convention repeated at ~15 call sites in the routing, mailbox, DHT
  * and updater code ("lock, re-read the field, null-check, unlock in a finally"), and several sites
@@ -147,6 +147,15 @@ public class Peer implements Comparable<Peer> {
 
   /** How long a connection has to be up before DHT searches and stores use it. */
   private static final long INTEGRATION_DELAY_MS = 2_000;
+
+  /** The size of each of the two write buffers of a connection. */
+  static final int WRITE_BUFFER_BYTES = 300 * 1024;
+
+  /**
+   * Items go into a FETCH_RES up to this length. The write buffer (protocol 23) and the frame limit
+   * (protocol 24) leave room above it.
+   */
+  private static final int FETCH_RESPONSE_BYTES = 128 * 1024;
 
   // new variables since redpanda2.0
   private PeerChiperStreams peerChiperStreams;
@@ -687,7 +696,7 @@ public class Peer implements Comparable<Peer> {
    * <p>Package-private on purpose (T115): the NIO plumbing in this package ({@code
    * ConnectionHandler}, {@code ConnectionReaderThread}) shares these buffers with {@code Peer} and
    * therefore shares the lock. Everyone else queues bytes via the {@code enqueue*} /{@link
-   * #writeBufferLocked(Consumer)} API, which takes the lock itself.
+   * #writeBufferLocked(int, Consumer)} API, which takes the lock itself.
    */
   ReentrantLock getWriteBufferLock() {
     return writeBufferLock;
@@ -717,14 +726,20 @@ public class Peer implements Comparable<Peer> {
    * (see {@link PeerList}) puts {@code writeBufferLock} outermost, so anything taken inside it can
    * only be a lock that is never held while waiting for this one.
    *
+   * <p>All or nothing: without room for all {@code length} bytes, {@code writer} does not run. A
+   * frame that breaks off after its first bytes desyncs the connection just the same: the other
+   * side takes the bytes queued next for the missing rest of it.
+   *
+   * @param length how many bytes {@code writer} puts
    * @return {@code true} if the bytes were queued, {@code false} if the peer has no write buffer
-   *     any more — i.e. it disconnected (which nulls the field under this very lock)
+   *     any more — i.e. it disconnected (which nulls the field under this very lock) — or takes its
+   *     bytes so slowly that there is no room left
    */
-  boolean writeBufferLocked(Consumer<ByteBuffer> writer) {
+  boolean writeBufferLocked(int length, Consumer<ByteBuffer> writer) {
     writeBufferLock.lock();
     try {
       ByteBuffer buffer = writeBuffer;
-      if (buffer == null) {
+      if (buffer == null || buffer.remaining() < length) {
         return false;
       }
       writer.accept(buffer);
@@ -738,10 +753,11 @@ public class Peer implements Comparable<Peer> {
   /**
    * Queues a single command byte (a wire command without a payload, e.g. {@link Command#PONG}).
    *
-   * @return {@code true} if the byte was queued, {@code false} if the peer is gone
+   * @return {@code true} if the byte was queued, {@code false} if the peer is gone or its write
+   *     buffer is full
    */
   public boolean enqueueCommand(byte command) {
-    return writeBufferLocked(buffer -> buffer.put(command));
+    return writeBufferLocked(1, buffer -> buffer.put(command));
   }
 
   /**
@@ -750,12 +766,14 @@ public class Peer implements Comparable<Peer> {
    * commands (9/10 and 13/14).
    *
    * <p>Exists so the updater package (T116) does not need the package-private {@link
-   * #writeBufferLocked(Consumer)} escape hatch: this one can only ever write these nine bytes.
+   * #writeBufferLocked(int, Consumer)} escape hatch: this one can only ever write these nine bytes.
    *
-   * @return {@code true} if the bytes were queued, {@code false} if the peer is gone
+   * @return {@code true} if the bytes were queued, {@code false} if the peer is gone or its write
+   *     buffer has no room for them
    */
   public boolean enqueueTimestamp(byte command, long timestamp) {
     return writeBufferLocked(
+        1 + Long.BYTES,
         buffer -> {
           buffer.put(command);
           buffer.putLong(timestamp);
@@ -764,17 +782,23 @@ public class Peer implements Comparable<Peer> {
 
   /**
    * Queues one length-prefixed frame — {@code [command][length:4][payload]}, the shape every
-   * payload-carrying command on this connection uses.
+   * payload-carrying command on this connection uses. A frame is queued whole or not at all.
    *
-   * @return {@code true} if the frame was queued, {@code false} if the peer is gone
+   * @return {@code true} if the frame was queued, {@code false} if the peer is gone or its write
+   *     buffer has no room for the frame
    */
   public boolean enqueueFrame(byte command, byte[] payload) {
-    return writeBufferLocked(
-        buffer -> {
-          buffer.put(command);
-          buffer.putInt(payload.length);
-          buffer.put(payload);
-        });
+    return writeBufferLocked(frameLength(payload), buffer -> putFrame(buffer, command, payload));
+  }
+
+  private static int frameLength(byte[] payload) {
+    return 1 + Integer.BYTES + payload.length;
+  }
+
+  private static void putFrame(ByteBuffer buffer, byte command, byte[] payload) {
+    buffer.put(command);
+    buffer.putInt(payload.length);
+    buffer.put(payload);
   }
 
   /**
@@ -785,7 +809,7 @@ public class Peer implements Comparable<Peer> {
    * buffer is locked must cost the loop a few milliseconds, not the whole job.
    *
    * @return {@code true} if the frame was queued, {@code false} if the lock was not acquired in
-   *     time or the peer is gone
+   *     time, the peer is gone or its write buffer has no room for the frame
    */
   public boolean tryEnqueueFrame(byte command, byte[] payload, long timeout, TimeUnit unit)
       throws InterruptedException {
@@ -794,12 +818,10 @@ public class Peer implements Comparable<Peer> {
     }
     try {
       ByteBuffer buffer = writeBuffer;
-      if (buffer == null) {
+      if (buffer == null || buffer.remaining() < frameLength(payload)) {
         return false;
       }
-      buffer.put(command);
-      buffer.putInt(payload.length);
-      buffer.put(payload);
+      putFrame(buffer, command, payload);
     } finally {
       writeBufferLock.unlock();
     }
@@ -968,8 +990,8 @@ public class Peer implements Comparable<Peer> {
 
       /** setup the buffers */
       try {
-        writeBuffer = ByteBuffer.allocate(300 * 1024);
-        writeBufferCrypted = ByteBuffer.allocate(300 * 1024);
+        writeBuffer = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
+        writeBufferCrypted = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
       } catch (Exception | OutOfMemoryError e) {
         // ByteBuffer.allocate throws OutOfMemoryError (an Error, not an Exception) on genuine
         // allocation failure -- the case this handler's log message and disconnect() call are
@@ -1062,8 +1084,12 @@ public class Peer implements Comparable<Peer> {
     return 0;
   }
 
-  /** How long a FETCH_RES to this peer is to be at most; protocol 23 has no such limit. */
+  /**
+   * How long a FETCH_RES to this peer is to be at most. One that does not fit the write buffer is
+   * never sent, and the client would ask for the same items again and again; cut shorter, it goes
+   * on from the last item it got.
+   */
   public int maxFetchResponseBytes() {
-    return Integer.MAX_VALUE;
+    return FETCH_RESPONSE_BYTES;
   }
 }
