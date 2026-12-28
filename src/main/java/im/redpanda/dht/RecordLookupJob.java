@@ -5,8 +5,8 @@ import static com.google.protobuf.ByteString.copyFrom;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.AckPath;
 import im.redpanda.mailbox.OhResolveJob;
-import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.ops.Job;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.routing.ReverseGarlic;
@@ -19,10 +19,10 @@ import org.apache.logging.log4j.Logger;
 
 /**
  * T43: resolves a channel-rendezvous record on behalf of a DHT-fremd light client and returns it
- * via the client-chosen {@link ReturnPath} (reverse garlic). Mirrors {@link OhResolveJob}: the
- * local KadStore is checked first (no delay, a local read leaks nothing), otherwise a randomized
- * delayed DHT search is issued. Whatever the outcome, exactly one reverse-garlic answer is sent so
- * the client never waits out a timeout for a record that simply does not exist yet.
+ * via the client-chosen {@link AckPath} (reverse garlic). Mirrors {@link OhResolveJob}: the local
+ * KadStore is checked first (no delay, a local read leaks nothing), otherwise a randomized delayed
+ * DHT search is issued. Whatever the outcome, exactly one reverse-garlic answer is sent so the
+ * client never waits out a timeout for a record that simply does not exist yet.
  *
  * <p>The answer payload is framed as {@code [1 status][KademliaStore proto if found]}: {@code
  * status = 1} carries the newest valid record ({@link ChannelDht#extractNewest}) so the client can
@@ -43,12 +43,11 @@ public class RecordLookupJob extends KademliaSearchJob {
   static final long LOOKUP_DELAY_JITTER_MS = Duration.ofMillis(1500).toMillis();
 
   private final KademliaId searchedKey;
-  private final List<ReturnPath> returnPaths;
+  private final List<AckPath> returnPaths;
   private boolean answered = false;
 
   /** One search for {@code searchedKey}, answering every return path in {@code returnPaths}. */
-  RecordLookupJob(
-      ServerContext serverContext, KademliaId searchedKey, List<ReturnPath> returnPaths) {
+  RecordLookupJob(ServerContext serverContext, KademliaId searchedKey, List<AckPath> returnPaths) {
     super(serverContext, searchedKey);
     this.searchedKey = searchedKey;
     this.returnPaths = List.copyOf(returnPaths);
@@ -61,7 +60,7 @@ public class RecordLookupJob extends KademliaSearchJob {
    * answer is sent per lookup.
    */
   public static void lookup(
-      ServerContext serverContext, KademliaId searchedKey, ReturnPath returnPath) {
+      ServerContext serverContext, KademliaId searchedKey, AckPath returnPath) {
     long now = System.currentTimeMillis();
     KadContent local = serverContext.getKadStoreManager().get(searchedKey);
     if (local != null && ChannelDht.extractNewest(List.of(local), searchedKey, now) != null) {
@@ -112,7 +111,7 @@ public class RecordLookupJob extends KademliaSearchJob {
   private synchronized void fireAnswer(KadContent record) {
     if (!answered) {
       answered = true;
-      for (ReturnPath returnPath : returnPaths) {
+      for (AckPath returnPath : returnPaths) {
         // review K4: a failure for one return path must not cost the other lookups their answer
         try {
           respond(serverContext, searchedKey, returnPath, record);
@@ -125,10 +124,7 @@ public class RecordLookupJob extends KademliaSearchJob {
 
   /** Frames the answer and sends it back through the return path. {@code record} may be null. */
   static void respond(
-      ServerContext serverContext,
-      KademliaId searchedKey,
-      ReturnPath returnPath,
-      KadContent record) {
+      ServerContext serverContext, KademliaId searchedKey, AckPath returnPath, KadContent record) {
     KadContent valid =
         record == null
             ? null
@@ -147,7 +143,7 @@ public class RecordLookupJob extends KademliaSearchJob {
               .toByteArray();
       payload = ByteBuffer.allocate(1 + store.length).put(RESPONSE_FOUND).put(store).array();
     }
-    ReverseGarlic.sendTaggedPayload(serverContext, returnPath, payload);
+    ReverseGarlic.answer(serverContext, returnPath, payload);
     logger.debug("answered channel record lookup, found={}", valid != null);
   }
 
@@ -173,7 +169,7 @@ public class RecordLookupJob extends KademliaSearchJob {
     public void work() {
       try {
         // the window closes now: lookups arriving from here on get their own, newer search
-        List<ReturnPath> returnPaths =
+        List<AckPath> returnPaths =
             serverContext.getRecordLookupCoalescer().close(searchedKey, window);
         if (returnPaths.isEmpty()) {
           return; // taken over by a newer window

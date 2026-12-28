@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.mailbox.AckPath;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundHandleStore;
 import im.redpanda.mailbox.OutboundMailboxStore;
@@ -213,7 +214,7 @@ class RecordLookupJobBlacklistTest {
       paths.add(localReturnPath());
     }
     ConcurrentLinkedQueue<RecordLookupCoalescer.Window> opened = new ConcurrentLinkedQueue<>();
-    List<ReturnPath> answered = Collections.synchronizedList(new ArrayList<>());
+    List<AckPath> answered = Collections.synchronizedList(new ArrayList<>());
     CountDownLatch go = new CountDownLatch(1);
     AtomicBoolean joinsDone = new AtomicBoolean();
     ExecutorService pool = Executors.newFixedThreadPool(lookups + 1);

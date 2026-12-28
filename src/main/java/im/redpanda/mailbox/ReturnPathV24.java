@@ -10,7 +10,7 @@ import java.util.Objects;
 
 /**
  * Return-path block of protocol 24: the {@link ReturnPath} with the onion suite of its hop keys and
- * an expiry. It has no caller on the wire yet.
+ * an expiry.
  *
  * <pre>
  * [1  version = 0x02]
@@ -22,18 +22,22 @@ import java.util.Objects;
  * hop_count x [20 kademlia_id][key-agreement public key, length of the suite]
  * </pre>
  *
+ * <p>On protocol 24 this is also what {@code FlaschenpostPut.return_path} carries; the comment on
+ * that field in the proto file describes the protocol-23 block. A node passes the bytes on
+ * unchanged and, once the path is no longer usable, stores the message without an R-ACK.
+ *
  * <p>Parsing only asks whether the block is well-formed and of a suite this build ships. Before the
  * block is used, {@link #isValidAt} and the policy have to accept it.
  */
 public record ReturnPathV24(
-    OnionSuite suite,
-    long expiresAt,
-    OhId ackOhId,
-    byte[] ackSessionTag,
-    List<ReturnPath.Hop> hops) {
+    OnionSuite suite, long expiresAt, OhId ackOhId, byte[] ackSessionTag, List<ReturnPath.Hop> hops)
+    implements AckPath {
 
   /** Version byte of the block. */
   public static final byte VERSION = 0x02;
+
+  /** Bound on an input before it is copied: a block has to fit into one onion cell. */
+  static final int MAX_SERIALIZED_LEN = 2048;
 
   /** How far the clock of the sender may be ahead of ours, in seconds. */
   private static final long CLOCK_SKEW_SECONDS = 600;

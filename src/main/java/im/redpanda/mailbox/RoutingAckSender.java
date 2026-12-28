@@ -6,9 +6,9 @@ import im.redpanda.routing.ReverseGarlic;
 
 /**
  * MS06 R-ACK dispatch: builds the {@link RoutingAck} for a deposit decision and sends it back
- * through the sender-chosen {@link ReturnPath} via {@link ReverseGarlic} (a standard MS04 onion
- * whose innermost {@code CMD_DELIVER_TAGGED} layer lands in the sender's own OH mailbox, tagged
- * with the ack session tag).
+ * through the sender-chosen {@link AckPath} via {@link ReverseGarlic} (a standard onion whose
+ * innermost {@code CMD_DELIVER_TAGGED} layer lands in the sender's own OH mailbox, tagged with the
+ * ack session tag).
  *
  * <p>Best-effort and fire-and-forget like the rest of the flaschenpost layer: build or routing
  * failures are logged and dropped, there are no retries (the sender's R-ACK timeout plus MS02-style
@@ -48,18 +48,18 @@ public final class RoutingAckSender {
 
   /**
    * Builds the RoutingAck payload and sends it along the return path via {@link ReverseGarlic}.
-   * With hops the packet is a standard MS04 onion routed toward the first hop; without hops ({@code
-   * hop_count = 0}) the depositing node acts as the final station itself (local deposit into the
-   * ack OH, MS02b-forwarding if remote). The forwarded deposit carries no return path — R-ACKs are
-   * never acknowledged.
+   * With hops the packet is an onion routed toward the first hop; without hops ({@code hop_count =
+   * 0}) the depositing node acts as the final station itself (local deposit into the ack OH,
+   * MS02b-forwarding if remote). The forwarded deposit carries no return path — R-ACKs are never
+   * acknowledged.
    */
-  public static void send(ServerContext serverContext, ReturnPath returnPath, int status) {
+  public static void send(ServerContext serverContext, AckPath returnPath, int status) {
     byte[] rAck =
         RoutingAck.newBuilder()
             .setTimestampMs(System.currentTimeMillis())
             .setStatus(status)
             .build()
             .toByteArray();
-    ReverseGarlic.sendTaggedPayload(serverContext, returnPath, rAck);
+    ReverseGarlic.answer(serverContext, returnPath, rAck);
   }
 }
