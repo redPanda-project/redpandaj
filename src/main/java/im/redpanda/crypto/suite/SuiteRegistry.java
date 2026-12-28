@@ -6,6 +6,7 @@ import im.redpanda.crypto.Digest;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.Verifier;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -75,6 +76,15 @@ public final class SuiteRegistry {
   /** The ONION suite with this id, or empty if this registry does not ship it. */
   public Optional<OnionSuite> onion(SuiteId id) {
     return Optional.ofNullable(onion.get(id));
+  }
+
+  /**
+   * Reads a suite id ({@link SuiteId#ENCODED_LENGTH} bytes, the caller checks that they are there)
+   * and returns the ONION suite it names, or empty if this registry does not ship it. The reading
+   * half of {@link OnionSuite#writeId}.
+   */
+  public Optional<OnionSuite> readOnion(ByteBuffer buffer) {
+    return onion(SuiteId.readFrom(buffer));
   }
 
   /** The E2E suite with this id, or empty if this registry does not ship it. */
