@@ -129,6 +129,12 @@ class ReturnPathV24Test {
     byte[] oneMore = Arrays.copyOf(block, block.length + hopLength);
     oneMore[FIXED_LEN - 1] = ReturnPath.MAX_HOPS + 1;
     assertThat(parse(oneMore)).isNull();
+    // a count with the top bit set, with room behind it for that many hops
+    byte[] room = Arrays.copyOf(block, block.length + 0xFF * hopLength);
+    for (int count : new int[] {0x80, 0xFF}) {
+      room[FIXED_LEN - 1] = (byte) count;
+      assertThat(parse(room)).as("hop count %d", count).isNull();
+    }
     assertThatThrownBy(() -> path(suite("O-C1"), NOW, ReturnPath.MAX_HOPS + 1))
         .isInstanceOf(IllegalArgumentException.class);
   }

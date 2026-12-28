@@ -18,7 +18,8 @@ import java.util.Objects;
 
 /**
  * Onion packet of protocol 24: the fixed-size multi-hop garlic packet of {@link FlaschenpostV2}
- * with the suite named in its header. It has no caller yet.
+ * with the suite named in its header. {@link GarlicRouter} takes it on protocol 24; {@link
+ * OnionOriginV24} and {@link ReverseGarlicV24} build it.
  *
  * <p>Wire format — every packet is exactly {@link OnionSuite#cellSize()} bytes of the named suite:
  *

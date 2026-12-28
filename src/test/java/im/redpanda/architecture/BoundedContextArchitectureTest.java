@@ -4697,7 +4697,6 @@ class BoundedContextArchitectureTest {
               members(BundleVerifier.class, "find(Fingerprint)"),
               members(VerifiedBundle.class, "content()"),
               members(BundleContent.class, "hopKey(OnionSuite)", "notAfter()"),
-              members(PublicKey.class, "bytes()"),
               members(SignatureScheme.class, "signer()", "verifier()"),
               members(
                   Aead.class,

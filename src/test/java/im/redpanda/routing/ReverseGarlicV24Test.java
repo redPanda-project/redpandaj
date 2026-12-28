@@ -39,6 +39,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Reverse garlic along a return path of protocol 24. */
 class ReverseGarlicV24Test {
@@ -230,6 +231,30 @@ class ReverseGarlicV24Test {
     ReverseGarlicV24.sendTaggedPayload(relay, path, PAYLOAD);
     ReverseGarlic.sendTaggedPayload(relay, old, PAYLOAD);
     assertThat(frames()).as("protocol 24 took the token").hasSize(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, ReturnPath.MAX_HOPS})
+  void theLargestPayloadFitsAndOneByteMoreDoesNot(int count) throws Exception {
+    OnionSuite suite = suite("O-C1");
+    while (hopIds.size() < count) {
+      hopIds.add(new KademliaId());
+    }
+    ReturnPathV24 path = path(suite, in(3600), count);
+    int bodyHeader = OnionPacketV24.bodyHeaderLength(suite);
+    int tagLength = suite.aead().tagLength();
+    // the delivery layer, then per further hop the command, the next hop and a layer around it
+    int largest =
+        OnionPacketV24.maxCiphertextLength(suite)
+            - tagLength
+            - (1 + 20 + 16 + 4)
+            - (count - 1) * (1 + 20 + bodyHeader + tagLength);
+
+    ReverseGarlicV24.sendTaggedPayload(relay, path, new byte[largest]);
+    assertThat(frames()).hasSize(1);
+
+    ReverseGarlicV24.sendTaggedPayload(relay, path, new byte[largest + 1]);
+    assertThat(frames()).isEmpty();
   }
 
   private static void oneToken() {

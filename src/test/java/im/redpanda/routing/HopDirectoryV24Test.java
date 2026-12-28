@@ -134,6 +134,14 @@ class HopDirectoryV24Test {
   }
 
   @Test
+  void aSunsetSuiteIsNotChosenToSend() throws Exception {
+    ServerContext sunset = node(SuiteState.SUNSET, SuiteState.ACTIVE);
+
+    assertThat(select(sunset, both).orElseThrow().suite()).isSameAs(O_C2);
+    assertThat(select(sunset, onlyC1)).isEmpty();
+  }
+
+  @Test
   void nothingIsSelectedOnProtocol23() throws Exception {
     node.setProtocol24(false);
 
