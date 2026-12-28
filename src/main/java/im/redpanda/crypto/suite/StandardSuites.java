@@ -143,6 +143,9 @@ final class StandardSuites {
 
   private static final long DAY_SECONDS = 24 * 60 * 60;
 
+  /** How long a return path may live; the reverse garlic blocks of the app live that long. */
+  private static final long MAX_RETURN_PATH_LIFETIME_SECONDS = DAY_SECONDS;
+
   /** Key bundle limits and lifetimes (SPEC-crypto-agility §3.2). */
   private static final BundleLimits BUNDLE_LIMITS =
       new BundleLimits(
@@ -295,6 +298,7 @@ final class StandardSuites {
         .signatureSet(new SignatureSet(SIGNATURE_SET_S_H, List.of(ed25519, mlDsa87)))
         .anchorSet(new SignatureSet(ANCHOR_SET_NODE_V1, List.of(ed25519, mlDsa87, slhDsa)))
         .bundleLimits(BUNDLE_LIMITS)
+        .maxReturnPathLifetimeSeconds(MAX_RETURN_PATH_LIFETIME_SECONDS)
         .rootProfile(new RootSignatureSet(ROOT_PROFILE_V1, "root-v1", List.of(ed25519, slhDsa)))
         .rootProfile(
             new RootSignatureSet(ROOT_PROFILE_TESTNET, "root-testnet", List.of(ed25519, slhDsa)))

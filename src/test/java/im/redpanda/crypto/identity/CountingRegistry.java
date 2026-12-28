@@ -81,7 +81,8 @@ public final class CountingRegistry {
             .signatureSet(
                 new SignatureSet(Protocol24Suites.nodeOperationalSet().name(), operational))
             .anchorSet(new SignatureSet("anchor-node-v1", anchor))
-            .bundleLimits(limits);
+            .bundleLimits(limits)
+            .maxReturnPathLifetimeSeconds(REAL.maxReturnPathLifetimeSeconds());
     var onion = Protocol23Suites.onion();
     List<AlgId> used = new ArrayList<>(Protocol24Suites.nodeAnchorSet().algIds());
     used.add(onion.keyAgreement().algId());

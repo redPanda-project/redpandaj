@@ -65,7 +65,7 @@ class CryptoRegistryTest {
                 + " handshakeEarlyFramesMaxBytes 65536, bundleFetchesPerConnectionAndDay 256\n"
                 + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
                 + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600,"
-                + " handshakeDeadlineSeconds 10\n"
+                + " handshakeDeadlineSeconds 10, returnPathMaxLifetimeSeconds 86400\n"
                 + "- signatureSets: S-C"
                 + " [`0x0201`], S-H [`0x0201` `0x0203`]\n- anchorSets: anchor-node-v1 [`0x0201`"
                 + " `0x0203` `0x0210`]\n- fixedPurpose: fingerprint `0x0501`, proofOfWork"
@@ -163,7 +163,7 @@ class CryptoRegistryTest {
         .isEqualTo(
             "{\"bundleMaxLifetimeSeconds\":2592000,\"bundleNotAfterToleranceSeconds\":86400,"
                 + "\"bundleRenewAfterSeconds\":1296000,\"nodeBundleNegativeCacheSeconds\":600,"
-                + "\"handshakeDeadlineSeconds\":10}");
+                + "\"handshakeDeadlineSeconds\":10,\"returnPathMaxLifetimeSeconds\":86400}");
     JsonObject signatureSets = values.getAsJsonObject("signatureSets");
     assertThat(signatureSets.keySet()).containsExactly("S-C", "S-H");
     assertThat(signatureSets.get("S-C").toString()).isEqualTo("[\"0x0201\"]");
@@ -492,6 +492,7 @@ class CryptoRegistryTest {
                 new BundleLimits(
                     101, 103, 107, 61, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163))
             .policyLimits(new PolicyLimits(167, 173, 179, 181))
+            .maxReturnPathLifetimeSeconds(191)
             .rootProfile(
                 new RootSignatureSet(
                     0x7FFF, "root-other", standard.rootProfile(1).orElseThrow().members()))
@@ -537,14 +538,16 @@ class CryptoRegistryTest {
     assertThat(profiles.getAsJsonObject("root-lab").get("id").getAsString()).isEqualTo("0x8000");
     assertThat(profiles.getAsJsonObject("root-lab").get("use").getAsString()).isEqualTo("testnet");
     assertThat(numbers(values.getAsJsonObject("lifetimes")))
-        .containsExactly(103L, 107L, 61L, 163L, 10L);
+        .containsExactly(103L, 107L, 61L, 163L, 10L, 191L);
     // no component is left out
     assertThat(values.getAsJsonObject("limits").size() + values.getAsJsonObject("lifetimes").size())
         .isEqualTo(
             BundleLimits.class.getRecordComponents().length
                 + PolicyLimits.class.getRecordComponents().length
                 + HandshakeLimits.class.getRecordComponents().length
-                + BundleFetchLimits.class.getRecordComponents().length);
+                + BundleFetchLimits.class.getRecordComponents().length
+                // and the return path lifetime, which is a value of its own
+                + 1);
   }
 
   /** The checked-in JSON holds exactly the root profiles and policy limits of the Java registry. */
