@@ -1,5 +1,6 @@
 package im.redpanda.mailbox;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.outbound.v1.MailItem;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -142,6 +143,10 @@ public class OutboundMailboxStore {
     return ohKey + ":" + String.format(SEQ_FMT, seqId);
   }
 
+  private static long sequenceOf(String itemKey) {
+    return Long.parseLong(itemKey.substring(itemKey.lastIndexOf(':') + 1));
+  }
+
   private static String ohPrefix(String ohKey) {
     return ohKey + ":";
   }
@@ -212,7 +217,11 @@ public class OutboundMailboxStore {
     return fetchMessages(ohId, limit, afterSequence, Integer.MAX_VALUE);
   }
 
-  /** As above, but reads no further once the items read are longer than {@code maxBytes}. */
+  /**
+   * As above, but reads no further once the items read are longer than {@code maxBytes}. Entries
+   * that cannot be read count against neither limit: a page of them alone would leave the caller's
+   * cursor where it is, with readable items behind it.
+   */
   List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence, int maxBytes) {
     String ohKey = ohId.toHex();
     return owner.read(
@@ -223,14 +232,29 @@ public class OutboundMailboxStore {
 
           List<MailItem> result = new ArrayList<>();
           long read = 0;
-          for (byte[] bytes : sub.values()) {
+          int unreadable = 0;
+          String firstUnreadable = null;
+          String lastUnreadable = null;
+          for (Map.Entry<String, byte[]> entry : sub.entrySet()) {
             if (result.size() >= limit || read > maxBytes) break;
-            read += bytes.length;
             try {
-              result.add(MailItem.parseFrom(bytes));
-            } catch (Exception e) {
-              logger.error("Failed to parse MailItem", e);
+              result.add(MailItem.parseFrom(entry.getValue()));
+              read += entry.getValue().length;
+            } catch (InvalidProtocolBufferException e) {
+              unreadable++;
+              lastUnreadable = entry.getKey();
+              if (firstUnreadable == null) {
+                firstUnreadable = lastUnreadable;
+              }
             }
+          }
+          if (unreadable > 0) {
+            // the sequence ids only: the rest of the key names the mailbox
+            logger.error(
+                "Skipped {} unreadable MailItem(s), sequence ids {} to {}",
+                unreadable,
+                sequenceOf(firstUnreadable),
+                sequenceOf(lastUnreadable));
           }
           return result;
         });
