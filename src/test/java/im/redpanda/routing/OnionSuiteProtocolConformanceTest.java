@@ -27,10 +27,11 @@ import org.junit.jupiter.api.TestFactory;
 
 /**
  * SPEC-crypto-agility §8.2, protocol level: the real onion codecs — the {@link FlaschenpostV2}
- * layer codec (multi-hop build and peel) and the {@link GarlicMessage} layer crypto and wire format
- * — run over <b>every</b> ONION row of the registry, including the fake suite {@code 0xFF01} whose
- * public key, nonce, tag and AEAD key lengths and whose cell size all differ from protocol 23. A
- * codec that hard-coded 32/12/16/32/2048 anywhere fails on that row.
+ * layer codec (multi-hop build and peel), the suite-tagged {@link OnionPacketV24} and the {@link
+ * GarlicMessage} layer crypto and wire format — run over <b>every</b> ONION row of the registry,
+ * including the fake suite {@code 0xFF01} whose public key, nonce, tag and AEAD key lengths and
+ * whose cell size all differ from protocol 23. A codec that hard-coded 32/12/16/32/2048 anywhere
+ * fails on that row.
  *
  * <p>Not covered, because it is bound to the node identity and not to the suite: {@code
  * GarlicRouter.handle} and {@code GarlicMessage.parseContent()} take the private key from the
@@ -76,6 +77,8 @@ class OnionSuiteProtocolConformanceTest {
                             "flaschenpost: tampering fails", () -> layerTamper(suite)),
                         DynamicTest.dynamicTest(
                             "flaschenpost: size bounds", () -> packetBounds(suite)),
+                        DynamicTest.dynamicTest(
+                            "onion v24: the packet names its suite", () -> onionV24(suite)),
                         DynamicTest.dynamicTest(
                             "garlic: wire format follows the suite", () -> garlicWire(suite)),
                         DynamicTest.dynamicTest(
@@ -295,6 +298,21 @@ class OnionSuiteProtocolConformanceTest {
     ByteBuffer.wrap(packet)
         .putInt(ciphertextLengthOffset, FlaschenpostV2.minCiphertextLength(suite));
     assertThat(FlaschenpostV2.parse(suite, packet)).isNotNull();
+  }
+
+  // ---------------------------------------------------------------- onion packet v24
+
+  private static void onionV24(OnionSuite suite) throws Exception {
+    Hop hop = Hop.generate(suite);
+    byte[] body = OnionPacketV24.encryptLayer(suite, hop.keys().publicKey(), hop.id(), PAYLOAD);
+    byte[] packet = OnionPacketV24.buildPacket(suite, 1, hop.id(), body);
+
+    assertThat(packet).hasSize(suite.cellSize());
+    OnionPacketV24.Parsed parsed = OnionPacketV24.parse(TestSuites.registry(), packet);
+    assertThat(parsed).isInstanceOf(OnionPacketV24.Readable.class);
+    OnionPacketV24 read = ((OnionPacketV24.Readable) parsed).packet();
+    assertThat(read.getSuite().id()).isEqualTo(suite.id());
+    assertThat(read.decryptLayer(hop.keys().privateKey())).isEqualTo(PAYLOAD);
   }
 
   // ---------------------------------------------------------------- garlic message v2
