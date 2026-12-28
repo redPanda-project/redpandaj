@@ -96,6 +96,14 @@ class LinksV24PeerListTest {
     return side.node.context.getPeerList().getByAddress("127.0.0.1", port);
   }
 
+  /**
+   * Waits until {@code side} has the address of a node that has dialled it: the link takes services
+   * shortly before that address goes into the list.
+   */
+  private static void awaitAddress(Side side, Side dialer) {
+    await(() -> at(side, dialer.node.port) != null);
+  }
+
   private static long addresses(PeerList list) {
     return list.snapshot().stream().filter(peer -> !(peer instanceof ServicePeerV24)).count();
   }
@@ -237,6 +245,7 @@ class LinksV24PeerListTest {
     Peer authentic = node.dial(connected);
     node.linkTo(connected);
     liar.connect(node);
+    awaitAddress(node, liar);
     PeerList list = node.node.context.getPeerList();
     int foreign = closedPort();
     List<PeerInfoProto> poisoned =
@@ -345,6 +354,7 @@ class LinksV24PeerListTest {
     Side node = nodes.side();
     Side sender = nodes.side();
     sender.connect(node);
+    awaitAddress(node, sender);
     PeerList list = node.node.context.getPeerList();
     for (int i = 0; addresses(list) < Settings.MAX_PEERLIST_SIZE; i++) {
       list.add(new Peer("192.0.2.1", 1000 + i));
