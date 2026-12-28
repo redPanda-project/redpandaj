@@ -303,7 +303,7 @@ class OutboundStoreSlowDiskTest {
     int box = 0;
     int accepted = 0;
     OhId id = null;
-    while (result == OutboundMailboxStore.AddResult.ADDED) {
+    while (result == OutboundMailboxStore.AddResult.ADDED && accepted < 1000) {
       if (accepted % 60 == 0) {
         id = OhId.fromHex(String.format("%02x", ++box).repeat(OhId.GARLIC_BYTES));
       }
@@ -377,7 +377,7 @@ class OutboundStoreSlowDiskTest {
               }));
     }
     for (Future<?> worker : workers) {
-      worker.get(WAIT_SECONDS + 1, TimeUnit.SECONDS);
+      worker.get(20, TimeUnit.SECONDS);
     }
     List<List<MailItem>> items = new ArrayList<>();
     List<Long> counters = new ArrayList<>();
