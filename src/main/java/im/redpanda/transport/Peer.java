@@ -175,6 +175,9 @@ public class Peer implements Comparable<Peer> {
    */
   private static final int FETCH_RESPONSE_BYTES = 128 * 1024;
 
+  /** Command byte and length before the payload of a frame. */
+  private static final int FRAME_HEADER_BYTES = 1 + Integer.BYTES;
+
   // new variables since redpanda2.0
   private PeerChiperStreams peerChiperStreams;
 
@@ -849,7 +852,7 @@ public class Peer implements Comparable<Peer> {
   }
 
   private static int frameLength(byte[] payload) {
-    return 1 + Integer.BYTES + payload.length;
+    return FRAME_HEADER_BYTES + payload.length;
   }
 
   private static void putFrame(ByteBuffer buffer, byte command, byte[] payload) {
@@ -1140,11 +1143,12 @@ public class Peer implements Comparable<Peer> {
   }
 
   /**
-   * Whether a frame of this command with a body of this length can be sent at all; protocol 23 has
-   * no limit per command.
+   * Whether a frame of this command with a body of this length can be sent at all, as opposed to
+   * later. Protocol 23 has no limit per command; the limit is the write buffer of a connection,
+   * which {@link #enqueueFrame(byte, byte[])} and {@link #tryEnqueueFrame} never grow.
    */
   public boolean fitsFrame(byte command, int bodyLength) {
-    return true;
+    return bodyLength <= WRITE_BUFFER_BYTES - FRAME_HEADER_BYTES;
   }
 
   /** The bytes waiting to go out on the protocol-24 link of this peer; 0 without one. */
