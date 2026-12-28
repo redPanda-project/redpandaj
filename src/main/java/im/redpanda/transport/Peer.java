@@ -22,7 +22,10 @@ import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import lombok.Getter;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * One connection to one remote node — the aggregate root of the transport context (DDD review
@@ -48,6 +51,11 @@ import lombok.Getter;
  * @author rflohr
  */
 public class Peer implements Comparable<Peer> {
+
+  private static final Logger logger = LogManager.getLogger();
+
+  /** At most one warning about dropped frames per peer in this time. */
+  private static final long DROP_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
 
   private Node node;
   String ip;
@@ -144,6 +152,16 @@ public class Peer implements Comparable<Peer> {
 
   long sendBytes = 0;
   long receivedBytes = 0;
+
+  // Frames dropped for lack of room since the last warning about it, and when that was (null:
+  // never). Both guarded by writeBufferLock and kept across connections of this peer.
+  private int droppedFrames;
+  private Long droppedWarnedNanos;
+
+  /** The clock of that warning; replaced by tests. */
+  LongSupplier nanoClock = System::nanoTime;
+
+  private record DropWarning(int frames, int length, int room) {}
 
   /** How long a connection has to be up before DHT searches and stores use it. */
   private static final long INTEGRATION_DELAY_MS = 2_000;
@@ -736,18 +754,57 @@ public class Peer implements Comparable<Peer> {
    *     bytes so slowly that there is no room left
    */
   boolean writeBufferLocked(int length, Consumer<ByteBuffer> writer) {
+    boolean queued;
+    DropWarning warning = null;
     writeBufferLock.lock();
     try {
       ByteBuffer buffer = writeBuffer;
-      if (buffer == null || buffer.remaining() < length) {
+      if (buffer == null) {
         return false;
       }
-      writer.accept(buffer);
+      queued = buffer.remaining() >= length;
+      if (queued) {
+        writer.accept(buffer);
+      } else {
+        warning = countDroppedLocked(length, buffer.remaining());
+      }
     } finally {
       writeBufferLock.unlock();
     }
-    setWriteBufferFilled();
-    return true;
+    if (queued) {
+      setWriteBufferFilled();
+    } else {
+      warnDropped(warning);
+    }
+    return queued;
+  }
+
+  /** Counts a dropped frame; returns what to warn about, or null if a warning is not due. */
+  private DropWarning countDroppedLocked(int length, int room) {
+    droppedFrames++;
+    long now = nanoClock.getAsLong();
+    if (droppedWarnedNanos != null && now - droppedWarnedNanos < DROP_WARNING_NANOS) {
+      return null;
+    }
+    DropWarning warning = new DropWarning(droppedFrames, length, room);
+    droppedFrames = 0;
+    droppedWarnedNanos = now;
+    return warning;
+  }
+
+  /** Called without the lock. Names the node by its id, if known, not by its address. */
+  private void warnDropped(DropWarning warning) {
+    if (warning == null) {
+      return;
+    }
+    NodeId id = nodeId;
+    logger.warn(
+        "write buffer full, {} frame(s) dropped since the last warning: latest needs {} bytes,"
+            + " {} free, node {}",
+        warning.frames(),
+        warning.length(),
+        warning.room(),
+        id == null ? "unknown" : id.getKademliaId());
   }
 
   /**
@@ -816,17 +873,28 @@ public class Peer implements Comparable<Peer> {
     if (!writeBufferLock.tryLock(timeout, unit)) {
       return false;
     }
+    boolean queued;
+    DropWarning warning = null;
     try {
       ByteBuffer buffer = writeBuffer;
-      if (buffer == null || buffer.remaining() < frameLength(payload)) {
+      if (buffer == null) {
         return false;
       }
-      putFrame(buffer, command, payload);
+      queued = buffer.remaining() >= frameLength(payload);
+      if (queued) {
+        putFrame(buffer, command, payload);
+      } else {
+        warning = countDroppedLocked(frameLength(payload), buffer.remaining());
+      }
     } finally {
       writeBufferLock.unlock();
     }
-    setWriteBufferFilled();
-    return true;
+    if (queued) {
+      setWriteBufferFilled();
+    } else {
+      warnDropped(warning);
+    }
+    return queued;
   }
 
   /**

@@ -54,10 +54,10 @@ public class KademliaSearchJobAnswerPeer extends KademliaSearchJob {
               .setSignature(copyFrom(kadContent.getSignature()))
               .build();
 
-      // TD110: the peer can disconnect between the isConnected() check above and here, and a
-      // dropped answer used to leave the requester waiting for its whole job timeout with no
-      // trace on our side. Stop after the first drop: the remaining frames would go to the same
-      // gone peer.
+      // TD110: the peer can disconnect between the isConnected() check above and here, or its
+      // write buffer can be full, and a dropped answer used to leave the requester waiting for its
+      // whole job timeout with no trace on our side. Stop after the first drop: the remaining
+      // frames would go to the same peer.
       byte[] answer = answerMsg.toByteArray();
       if (!answerTo.fitsFrame(Command.KADEMLIA_GET_ANSWER, answer.length)) {
         // debug: whoever asks decides how often this is reached
@@ -69,7 +69,7 @@ public class KademliaSearchJobAnswerPeer extends KademliaSearchJob {
       }
       if (!answerTo.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answer)) {
         logger.debug(
-            "could not queue KADEMLIA_GET_ANSWER for {}: peer already disconnected, dropping the"
+            "could not queue KADEMLIA_GET_ANSWER for {}: peer disconnected or its write buffer is full, dropping the"
                 + " remaining {} answer(s)",
             answerTo,
             Math.min(3, kadContents.size()) - i - 1);
