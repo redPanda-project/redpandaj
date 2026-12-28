@@ -166,6 +166,7 @@ import im.redpanda.routing.FlaschenpostV2;
 import im.redpanda.routing.OwnIdentityAccessFixture;
 import im.redpanda.routing.RoutingCryptoFixture;
 import im.redpanda.routing.RoutingWeakNonceFixture;
+import im.redpanda.routing.SuiteIdBytesFixture;
 import im.redpanda.transport.EntryPointSuiteFixture;
 import im.redpanda.transport.EntryPointUntypedFixture;
 import im.redpanda.transport.Peer;
@@ -1682,10 +1683,11 @@ class BoundedContextArchitectureTest {
   }
 
   /**
-   * §8.2 gives codecs {@code writeTo}/{@code readFrom}. Phase 1 has no codec that may use them:
+   * §8.2 gives codecs {@code writeTo}/{@code readFrom}. No class outside the crypto core uses them:
    * protocol 23 carries no algorithm or suite id anywhere, and one appearing on the wire would
-   * break "byte-identical". Phase 2 (protocol 24, suite-tagged formats) opens this rule for the
-   * codecs that then carry an id — as a list of classes, like {@link #PROTOCOL_23_ENTRY_POINTS}.
+   * break "byte-identical". A suite-tagged onion codec of protocol 24 stays behind this rule too:
+   * it has the id written and read by the crypto core ({@link #SUITE_ID_CODECS}) and never holds
+   * it.
    */
   static ArchRule idsAreNotOnTheWireInPhaseOne() {
     return noClasses()
@@ -1697,8 +1699,58 @@ class BoundedContextArchitectureTest {
                 .or(member(SuiteId.class, "readFrom", "writeTo")))
         .because(
             "no wire format of protocol 23 carries an AlgId or a SuiteId (MS-CA phase 1 is"
-                + " byte-identical); phase 2 opens this for the codecs of the suite-tagged"
-                + " formats");
+                + " byte-identical); a suite-tagged format has the id written and read by the"
+                + " crypto core (SUITE_ID_CODECS)");
+  }
+
+  /**
+   * The codecs of the suite-tagged formats outside the crypto core. They put a suite's id onto the
+   * wire through {@code OnionSuite.writeId} and get the suite of an id through {@code
+   * SuiteRegistry.readOnion}, so none of them names an id type.
+   */
+  private static final Set<String> SUITE_ID_CODECS = Set.of("im.redpanda.routing.OnionPacketV24");
+
+  /**
+   * The bytes {@code writeId} puts into a buffer name the suite, so only {@link #SUITE_ID_CODECS}
+   * may ask for them: any other class could tell suites apart through them.
+   */
+  static ArchRule suiteIdsCrossTheWireInTheListedCodecsOnly() {
+    return noClasses()
+        .that(not(resideInAPackage(CRYPTO_CORE)))
+        .and(not(classesNamed("SUITE_ID_CODECS", SUITE_ID_CODECS)))
+        .should()
+        .accessTargetWhere(
+            member(OnionSuite.class, "writeId").or(member(SuiteRegistry.class, "readOnion")))
+        .because(
+            "a suite id as bytes is for the codecs of the suite-tagged formats only (MS-CA §8.2);"
+                + " add a codec to SUITE_ID_CODECS on purpose");
+  }
+
+  @Test
+  void suiteIdsCrossTheWireInTheListedCodecsOnly_andTheListIsExact() {
+    suiteIdsCrossTheWireInTheListedCodecsOnly().check(productionClasses());
+    assertThat(
+            productionClasses().stream()
+                .filter(javaClass -> !resideInAPackage(CRYPTO_CORE).test(javaClass))
+                .filter(
+                    javaClass ->
+                        javaClass.getAccessesFromSelf().stream()
+                            .anyMatch(
+                                member(OnionSuite.class, "writeId")
+                                        .or(member(SuiteRegistry.class, "readOnion"))
+                                    ::test))
+                .map(JavaClass::getName))
+        .containsExactlyInAnyOrderElementsOf(SUITE_ID_CODECS);
+  }
+
+  @Test
+  void suiteIdCodecRule_rejectsAnyOtherClass() {
+    JavaClasses offender = new ClassFileImporter().importClasses(SuiteIdBytesFixture.class);
+
+    assertThatThrownBy(() -> suiteIdsCrossTheWireInTheListedCodecsOnly().check(offender))
+        .isInstanceOf(AssertionError.class)
+        .hasMessageContaining("SuiteIdBytesFixture.idBytes")
+        .hasMessageContaining("SuiteIdBytesFixture.suiteOf");
   }
 
   private static final DescribedPredicate<JavaClass> AN_ID_TYPE =
@@ -2696,7 +2748,8 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.transport.GcmFramedStreams",
           "im.redpanda.transport.LinkKeySchedule",
-          "im.redpanda.routing.FlaschenpostV2");
+          "im.redpanda.routing.FlaschenpostV2",
+          "im.redpanda.routing.OnionPacketV24");
 
   /**
    * Top-level classes outside {@code crypto.suite} that refer to {@code Protocol23Suites} in any
@@ -4629,6 +4682,9 @@ class BoundedContextArchitectureTest {
               members(LinkSuite.class, "keyAgreement()", "aead()", "kdf()"),
               members(E2eSuite.class, "keyAgreement()", "aead()", "kdf()"),
               members(OnionSuite.class, "keyAgreement()", "aead()", "kdf()", "cellSize()"),
+              // the suite-tagged onion codec of protocol 24 (SUITE_ID_CODECS)
+              members(OnionSuite.class, "writeId(ByteBuffer)"),
+              members(SuiteRegistry.class, "readOnion(ByteBuffer)"),
               members(SignatureScheme.class, "signer()", "verifier()"),
               members(
                   Aead.class,
@@ -5239,6 +5295,14 @@ class BoundedContextArchitectureTest {
                   + " byte[], byte[])",
               "im.redpanda.routing.GarlicMessage.sealLayer(OnionSuite, PrivateKey, byte[],"
                   + " PublicKey, byte[], byte[], byte[])",
+              "im.redpanda.routing.OnionPacketV24.bodyHeaderLength(OnionSuite)",
+              "im.redpanda.routing.OnionPacketV24.buildPacket(OnionSuite, int, KademliaId, byte[])",
+              "im.redpanda.routing.OnionPacketV24.encryptLayer(OnionSuite, PublicKey, KademliaId,"
+                  + " byte[])",
+              "im.redpanda.routing.OnionPacketV24.getSuite()",
+              "im.redpanda.routing.OnionPacketV24.headerLength(OnionSuite)",
+              "im.redpanda.routing.OnionPacketV24.maxCiphertextLength(OnionSuite)",
+              "im.redpanda.routing.OnionPacketV24.minCiphertextLength(OnionSuite)",
               "im.redpanda.routing.ReverseGarlic.buildOnion(OnionSuite, ReturnPath, byte[])",
               "im.redpanda.transport.GcmFramedStreams.<init>(Aead, byte[], byte[])",
               "im.redpanda.transport.GcmFramedStreams.frameOverhead(Aead)",

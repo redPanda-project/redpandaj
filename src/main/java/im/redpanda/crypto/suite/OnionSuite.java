@@ -5,6 +5,7 @@ import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 
 /**
@@ -41,6 +42,16 @@ public record OnionSuite(
     if (cellSize <= 0) {
       throw new IllegalArgumentException("suite " + id + ": cell size must be positive");
     }
+  }
+
+  /**
+   * Writes this row's id as it stands on the wire ({@link SuiteId#ENCODED_LENGTH} bytes,
+   * big-endian), for the codec of a suite-tagged onion format: into the packet header, the
+   * associated data and the KDF label. The codec never holds the id itself; {@link
+   * SuiteRegistry#readOnion} is the way back.
+   */
+  public void writeId(ByteBuffer buffer) {
+    id.writeTo(buffer);
   }
 
   @Override
