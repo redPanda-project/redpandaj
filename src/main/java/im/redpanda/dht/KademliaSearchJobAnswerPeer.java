@@ -69,8 +69,8 @@ public class KademliaSearchJobAnswerPeer extends KademliaSearchJob {
       }
       if (!answerTo.enqueueFrame(Command.KADEMLIA_GET_ANSWER, answer)) {
         logger.debug(
-            "could not queue KADEMLIA_GET_ANSWER for {}: peer disconnected or its write buffer is full, dropping the"
-                + " remaining {} answer(s)",
+            "could not queue KADEMLIA_GET_ANSWER for {}: peer disconnected or its write buffer"
+                + " is full, dropping the remaining {} answer(s)",
             answerTo,
             Math.min(3, kadContents.size()) - i - 1);
         break;
