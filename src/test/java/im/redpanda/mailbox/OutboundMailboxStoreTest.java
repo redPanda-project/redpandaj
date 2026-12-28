@@ -12,6 +12,9 @@ import java.util.TreeMap;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mapdb.DB;
+import org.mapdb.DBMaker;
+import org.mapdb.Serializer;
 
 public class OutboundMailboxStoreTest {
 
@@ -249,6 +252,107 @@ public class OutboundMailboxStoreTest {
     assertThat(damaged.fetchMessages(ohId, 2, 0, 500))
         .extracting(MailItem::getSequenceId)
         .containsExactly(3L, 4L);
+  }
+
+  /** A length-delimited field that says it is longer than what follows. */
+  private static byte[] unreadable(int length) {
+    byte[] bytes = new byte[length];
+    bytes[0] = 0x0a;
+    bytes[1] = (byte) 0xff;
+    bytes[2] = (byte) 0xff;
+    bytes[3] = 0x7f;
+    return bytes;
+  }
+
+  private TreeMap<String, byte[]> unreadableEntries(int count, int length) {
+    TreeMap<String, byte[]> items = new TreeMap<>();
+    for (int i = 1; i <= count; i++) {
+      items.put(ohId.toHex() + ":" + String.format("%019d", i), unreadable(length));
+    }
+    return items;
+  }
+
+  @Test
+  void fetchMessages_freesAMailboxFullOfUnreadableEntries() {
+    TreeMap<String, byte[]> items =
+        unreadableEntries(OutboundMailboxStore.MAX_ITEMS_PER_MAILBOX, 10);
+    OutboundMailboxStore damaged =
+        new OutboundMailboxStore(OutboundStore.inMemory(), items, new HashMap<>());
+    assertThat(damaged.addMessage(ohId, msg("x")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_MAILBOX_FULL);
+
+    assertThat(damaged.fetchMessages(ohId, 10, 0)).isEmpty();
+
+    assertThat(items).isEmpty();
+    assertThat(damaged.usedBytes(ohId)).isZero();
+    assertThat(damaged.addMessage(ohId, msg("x"))).isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+  }
+
+  @Test
+  void fetchMessages_givesBackTheBytesOfUnreadableEntries() {
+    int length = OutboundMailboxStore.MAX_ITEM_BYTES;
+    int count = (int) (OutboundMailboxStore.MAX_MAILBOX_BYTES / length);
+    OutboundMailboxStore damaged =
+        new OutboundMailboxStore(
+            OutboundStore.inMemory(), unreadableEntries(count, length), new HashMap<>());
+    assertThat(damaged.addMessage(ohId, msg("x")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BYTE_QUOTA);
+
+    assertThat(damaged.fetchMessages(ohId, 10, 0)).isEmpty();
+
+    assertThat(damaged.usedBytes(ohId)).isZero();
+    assertThat(damaged.addMessage(ohId, msg("x"))).isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+  }
+
+  @Test
+  void fetchMessages_removesOnlyTheUnreadableEntries() {
+    TreeMap<String, byte[]> items = new TreeMap<>();
+    OutboundMailboxStore damaged =
+        new OutboundMailboxStore(OutboundStore.inMemory(), items, new HashMap<>());
+    for (int i = 0; i < 3; i++) {
+      damaged.addMessage(ohId, msg("m" + i));
+    }
+    String middle = items.keySet().stream().skip(1).findFirst().orElseThrow();
+    long bytesOfTheOthers = damaged.usedBytes(ohId) - items.get(middle).length;
+    items.put(middle, unreadable(items.get(middle).length));
+
+    damaged.fetchMessages(ohId, 10, 0);
+
+    assertThat(damaged.fetchMessages(ohId, 10, 0))
+        .extracting(MailItem::getSequenceId)
+        .containsExactly(1L, 3L);
+    assertThat(items).hasSize(2).doesNotContainKey(middle);
+    assertThat(damaged.usedBytes(ohId)).isEqualTo(bytesOfTheOthers);
+  }
+
+  @Test
+  void fetchMessages_removalOfUnreadableEntriesSurvivesARestart() throws Exception {
+    String path =
+        new File(newFolder(tempFolder, "junit"), "outbound_mailbox.mapdb").getAbsolutePath();
+    DB raw = DBMaker.fileDB(path).transactionEnable().make();
+    try {
+      raw.treeMap("mailboxItemsV2", Serializer.STRING, Serializer.BYTE_ARRAY)
+          .createOrOpen()
+          .putAll(unreadableEntries(3, 100));
+      raw.commit();
+    } finally {
+      raw.close();
+    }
+
+    OutboundStore firstStore = OutboundStore.fileBacked(path);
+    try {
+      assertThat(firstStore.mailbox().usedBytes(ohId)).isEqualTo(300);
+      assertThat(firstStore.mailbox().fetchMessages(ohId, 10, 0)).isEmpty();
+    } finally {
+      firstStore.close();
+    }
+
+    OutboundStore reopenedStore = OutboundStore.fileBacked(path);
+    try {
+      assertThat(reopenedStore.mailbox().usedBytes(ohId)).isZero();
+    } finally {
+      reopenedStore.close();
+    }
   }
 
   // --- MS02b AC: per-item size limit ---

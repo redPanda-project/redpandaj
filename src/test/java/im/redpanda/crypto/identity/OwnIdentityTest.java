@@ -490,17 +490,28 @@ class OwnIdentityTest {
     OwnIdentity identity = identity();
     identity.refresh();
     List<PublicKey> published = new ArrayList<>(List.of(hopKey(identity)));
+    List<String> leftOut = new ArrayList<>();
     for (int jump = 0; jump < 12; jump++) {
       // of age at every turn, and nothing expires: the clock goes forth and back
       now = START + 15 * DAY;
-      identity.refresh();
+      assertThat(identity.refresh()).isPresent();
+      identity.hopKeyChangeLeftOut().ifPresent(leftOut::add);
+      // nothing due
+      assertThat(identity.refresh()).isEmpty();
+      assertThat(identity.hopKeyChangeLeftOut()).isEmpty();
       now = START - 15 * DAY;
       identity.refresh();
+      identity.hopKeyChangeLeftOut().ifPresent(leftOut::add);
       published.add(hopKey(identity));
     }
 
     assertThat(store.state.retiredKemKeys()).hasSize(8);
     assertThat(hopKeys(identity)).hasSize(9).containsAll(published);
+    // the four renewals after the eighth change say so
+    assertThat(leftOut)
+        .hasSize(4)
+        .containsOnly(
+            "8 replaced hop keys are kept, the first until Unix time " + (START + 31 * DAY));
   }
 
   @Test
