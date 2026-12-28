@@ -131,7 +131,8 @@ public class GMParser {
   /**
    * Parses {@code content} found at {@code nestingDepth} inside a received packet (1 for a packet
    * as received). A garlic layer deeper than {@link GarlicMessage#MAX_NESTING_DEPTH} is dropped
-   * before it is stored in the {@link GMStoreManager}, decrypted or forwarded.
+   * before it is stored in the {@link GMStoreManager}, decrypted or forwarded. A node with protocol
+   * 24 drops every garlic message that way.
    */
   static GMContent parse(ServerContext serverContext, byte[] content, int nestingDepth) {
 
@@ -144,6 +145,11 @@ public class GMParser {
     byte type = buffer.get();
 
     if (type == GMType.GARLIC_MESSAGE.getId()) {
+
+      if (serverContext.isProtocol24()) {
+        log.debug("garlic messages are not offered on protocol 24, dropped");
+        return null;
+      }
 
       if (nestingDepth > GarlicMessage.MAX_NESTING_DEPTH) {
         Log.put("garlic message nested too deep, dropping packet...", 50);
@@ -222,7 +228,8 @@ public class GMParser {
    *
    * @return {@code true} if content is a well-formed frame of a known type (regardless of whether
    *     {@link #parse} would then treat it as a duplicate); {@code false} if the type byte is
-   *     unknown or the frame is malformed/truncated for its type.
+   *     unknown, the frame is malformed/truncated for its type, or it is a garlic message and the
+   *     node runs protocol 24.
    */
   public static boolean isValidFrame(ServerContext serverContext, byte[] content) {
     if (content == null || content.length == 0) {
@@ -232,6 +239,9 @@ public class GMParser {
     byte type = content[0];
 
     if (type == GMType.GARLIC_MESSAGE.getId()) {
+      if (serverContext.isProtocol24()) {
+        return false;
+      }
       try {
         new GarlicMessage(serverContext, content);
         return true;
@@ -260,13 +270,6 @@ public class GMParser {
     byte[] content = garlicMessage.getContent();
 
     if (peerToSendFP == null || !peerToSendFP.isConnected()) {
-
-      // protocol 24 has no graph and no entry points yet: only direct targets are served
-      if (serverContext.isProtocol24()) {
-        RoutingDrops.GARLIC_NOT_CONNECTED.record(serverContext);
-        log.debug("target of a garlic message is not connected, dropped");
-        return;
-      }
 
       Node node = serverContext.getNodeStore().get(garlicMessage.destination);
 

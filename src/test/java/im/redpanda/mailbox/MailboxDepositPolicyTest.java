@@ -212,6 +212,33 @@ class MailboxDepositPolicyTest {
     assertThat(responseStatus(sender)).isEqualTo(Status.NOT_FOUND);
   }
 
+  // --- garlic message (no oh_id) ---------------------------------------------------------------
+
+  private byte[] garlicForTheNode() {
+    GarlicMessage message = new GarlicMessage(node, node.getNodeId());
+    message.addGMContent(new GMAck(1));
+    return message.getContent();
+  }
+
+  @Test
+  void garlicMessageWithoutOhId_isTaken() {
+    Peer sender = lightClient(9420);
+
+    MailboxDepositPolicy.handlePut(node, outboundService, put(garlicForTheNode()).build(), sender);
+
+    assertThat(PeerTestSupport.writeBuffer(sender).position()).isZero();
+  }
+
+  @Test
+  void garlicMessageWithoutOhId_onProtocol24_isABadRequest() throws Exception {
+    node.setProtocol24(true);
+    Peer sender = lightClient(9421);
+
+    MailboxDepositPolicy.handlePut(node, outboundService, put(garlicForTheNode()).build(), sender);
+
+    assertThat(responseStatus(sender)).isEqualTo(Status.BAD_REQUEST);
+  }
+
   // --- R-ACK -----------------------------------------------------------------------------------
 
   @Test
