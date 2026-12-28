@@ -4692,6 +4692,12 @@ class BoundedContextArchitectureTest {
               // the return path of protocol 24 expires, and its suite is checked against the policy
               members(SuiteRegistry.class, "maxReturnPathLifetimeSeconds()"),
               members(PolicyView.class, "accepts(Suite)"),
+              // the sender of protocol 24 takes suite and hop keys from verified bundles
+              members(PolicyView.class, "onionPreference(SuiteRegistry)"),
+              members(BundleVerifier.class, "find(Fingerprint)"),
+              members(VerifiedBundle.class, "content()"),
+              members(BundleContent.class, "hopKey(OnionSuite)", "notAfter()"),
+              members(PublicKey.class, "bytes()"),
               members(SignatureScheme.class, "signer()", "verifier()"),
               members(
                   Aead.class,
@@ -5308,6 +5314,9 @@ class BoundedContextArchitectureTest {
                   + " byte[], byte[])",
               "im.redpanda.routing.GarlicMessage.sealLayer(OnionSuite, PrivateKey, byte[],"
                   + " PublicKey, byte[], byte[], byte[])",
+              "im.redpanda.routing.HopDirectoryV24.select(BundleVerifier, List, List)",
+              "im.redpanda.routing.HopDirectoryV24$Selection.<init>(OnionSuite, List, long)",
+              "im.redpanda.routing.HopDirectoryV24$Selection.suite()",
               "im.redpanda.routing.OnionPacketV24.bodyHeaderLength(OnionSuite)",
               "im.redpanda.routing.OnionPacketV24.buildPacket(OnionSuite, int, KademliaId, byte[])",
               "im.redpanda.routing.OnionPacketV24.encryptLayer(OnionSuite, PublicKey, KademliaId,"
@@ -5317,6 +5326,7 @@ class BoundedContextArchitectureTest {
               "im.redpanda.routing.OnionPacketV24.maxCiphertextLength(OnionSuite)",
               "im.redpanda.routing.OnionPacketV24.minCiphertextLength(OnionSuite)",
               "im.redpanda.routing.ReverseGarlic.buildOnion(OnionSuite, ReturnPath, byte[])",
+              "im.redpanda.routing.ReverseGarlicV24.wrap(OnionSuite, List, byte[])",
               "im.redpanda.transport.GcmFramedStreams.<init>(Aead, byte[], byte[])",
               "im.redpanda.transport.GcmFramedStreams.frameOverhead(Aead)",
               "im.redpanda.transport.LinkKeySchedule.derive(LinkSuite, PrivateKey, byte[], byte[],"

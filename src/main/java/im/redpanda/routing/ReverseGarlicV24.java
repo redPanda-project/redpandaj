@@ -73,10 +73,22 @@ public final class ReverseGarlicV24 {
   /** The layers of {@link ReverseGarlic#buildOnion}, sealed and framed for protocol 24. */
   private static byte[] buildOnion(ReturnPathV24 returnPath, byte[] payload)
       throws GeneralSecurityException {
-    OnionSuite suite = returnPath.suite();
-    List<ReturnPath.Hop> hops = returnPath.hops();
-    byte[] plaintext =
-        ReverseGarlic.deliverTaggedLayer(returnPath.ackOhId(), returnPath.ackSessionTag(), payload);
+    return wrap(
+        returnPath.suite(),
+        returnPath.hops(),
+        ReverseGarlic.deliverTaggedLayer(
+            returnPath.ackOhId(), returnPath.ackSessionTag(), payload));
+  }
+
+  /**
+   * A packet over {@code hops}: {@code innermost} is the layer of the last one, the layers around
+   * it forward.
+   *
+   * @throws IllegalArgumentException if it does not fit into a cell of the suite
+   */
+  static byte[] wrap(OnionSuite suite, List<ReturnPath.Hop> hops, byte[] innermost)
+      throws GeneralSecurityException {
+    byte[] plaintext = innermost;
     byte[] body = null;
     for (int i = hops.size() - 1; i >= 0; i--) {
       ReturnPath.Hop hop = hops.get(i);
