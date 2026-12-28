@@ -86,8 +86,9 @@ message KademliaStore {
 //               day = UTC days since 1970 of timestamp_ms; no key bytes in it
 //   keys      the signer, a direct identity: exactly one key for each algorithm of the signature set
 //               S-C, strictly ascending by alg_id. Its seed is
-//               SHA-256("redpanda.dht.signer.v24" || u8 kind || secret), expanded per algorithm as
-//               the registry says, with an empty label.
+//               SHA-256("redpanda.dht.signer.v24" || u8 kind || u32 day || secret) with the day of
+//               the location, expanded per algorithm as the registry says, with an empty label.
+//               So a location and a signer id serve one day only.
 //   tlv       = for each key: u16(alg_id) || u16(len) || key
 //   signer_id = SHA-256("rp-direct-identity-v1" || tlv), 32 bytes
 //   content   exactly values.limits.dhtChannelRecordBytes (kind 1) or dhtMailboxRecordBytes (kind 2)
@@ -98,6 +99,12 @@ message KademliaStore {
 // The location does not prove the signer, so a record is stored and searched by
 // (location, signer_id): a record of another signer at the same location neither replaces nor hides
 // it, and the newest timestamp wins per pair.
+//
+// A receiver rejects a record of any other kind (compared before the value is cut to u8), with a
+// location that is not 20 bytes long or with a negative timestamp, and a request whose signer_id is
+// not 32 bytes long. A node that stores a record cannot tell whether the location fits the day; who
+// searches knows the secret, computes both for the day and takes only a record with that location
+// and that signer.
 message DhtRecord {
     uint32 kind = 1;
     bytes location = 2;  // 20 bytes

@@ -139,7 +139,7 @@ message FlaschenpostPutResponse {
 // anyone who knows the oh_id can compute the lookup key — and only they can. The serialized
 // record is padded to a fixed size so record size does not reveal which OH is announced.
 //
-// T234: owner_proof lets a resolver that knows the oh_id verify record -> auth key -> oh_id:
+// T234, protocol 23 only so far: owner_proof lets a resolver that knows the oh_id verify record -> auth key -> oh_id:
 //   owner_proof = nonce(12) | AES-256-GCM(K, nonce, oh_auth_public_key(32) | expires_at_ms(8) |
 //                 owner_signature(64))       K = SHA-256("redpanda.oh.owner.proof.v1" | oh_id)
 // no associated data, the 16-byte tag at the end. owner_signature covers the oh_id, this node_id
