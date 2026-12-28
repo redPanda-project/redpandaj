@@ -4,14 +4,14 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.outbound.v1.MailItem;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Iterator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,9 +30,9 @@ public class OutboundMailboxStore {
   private final OutboundStore owner;
 
   /**
-   * Composite-key mailbox: key = {@link OhId#toHex()} + ":" + zero-padded-19-digit-seqId, value =
+   * The persisted items: key = {@link OhId#toHex()} + ":" + zero-padded-19-digit-seqId, value =
    * MailItem.toByteArray(). BTreeMap gives lexicographic sort enabling efficient prefix range
-   * queries per OH.
+   * queries per OH. Written by the writer of the store only, and read without the store lock.
    */
   private final NavigableMap<String, byte[]> mailboxItems;
 
@@ -44,17 +44,45 @@ public class OutboundMailboxStore {
    */
   private final Map<String, Long> seqCountersPersisted;
 
-  /**
-   * In-memory sequence counters: ohId_hex → next sequence id (1-based). Projection of {@link
-   * #seqCountersPersisted} and the surviving items, see {@link #rebuildProjections()}.
-   */
-  private final ConcurrentHashMap<String, AtomicLong> seqCounters = new ConcurrentHashMap<>();
+  /** One mailbox as it is in memory. Guarded by the store lock. */
+  private static final class Box {
+    /** The last assigned sequence id. */
+    long lastSeq;
 
-  /**
-   * In-memory byte usage per mailbox: ohId_hex → total stored bytes (serialized MailItem sizes).
-   * Projection of the stored items, see {@link #rebuildProjections()}.
-   */
-  private final ConcurrentHashMap<String, AtomicLong> byteCounters = new ConcurrentHashMap<>();
+    /** Up to this sequence id the items are committed. */
+    long durableSeq;
+
+    int count;
+    long bytes;
+
+    /** All items if {@code complete}; otherwise at least those not yet committed. */
+    final TreeMap<Long, byte[]> items = new TreeMap<>();
+
+    boolean complete = true;
+
+    /** Bytes of {@code items}. */
+    long held;
+
+    /** Changes not yet committed. While there are any, the file is behind. */
+    int unwritten;
+
+    /** Reads of the file running for this mailbox. */
+    int loads;
+
+    /** Removals so far: a read of the file that one overtook is repeated. */
+    long removals;
+  }
+
+  /** Every mailbox that has items or an assigned sequence id. */
+  private final Map<String, Box> boxes = new HashMap<>();
+
+  /** The mailboxes holding items in memory, the least recently used one first. */
+  private final LinkedHashMap<Box, Boolean> cached = new LinkedHashMap<>(16, 0.75f, true);
+
+  private long cachedBytes;
+
+  private int loads;
+  private final Object loadsDone = new Object();
 
   /**
    * Transient overflow flags: ohId_hex of OHs that had deposits rejected (mailbox full or byte
@@ -65,9 +93,9 @@ public class OutboundMailboxStore {
    * the client still learns that messages may be missing.
    *
    * <p>Deliberately not a projection of the stored state: it describes what happened since the last
-   * fetch, so it is neither persisted nor restored by {@link #rebuildProjections()} — including
-   * after a rollback, where a flag cleared by the failed transaction stays cleared (the client
-   * loses one "deposits were rejected" hint, nothing that is stored). For the same reason {@link
+   * fetch, so it is neither persisted nor restored by {@link #reload()} — including after a failed
+   * commit, where a flag cleared by the failed transaction stays cleared (the client loses one
+   * "deposits were rejected" hint, nothing that is stored). For the same reason {@link
    * #checkAndClearOverflow(OhId)} does not take the store lock: the set is thread-safe on its own
    * and is not part of the transactional state.
    */
@@ -93,7 +121,9 @@ public class OutboundMailboxStore {
     ADDED,
     REJECTED_ITEM_TOO_LARGE,
     REJECTED_MAILBOX_FULL,
-    REJECTED_BYTE_QUOTA
+    REJECTED_BYTE_QUOTA,
+    /** Too much is waiting to be written, or the store is closing. */
+    REJECTED_BUSY
   }
 
   private static final String SEQ_FMT = "%019d";
@@ -105,41 +135,39 @@ public class OutboundMailboxStore {
     this.owner = owner;
     this.mailboxItems = mailboxItems;
     this.seqCountersPersisted = seqCountersPersisted;
-    rebuildProjections();
+    reload();
   }
 
   /**
-   * (Re-)derives the in-memory counters from the persisted maps. Called on open and after a
-   * rollback — the two moments where the projections may not match the stored state.
+   * Reads the counters of all mailboxes from the file, on open and after a failed commit; the items
+   * follow when a mailbox is used.
    *
-   * <p>The sequence counter has two inputs: {@code max(persistedLastAssigned + 1,
-   * maxSurvivingItemSeq + 1)} (T40). A fully-acked mailbox has no surviving items, so only the
-   * persisted value keeps the sequence from restarting at 1 after a restart.
+   * <p>The sequence counter has two inputs: {@code max(persistedLastAssigned, maxSurvivingItemSeq)}
+   * (T40). A fully-acked mailbox has no surviving items, so only the persisted value keeps the
+   * sequence from restarting at 1 after a restart.
    */
-  void rebuildProjections() {
-    seqCounters.clear();
-    byteCounters.clear();
+  void reload() {
+    Map<String, Box> loaded = new HashMap<>();
     for (Map.Entry<String, byte[]> entry : mailboxItems.entrySet()) {
       String key = entry.getKey();
       int sep = key.lastIndexOf(':');
       if (sep > 0) {
-        String ohKey = key.substring(0, sep);
-        long seqId = Long.parseLong(key.substring(sep + 1));
-        seqCounters
-            .computeIfAbsent(ohKey, k -> new AtomicLong(1L))
-            .updateAndGet(current -> Math.max(current, seqId + 1));
-        byteCounters
-            .computeIfAbsent(ohKey, k -> new AtomicLong(0L))
-            .addAndGet(entry.getValue().length);
+        Box box = loaded.computeIfAbsent(key.substring(0, sep), k -> new Box());
+        box.lastSeq = Math.max(box.lastSeq, sequenceOf(key));
+        box.count++;
+        box.bytes += entry.getValue().length;
+        box.complete = false;
       }
     }
     for (Map.Entry<String, Long> entry : seqCountersPersisted.entrySet()) {
-      String ohKey = entry.getKey();
-      long lastAssigned = entry.getValue();
-      seqCounters
-          .computeIfAbsent(ohKey, k -> new AtomicLong(1L))
-          .updateAndGet(current -> Math.max(current, lastAssigned + 1));
+      Box box = loaded.computeIfAbsent(entry.getKey(), k -> new Box());
+      box.lastSeq = Math.max(box.lastSeq, entry.getValue());
     }
+    loaded.values().forEach(box -> box.durableSeq = box.lastSeq);
+    boxes.clear();
+    boxes.putAll(loaded);
+    cached.clear();
+    cachedBytes = 0;
   }
 
   private static String itemKey(String ohKey, long seqId) {
@@ -162,10 +190,6 @@ public class OutboundMailboxStore {
     return ohKey + ";";
   }
 
-  private long countItems(String ohKey) {
-    return mailboxItems.subMap(ohPrefix(ohKey), ohCeiling(ohKey)).size();
-  }
-
   /**
    * Adds a message to the mailbox for the given OH. Assigns a monotonically increasing sequence_id.
    *
@@ -179,35 +203,202 @@ public class OutboundMailboxStore {
     String ohKey = ohId.toHex();
     return owner.tx(
         () -> {
-          long seqId = seqCounters.computeIfAbsent(ohKey, k -> new AtomicLong(1L)).get();
+          Box box = boxes.get(ohKey);
+          long seqId = box == null ? 1L : box.lastSeq + 1;
           byte[] serialized = item.toBuilder().setSequenceId(seqId).build().toByteArray();
 
           if (serialized.length > MAX_ITEM_BYTES) {
             return AddResult.REJECTED_ITEM_TOO_LARGE;
           }
-          if (countItems(ohKey) >= MAX_ITEMS_PER_MAILBOX) {
+          if (box != null && box.count >= MAX_ITEMS_PER_MAILBOX) {
             overflowFlags.add(ohKey);
             return AddResult.REJECTED_MAILBOX_FULL;
           }
-          AtomicLong usedBytes = byteCounters.computeIfAbsent(ohKey, k -> new AtomicLong(0L));
-          if (usedBytes.get() + serialized.length > MAX_MAILBOX_BYTES) {
+          if ((box == null ? 0 : box.bytes) + serialized.length > MAX_MAILBOX_BYTES) {
             overflowFlags.add(ohKey);
             return AddResult.REJECTED_BYTE_QUOTA;
           }
-
-          nextSeqId(ohKey);
-          mailboxItems.put(itemKey(ohKey, seqId), serialized);
-          usedBytes.addAndGet(serialized.length);
-          // T40: persist the just-assigned sequence id so the counter survives a restart even after
-          // the item is later acked and deleted. Rides the same commit as the item write.
-          seqCountersPersisted.put(ohKey, seqId);
-          owner.markDirty();
+          if (owner.refusesWrites()) {
+            return AddResult.REJECTED_BUSY;
+          }
+          add(ohKey, seqId, serialized);
           return AddResult.ADDED;
         });
   }
 
-  private long nextSeqId(String ohKey) {
-    return seqCounters.computeIfAbsent(ohKey, k -> new AtomicLong(1L)).getAndIncrement();
+  /** Stores a new item; the persisted watermark (T40) rides the same commit. */
+  private void add(String ohKey, long seqId, byte[] serialized) {
+    Box before = boxes.get(ohKey);
+    Box box = before != null ? before : new Box();
+    boxes.put(ohKey, box);
+    long lastSeq = box.lastSeq;
+    box.lastSeq = seqId;
+    box.count++;
+    box.bytes += serialized.length;
+    box.unwritten++;
+    hold(box, seqId, serialized);
+    owner.change(
+        () -> {
+          release(box, seqId);
+          box.lastSeq = lastSeq;
+          box.count--;
+          box.bytes -= serialized.length;
+          box.unwritten--;
+          if (before == null) {
+            cached.remove(box);
+            boxes.remove(ohKey);
+          }
+        },
+        () -> {
+          mailboxItems.put(itemKey(ohKey, seqId), serialized);
+          seqCountersPersisted.put(ohKey, seqId);
+        },
+        () -> {
+          box.durableSeq = seqId;
+          written(ohKey, box);
+        },
+        serialized.length);
+  }
+
+  private void hold(Box box, long seqId, byte[] serialized) {
+    byte[] old = box.items.put(seqId, serialized);
+    int delta = serialized.length - (old == null ? 0 : old.length);
+    box.held += delta;
+    cachedBytes += delta;
+    cached.put(box, Boolean.TRUE);
+  }
+
+  private void release(Box box, long seqId) {
+    byte[] old = box.items.remove(seqId);
+    if (old != null) {
+      box.held -= old.length;
+      cachedBytes -= old.length;
+    }
+  }
+
+  /** Takes the items of a mailbox out of memory. */
+  private void drop(Box box) {
+    cachedBytes -= box.held;
+    box.held = 0;
+    box.items.clear();
+    box.complete = box.count == 0;
+    cached.remove(box);
+  }
+
+  /** A change of this mailbox is committed. */
+  private void written(String ohKey, Box box) {
+    box.unwritten--;
+    if (boxes.get(ohKey) != box) {
+      return;
+    }
+    if (box.unwritten == 0 && box.loads == 0) {
+      if (box.lastSeq == 0 && box.count == 0) {
+        drop(box);
+        boxes.remove(ohKey);
+      } else if (!box.complete) {
+        drop(box);
+      }
+    }
+    evict(null);
+  }
+
+  /** Drops the least recently used items until the cache fits, but never what is not written. */
+  private void evict(Box keep) {
+    long excess = cachedBytes - owner.cacheBytes();
+    if (excess <= 0) {
+      return;
+    }
+    List<Box> victims = new ArrayList<>();
+    for (Box box : cached.keySet()) {
+      if (box != keep && box.unwritten == 0 && box.loads == 0) {
+        victims.add(box);
+        excess -= box.held;
+        if (excess <= 0) {
+          break;
+        }
+      }
+    }
+    victims.forEach(this::drop);
+  }
+
+  /**
+   * Reads all items of a mailbox from the file and puts them into memory, unless the mailbox lost
+   * items meanwhile; the caller looks again. The read is made without the store lock (unless the
+   * caller holds it): it may wait for a running commit, but holds up nobody else.
+   */
+  private void load(String ohKey) {
+    synchronized (loadsDone) {
+      loads++;
+    }
+    try {
+      Box box = owner.read(() -> startLoad(ohKey));
+      if (box == null) {
+        return;
+      }
+      long removals = owner.read(() -> box.removals);
+      Map<Long, byte[]> stored = new HashMap<>();
+      boolean read = false;
+      try {
+        mailboxItems
+            .subMap(ohPrefix(ohKey), true, ohCeiling(ohKey), false)
+            .forEach((key, value) -> stored.put(sequenceOf(key), value));
+        read = true;
+      } catch (RuntimeException e) {
+        // a rollback after a failed commit can cut into the read; then the mailbox is a new one
+        if (owner.read(() -> boxes.get(ohKey) == box)) {
+          throw e;
+        }
+      } finally {
+        boolean complete = read;
+        owner.read(
+            () -> {
+              finishLoad(ohKey, box, removals, complete ? stored : null);
+              return null;
+            });
+      }
+    } finally {
+      synchronized (loadsDone) {
+        loads--;
+        loadsDone.notifyAll();
+      }
+    }
+  }
+
+  private Box startLoad(String ohKey) {
+    Box box = boxes.get(ohKey);
+    if (box == null || box.complete) {
+      return null;
+    }
+    box.loads++;
+    return box;
+  }
+
+  private void finishLoad(String ohKey, Box box, long removals, Map<Long, byte[]> stored) {
+    box.loads--;
+    if (boxes.get(ohKey) != box || box.complete) {
+      return;
+    }
+    if (stored != null && box.removals == removals) {
+      stored.forEach((seqId, value) -> hold(box, seqId, value));
+      box.complete = true;
+      evict(box);
+    } else if (box.unwritten == 0 && box.loads == 0) {
+      drop(box);
+    }
+  }
+
+  /** Waits for running reads of the file, so that it can be closed. */
+  void awaitLoads() {
+    synchronized (loadsDone) {
+      while (loads > 0) {
+        try {
+          loadsDone.wait();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
+    }
   }
 
   /**
@@ -231,27 +422,44 @@ public class OutboundMailboxStore {
    */
   List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence, int maxBytes) {
     String ohKey = ohId.toHex();
-    Map<String, byte[]> unreadable = new LinkedHashMap<>();
-    List<MailItem> items =
-        owner.read(() -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put));
+    Map<Long, byte[]> unreadable = new LinkedHashMap<>();
+    List<MailItem> items;
+    while (true) {
+      items =
+          owner.read(() -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put));
+      if (items != null) {
+        break;
+      }
+      load(ohKey);
+    }
     if (!unreadable.isEmpty()) {
-      removeUnreadable(ohKey, unreadable);
+      try {
+        removeUnreadable(ohKey, unreadable);
+      } catch (RuntimeException e) {
+        logger.error("Could not remove unreadable MailItems", e);
+      }
     }
     return items;
   }
 
+  /** The durable items asked for, or {@code null} if the mailbox has to be read first. */
   private List<MailItem> readMessages(
       String ohKey,
       int limit,
       long afterSequence,
       int maxBytes,
-      BiConsumer<String, byte[]> unreadable) {
-    String fromKey = itemKey(ohKey, afterSequence + 1);
-    NavigableMap<String, byte[]> sub = mailboxItems.subMap(fromKey, true, ohCeiling(ohKey), false);
-
+      BiConsumer<Long, byte[]> unreadable) {
+    Box box = boxes.get(ohKey);
+    if (box == null || afterSequence >= box.durableSeq) {
+      return new ArrayList<>();
+    }
+    if (!box.complete) {
+      return null;
+    }
     List<MailItem> result = new ArrayList<>();
     long read = 0;
-    for (Map.Entry<String, byte[]> entry : sub.entrySet()) {
+    for (Map.Entry<Long, byte[]> entry :
+        box.items.subMap(afterSequence, false, box.durableSeq, true).entrySet()) {
       if (result.size() >= limit || read > maxBytes) break;
       try {
         result.add(MailItem.parseFrom(entry.getValue()));
@@ -260,34 +468,88 @@ public class OutboundMailboxStore {
         unreadable.accept(entry.getKey(), entry.getValue());
       }
     }
+    if (box.held > 0) {
+      cached.get(box);
+    }
+    evict(null);
     return result;
   }
 
-  /** Removes these entries, those that still hold the bytes that were read. */
-  private void removeUnreadable(String ohKey, Map<String, byte[]> entries) {
-    owner.tx(
+  /**
+   * Removes these entries, those that still hold the bytes that were read. Does not wait for the
+   * disk; a failure to write is logged.
+   */
+  private void removeUnreadable(String ohKey, Map<Long, byte[]> entries) {
+    Runnable removal =
         () -> {
-          long freedBytes = 0;
-          List<String> removed = new ArrayList<>();
-          for (Map.Entry<String, byte[]> entry : entries.entrySet()) {
-            if (Arrays.equals(mailboxItems.get(entry.getKey()), entry.getValue())) {
-              mailboxItems.remove(entry.getKey());
-              freedBytes += entry.getValue().length;
+          List<Long> removed = new ArrayList<>();
+          for (Map.Entry<Long, byte[]> entry : entries.entrySet()) {
+            Box box = boxes.get(ohKey);
+            if (box != null && Arrays.equals(box.items.get(entry.getKey()), entry.getValue())) {
+              remove(ohKey, box, entry.getKey());
               removed.add(entry.getKey());
             }
           }
-          if (removed.isEmpty()) {
-            return;
+          if (!removed.isEmpty()) {
+            // the sequence ids only: the rest of the key names the mailbox
+            logger.error(
+                "Removed {} unreadable MailItem(s), sequence ids {} to {}",
+                removed.size(),
+                removed.get(0),
+                removed.get(removed.size() - 1));
           }
-          subtractBytes(ohKey, freedBytes);
-          owner.markDirty();
-          // the sequence ids only: the rest of the key names the mailbox
-          logger.error(
-              "Removed {} unreadable MailItem(s), sequence ids {} to {}",
-              removed.size(),
-              sequenceOf(removed.get(0)),
-              sequenceOf(removed.get(removed.size() - 1)));
-        });
+        };
+    withItems(
+        ohKey,
+        () ->
+            owner
+                .txLater(
+                    () -> {
+                      removal.run();
+                      return null;
+                    })
+                .durable()
+                .whenComplete(
+                    (done, failure) -> {
+                      if (failure != null) {
+                        logger.error("Could not remove unreadable MailItems", failure);
+                      }
+                    }));
+  }
+
+  /** Runs {@code action} under the store lock with the items of the mailbox in memory. */
+  private void withItems(String ohKey, Runnable action) {
+    while (!owner.read(
+        () -> {
+          Box box = boxes.get(ohKey);
+          if (box != null && !box.complete) {
+            return false;
+          }
+          action.run();
+          return true;
+        })) {
+      load(ohKey);
+    }
+  }
+
+  /** Removes one item held in memory. */
+  private void remove(String ohKey, Box box, long seqId) {
+    byte[] serialized = box.items.get(seqId);
+    release(box, seqId);
+    box.count--;
+    box.bytes = Math.max(0, box.bytes - serialized.length);
+    box.unwritten++;
+    box.removals++;
+    owner.change(
+        () -> {
+          hold(box, seqId, serialized);
+          box.count++;
+          box.bytes += serialized.length;
+          box.unwritten--;
+        },
+        () -> mailboxItems.remove(itemKey(ohKey, seqId)),
+        () -> written(ohKey, box),
+        0);
   }
 
   /** Legacy overload — fetches from start (afterSequence = 0). */
@@ -302,26 +564,28 @@ public class OutboundMailboxStore {
    */
   public void deleteUpTo(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
-    owner.tx(
+    Runnable delete =
         () -> {
-          String fromKey = ohPrefix(ohKey);
-          String toKey = itemKey(ohKey, sequenceId);
-          NavigableMap<String, byte[]> toDelete = mailboxItems.subMap(fromKey, true, toKey, true);
-          Iterator<Map.Entry<String, byte[]>> it = toDelete.entrySet().iterator();
-          long freedBytes = 0;
-          boolean changed = false;
-          while (it.hasNext()) {
-            freedBytes += it.next().getValue().length;
-            it.remove();
-            changed = true;
+          Box box = boxes.get(ohKey);
+          if (box != null) {
+            for (Long seqId : new ArrayList<>(box.items.headMap(sequenceId, true).keySet())) {
+              remove(ohKey, box, seqId);
+            }
           }
-          subtractBytes(ohKey, freedBytes);
-          if (changed) {
-            // Explicitly "an item was removed", not "freedBytes > 0": the removal must be committed
-            // even if the items happened to serialize to zero bytes.
-            owner.markDirty();
+        };
+    // The items have to be in memory first; the transaction itself only waits for the disk once
+    // the lock is free again.
+    while (!owner.tx(
+        () -> {
+          Box box = boxes.get(ohKey);
+          if (box != null && !box.complete) {
+            return false;
           }
-        });
+          delete.run();
+          return true;
+        })) {
+      load(ohKey);
+    }
   }
 
   /**
@@ -340,27 +604,37 @@ public class OutboundMailboxStore {
   void deleteAll(String ohIdHex) {
     owner.tx(
         () -> {
-          NavigableMap<String, byte[]> sub =
-              mailboxItems.subMap(ohPrefix(ohIdHex), true, ohCeiling(ohIdHex), false);
-          Iterator<String> it = sub.keySet().iterator();
-          boolean changed = false;
-          while (it.hasNext()) {
-            it.next();
-            it.remove();
-            changed = true;
-          }
           overflowFlags.remove(ohIdHex);
-          byteCounters.remove(ohIdHex);
           // T40: this is the handle-removal path — the whole mailbox is gone and the client is
           // forced through NOT_FOUND, which resets its cursor to 0 on re-register. Drop the
           // sequence counter so a re-registered mailbox starts fresh at 1. Only removed here.
-          seqCounters.remove(ohIdHex);
-          // Separate statement on purpose: inside the || the removal would be short-circuited away
-          // whenever items were deleted, leaving the persisted watermark behind.
-          boolean counterRemoved = seqCountersPersisted.remove(ohIdHex) != null;
-          if (changed || counterRemoved) {
-            owner.markDirty();
+          Box box = boxes.get(ohIdHex);
+          if (box == null || (box.lastSeq == 0 && box.count == 0)) {
+            return;
           }
+          // a new one, so that nothing still under way for the old one touches it
+          Box empty = new Box();
+          empty.unwritten = 1;
+          boolean wasCached = cached.remove(box) != null;
+          cachedBytes -= box.held;
+          boxes.put(ohIdHex, empty);
+          owner.change(
+              () -> {
+                boxes.put(ohIdHex, box);
+                cachedBytes += box.held;
+                if (wasCached) {
+                  cached.put(box, Boolean.TRUE);
+                }
+              },
+              () -> {
+                mailboxItems
+                    .subMap(ohPrefix(ohIdHex), true, ohCeiling(ohIdHex), false)
+                    .keySet()
+                    .clear();
+                seqCountersPersisted.remove(ohIdHex);
+              },
+              () -> written(ohIdHex, empty),
+              0);
         });
   }
 
@@ -373,30 +647,18 @@ public class OutboundMailboxStore {
     String ohKey = ohId.toHex();
     return owner.read(
         () -> {
-          AtomicLong counter = seqCounters.get(ohKey);
-          // seqCounters holds the next (1-based) id to assign, so last assigned = next - 1.
-          return counter == null ? 0L : counter.get() - 1;
+          Box box = boxes.get(ohKey);
+          return box == null ? 0L : box.lastSeq;
         });
   }
 
-  /** Reduces the in-memory byte counter for an OH, never going below zero. */
-  private void subtractBytes(String ohKey, long freedBytes) {
-    if (freedBytes <= 0) {
-      return;
-    }
-    AtomicLong counter = byteCounters.get(ohKey);
-    if (counter != null) {
-      counter.updateAndGet(current -> Math.max(0, current - freedBytes));
-    }
-  }
-
-  /** Bytes currently accounted for this OH — the in-memory projection, for tests. */
+  /** Bytes currently accounted for this OH, for tests. */
   long usedBytes(OhId ohId) {
     String ohKey = ohId.toHex();
     return owner.read(
         () -> {
-          AtomicLong counter = byteCounters.get(ohKey);
-          return counter == null ? 0L : counter.get();
+          Box box = boxes.get(ohKey);
+          return box == null ? 0L : box.bytes;
         });
   }
 

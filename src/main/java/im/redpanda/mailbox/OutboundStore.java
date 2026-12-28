@@ -6,12 +6,16 @@ import im.redpanda.ops.Log;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
-import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.mapdb.DB;
 import org.mapdb.DBMaker;
@@ -32,9 +36,17 @@ import org.slf4j.LoggerFactory;
  * only to re-align the two files after such a divergence.
  *
  * <p>Now there is <b>one</b> MapDB file holding all three maps, and every write goes through {@link
- * #tx} — one commit per logical operation, rollback on failure. {@link OutboundHandleStore} and
- * {@link OutboundMailboxStore} stay as the two read/write facades over that one database; they no
- * longer own a database, a file or a commit.
+ * #tx}. {@link OutboundHandleStore} and {@link OutboundMailboxStore} stay as the two read/write
+ * facades over that one database; they no longer own a database, a file or a commit.
+ *
+ * <h2>Slow disks</h2>
+ *
+ * <p>A commit can take seconds, and MapDB holds up every read of its maps meanwhile. So the state
+ * that is worked on is in memory: all handles, per mailbox the next sequence id, the number of
+ * items and their bytes, and the items of recently used mailboxes. An operation runs under the
+ * store lock and never touches the file there; its changes go to a {@link StoreWriter}, and it
+ * counts as done when they are committed, which the caller waits for outside the lock. A fetch
+ * hands out durable items only, so a sequence id a client has seen is never used a second time.
  *
  * <h2>Invariants</h2>
  *
@@ -44,12 +56,12 @@ import org.slf4j.LoggerFactory;
  *       #cleanupExpiredHandles}. There is no API to remove a handle alone.
  *   <li>The persisted sequence watermark ({@code seqCountersV1}) is removed together with the items
  *       of that mailbox (T40 semantics: a re-registered mailbox starts at 1 again).
- *   <li>Every counter that is <i>not</i> in the database — the per-mailbox next-sequence and used-
- *       bytes counters, and the number of handles (T211) — is a projection of the persisted maps,
- *       rebuilt on open and after a rollback (see {@link OutboundMailboxStore#rebuildProjections()}
- *       and {@link OutboundHandleStore#count()}). The source each handle is attributed to (T211,
- *       {@link OutboundHandleStore#createdBy}: its creator, or the first source that renews it
- *       while unattributed) is in memory only, empty on open, and after a rollback keeps only the
+ *   <li>The state in memory is the persisted maps plus the changes that are not yet written. It is
+ *       loaded on open and again after a failed commit (see {@link OutboundHandleStore#reload()}
+ *       and {@link OutboundMailboxStore#reload()}). A throwing transaction takes back its own
+ *       changes only. The source each handle is attributed to (T211, {@link
+ *       OutboundHandleStore#createdBy}: its creator, or the first source that renews it while
+ *       unattributed) is in memory only, empty on open, and after a failed commit keeps only the
  *       handles that still exist. The overflow flags are deliberately transient (they mean
  *       "deposits were rejected since the last fetch").
  * </ol>
@@ -64,7 +76,7 @@ import org.slf4j.LoggerFactory;
  * invariant 1 below.
  *
  * <p><b>In-memory mode</b> ({@link #inMemory()}, tests only) uses plain Java maps. It has the same
- * locking and the same projection rebuild, but no rollback — there is no database to roll back.
+ * locking and undo, but no writer thread: changes reach the maps at the end of the transaction.
  */
 public final class OutboundStore {
 
@@ -89,19 +101,29 @@ public final class OutboundStore {
   private final OutboundMailboxStore mailboxStore;
 
   /**
-   * Guards every read and write of the maps as well as the commit, so a commit can never publish
-   * another thread's half-applied operation. Reentrant: {@link #removeHandle} and {@link
+   * Guards the state in memory and the writer. Never held across an access to the file, except to
+   * recover from a failed commit. Reentrant: {@link #removeHandle} and {@link
    * #cleanupExpiredHandles} call facade methods that open a nested {@link #tx}.
    */
   private final ReentrantLock lock = new ReentrantLock();
 
-  /** Nesting depth of {@link #tx}: only the outermost transaction commits. */
-  private int txDepth;
+  /** Whether a transaction is running: only the outermost one hands its changes to the writer. */
+  private boolean inTx;
 
-  /** Set by {@link #markDirty()}: {@code false} means the transaction body wrote nothing. */
-  private boolean dirty;
+  private final List<StoreWriter.Change> txChanges = new ArrayList<>();
+  private final List<Runnable> txUndo = new ArrayList<>();
 
-  private OutboundStore(String dbPath) {
+  /** The state in memory could not be rebuilt after a failed commit and must not be used. */
+  private boolean stale;
+
+  private final StoreWriter writer;
+
+  /** Items are cached up to this many bytes; a test may set less. */
+  private final long cacheBytes;
+
+  private static final long CACHE_BYTES = 32L * 1024 * 1024;
+
+  private OutboundStore(String dbPath, Consumer<Runnable> commit, long cacheBytes) {
     DB opened = null;
     if (dbPath != null) {
       try {
@@ -133,10 +155,16 @@ public final class OutboundStore {
       // mixed state (open database, in-memory map) would silently drop writes of one map on
       // restart.
       handleMap = new ConcurrentHashMap<>();
-      itemMap = new TreeMap<>();
+      itemMap = new ConcurrentSkipListMap<>();
       seqWatermarkMap = new ConcurrentHashMap<>();
     }
     this.db = opened;
+    // in memory the maps are the cache
+    this.cacheBytes = opened == null ? 0 : cacheBytes;
+    DB database = opened;
+    this.writer =
+        new StoreWriter(
+            lock, database == null ? null : () -> commit.accept(database::commit), this::recover);
     this.handleStore = new OutboundHandleStore(this, handleMap);
     this.mailboxStore = new OutboundMailboxStore(this, itemMap, seqWatermarkMap);
   }
@@ -166,17 +194,27 @@ public final class OutboundStore {
   public static OutboundStore forContext(ServerContext context) {
     int port = context.getPort();
     logStaleLegacyStores(port);
-    return new OutboundStore("data/outbound_v2_" + port + DB_SUFFIX);
+    return new OutboundStore("data/outbound_v2_" + port + DB_SUFFIX, Runnable::run, CACHE_BYTES);
   }
 
   /** In-memory store without persistence — for tests. */
   public static OutboundStore inMemory() {
-    return new OutboundStore(null);
+    return new OutboundStore(null, Runnable::run, 0);
   }
 
   /** File-backed store at an explicit path — for restart/atomicity tests. */
   static OutboundStore fileBacked(String dbPath) {
-    return new OutboundStore(dbPath);
+    return fileBacked(dbPath, Runnable::run);
+  }
+
+  /** As {@link #fileBacked(String)}; {@code commit} is given every commit of the file to run. */
+  static OutboundStore fileBacked(String dbPath, Consumer<Runnable> commit) {
+    return fileBacked(dbPath, commit, CACHE_BYTES);
+  }
+
+  /** As {@link #fileBacked(String, Consumer)} with a smaller cache of items. */
+  static OutboundStore fileBacked(String dbPath, Consumer<Runnable> commit, long cacheBytes) {
+    return new OutboundStore(dbPath, commit, cacheBytes);
   }
 
   /** The handle registry facade (oh_id → {@link HandleRecord}). */
@@ -230,10 +268,14 @@ public final class OutboundStore {
         });
   }
 
-  /** Runs {@code body} under the store lock without committing (read-only access to the maps). */
+  /** The result of a transaction and when its changes are durable. */
+  record Committed<T>(T value, CompletableFuture<Void> durable) {}
+
+  /** Runs {@code body} under the store lock, for reading the state in memory. */
   <T> T read(Supplier<T> body) {
     lock.lock();
     try {
+      refreshIfStale();
       return body.get();
     } finally {
       lock.unlock();
@@ -252,45 +294,94 @@ public final class OutboundStore {
   }
 
   /**
-   * Runs {@code body} as one transaction: nested calls join the enclosing transaction, the
-   * outermost one commits once (only if something was written, see {@link #markDirty()}). On any
-   * throwable the database is rolled back and the in-memory projections are rebuilt from the
-   * rolled-back maps, so a half-executed operation leaves no inconsistent state behind.
+   * Runs {@code body} as one transaction and returns when its changes are durable. Nested calls
+   * join the enclosing transaction; only the outermost one waits, outside the store lock. A
+   * transaction that changed nothing neither writes nor waits.
    *
-   * <p>In-memory mode cannot roll the maps back; the projections are still rebuilt so they keep
-   * matching whatever the maps hold.
+   * <p>A throwing body has its own changes taken back and nothing written. If the commit fails,
+   * every operation that is not yet durable fails with its exception.
    */
   <T> T tx(Supplier<T> body) {
+    Committed<T> committed = txLater(body);
+    try {
+      committed.durable().join();
+    } catch (CompletionException e) {
+      if (e.getCause() instanceof RuntimeException cause) {
+        throw cause;
+      }
+      if (e.getCause() instanceof Error cause) {
+        throw cause;
+      }
+      throw e;
+    }
+    return committed.value();
+  }
+
+  /**
+   * As {@link #tx(Supplier)} without the wait: the changes are visible in memory on return. Code
+   * depending on the returned future may run on the writer thread and must not block there.
+   */
+  <T> Committed<T> txLater(Supplier<T> body) {
     lock.lock();
     try {
-      if (txDepth > 0) {
-        return body.get();
+      refreshIfStale();
+      if (inTx) {
+        return new Committed<>(body.get(), CompletableFuture.completedFuture(null));
       }
-      txDepth = 1;
+      inTx = true;
+      boolean done = false;
       try {
         T result = body.get();
-        if (dirty && db != null) {
-          db.commit();
-        }
-        return result;
-      } catch (Throwable t) {
-        rollback();
-        throw t;
+        CompletableFuture<Void> durable =
+            txChanges.isEmpty()
+                ? CompletableFuture.completedFuture(null)
+                : writer.submit(txChanges).copy();
+        done = true;
+        return new Committed<>(result, durable);
       } finally {
-        txDepth = 0;
-        dirty = false;
+        if (!done) {
+          for (int i = txUndo.size() - 1; i >= 0; i--) {
+            txUndo.get(i).run();
+          }
+        }
+        txChanges.clear();
+        txUndo.clear();
+        inTx = false;
       }
     } finally {
       lock.unlock();
     }
   }
 
-  /** Marks the running transaction as having written something, so the outermost call commits. */
-  void markDirty() {
-    dirty = true;
+  /**
+   * Records one change of the running transaction, which the caller has made in memory.
+   *
+   * @param undo takes it back in memory, should the transaction throw
+   * @param write puts it into the file maps, on the writer thread
+   * @param durable runs under the store lock once it is committed
+   */
+  void change(Runnable undo, Runnable write, Runnable durable, int bytes) {
+    txUndo.add(undo);
+    txChanges.add(new StoreWriter.Change(write, durable, bytes));
   }
 
-  private void rollback() {
+  /** Whether new deposits and registrations are refused, see {@link StoreWriter#refuses()}. */
+  boolean refusesWrites() {
+    return writer.refuses();
+  }
+
+  /** Whether the running thread holds the store lock. */
+  boolean holdsLock() {
+    return lock.isHeldByCurrentThread();
+  }
+
+  long cacheBytes() {
+    return cacheBytes;
+  }
+
+  /** After a failed commit: rolls the file back and rebuilds the state in memory from it. */
+  private void recover() {
+    stale = true;
     if (db != null && !db.isClosed()) {
       try {
         db.rollback();
@@ -299,12 +390,36 @@ public final class OutboundStore {
         logger.error("Rollback of the outbound store failed", t);
       }
     }
-    mailboxStore.rebuildProjections();
-    handleStore.recount();
+    refreshIfStale();
   }
 
-  /** Closes the database. Waits for a running transaction so no commit is cut in half. */
+  private void refreshIfStale() {
+    if (stale) {
+      mailboxStore.reload();
+      handleStore.reload();
+      stale = false;
+    }
+  }
+
+  /** Accepts nothing more, writes what is pending and closes the database. */
   public void close() {
+    close(Long.MAX_VALUE);
+  }
+
+  /**
+   * As {@link #close()}, waiting until {@code deadlineNanos} ({@link System#nanoTime()}) at most.
+   * After that the database is left open for the writer, and the end of the process cuts it off.
+   */
+  public void closeBy(long deadlineNanos) {
+    close(Math.max(0, deadlineNanos - System.nanoTime()));
+  }
+
+  private void close(long maxNanos) {
+    if (!writer.close(maxNanos)) {
+      logger.warn("outbound store not closed: the disk is still writing");
+      return;
+    }
+    mailboxStore.awaitLoads();
     lock.lock();
     try {
       closeQuietly(db);
