@@ -8,10 +8,12 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Job;
 import im.redpanda.ops.JobRegistry;
+import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.RequestPeerListJob;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -118,21 +120,40 @@ class ServerContextOwnNodeIdTest {
     List<Job> jobs = startNetworkJobs(ServerContext.buildDefaultServerContext());
 
     assertThat(jobs)
+        // the scheduler among them may already have started measurements
+        .filteredOn(job -> !(job instanceof PeerPerformanceTestGarlicMessageJob))
         .extracting(job -> job.getClass().getSimpleName())
         .containsExactlyInAnyOrder(
             "PeerPerformanceTestSchedulerJob", "RequestPeerListJob", "NodeStoreMaintainJob");
   }
 
-  /** Starts the network jobs, ends them again and returns them. */
+  /**
+   * Starts the network jobs, ends them again and returns what was running. A measurement ends by
+   * itself; it cannot be ended before it has chosen its path.
+   */
   @SuppressWarnings("unchecked")
   private static List<Job> startNetworkJobs(ServerContext serverContext) throws Exception {
     Server.startNetworkJobs(serverContext);
 
-    var running = JobRegistry.class.getDeclaredField("runningJobs");
-    running.setAccessible(true);
-    List<Job> jobs =
-        List.copyOf(((Map<Integer, Job>) running.get(serverContext.getJobRegistry())).values());
-    jobs.forEach(Job::done);
+    JobRegistry registry = serverContext.getJobRegistry();
+    // the scheduler's thread adds jobs to the map at the same time
+    var lock = (ReentrantLock) field(registry, "lock");
+    List<Job> jobs;
+    lock.lock();
+    try {
+      jobs = List.copyOf(((Map<Integer, Job>) field(registry, "runningJobs")).values());
+    } finally {
+      lock.unlock();
+    }
+    jobs.stream()
+        .filter(job -> !(job instanceof PeerPerformanceTestGarlicMessageJob))
+        .forEach(Job::done);
     return jobs;
+  }
+
+  private static Object field(JobRegistry registry, String name) throws Exception {
+    var field = JobRegistry.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(registry);
   }
 }
