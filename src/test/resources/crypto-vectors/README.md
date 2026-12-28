@@ -1235,7 +1235,9 @@ Java does not write it; a new copy needs the new hash here and in `CrossLanguage
 
 ### `onion-v24.json`
 
-Top level: `formatVersion`, `derivation`, `now` (Unix seconds, the clock of the `returnPaths`
+**The file holds private keys for tests only** (also said in its `note`).
+
+Top level: `formatVersion`, `note`, `derivation`, `now` (Unix seconds, the clock of the `returnPaths`
 cases) and `suites`, one entry per suite. Integers are big-endian on the wire.
 
 | `suite` | `name` | Key agreement | AEAD (key / nonce / tag) | KDF | `cellSize` |
@@ -1243,8 +1245,8 @@ cases) and `suites`, one entry per suite. Integers are big-endian on the wire.
 | `0201` | `O-C1` | X25519 | AES-256-GCM (32 / 12 / 16) | HKDF-SHA-256 | 2048 |
 | `0202` | `O-C2` | X25519 | ChaCha20-Poly1305 (32 / 12 / 16) | HKDF-SHA-512 | 2048 |
 
-Each entry has `suite`, `name`, `cellSize`, `nodes`, `message`, `flows`, `negativePackets` and
-`returnPaths`.
+Each entry has `suite`, `name`, `cellSize`, `nodes`, `message`, `unusableHopKey`, `flows`,
+`negativePackets` and `returnPaths`.
 
 #### Inputs
 
@@ -1259,6 +1261,9 @@ Each entry has `suite`, `name`, `cellSize`, `nodes`, `message`, `flows`, `negati
 | `message.payload` | `<s>/payload` | 0 | 64 |
 | `message.answer` | `<s>/answer` | 0 | 12 |
 | `message.recordKey` | `<s>/recordKey` | 0 | 20 |
+| `message.sessionTag` | `<s>/sessionTag` | 0 | 16 |
+| `message.channelSecret` | `<s>/channelSecret` | 0 | 32 |
+| content of the record in `message.recordStore` | `<s>/recordContent` | 0 | 1024 |
 | `ephemeralPrivateKey` | `<s>/<f>/ephemeralKey` | position in `packets` | 32 |
 | `nonce` | `<s>/<f>/nonce` | position in `packets` | 12 |
 | `packetId` | `<s>/<f>/packetId` | position in `packets` | 4, read as a signed 32-bit integer |
@@ -1271,7 +1276,16 @@ value here, not the fingerprint of a key.
 `message` holds `ohId` (mailbox the message goes to), `ackOhId` and `ackSessionTag` (mailbox and tag
 of the answer), `expiresAt` (`now + 3600`), `payload`, `answer` (stands for the payload of an
 answer; arbitrary bytes, not a `RoutingAck` message), `recordKey` (the key looked up) and
-`returnPath` (the block below over the hops `B`, `A`, `S`).
+`returnPath` (the block below over the hops `B`, `A`, `S`), `sessionTag`, `channelSecret` and
+`recordStore`.
+
+`recordStore` is a serialized `KademliaStore` protobuf message holding a channel rendezvous record:
+field 2 `timestamp` (varint, `now * 1000`), field 3 `public_key` (64), field 4 `content` (1024),
+field 5 `signature` (64), in this order; `job_id` is absent. The record key pair comes from
+`channelSecret` as for every channel record, `public_key` starts with its Ed25519 verification key,
+and `signature` is the Ed25519 signature over `SHA-256(u64 timestamp | content)`.
+
+`unusableHopKey` is an all-zero hop key: a sender must not seal a layer to it (see below).
 
 #### Flows
 
@@ -1280,6 +1294,9 @@ answer; arbitrary bytes, not a `RoutingAck` message), `recordKey` (the key looke
 | `deliverAcked` | `A`, `B`, `C` | `04 \| ohId \| 00 (no session tag) \| returnPath \| u32 length \| payload` |
 | `answer` | `B`, `A`, `S` | `03 \| ackOhId \| ackSessionTag \| u32 length \| answer` |
 | `recordLookup` | `A`, `B`, `C` | `06 \| recordKey \| returnPath` |
+| `deliver` | `A`, `B`, `C` | `02 \| ohId \| u32 length \| payload` |
+| `deliverAckedTagged` | `A`, `B`, `C` | `04 \| ohId \| 10 (tag length) \| sessionTag \| returnPath \| u32 length \| payload` |
+| `recordStore` | `A`, `B`, `C` | `05 \| u32 length \| recordStore` |
 
 Each flow has `name` and `packets`. `packets[i]` is the packet as it reaches the hop `hop`, with
 `packetId`, `ephemeralPrivateKey`, `ephemeralPublicKey`, `nonce`, `plaintext` (of the layer this hop
@@ -1301,7 +1318,10 @@ packet     = 03 | suite_id | u32 packetId | id of the hop | body | padding
 ```
 
 The plaintext of the last hop is the innermost one above; that of each hop before it is
-`01 | id of the next hop | body of the next hop`. A relay that opens such a layer sends on
+`01 | id of the next hop | body of the next hop`.
+
+An X25519 shared secret of all zeros is refused, when sealing as well as when opening: the layer is
+not built, or the packet is dropped, whatever its ciphertext says. A relay that opens such a layer sends on
 `03 | suite_id | packetId | next id | body | padding` with a `packetId` and padding of its own; in
 this file these are those of `packets[i + 1]`. `packetId` and padding are not authenticated.
 
@@ -1329,14 +1349,18 @@ policy is not part of these cases.
 | `wrong_version` | `three_hops` with version `01` | `unreadable`: version |
 | `unknown_suite` | `three_hops` with suite `02fe` | `unreadable`: suite not shipped |
 | `truncated`, `one_byte_more` | `three_hops`, one byte less or one `00` more | `unreadable`: not exactly one block |
-| `hop_count_5`, `hop_count_128`, `hop_count_255` | `three_hops` with that count | `unreadable`: at most 4 hops; the count is unsigned |
+| `hop_count_5`, `hop_count_128`, `hop_count_255` | that count and as many complete hops (all `S`) | `unreadable`: at most 4 hops |
+| `hop_count_128_without_hops` | `no_hops` with count `80` | `unreadable`: the count is unsigned, not a negative number of hops |
 
 #### `negativePackets`
 
 Each case changes `flows[0].packets[0].packet` (the packet for `A`): write `replace` at `offset`,
 extending the packet if needed, then cut to `length` bytes. It has `name`, `offset`, `replace`,
-`length` and `expect`: `malformed` (not a packet of this format), `unknown_suite`, or `open_fails`
-(the packet parses, but its layer does not authenticate with the key of `A`).
+`length` and `expect`: `malformed` (not a packet of this format), `unknown_suite`, `open_fails`
+(the packet parses, but its layer does not authenticate with the key of `A`) or `degenerate_key`
+(the packet parses and its ciphertext authenticates under the key derived from a zero secret; only
+the check of the shared secret refuses it). The length of the ciphertext is at least 17 (tag and one
+byte) and at most `cellSize - 75`; it is read as unsigned, or a negative value is refused.
 
 | `name` | Change | `expect` | Reason |
 | --- | --- | --- | --- |
@@ -1348,6 +1372,9 @@ extending the packet if needed, then cut to `length` bytes. It has `name`, `offs
 | `ephemeral_public_key` | one bit of byte 39 | `open_fails` | another shared secret and salt |
 | `ciphertext_length_one_less` | length field (byte 71) minus 1 | `open_fails` | the tag no longer matches |
 | `ciphertext_length_beyond_the_cell` | length field = `cellSize - 75 + 1` | `malformed` | does not fit into the cell |
+| `ciphertext_length_below_the_minimum` | length field = 16 | `malformed` | a layer has at least one byte |
+| `ciphertext_length_ffffffff` | length field = `ffffffff` | `malformed` | does not fit into the cell |
+| `all_zero_ephemeral_key` | from byte 39: 32 zero bytes, length, and the plaintext of `A` sealed under the key of a zero secret (salt = the zero key) | `degenerate_key` | all-zero shared secret |
 | `ciphertext` | one bit of byte 75 | `open_fails` | authentication |
 | `tag` | one bit of the last byte of the ciphertext | `open_fails` | authentication |
 | `truncated`, `one_byte_more` | `cellSize - 1` or `cellSize + 1` bytes | `malformed` | a packet is exactly one cell |

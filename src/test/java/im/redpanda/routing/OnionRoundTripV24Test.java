@@ -45,12 +45,14 @@ import java.lang.reflect.RecordComponent;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.locks.Lock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -85,6 +87,10 @@ class OnionRoundTripV24Test {
 
   static List<SuiteId> suites() {
     return List.of(TestPolicies.O_C1, TestPolicies.O_C2, FAKE);
+  }
+
+  static List<SuiteId> suitesWithCellsForARecord() {
+    return List.of(TestPolicies.O_C1, TestPolicies.O_C2);
   }
 
   @BeforeAll
@@ -137,8 +143,9 @@ class OnionRoundTripV24Test {
             });
   }
 
+  // the record with its frame does not fit the small cells of the test suite
   @ParameterizedTest
-  @MethodSource("suites")
+  @MethodSource("suitesWithCellsForARecord")
   void aRecordLookupIsAnswered(SuiteId id) throws Exception {
     net = new Net(id);
     OhId ackOhId = net.s.registerOh();
@@ -148,29 +155,40 @@ class OnionRoundTripV24Test {
     KadContent record =
         ChannelDht.buildRecordContent(secret, new byte[ChannelDht.RECORD_SIZE_BYTES], now);
     assertThat(net.c.context.getKadStoreManager().put(record)).isTrue();
-    byte[] back = net.returnPath(ackOhId).serialize();
-    byte[] lookup =
-        ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + back.length)
-            .put(FlaschenpostV2.CMD_RECORD_LOOKUP)
-            .put(ChannelDht.rendezvousKademliaId(secret, now).getBytes())
-            .put(back)
-            .array();
 
-    net.s.send(ReverseGarlicV24.wrap(net.suite, net.way.hops(), lookup));
+    net.lookup(ChannelDht.rendezvousKademliaId(secret, now), ackOhId);
     net.pump();
 
-    // the record with its frame does not fit the small cells of the test suite
-    if (id.equals(FAKE)) {
-      assertThat(net.s.items(ackOhId)).isEmpty();
-    } else {
-      assertThat(net.s.items(ackOhId))
-          .singleElement()
-          .satisfies(
-              item -> {
-                assertThat(item.getPayload().byteAt(0)).isEqualTo(RecordLookupJob.RESPONSE_FOUND);
-                assertThat(item.getSessionTag().toByteArray()).isEqualTo(net.tag);
-              });
+    assertAnswer(ackOhId, RecordLookupJob.RESPONSE_FOUND);
+  }
+
+  @ParameterizedTest
+  @MethodSource("suites")
+  void aLookupOfAnUnknownRecordIsAnsweredAsNotFound(SuiteId id) throws Exception {
+    net = new Net(id);
+    OhId ackOhId = net.s.registerOh();
+    byte[] key = new byte[KademliaId.ID_LENGTH_BYTES];
+    RANDOM.nextBytes(key);
+
+    net.lookup(new KademliaId(key), ackOhId);
+
+    // the last node searches after a random delay, and answers from a job thread
+    long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+    while (net.s.items(ackOhId).isEmpty() && System.nanoTime() < deadline) {
+      net.pump();
+      Thread.sleep(20);
     }
+    assertAnswer(ackOhId, RecordLookupJob.RESPONSE_NOT_FOUND);
+  }
+
+  private void assertAnswer(OhId ackOhId, byte status) {
+    assertThat(net.s.items(ackOhId))
+        .singleElement()
+        .satisfies(
+            item -> {
+              assertThat(item.getPayload().byteAt(0)).isEqualTo(status);
+              assertThat(item.getSessionTag().toByteArray()).isEqualTo(net.tag);
+            });
   }
 
   @Test
@@ -265,6 +283,18 @@ class OnionRoundTripV24Test {
     ReturnPathV24 returnPath(OhId ackOhId) {
       return OnionOriginV24.returnPath(s.context.getSuiteRegistry(), back(suite), ackOhId, tag)
           .orElseThrow();
+    }
+
+    /** Sends a lookup of {@code key} that is answered into {@code ackOhId}. */
+    void lookup(KademliaId key, OhId ackOhId) throws GeneralSecurityException {
+      byte[] back = returnPath(ackOhId).serialize();
+      byte[] lookup =
+          ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + back.length)
+              .put(FlaschenpostV2.CMD_RECORD_LOOKUP)
+              .put(key.getBytes())
+              .put(back)
+              .array();
+      s.send(ReverseGarlicV24.wrap(suite, way.hops(), lookup));
     }
 
     byte[] ackedPacket(OhId ohId, OhId ackOhId) {
@@ -376,6 +406,16 @@ class OnionRoundTripV24Test {
   }
 
   private static List<byte[]> drain(Peer peer) {
+    Lock lock = PeerTestSupport.writeBufferLock(peer);
+    lock.lock();
+    try {
+      return drainLocked(peer);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static List<byte[]> drainLocked(Peer peer) {
     ByteBuffer out = PeerTestSupport.writeBuffer(peer);
     out.flip();
     List<byte[]> packets = new ArrayList<>();

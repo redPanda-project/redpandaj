@@ -9,6 +9,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.protobuf.ByteString;
 import im.redpanda.crypto.AeadAuthenticationException;
 import im.redpanda.crypto.DiffieHellman;
 import im.redpanda.crypto.Kdf;
@@ -18,10 +19,13 @@ import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.crypto.suite.TestSuites;
+import im.redpanda.dht.ChannelDht;
+import im.redpanda.dht.KadContent;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.mailbox.ReturnPathV24;
+import im.redpanda.proto.KademliaStore;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -29,8 +33,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import org.bouncycastle.crypto.digests.SHAKEDigest;
@@ -141,10 +147,40 @@ class OnionVectorsV24Test {
               NOW);
       byte[] sent =
           OnionOriginV24.deliverAcked(way, ohId, new byte[0], back, payload).orElseThrow();
-      var parsed = (OnionPacketV24.Readable) OnionPacketV24.parse(SUITES, sent);
 
-      assertThat(parsed.packet().decryptLayer(privateKey(suite, c)))
-          .isEqualTo(innermost(root, "deliverAcked"));
+      assertThat(opened(suite, c, sent)).isEqualTo(innermost(root, "deliverAcked"));
+      byte[] sessionTag = hex(message, "sessionTag");
+      assertThat(opened(suite, c, OnionOriginV24.deliver(way, ohId, payload).orElseThrow()))
+          .isEqualTo(innermost(root, "deliver"));
+      assertThat(
+              opened(
+                  suite,
+                  c,
+                  OnionOriginV24.deliverAcked(way, ohId, sessionTag, back, payload).orElseThrow()))
+          .isEqualTo(innermost(root, "deliverAckedTagged"));
+
+      // lookup and store have no builder in the node: read them as its handlers do
+      ByteBuffer lookup = ByteBuffer.wrap(innermost(root, "recordLookup"));
+      assertThat(lookup.get()).isEqualTo(FlaschenpostV2.CMD_RECORD_LOOKUP);
+      assertThat(KademliaId.fromBuffer(lookup).getBytes()).isEqualTo(hex(message, "recordKey"));
+      assertThat(ReturnPathV24.parse(SUITES, lookup).serialize())
+          .isEqualTo(hex(message, "returnPath"));
+      assertThat(lookup.hasRemaining()).isFalse();
+      ByteBuffer store = ByteBuffer.wrap(innermost(root, "recordStore"));
+      assertThat(store.get()).isEqualTo(FlaschenpostV2.CMD_RECORD_STORE);
+      byte[] proto = new byte[store.getInt()];
+      store.get(proto);
+      assertThat(store.hasRemaining()).isFalse();
+      KademliaStore parsedStore = KademliaStore.parseFrom(proto);
+      KadContent record =
+          new KadContent(
+              parsedStore.getTimestamp(),
+              parsedStore.getPublicKey().toByteArray(),
+              parsedStore.getContent().toByteArray(),
+              parsedStore.getSignature().toByteArray());
+      assertThat(ChannelDht.validateRecord(record, NOW * 1000))
+          .isEqualTo(ChannelDht.RecordValidation.VALID);
+
       assertThat(
               ReverseGarlic.deliverTaggedLayer(
                   back.ackOhId(), back.ackSessionTag(), hex(message, "answer")))
@@ -181,9 +217,28 @@ class OnionVectorsV24Test {
                       () -> ((OnionPacketV24.Readable) parsed).packet().decryptLayer(key))
                   .as(name)
                   .isInstanceOf(AeadAuthenticationException.class);
+          case "degenerate_key" ->
+              assertThatThrownBy(
+                      () -> ((OnionPacketV24.Readable) parsed).packet().decryptLayer(key))
+                  .as(name)
+                  .isExactlyInstanceOf(InvalidKeyException.class);
           default -> throw new AssertionError("unknown expectation in " + name);
         }
       }
+    }
+  }
+
+  @Test
+  void theUnusableHopKeyIsNotSealedTo() throws Exception {
+    for (JsonElement element : file().getAsJsonArray("suites")) {
+      JsonObject root = element.getAsJsonObject();
+      OnionSuite suite = suite(root.get("suite").getAsString());
+      DiffieHellman keyAgreement = suite.keyAgreement();
+      var key = keyAgreement.publicKey(hex(root, "unusableHopKey"));
+      KademliaId hop = new KademliaId(hex(node(root, "A"), "id"));
+
+      assertThatThrownBy(() -> OnionPacketV24.encryptLayer(suite, key, hop, new byte[] {1}))
+          .isInstanceOf(InvalidKeyException.class);
     }
   }
 
@@ -202,11 +257,18 @@ class OnionVectorsV24Test {
     }
   }
 
+  private static byte[] opened(OnionSuite suite, JsonObject hop, byte[] packet)
+      throws GeneralSecurityException {
+    var parsed = (OnionPacketV24.Readable) OnionPacketV24.parse(SUITES, packet);
+    return parsed.packet().decryptLayer(privateKey(suite, hop));
+  }
+
   // ---------------------------------------------------------------- generator
 
   private static String generate() throws GeneralSecurityException {
     JsonObject file = new JsonObject();
     file.addProperty("formatVersion", 1);
+    file.addProperty("note", "Test keys only, made for this file. Never use them elsewhere.");
     file.addProperty("derivation", "SHAKE256(ASCII(\"" + PREFIX + "<field>/<index>\"), <length>)");
     file.addProperty("now", NOW);
     JsonArray suites = new JsonArray();
@@ -256,7 +318,24 @@ class OnionVectorsV24Test {
     put(message, "answer", answer);
     put(message, "recordKey", key);
     put(message, "returnPath", back);
+    byte[] sessionTag = derive(label + "/sessionTag", 0, FlaschenpostV2.SESSION_TAG_LEN);
+    put(message, "sessionTag", sessionTag);
+    byte[] secret = derive(label + "/channelSecret", 0, 32);
+    KadContent record =
+        ChannelDht.buildRecordContent(
+            secret, derive(label + "/recordContent", 0, ChannelDht.RECORD_SIZE_BYTES), NOW * 1000);
+    byte[] store =
+        KademliaStore.newBuilder()
+            .setTimestamp(record.getTimestamp())
+            .setPublicKey(ByteString.copyFrom(record.getPubkey()))
+            .setContent(ByteString.copyFrom(record.getContent()))
+            .setSignature(ByteString.copyFrom(record.getSignature()))
+            .build()
+            .toByteArray();
+    put(message, "channelSecret", secret);
+    put(message, "recordStore", store);
     root.add("message", message);
+    put(root, "unusableHopKey", new byte[keyAgreement.publicKeyLength()]);
 
     byte[] acked =
         concat(
@@ -279,9 +358,24 @@ class OnionVectorsV24Test {
     flows.add(flow(suite, nodes, "deliverAcked", acked, "A", "B", "C"));
     flows.add(flow(suite, nodes, "answer", tagged, "B", "A", "S"));
     flows.add(flow(suite, nodes, "recordLookup", lookup, "A", "B", "C"));
+    byte[] deliver =
+        concat(new byte[] {FlaschenpostV2.CMD_DELIVER}, ohId, u32(payload.length), payload);
+    flows.add(flow(suite, nodes, "deliver", deliver, "A", "B", "C"));
+    byte[] ackedTagged =
+        concat(
+            new byte[] {FlaschenpostV2.CMD_DELIVER_ACKED},
+            ohId,
+            new byte[] {(byte) sessionTag.length},
+            sessionTag,
+            back,
+            u32(payload.length),
+            payload);
+    flows.add(flow(suite, nodes, "deliverAckedTagged", ackedTagged, "A", "B", "C"));
+    byte[] stored = concat(new byte[] {FlaschenpostV2.CMD_RECORD_STORE}, u32(store.length), store);
+    flows.add(flow(suite, nodes, "recordStore", stored, "A", "B", "C"));
     root.add("flows", flows);
 
-    root.add("negativePackets", negativePackets(suite, flows));
+    root.add("negativePackets", negativePackets(suite, nodes, flows));
     root.add("returnPaths", returnPaths(suite, nodes, ackOhId, tag));
     return root;
   }
@@ -304,15 +398,12 @@ class OnionVectorsV24Test {
       byte[] nonce = derive(field + "nonce", i, suite.aead().nonceLength());
       byte[] suiteId = HEX.parseHex(hexId(suite));
       byte[] header = concat(new byte[] {0x03}, suiteId);
-      Kdf kdf = suite.kdf();
       byte[] shared =
           keyAgreement.agree(ephemeral.privateKey(), keyAgreement.publicKey(hex(hop, "publicKey")));
-      byte[] layerKey =
-          kdf.expand(
-              kdf.extract(ephemeralPub, shared),
-              concat("rp-onion-v24".getBytes(StandardCharsets.US_ASCII), suiteId),
-              suite.aead().keyLength());
-      byte[] ciphertext = suite.aead().seal(layerKey, nonce, plaintext, concat(header, hopId));
+      byte[] ciphertext =
+          suite
+              .aead()
+              .seal(layerKey(suite, ephemeralPub, shared), nonce, plaintext, concat(header, hopId));
       byte[] body = concat(nonce, ephemeralPub, u32(ciphertext.length), ciphertext);
       int packetId = ByteBuffer.wrap(derive(field + "packetId", i, 4)).getInt();
       byte[] used = concat(header, u32(packetId), hopId, body);
@@ -340,12 +431,20 @@ class OnionVectorsV24Test {
     return flow;
   }
 
+  private static byte[] layerKey(OnionSuite suite, byte[] ephemeralPub, byte[] shared) {
+    Kdf kdf = suite.kdf();
+    return kdf.expand(
+        kdf.extract(ephemeralPub, shared),
+        concat("rp-onion-v24".getBytes(StandardCharsets.US_ASCII), HEX.parseHex(hexId(suite))),
+        suite.aead().keyLength());
+  }
+
   /** Changes of the first packet of the first flow. */
-  private static JsonArray negativePackets(OnionSuite suite, JsonArray flows) {
-    byte[] packet =
-        hex(
-            flows.get(0).getAsJsonObject().getAsJsonArray("packets").get(0).getAsJsonObject(),
-            "packet");
+  private static JsonArray negativePackets(OnionSuite suite, JsonObject nodes, JsonArray flows)
+      throws GeneralSecurityException {
+    JsonObject first =
+        flows.get(0).getAsJsonObject().getAsJsonArray("packets").get(0).getAsJsonObject();
+    byte[] packet = hex(first, "packet");
     int nonce = 1 + 2 + 4 + KademliaId.ID_LENGTH_BYTES;
     int ephemeral = nonce + suite.aead().nonceLength();
     int length = ephemeral + suite.keyAgreement().publicKeyLength();
@@ -374,6 +473,32 @@ class OnionVectorsV24Test {
             HEX.formatHex(u32(suite.cellSize() - ciphertext + 1)),
             suite.cellSize(),
             "malformed"));
+    cases.add(
+        change(
+            "ciphertext_length_below_the_minimum",
+            length,
+            HEX.formatHex(u32(suite.aead().tagLength())),
+            suite.cellSize(),
+            "malformed"));
+    cases.add(change("ciphertext_length_ffffffff", length, "ffffffff", 2048, "malformed"));
+    // sealed as the key derivation would have it for a shared secret of zeros
+    byte[] zeroKey = new byte[suite.keyAgreement().publicKeyLength()];
+    byte[] suiteId = HEX.parseHex(hexId(suite));
+    byte[] sealed =
+        suite
+            .aead()
+            .seal(
+                layerKey(suite, zeroKey, new byte[suite.keyAgreement().sharedSecretLength()]),
+                hex(first, "nonce"),
+                hex(first, "plaintext"),
+                concat(new byte[] {0x03}, suiteId, hex(nodes.getAsJsonObject("A"), "id")));
+    cases.add(
+        change(
+            "all_zero_ephemeral_key",
+            ephemeral,
+            HEX.formatHex(concat(zeroKey, u32(sealed.length), sealed)),
+            suite.cellSize(),
+            "degenerate_key"));
     cases.add(flip("ciphertext", packet, ciphertext, "open_fails"));
     cases.add(flip("tag", packet, ciphertext + ciphertextLength - 1, "open_fails"));
     cases.add(change("truncated", 0, "", suite.cellSize() - 1, "malformed"));
@@ -442,11 +567,18 @@ class OnionVectorsV24Test {
     add(cases, "truncated", Arrays.copyOf(good, good.length - 1), "unreadable");
     add(cases, "one_byte_more", Arrays.copyOf(good, good.length + 1), "unreadable");
     int countAt = 1 + 2 + 8 + KademliaId.ID_LENGTH_BYTES + FlaschenpostV2.SESSION_TAG_LEN;
+    // as many complete hops as the count says, so that only the limit refuses them
     for (int count : new int[] {5, 0x80, 0xFF}) {
-      byte[] block = good.clone();
-      block[countAt] = (byte) count;
-      add(cases, "hop_count_" + count, block, "unreadable");
+      String[] hops = Collections.nCopies(count, "S").toArray(String[]::new);
+      add(
+          cases,
+          "hop_count_" + count,
+          block(suite, nodes, NOW + 3600, ackOhId, tag, hops),
+          "unreadable");
     }
+    byte[] none = block(suite, nodes, NOW + 3600, ackOhId, tag);
+    none[countAt] = (byte) 0x80;
+    add(cases, "hop_count_128_without_hops", none, "unreadable");
     return cases;
   }
 
