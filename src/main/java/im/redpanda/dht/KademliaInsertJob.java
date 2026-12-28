@@ -1,7 +1,5 @@
 package im.redpanda.dht;
 
-import static com.google.protobuf.ByteString.copyFrom;
-
 import im.redpanda.core.*;
 import im.redpanda.ops.Job;
 import im.redpanda.proto.KademliaStore;
@@ -23,19 +21,26 @@ public class KademliaInsertJob extends Job {
   private static final int SUCCESS = 1;
   private static final int TOO_LARGE = 3;
 
-  private final KadContent kadContent;
+  private final StoredRecord kadContent;
 
   // ConcurrentSkipListMap: ack() is called from network threads while work()
   // iterates this map on a job thread (Sentry REDPANDAJ-2E1)
   private ConcurrentNavigableMap<Peer, Integer> peers = null;
 
-  public KademliaInsertJob(ServerContext serverContext, KadContent kadContent) {
+  public KademliaInsertJob(ServerContext serverContext, StoredRecord kadContent) {
     super(serverContext);
     this.kadContent = kadContent;
   }
 
   @Override
   public void init() {
+
+    if (serverContext.isProtocol24() != (kadContent.signerId() != null)) {
+      logger.debug(
+          "a DHT record of the other protocol is not spread, target: {}", kadContent.getId());
+      done();
+      return;
+    }
 
     PeerList peerList = serverContext.getPeerList();
 
@@ -83,6 +88,10 @@ public class KademliaInsertJob extends Job {
 
   @Override
   public void work() {
+    // init() returned early
+    if (peers == null) {
+      return;
+    }
 
     if (serverContext.isProtocol24()) {
       addNewLinks();
@@ -117,16 +126,10 @@ public class KademliaInsertJob extends Job {
 
       if (p.isConnected() && p.isIntegrated()) {
 
-        var storeMsg =
-            KademliaStore.newBuilder()
-                .setJobId(getJobId())
-                .setTimestamp(kadContent.getTimestamp())
-                .setPublicKey(copyFrom(kadContent.getPubkey()))
-                .setContent(copyFrom(kadContent.getContent()))
-                .setSignature(copyFrom(kadContent.getSignature()))
-                .build();
+        var storeMsg = KademliaStore.newBuilder().setJobId(getJobId());
+        kadContent.writeTo(storeMsg);
 
-        byte[] body = storeMsg.toByteArray();
+        byte[] body = storeMsg.build().toByteArray();
         if (!p.fitsFrame(Command.KADEMLIA_STORE, body.length)) {
           // debug: one record meets this at every peer
           logger.debug(

@@ -1,11 +1,10 @@
 package im.redpanda.dht;
 
-import static com.google.protobuf.ByteString.copyFrom;
-
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.proto.DhtRecord;
 import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
@@ -30,6 +29,8 @@ public class KademliaCommandHandler {
 
   private static final Logger logger = LogManager.getLogger();
 
+  private static final int SIGNER_ID_LENGTH = 32;
+
   private final ServerContext serverContext;
 
   public KademliaCommandHandler(ServerContext serverContext) {
@@ -53,17 +54,21 @@ public class KademliaCommandHandler {
     KademliaGet getMsg = KademliaGet.parseFrom(payload);
     int jobId = getMsg.getJobId();
     var searchedId = new KademliaId(getMsg.getSearchedId().getKeyBytes().toByteArray());
-    var kadContent = serverContext.getKadStoreManager().get(searchedId);
+    byte[] signerId = null;
+    if (serverContext.isProtocol24()) {
+      signerId = getMsg.getSignerId().toByteArray();
+      if (signerId.length != SIGNER_ID_LENGTH) {
+        logger.debug("KADEMLIA_GET without a signer id from {}, ignored", peer);
+        return;
+      }
+    }
+    var store = serverContext.getKadStoreManager();
+    StoredRecord kadContent =
+        signerId == null ? store.get(searchedId) : store.get(searchedId, signerId);
     if (kadContent != null) {
-      var answerMsg =
-          KademliaGetAnswer.newBuilder()
-              .setAckId(jobId)
-              .setTimestamp(kadContent.getTimestamp())
-              .setPublicKey(copyFrom(kadContent.getPubkey()))
-              .setContent(copyFrom(kadContent.getContent()))
-              .setSignature(copyFrom(kadContent.getSignature()))
-              .build();
-      byte[] answer = answerMsg.toByteArray();
+      var builder = KademliaGetAnswer.newBuilder().setAckId(jobId);
+      kadContent.writeTo(builder);
+      byte[] answer = builder.build().toByteArray();
       if (!peer.fitsFrame(Command.KADEMLIA_GET_ANSWER, answer.length)) {
         // debug: whoever asks decides how often this is reached
         logger.debug(
@@ -76,37 +81,55 @@ public class KademliaCommandHandler {
             peer);
       }
     } else {
-      new KademliaSearchJobAnswerPeer(serverContext, searchedId, peer, jobId).start();
+      new KademliaSearchJobAnswerPeer(serverContext, searchedId, signerId, peer, jobId).start();
     }
   }
 
   public void handleKademliaStore(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
     KademliaStore storeMsg = KademliaStore.parseFrom(payload);
     int jobId = storeMsg.getJobId();
-    var kadContent =
-        new KadContent(
-            storeMsg.getTimestamp(),
-            storeMsg.getPublicKey().toByteArray(),
-            storeMsg.getContent().toByteArray(),
-            storeMsg.getSignature().toByteArray());
-    if (kadContent.verify()) {
-      serverContext.getKadStoreManager().put(kadContent);
-      if (jobId != 0) {
-        var ackMsg = JobAck.newBuilder().setJobId(jobId).build();
-        if (!peer.enqueueFrame(Command.JOB_ACK, ackMsg.toByteArray())) {
-          logger.debug(
-              "could not queue JOB_ACK for {}: peer disconnected or its write buffer is full",
-              peer);
-        }
-      }
+    StoredRecord kadContent;
+    if (serverContext.isProtocol24()) {
+      kadContent = readRecord(peer, storeMsg.getRecord());
     } else {
-      logger.error("Kademlia content verification failed!");
+      var content =
+          new KadContent(
+              storeMsg.getTimestamp(),
+              storeMsg.getPublicKey().toByteArray(),
+              storeMsg.getContent().toByteArray(),
+              storeMsg.getSignature().toByteArray());
+      kadContent = content.verify() ? content : null;
+      if (kadContent == null) {
+        logger.error("Kademlia content verification failed!");
+      }
+    }
+    if (kadContent == null) {
+      return;
+    }
+    serverContext.getKadStoreManager().put(kadContent);
+    if (jobId != 0) {
+      var ackMsg = JobAck.newBuilder().setJobId(jobId).build();
+      if (!peer.enqueueFrame(Command.JOB_ACK, ackMsg.toByteArray())) {
+        logger.debug(
+            "could not queue JOB_ACK for {}: peer disconnected or its write buffer is full", peer);
+      }
     }
   }
 
   public void handleKademliaGetAnswer(Peer peer, byte[] payload)
       throws InvalidProtocolBufferException {
     KademliaGetAnswer answerMsg = KademliaGetAnswer.parseFrom(payload);
+    if (serverContext.isProtocol24()) {
+      // nothing is verified for an answer no search waits for
+      if (serverContext.getJobRegistry().get(answerMsg.getAckId())
+          instanceof KademliaSearchJob job) {
+        DhtRecordV24 found = readRecord(peer, answerMsg.getRecord());
+        if (found != null) {
+          job.answeredWith(found, peer);
+        }
+      }
+      return;
+    }
     var kadContent =
         new KadContent(
             answerMsg.getTimestamp(),
@@ -121,5 +144,16 @@ public class KademliaCommandHandler {
     } else {
       logger.error("Kademlia content verification failed!");
     }
+  }
+
+  /** The record of protocol 24 of a message, {@code null} if it is not a valid one. */
+  private DhtRecordV24 readRecord(Peer peer, DhtRecord record) {
+    var registry = serverContext.getSuiteRegistry();
+    DhtRecordV24 read = registry == null ? null : DhtRecordV24.read(registry, record).orElse(null);
+    if (read == null) {
+      // debug: whoever sends decides how often this is reached
+      logger.debug("DHT record from {} rejected", peer);
+    }
+    return read;
   }
 }

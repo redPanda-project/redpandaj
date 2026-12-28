@@ -3,10 +3,11 @@ package im.redpanda.dht;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.Base58;
+import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.ops.JobScheduler;
 import im.redpanda.ops.Log;
+import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -23,7 +24,7 @@ public class KadStoreManager {
    * used to zero this threshold out by accident.
    *
    * <p>T67 retention decision: expiry at {@code MAX_KEEP_TIME} is enforced on every node regardless
-   * of store size — by the periodic sweep in {@link #put(KadContent)} and lazily in {@link
+   * of store size — by the periodic sweep in {@link #put(StoredRecord)} and lazily in {@link
    * #get(KademliaId)} — so a node never serves or re-spreads a record that {@code put()} would
    * reject as too old. Only the distance-based shortening stays gated on this size.
    */
@@ -35,6 +36,11 @@ public class KadStoreManager {
    */
   private static final long MAX_KEEP_TIME = 1000L * 60L * 60L * 24L * 14L;
 
+  /** Store limits of protocol 24: so many signers at one location, so much content in all. */
+  static final int MAX_SIGNERS_PER_LOCATION = 8;
+
+  static final int MAX_SIZE_V24 = 1024 * 1024 * 32;
+
   /** The time between the starts of two insert jobs of {@link #maintain()} on protocol 24. */
   private static final long MAINTAIN_SPACING_MS = 2;
 
@@ -44,7 +50,10 @@ public class KadStoreManager {
    * ServerContext}s in one JVM shared one custodian store — a scope leak, given that {@code
    * ServerContext} has owned a {@code KadStoreManager} per node since it was introduced.
    */
-  private final Map<KademliaId, KadContent> entries = new HashMap<>();
+  private final Map<StoredRecord.Key, StoredRecord> entries = new HashMap<>();
+
+  /** Records per location, protocol 24 only. */
+  private final Map<KademliaId, Integer> signersAt = new HashMap<>();
 
   private final ReentrantLock lock = new ReentrantLock();
   private long lastCleanup = 0;
@@ -56,14 +65,20 @@ public class KadStoreManager {
   }
 
   /**
-   * basic put operation into our DHT Storage, if entry exists with same KadId, only the one with
-   * the highest timestamp is kept. If timestamp is too far in the future, the content is ignored!
+   * basic put operation into our DHT Storage, if entry exists with same KadId (on protocol 24: same
+   * KadId and signer), only the one with the highest timestamp is kept. If timestamp is too far in
+   * the future, the content is ignored! So is a record of the protocol the node does not run, and
+   * on protocol 24 a record of a new pair that is above a store limit.
    *
    * @param content
    */
-  public boolean put(KadContent content) {
+  public boolean put(StoredRecord content) {
 
-    KademliaId id = content.getId();
+    if (serverContext.isProtocol24() != (content.signerId() != null)) {
+      Log.put("DHT record of the other protocol ignored", 50);
+      return false;
+    }
+    StoredRecord.Key key = content.key();
 
     long currTime = System.currentTimeMillis();
 
@@ -79,13 +94,17 @@ public class KadStoreManager {
 
     lock.lock();
     try {
-      KadContent foundContent = entries.get(id);
+      StoredRecord foundContent = entries.get(key);
 
-      if (foundContent == null || content.getTimestamp() > foundContent.getTimestamp()) {
-        entries.put(id, content);
+      if (foundContent == null
+          ? hasRoomFor(content)
+          : content.getTimestamp() > foundContent.getTimestamp()) {
+        entries.put(key, content);
         size += content.getContent().length;
         if (foundContent != null) {
           size -= foundContent.getContent().length;
+        } else if (content.signerId() != null) {
+          signersAt.merge(content.getId(), 1, Integer::sum);
         }
         saved = true;
       }
@@ -106,9 +125,9 @@ public class KadStoreManager {
         // without an own id, as before the identity is loaded, only the hard expiry applies
         KademliaId own = serverContext.getOwnNodeId();
         if (size > MIN_SIZE && own != null) {
-          ArrayList<KademliaId> kademliaIds = new ArrayList<>();
-
-          for (KadContent c : entries.values()) {
+          Iterator<StoredRecord> iterator = entries.values().iterator();
+          while (iterator.hasNext()) {
+            StoredRecord c = iterator.next();
 
             int distance = own.getDistance(c.getId());
 
@@ -120,14 +139,9 @@ public class KadStoreManager {
             keepTime = Math.min(keepTime, MAX_KEEP_TIME); // max time
 
             if (c.getTimestamp() < currTime - keepTime) {
-              kademliaIds.add(c.getId());
-              // entries.remove(c.getId());
-              size -= c.getContent().length;
+              iterator.remove();
+              forget(c);
             }
-          }
-
-          for (KademliaId kadId : kademliaIds) {
-            entries.remove(kadId);
           }
         }
       }
@@ -140,21 +154,30 @@ public class KadStoreManager {
   }
 
   /**
-   * Returns the stored content for the given id, or {@code null} if there is none or it is older
-   * than {@link #MAX_KEEP_TIME}. Entries past that age are expired lazily here because the eviction
-   * sweep only runs from {@link #put(KadContent)} — a node that receives no puts must still never
-   * serve a record that {@code put()} would reject as too old (T67).
+   * Returns the stored content of protocol 23 for the given id, or {@code null} if there is none or
+   * it is older than {@link #MAX_KEEP_TIME}. Entries past that age are expired lazily here because
+   * the eviction sweep only runs from {@link #put(StoredRecord)} — a node that receives no puts
+   * must still never serve a record that {@code put()} would reject as too old (T67).
    */
   public KadContent get(KademliaId id) {
+    return (KadContent) find(StoredRecord.Key.of(id, null));
+  }
+
+  /** Like {@link #get(KademliaId)} for the record of protocol 24 of this signer. */
+  public StoredRecord get(KademliaId location, byte[] signerId) {
+    return find(StoredRecord.Key.of(location, signerId));
+  }
+
+  private StoredRecord find(StoredRecord.Key key) {
     lock.lock();
     try {
-      KadContent content = entries.get(id);
+      StoredRecord content = entries.get(key);
       if (content == null) {
         return null;
       }
       if (content.getTimestamp() < System.currentTimeMillis() - MAX_KEEP_TIME) {
-        entries.remove(id);
-        size -= content.getContent().length;
+        entries.remove(key);
+        forget(content);
         return null;
       }
       return content;
@@ -163,22 +186,38 @@ public class KadStoreManager {
     }
   }
 
+  /** Whether a record of a new pair may be added. Callers must hold {@link #lock}. */
+  private boolean hasRoomFor(StoredRecord content) {
+    return content.signerId() == null
+        || signersAt.getOrDefault(content.getId(), 0) < MAX_SIGNERS_PER_LOCATION
+            && size + content.getContent().length <= MAX_SIZE_V24;
+  }
+
+  /** The accounting for a removed entry. Callers must hold {@link #lock}. */
+  private void forget(StoredRecord content) {
+    size -= content.getContent().length;
+    if (content.signerId() != null) {
+      signersAt.computeIfPresent(content.getId(), (id, count) -> count > 1 ? count - 1 : null);
+    }
+  }
+
   public void printStatus() {
     lock.lock();
     int totalBytes = 0;
     try {
-      for (KademliaId id : entries.keySet()) {
+      for (StoredRecord record : entries.values()) {
 
-        Duration duration =
-            Duration.ofMillis(System.currentTimeMillis() - entries.get(id).getTimestamp());
+        Duration duration = Duration.ofMillis(System.currentTimeMillis() - record.getTimestamp());
+        ByteBuffer hashed = ByteBuffer.allocate(8 + record.getContent().length);
+        hashed.putLong(record.getTimestamp()).put(record.getContent());
         System.out.println(
             "id: "
-                + id.toString()
+                + record.getId().toString()
                 + " "
                 + formatDuration(duration)
                 + " "
-                + Base58.encode(entries.get(id).createHash().getBytes()));
-        totalBytes += entries.get(id).getContent().length;
+                + Base58.encode(Sha256Hash.create(hashed.array()).getBytes()));
+        totalBytes += record.getContent().length;
       }
     } finally {
       lock.unlock();
@@ -193,7 +232,7 @@ public class KadStoreManager {
       // old (T67) — maintain() may be the only caller on a node that receives no puts
       expireEntriesOlderThan(System.currentTimeMillis() - MAX_KEEP_TIME);
       long delay = 0;
-      for (KadContent kc : entries.values()) {
+      for (StoredRecord kc : entries.values()) {
         KademliaInsertJob job = new KademliaInsertJob(serverContext, kc);
         if (serverContext.isProtocol24()) {
           // one after the other: the jobs all write to the same few nodes
@@ -213,12 +252,12 @@ public class KadStoreManager {
    * Callers must hold {@link #lock}.
    */
   private void expireEntriesOlderThan(long cutoff) {
-    Iterator<KadContent> iterator = entries.values().iterator();
+    Iterator<StoredRecord> iterator = entries.values().iterator();
     while (iterator.hasNext()) {
-      KadContent c = iterator.next();
+      StoredRecord c = iterator.next();
       if (c.getTimestamp() < cutoff) {
-        size -= c.getContent().length;
         iterator.remove();
+        forget(c);
       }
     }
   }
