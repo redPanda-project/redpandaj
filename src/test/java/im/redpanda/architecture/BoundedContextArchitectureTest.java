@@ -1708,7 +1708,8 @@ class BoundedContextArchitectureTest {
    * wire through {@code OnionSuite.writeId} and get the suite of an id through {@code
    * SuiteRegistry.readOnion}, so none of them names an id type.
    */
-  private static final Set<String> SUITE_ID_CODECS = Set.of("im.redpanda.routing.OnionPacketV24");
+  private static final Set<String> SUITE_ID_CODECS =
+      Set.of("im.redpanda.mailbox.ReturnPathV24", "im.redpanda.routing.OnionPacketV24");
 
   /**
    * The bytes {@code writeId} puts into a buffer name the suite, so only {@link #SUITE_ID_CODECS}
@@ -4686,6 +4687,9 @@ class BoundedContextArchitectureTest {
               // the suite-tagged onion codec of protocol 24 (SUITE_ID_CODECS)
               members(OnionSuite.class, "writeId(ByteBuffer)"),
               members(SuiteRegistry.class, "readOnion(ByteBuffer)"),
+              // the return path of protocol 24 expires, and its suite is checked against the policy
+              members(SuiteRegistry.class, "maxReturnPathLifetimeSeconds()"),
+              members(PolicyView.class, "accepts(Suite)"),
               members(SignatureScheme.class, "signer()", "verifier()"),
               members(
                   Aead.class,
@@ -5285,6 +5289,8 @@ class BoundedContextArchitectureTest {
               "im.redpanda.transport.v24.TranscriptV24.hash(Kdf)",
               "im.redpanda.transport.v24.TranscriptV24.retry(Kdf)",
               "im.redpanda.mailbox.OutboundAuth.<init>(Verifier)",
+              "im.redpanda.mailbox.ReturnPathV24.<init>(OnionSuite, long, OhId, byte[], List)",
+              "im.redpanda.mailbox.ReturnPathV24.suite()",
               "im.redpanda.routing.FlaschenpostV2.bodyHeaderLength(OnionSuite)",
               "im.redpanda.routing.FlaschenpostV2.buildPacket(OnionSuite, int, KademliaId, byte[])",
               "im.redpanda.routing.FlaschenpostV2.encryptLayer(OnionSuite, PublicKey, KademliaId,"
