@@ -6,6 +6,7 @@ import im.redpanda.updater.PolicyToolFiles.Failure;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -81,6 +82,17 @@ final class OperatorInput {
               + ROOT_FORMAT
               + " file of version "
               + VERSION);
+    }
+  }
+
+  /** The {@code signedBaseline} of a root file, which only a client that connects needs. */
+  static byte[] baseline(String option, String file) throws Failure {
+    byte[] content = PolicyToolFiles.read(option, file);
+    try {
+      JsonObject json = PolicyToolFiles.document(content, ROOT_FORMAT, VERSION);
+      return Base64.getDecoder().decode(PolicyToolFiles.text(json.get("signedBaseline")));
+    } catch (IOException | RuntimeException e) {
+      throw new Failure("the file given with " + option + " has no readable signedBaseline");
     }
   }
 

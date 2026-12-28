@@ -105,6 +105,8 @@ class UpdateHardeningTest {
     // hold is simply switched off for the whole class. NOT restored per test - see cleanup().
     UpdateTransfer.downloadHoldMillis = 0L;
     originalTaskPool = UpdateTransfer.updateTaskPool;
+    // The restart runs on the installing thread instead of two seconds later.
+    UpdateTransfer.restartDelayMillis = 0L;
   }
 
   @AfterEach
@@ -131,6 +133,7 @@ class UpdateHardeningTest {
   @AfterAll
   static void restoreProductionDownloadHold() {
     UpdateTransfer.downloadHoldMillis = 60_000L;
+    UpdateTransfer.restartDelayMillis = 2_000L;
   }
 
   /** A syntactically valid (fixed 64-byte Ed25519) but cryptographically fake signature. */
@@ -874,9 +877,9 @@ class UpdateHardeningTest {
     toHash.put(data);
     byte[] sig = testKey.sign(toHash.array());
 
-    // The install runs on a thread pool, so "nothing happened" needs a window, not an instant
-    // assertion - without that window this test stays green even with the floor removed.
     CountDownLatch restarted = new CountDownLatch(1);
+    // inline: what the handler queues has run when parseCommand returns
+    runUpdateTasksOnTheCallingThread();
     UpdateTransfer.restartAction = restarted::countDown;
 
     int consumed =
@@ -886,8 +889,7 @@ class UpdateHardeningTest {
             newPeer(8811));
 
     assertEquals(1 + 8 + 4 + sig.length + data.length, consumed);
-    assertFalse(
-        restarted.await(5, TimeUnit.SECONDS), "a rollback must not trigger the restart/install");
+    assertEquals(1, restarted.getCount(), "a rollback must not trigger the restart/install");
     assertFalse(updateFile.exists(), "a rollback must not be installed");
     assertEquals(-1L, ctx.getLocalSettings().getUpdateTimestamp());
   }
@@ -934,6 +936,8 @@ class UpdateHardeningTest {
     byte[] sig = testKey.sign(toHash.array());
 
     CountDownLatch restarted = new CountDownLatch(1);
+    // inline: what the handler queues has run when parseCommand returns
+    runUpdateTasksOnTheCallingThread();
     UpdateTransfer.restartAction = restarted::countDown;
 
     int consumed =
@@ -943,8 +947,9 @@ class UpdateHardeningTest {
             newPeer(8822));
 
     assertEquals(1 + 8 + 4 + sig.length + data.length, consumed);
-    assertFalse(
-        restarted.await(5, TimeUnit.SECONDS),
+    assertEquals(
+        1,
+        restarted.getCount(),
         "re-installing the release we are already running is the extra restart of TD160");
     assertFalse(updateFile.exists(), "nothing may be installed");
     assertEquals(-1L, ctx.getLocalSettings().getUpdateTimestamp());
@@ -1109,6 +1114,8 @@ class UpdateHardeningTest {
     byte[] sig = testKey.sign(toHash.array());
 
     CountDownLatch restarted = new CountDownLatch(1);
+    // inline: what the handler queues has run when parseCommand returns
+    runUpdateTasksOnTheCallingThread();
     UpdateTransfer.restartAction = restarted::countDown;
 
     proc.parseCommand(
@@ -1116,8 +1123,7 @@ class UpdateHardeningTest {
         buildUpdateAnswerContent(othersTs, sig, data),
         newPeer(8816));
 
-    assertFalse(
-        restarted.await(5, TimeUnit.SECONDS), "a rollback must not trigger the restart/install");
+    assertEquals(1, restarted.getCount(), "a rollback must not trigger the restart/install");
     assertFalse(updateFile.exists(), "a rollback must not be installed");
     assertEquals(staleRecord, ctx.getLocalSettings().getUpdateTimestamp());
   }

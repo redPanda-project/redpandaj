@@ -62,6 +62,7 @@ final class LinkTestNodes implements AutoCloseable {
 
   final TestSpeakers speakers = new TestSpeakers();
   private final AtomicLong offset = new AtomicLong();
+  private volatile Long frozenAt;
   private final List<Node> nodes = new ArrayList<>();
   private Thread selectorThread;
 
@@ -150,7 +151,7 @@ final class LinkTestNodes implements AutoCloseable {
                     context,
                     handler,
                     new LinksV24.Config(2, 4, 2, 256 * 1024, 0, 1_000, 65_000, settings.pingBurst),
-                    () -> System.nanoTime() + offset.get())
+                    LinkTestNodes.this::nanoTime)
                 : LinksV24.of(context, handler);
         handler.setLinksV24(links);
       } else if (protocol24) {
@@ -194,7 +195,7 @@ final class LinkTestNodes implements AutoCloseable {
                     settings.pingBurst),
                 () -> {
                   settings.onClock.run();
-                  return System.nanoTime() + offset.get();
+                  return LinkTestNodes.this.nanoTime();
                 });
         handler.setLinksV24(links);
       } else {
@@ -312,6 +313,19 @@ final class LinkTestNodes implements AutoCloseable {
 
   Thread selectorThread() {
     return selectorThread;
+  }
+
+  private long nanoTime() {
+    Long frozen = frozenAt;
+    return (frozen != null ? frozen : System.nanoTime()) + offset.get();
+  }
+
+  /**
+   * Stops the clock of all links: from now on only {@link #advance} moves it, so that rates and
+   * deadlines do not depend on how fast the machine is. {@link #await} keeps to real time.
+   */
+  void freezeClock() {
+    frozenAt = System.nanoTime();
   }
 
   /** Moves the clock of all links forward. */

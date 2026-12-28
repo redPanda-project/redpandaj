@@ -229,7 +229,8 @@ class UpdateV2ConcurrencyTest {
       assertThat(settingsFile).hasBinaryContent(settings);
       assertThat(node.jar).hasBinaryContent(UpdateV2Rig.OLD_JAR);
       assertThat(UpdateTransfer.updateDownloadLock.isLocked()).isFalse();
-      assertThat(rig.restart.await(3, TimeUnit.SECONDS)).isFalse();
+      // the install thread has ended, and a restart would have run on it
+      assertThat(rig.restart.getCount()).isEqualTo(1);
 
       Files.delete(obstacle.resolve("child"));
       Files.delete(obstacle);

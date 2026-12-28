@@ -81,6 +81,7 @@ import im.redpanda.crypto.identity.IdentityLibraryFixture;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.crypto.identity.IdentityState;
 import im.redpanda.crypto.identity.OwnIdentity;
+import im.redpanda.crypto.identity.SigSetPolicy;
 import im.redpanda.crypto.identity.StoreException;
 import im.redpanda.crypto.identity.VerifiedBundle;
 import im.redpanda.crypto.policy.AppliedPolicy;
@@ -114,6 +115,8 @@ import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.Finished;
 import im.redpanda.crypto.proto.Identity;
 import im.redpanda.crypto.proto.KeyBundle;
+import im.redpanda.crypto.proto.KeyBundleAnswer;
+import im.redpanda.crypto.proto.KeyBundleRequest;
 import im.redpanda.crypto.proto.PolicyAnnounce;
 import im.redpanda.crypto.proto.PolicyAnswer;
 import im.redpanda.crypto.proto.PolicyOffer;
@@ -128,6 +131,7 @@ import im.redpanda.crypto.provider.bc.AdapterRegistrarRandomFixture;
 import im.redpanda.crypto.provider.bc.AdapterWeakRandomFixture;
 import im.redpanda.crypto.provider.bc.BcAlgorithmProvider;
 import im.redpanda.crypto.provider.bc.BcProviderRegistration;
+import im.redpanda.crypto.suite.BundleFetchLimits;
 import im.redpanda.crypto.suite.CryptoRegistry;
 import im.redpanda.crypto.suite.CryptoRegistry$DollarFixture;
 import im.redpanda.crypto.suite.E2eSuite;
@@ -2373,6 +2377,13 @@ class BoundedContextArchitectureTest {
                   if (owner.equals(RootProfile.class.getName()) && access.getName().equals("of")) {
                     return !origin.equals("im.redpanda.core.PolicyRootFile")
                         && !origin.equals(PolicySigning.class.getName());
+                  }
+                  // a view that judges no signature set is for the operator's tool alone
+                  if ((owner.equals(SigSetPolicy.class.getName()) && access.getName().equals("any"))
+                      || (owner.equals(PolicySigning.class.getName())
+                          && access.getName().equals("view"))) {
+                    return !access.getOriginOwner().getPackageName().equals("im.redpanda.updater")
+                        && !resideInAPackage(CRYPTO_CORE).test(access.getOriginOwner());
                   }
                   return constructor
                       && owner.equals(TrustedRoot.class.getName())
@@ -4803,6 +4814,46 @@ class BoundedContextArchitectureTest {
               members(PolicyAnnounce.Builder.class, "setEpoch(long)", "build()"),
               members(PolicyAnswer.class, "newBuilder()", "toByteArray()", "getSignedPolicy()"),
               members(PolicyAnswer.Builder.class, "setSignedPolicy(ByteString)", "build()"),
+              // T223: key bundles are asked for and handed out over links, and a peer list names
+              // the seq of the bundle held
+              members(
+                  BundleVerifier.class,
+                  "peek(Fingerprint)",
+                  "knownSeq(Fingerprint)",
+                  "verify(byte[], Fingerprint)"),
+              members(BundleException.Reason.class, "ANCHOR_SIGNATURE"),
+              members(VerifiedBundle.class, "content()"),
+              members(BundleContent.class, "seq()"),
+              members(BundleFetchLimits.class, "STANDARD", "bundlesPerConnectionAndDay()"),
+              members(
+                  CryptoProtoCodec.class,
+                  "parseKeyBundleRequest(byte[])",
+                  "parseKeyBundleAnswer(byte[])"),
+              members(
+                  KeyBundleRequest.class,
+                  "newBuilder()",
+                  "getDefaultInstance()",
+                  "toByteArray()",
+                  "getFingerprint()"),
+              members(KeyBundleRequest.Builder.class, "setFingerprint(ByteString)", "build()"),
+              members(
+                  KeyBundleAnswer.class,
+                  "newBuilder()",
+                  "getDefaultInstance()",
+                  "toByteArray()",
+                  "getFingerprint()",
+                  "getSignedKeyBundle()"),
+              members(
+                  KeyBundleAnswer.Builder.class,
+                  "setFingerprint(ByteString)",
+                  "setSignedKeyBundle(ByteString)",
+                  "build()"),
+              // T223: the operator's tool hands a policy to a node as a light client that has it as
+              // its own, and judges no signature set of that node
+              members(PolicySigning.class, "view(SuiteRegistry, PublicRoot, byte[])"),
+              members(PolicyResult.class, "<init>(PolicyDecision, long)"),
+              members(PolicyDecision.class, "SAME"),
+              members(SigSetPolicy.class, "any()"),
               // T222: a policy travels in PolicyOffer or Alert, a retry asks for another key share
               members(AppliedPolicy.class, "signedPolicy()"),
               members(PolicyResult.class, "countsAgainstSender(long)", "epoch()"),

@@ -106,6 +106,15 @@ public final class TestNodeProcess implements AutoCloseable {
     return readyLatch.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
   }
 
+  /** The process id of the node, to see that it is still the same one and what it uses. */
+  public long pid() {
+    return process.pid();
+  }
+
+  public boolean isAlive() {
+    return process.isAlive();
+  }
+
   /** Writes a line to the launcher of the node. */
   public void send(String line) throws IOException {
     stdinWriter.write(line + "\n");

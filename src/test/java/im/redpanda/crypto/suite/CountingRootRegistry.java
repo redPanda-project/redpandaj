@@ -26,7 +26,7 @@ public final class CountingRootRegistry {
 
   private static final AlgId SLH_DSA = AlgId.of(0x0210);
 
-  private static final Map<String, byte[]> PUBLIC_KEYS = new ConcurrentHashMap<>();
+  private static final Map<String, KeyPair> KEY_PAIRS = new ConcurrentHashMap<>();
 
   /** The algorithm of every executed {@code Verifier.verify}, in order. */
   public final List<AlgId> verified = new ArrayList<>();
@@ -119,7 +119,9 @@ public final class CountingRootRegistry {
 
           @Override
           public KeyPair keyPairFromPrivate(byte[] encodedPrivateKey) throws InvalidKeyException {
-            return real.keyPairFromPrivate(encodedPrivateKey);
+            return fake && encodedPrivateKey != null
+                ? derivedOnce(real, encodedPrivateKey)
+                : real.keyPairFromPrivate(encodedPrivateKey);
           }
 
           @Override
@@ -139,7 +141,7 @@ public final class CountingRootRegistry {
             if (!fake) {
               return real.sign(privateKey, message);
             }
-            byte[] publicKey = publicKeyOf(real, privateKey);
+            byte[] publicKey = derivedOnce(real, privateKey.bytes()).publicKey().bytes();
             return fakeSignature(publicKey, message, signatureLength());
           }
         };
@@ -181,14 +183,13 @@ public final class CountingRootRegistry {
     return new SignatureSet.Member(signer, verifier);
   }
 
-  /** The private key is a seed; deriving its public key is slow, so each is derived once. */
-  private static byte[] publicKeyOf(Signer signer, PrivateKey privateKey)
-      throws InvalidKeyException {
-    String seed = HexFormat.of().formatHex(privateKey.bytes());
-    byte[] known = PUBLIC_KEYS.get(seed);
+  /** The private key is a seed; deriving its key pair is slow, so each is derived once. */
+  private static KeyPair derivedOnce(Signer signer, byte[] privateKey) throws InvalidKeyException {
+    String seed = HexFormat.of().formatHex(privateKey);
+    KeyPair known = KEY_PAIRS.get(seed);
     if (known == null) {
-      known = signer.keyPairFromPrivate(privateKey.bytes()).publicKey().bytes();
-      PUBLIC_KEYS.put(seed, known);
+      known = signer.keyPairFromPrivate(privateKey);
+      KEY_PAIRS.put(seed, known);
     }
     return known;
   }

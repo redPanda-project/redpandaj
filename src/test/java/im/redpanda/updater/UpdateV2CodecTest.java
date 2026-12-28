@@ -265,4 +265,26 @@ class UpdateV2CodecTest {
     }
     return result;
   }
+
+  @Test
+  void theLargestPartStaysWithinItsFrameOnProtocol24() {
+    byte[] part =
+        UpdateV2Codec.part(
+            1, 2, 3L, 1 << 20, 0, ByteBuffer.wrap(new byte[UpdateV2Codec.PART_BYTES]));
+
+    // the frame adds the tag, 32 bytes at most
+    assertThat(part.length + 32)
+        .isLessThanOrEqualTo(im.redpanda.transport.v24.CommandV24.UPDATE_V2_ANSWER.maxLength());
+    assertThat(UpdateV2Codec.readPart(part)).isPresent();
+    assertThat(UpdateV2Codec.readPart(Arrays.copyOf(part, part.length + 1))).isEmpty();
+  }
+
+  @Test
+  void aPartOfAFileAboveTheLimitIsNone() {
+    byte[] part = UpdateV2Codec.part(1, 2, 3L, 1, 0, ByteBuffer.wrap(new byte[1]));
+    // u8 artifact, u16 profile, u64 ts, then the file length
+    ByteBuffer.wrap(part).putInt(11, UpdateStatement.MAX_FILE_BYTES + 1);
+
+    assertThat(UpdateV2Codec.readPart(part)).isEmpty();
+  }
 }

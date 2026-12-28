@@ -6,6 +6,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +34,41 @@ public abstract class SignatureContract {
   /** The verifying half under test; same algorithm as {@link #signer()}. */
   protected abstract Verifier verifier();
 
+  /**
+   * Keys and signatures the cases only read, made once per implementation: signing is what takes
+   * the time with a hash based scheme. Key pairs are immutable and signatures are handed out as
+   * copies.
+   */
+  private static final int[] LENGTHS = {0, 1, 31, 32, 33, 64, 1000, 5000};
+
+  private static final Map<String, KeyPair> SHARED_KEYS = new ConcurrentHashMap<>();
+
+  private static final Map<String, byte[]> SHARED_SIGNATURES = new ConcurrentHashMap<>();
+
+  protected KeyPair sharedKeys() {
+    return SHARED_KEYS.computeIfAbsent(getClass().getName(), name -> signer().generateKeyPair());
+  }
+
+  /** The signature of {@code message} under {@link #sharedKeys()}. */
+  protected byte[] sharedSignature(byte[] message) {
+    return signOnce(signer(), sharedKeys(), message).clone();
+  }
+
+  /** Not computeIfAbsent: it would make signatures whose keys share a bin wait for each other. */
+  private byte[] signOnce(Signer signer, KeyPair keys, byte[] message) {
+    String name = getClass().getName() + "/" + HexFormat.of().formatHex(message);
+    byte[] known = SHARED_SIGNATURES.get(name);
+    if (known == null) {
+      try {
+        known = signer.sign(keys.privateKey(), message);
+      } catch (InvalidKeyException e) {
+        throw new IllegalStateException(e);
+      }
+      SHARED_SIGNATURES.put(name, known);
+    }
+    return known;
+  }
+
   @Test
   public void contract_bothHalvesNameTheSameAlgorithmAndLengths() {
     assertThat(verifier().algId()).isEqualTo(signer().algId());
@@ -41,28 +79,30 @@ public abstract class SignatureContract {
   @Test
   public void contract_declaredLengthsMatchGeneratedKeysAndSignatures() throws Exception {
     Signer signer = signer();
-    KeyPair keys = signer.generateKeyPair();
+    KeyPair keys = sharedKeys();
 
     assertThat(keys.algId()).isEqualTo(signer.algId());
     assertThat(keys.privateKey().algId()).isEqualTo(signer.algId());
     assertThat(keys.publicKey().algId()).isEqualTo(signer.algId());
     assertThat(keys.publicKey().bytes()).hasSize(signer.publicKeyLength());
     assertThat(keys.privateKey().bytes()).hasSize(signer.privateKeyLength());
-    assertThat(signer.sign(keys.privateKey(), MESSAGE)).hasSize(signer.signatureLength());
-    assertThat(signer.sign(keys.privateKey(), new byte[0])).hasSize(signer.signatureLength());
-    assertThat(signer.sign(keys.privateKey(), new byte[5000])).hasSize(signer.signatureLength());
+    assertThat(sharedSignature(MESSAGE)).hasSize(signer.signatureLength());
+    assertThat(sharedSignature(new byte[0])).hasSize(signer.signatureLength());
+    assertThat(sharedSignature(new byte[5000])).hasSize(signer.signatureLength());
   }
 
   @Test
   public void contract_signaturesVerifyForMessagesOfAnyLength() throws Exception {
-    Signer signer = signer();
     Verifier verifier = verifier();
-    KeyPair keys = signer.generateKeyPair();
+    KeyPair keys = sharedKeys();
 
-    for (int length : new int[] {0, 1, 31, 32, 33, 64, 1000, 5000}) {
+    // signed side by side, one signature can take seconds
+    IntStream.of(LENGTHS).parallel().forEach(length -> sharedSignature(pattern(length)));
+
+    for (int length : LENGTHS) {
       byte[] message = pattern(length);
 
-      byte[] signature = signer.sign(keys.privateKey(), message);
+      byte[] signature = sharedSignature(message);
 
       assertThat(verifier.verify(keys.publicKey(), message, signature))
           .as("message of %d bytes", length)
@@ -82,20 +122,19 @@ public abstract class SignatureContract {
   @Test
   public void contract_aDifferentKeyDoesNotVerify() throws Exception {
     Signer signer = signer();
-    KeyPair keys = signer.generateKeyPair();
+    KeyPair keys = sharedKeys();
     KeyPair stranger = signer.generateKeyPair();
 
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    byte[] signature = sharedSignature(MESSAGE);
 
     assertThat(verifier().verify(stranger.publicKey(), MESSAGE, signature)).isFalse();
   }
 
   @Test
   public void contract_aModifiedMessageDoesNotVerify() throws Exception {
-    Signer signer = signer();
     Verifier verifier = verifier();
-    KeyPair keys = signer.generateKeyPair();
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
 
     for (int i = 0; i < MESSAGE.length; i++) {
       byte[] modified = MESSAGE.clone();
@@ -113,10 +152,9 @@ public abstract class SignatureContract {
 
   @Test
   public void contract_aModifiedSignatureDoesNotVerify() throws Exception {
-    Signer signer = signer();
     Verifier verifier = verifier();
-    KeyPair keys = signer.generateKeyPair();
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
 
     int[] positions = tamperedSignatureBytes(signature.length);
     assertThat(positions)
@@ -150,10 +188,9 @@ public abstract class SignatureContract {
 
   @Test
   public void contract_aSignatureOfTheWrongLengthIsFalseNotAnException() throws Exception {
-    Signer signer = signer();
     Verifier verifier = verifier();
-    KeyPair keys = signer.generateKeyPair();
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
 
     assertThat(verifier.verify(keys.publicKey(), MESSAGE, null)).isFalse();
     assertThat(verifier.verify(keys.publicKey(), MESSAGE, new byte[0])).isFalse();
@@ -172,21 +209,17 @@ public abstract class SignatureContract {
    */
   @Test
   public void contract_aNullMessageIsFalseNotAnException() throws Exception {
-    Signer signer = signer();
-    KeyPair keys = signer.generateKeyPair();
+    KeyPair keys = sharedKeys();
 
-    assertThat(verifier().verify(keys.publicKey(), null, signer.sign(keys.privateKey(), MESSAGE)))
-        .isFalse();
-    assertThat(
-            verifier().verify(keys.publicKey(), null, signer.sign(keys.privateKey(), new byte[0])))
-        .isFalse();
+    assertThat(verifier().verify(keys.publicKey(), null, sharedSignature(MESSAGE))).isFalse();
+    assertThat(verifier().verify(keys.publicKey(), null, sharedSignature(new byte[0]))).isFalse();
   }
 
   @Test
   public void contract_keyHandlesOfAnotherAlgorithmAreRejected() throws Exception {
     Signer signer = signer();
-    KeyPair keys = signer.generateKeyPair();
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
     PrivateKey foreignPrivate = new PrivateKey(FOREIGN_ALG_ID, keys.privateKey().bytes());
     PublicKey foreignPublic = new PublicKey(FOREIGN_ALG_ID, keys.publicKey().bytes());
 
@@ -198,8 +231,8 @@ public abstract class SignatureContract {
   @Test
   public void contract_keyHandlesOfTheWrongLengthAreRejected() throws Exception {
     Signer signer = signer();
-    KeyPair keys = signer.generateKeyPair();
-    byte[] signature = signer.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
     PrivateKey shortPrivate =
         new PrivateKey(signer.algId(), Arrays.copyOf(keys.privateKey().bytes(), 5));
     PublicKey longPublic =

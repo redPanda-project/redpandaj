@@ -4,6 +4,7 @@ import im.redpanda.core.Command;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.ops.SourceRateLimiter;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.concurrent.TimeUnit;
@@ -125,6 +126,20 @@ final class ServicePeerV24 extends Peer {
   public boolean hasQueuedOutboundBytes() {
     LinkV24 current = link;
     return current != null && current.backlog() > 0;
+  }
+
+  @Override
+  public SourceRateLimiter.Source sourceV24() {
+    LinkV24 current = link;
+    return current == null
+        ? null
+        : SourceRateLimiter.sourceOf(current.channel().socket().getInetAddress());
+  }
+
+  @Override
+  public int backlogBytesV24() {
+    LinkV24 current = link;
+    return current == null ? 0 : current.backlog();
   }
 
   @Override

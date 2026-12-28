@@ -28,6 +28,7 @@ class MainBuildBehavesAsBeforeTest {
   private static final List<String> OPERATOR_ONLY =
       List.of(
           "im.redpanda.updater.PolicyTool",
+          "im.redpanda.updater.PolicyLoad",
           "im.redpanda.updater.UpdateTool",
           "im.redpanda.updater.OperatorInput",
           "im.redpanda.crypto.policy.PolicySigning",

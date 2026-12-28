@@ -42,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -63,6 +64,11 @@ class LinksV24ExchangeTest {
   private final List<Side> sides = new ArrayList<>();
   private LinksV24PolicyTest.Relay relay;
   private LightClientV24 client;
+
+  @BeforeEach
+  void freezeClock() {
+    nodes.freezeClock();
+  }
 
   @AfterEach
   void tearDown() throws IOException {

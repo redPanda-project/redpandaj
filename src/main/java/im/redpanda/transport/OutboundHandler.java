@@ -53,7 +53,7 @@ public class OutboundHandler extends Thread {
   static boolean claimForDial(final Peer peer) {
     peer.getWriteBufferLock().lock();
     try {
-      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null) {
+      if (peer.isConnected() || peer.isConnecting || peer.linkV24 != null || peer.droppedV24) {
         return false;
       }
       peer.retries++;
@@ -305,6 +305,10 @@ public class OutboundHandler extends Thread {
    * gossiped: {@code Utils.isPlausibleAdvertisedAddress} only lets IP literals through, so light
    * clients and other nodes would never learn the seed from us. Resolving here avoids all of that.
    *
+   * <p>A reseed happens while fewer than five addresses are known. With protocol 24 an address that
+   * has used up its retries does not count, so that addresses kept for an earlier link do not hold
+   * the seeds back.
+   *
    * <p>Runs on the outbound thread, never the selector, and only once per reseed; the dial itself
    * resolved names on this thread already ({@code new InetSocketAddress(ip, port)}). The answer is
    * taken fresh on every reseed, so a re-pointed record yields a new placeholder then. It does not
@@ -320,11 +324,12 @@ public class OutboundHandler extends Thread {
   }
 
   /**
-   * @param ipv6Port whether the port behind a bracketed IPv6 address counts, as protocol 24 reads
-   *     it; without it such a seed has the default port
+   * @param protocol24 whether the port behind a bracketed IPv6 address counts, which without it
+   *     such a seed does not have, and whether an address is stored in the form of {@link
+   *     AddressBookV24#normalize}
    */
   static boolean addKnownNodes(
-      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean ipv6Port) {
+      PeerList peerList, String[] knownNodes, HostResolver resolver, boolean protocol24) {
     boolean allResolved = true;
     // No lock around the loop (T115): PeerList.add() takes the write lock itself and is atomic
     // per peer, which is all this needs — the seeds are independent and a concurrent add of the
@@ -335,10 +340,10 @@ public class OutboundHandler extends Thread {
         String[] split = hostport.split("]");
         String ipv6 = split[0].substring(1);
         int port =
-            ipv6Port && split.length > 1
+            protocol24 && split.length > 1
                 ? Integer.parseInt(split[1].substring(1))
                 : SeedPins.DEFAULT_IPV6_SEED_PORT;
-        peerList.add(new Peer(ipv6, port));
+        peerList.add(new Peer(protocol24 ? AddressBookV24.normalize(ipv6) : ipv6, port));
         continue;
       }
 
@@ -357,7 +362,7 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
-      peerList.add(new Peer(ip, port));
+      peerList.add(new Peer(protocol24 ? AddressBookV24.normalize(ip) : ip, port));
     }
     return allResolved;
   }
@@ -408,12 +413,24 @@ public class OutboundHandler extends Thread {
     return sorted;
   }
 
-  /** The entries of the peer list, without the service peers of protocol 24. */
+  /**
+   * The entries of the peer list. With protocol 24 only the addresses that are still worth dialling
+   * count: not the service peers, and not an address that has used up its retries and is kept
+   * because it had a link a short while ago.
+   */
   private long addressPeers() {
     if (!serverContext.isProtocol24()) {
       return peerList.size();
     }
-    return peerList.snapshot().stream().filter(peer -> !(peer instanceof ServicePeerV24)).count();
+    return peerList.snapshot().stream()
+        .filter(peer -> !(peer instanceof ServicePeerV24) && !hasUsedUpRetries(peer))
+        .count();
+  }
+
+  /** Whether the dials of this address have failed often enough to remove it. */
+  static boolean hasUsedUpRetries(Peer peer) {
+    return (peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
+        && peer.ping != -1;
   }
 
   /**
@@ -553,6 +570,12 @@ public class OutboundHandler extends Thread {
         continue;
       }
 
+      // an address found to be this node's own, configured again meanwhile
+      if (links != null && links.addresses().isOwn(peer.ip, peer.port)) {
+        peersToRemove.add(peer);
+        continue;
+      }
+
       if (links != null) {
         closeDeadLink(links, peer);
       }
@@ -602,9 +625,7 @@ public class OutboundHandler extends Thread {
 
       // over protocol 24 an outage closes the links within seconds and every dial in it fails
       boolean keptForItsLink = links != null && peer.wasLinkedV24Recently(links.nanoTime());
-      if ((peer.retries > 10 || (peer.getKademliaId() == null && peer.retries >= 5))
-          && peer.ping != -1
-          && !keptForItsLink) {
+      if (hasUsedUpRetries(peer) && !keptForItsLink) {
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {

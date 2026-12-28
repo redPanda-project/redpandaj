@@ -31,6 +31,7 @@ import java.util.Iterator;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -361,6 +362,42 @@ public class ConnectionHandler extends Thread {
     }
   }
 
+  /** The key of the listening socket {@link #bind} registered; null before. */
+  private volatile SelectionKey serverKey;
+
+  /** Guards the interest of {@link #serverKey}. */
+  private final Object serverKeyLock = new Object();
+
+  private final CompletableFuture<Void> serving = new CompletableFuture<>();
+
+  /**
+   * Completes when the listening socket of a protocol-24 node is served, which is once it has its
+   * own key bundle. Never completes with the switch off, where the socket is served from the start.
+   */
+  public CompletableFuture<Void> whenServing() {
+    return serving;
+  }
+
+  /** Leaves new connections in the backlog of the socket until {@link #serveListeningSocket}. */
+  private void holdListeningSocket() {
+    synchronized (serverKeyLock) {
+      if (serverKey != null && !serving.isDone()) {
+        serverKey.interestOps(0);
+        logger.info("not accepting connections before the own key bundle exists");
+      }
+    }
+  }
+
+  void serveListeningSocket() {
+    synchronized (serverKeyLock) {
+      if (serverKey != null) {
+        serverKey.interestOps(SelectionKey.OP_ACCEPT);
+        selector.wakeup();
+      }
+      serving.complete(null);
+    }
+  }
+
   /** The protocol-24 links of this node; null while the switch is off or nothing needed them. */
   private volatile LinksV24 linksV24;
 
@@ -478,7 +515,7 @@ public class ConnectionHandler extends Thread {
   void addServerSocketChannel(ServerSocketChannel serverSocketChannel) {
     try {
       selector.wakeup();
-      serverSocketChannel.register(selector, SelectionKey.OP_ACCEPT);
+      serverKey = serverSocketChannel.register(selector, SelectionKey.OP_ACCEPT);
       selector.wakeup();
       Log.putStd("added ServerSocketChannel");
 
@@ -499,6 +536,9 @@ public class ConnectionHandler extends Thread {
 
     ConnectionReaderThread.init(serverContext);
 
+    if (serverContext.isProtocol24()) {
+      holdListeningSocket();
+    }
     linksV24();
 
     try {

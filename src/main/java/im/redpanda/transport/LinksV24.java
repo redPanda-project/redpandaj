@@ -13,7 +13,9 @@ import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
+import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.HandshakeV24;
+import im.redpanda.updater.UpdateExchangeV24;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -45,7 +47,7 @@ import org.apache.logging.log4j.Logger;
  * with the protocol 24 switch on.
  *
  * <p>The node is ready once it has a crypto policy and a key bundle of its own. Until then it does
- * not dial and closes what it accepts.
+ * not dial and closes what it accepts. Its listening socket is not served before it has the bundle.
  */
 final class LinksV24 {
 
@@ -117,6 +119,14 @@ final class LinksV24 {
   /** Null without a crypto policy. */
   private final PolicyExchangeV24 policyExchange;
 
+  /** Null without a crypto policy. */
+  private final BundleExchangeV24 bundleExchange;
+
+  private final PeerListExchangeV24 peerLists;
+  private final UpdateExchangeV24 updates;
+
+  private final AddressBookV24 addresses;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -180,6 +190,12 @@ final class LinksV24 {
     if (policyExchange != null) {
       policyExchange.start();
     }
+    BundleVerifier bundles =
+        serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
+    this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
+    this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo);
+    this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
+    this.updates = new UpdateExchangeV24(serverContext, this::nanoTime);
     if (config.tickMillis() > 0) {
       this.timer = Executors.newSingleThreadScheduledExecutor(daemons("link24-timer-"));
       timer.scheduleWithFixedDelay(
@@ -507,6 +523,14 @@ final class LinksV24 {
    */
   void tick() {
     long now = nanoClock.getAsLong();
+    // the bundle alone: a node without a crypto policy serves its socket too, and closes on accept
+    try {
+      if (!connectionHandler.whenServing().isDone() && speaker.get().isPresent()) {
+        connectionHandler.serveListeningSocket();
+      }
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the listening socket", e);
+    }
     for (LinkV24 link : links) {
       try {
         // here too, so that the deadline does not depend on the pace of PeerJobs
@@ -524,6 +548,18 @@ final class LinksV24 {
         logger.warn("protocol 24 timer failed for the crypto policy", e);
       }
     }
+    try {
+      updates.tick();
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the updates", e);
+    }
+    if (bundleExchange != null) {
+      try {
+        bundleExchange.tick(now);
+      } catch (Throwable e) {
+        logger.warn("protocol 24 timer failed for the key bundles", e);
+      }
+    }
   }
 
   /** Closes every link and ends the threads. */
@@ -533,6 +569,10 @@ final class LinksV24 {
       timer.shutdownNow();
     }
     links.forEach(link -> link.close("node stops"));
+    // without the timer nothing moves an open search on
+    if (bundleExchange != null) {
+      bundleExchange.stop();
+    }
     workers.shutdown();
     ownWorkers.shutdown();
     clientWorkers.shutdown();
@@ -582,6 +622,11 @@ final class LinksV24 {
           if (policyExchange != null) {
             policyExchange.register(built);
           }
+          if (bundleExchange != null) {
+            bundleExchange.register(built);
+          }
+          peerLists.register(built);
+          registerUpdates(built);
           commands = built;
         }
         current = commands;
@@ -590,12 +635,58 @@ final class LinksV24 {
     return current;
   }
 
+  /** The update commands come from nodes only; a light client's are skipped before. */
+  private void registerUpdates(CommandDispatcherV24 built) {
+    built.register(
+        CommandV24.UPDATE_V2_OFFER,
+        null,
+        command -> skippedUnless(updates.offered(command.answer(), command.body()), command));
+    built.register(
+        CommandV24.UPDATE_V2_REQUEST,
+        null,
+        command -> skippedUnless(updates.requested(command.answer(), command.body()), command));
+    built.register(
+        CommandV24.UPDATE_V2_ANSWER,
+        null,
+        command -> skippedUnless(updates.received(command.answer(), command.body()), command));
+  }
+
+  private static void skippedUnless(boolean taken, CommandDispatcherV24.Request command) {
+    if (!taken) {
+      command.link().countSkipped();
+    }
+  }
+
   /** The link has shown that the other side takes services. */
   void attach(LinkV24 link) {
+    if (bundleExchange != null) {
+      bundleExchange.attached(link);
+    }
     servicePeers.attach(link);
-    if (policyExchange != null && !link.isDuplicate()) {
+    if (link.isDuplicate()) {
+      return;
+    }
+    if (policyExchange != null) {
       policyExchange.attached(link);
     }
+    peerLists.attached(link);
+    Peer answer = link.answerPeer();
+    if (answer != null && !link.isLightClient()) {
+      updates.attached(answer);
+    }
+  }
+
+  PeerListExchangeV24 peerLists() {
+    return peerLists;
+  }
+
+  AddressBookV24 addresses() {
+    return addresses;
+  }
+
+  /** Null without a crypto policy. */
+  BundleExchangeV24 bundleExchange() {
+    return bundleExchange;
   }
 
   /** Whether a dial refused for bundle, suite or policy does not count as failed now. */
@@ -694,6 +785,9 @@ final class LinksV24 {
       nodeLinks.remove(link, link.node());
     }
     servicePeers.detach(link);
+    if (link.answerPeer() != null) {
+      updates.closed(link.answerPeer());
+    }
   }
 
   /** See {@link NodeLinksV24#isLinked}; such a node is not dialled. */
@@ -796,6 +890,7 @@ final class LinksV24 {
 
   /** Drops a peer whose address led back to this node. */
   void forget(Peer peer) {
+    addresses.ownAddress(peer.ip, peer.port);
     serverContext.getPeerList().removeExact(peer);
   }
 

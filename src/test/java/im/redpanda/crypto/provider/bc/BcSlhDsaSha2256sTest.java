@@ -18,6 +18,7 @@ import java.security.InvalidKeyException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.IntStream;
 import org.bouncycastle.crypto.CipherParameters;
 import org.bouncycastle.crypto.params.ParametersWithContext;
@@ -262,21 +263,36 @@ class BcSlhDsaSha2256sTest extends SignatureContract {
     KeyPair keys = slhDsa.deriveKeyPair(filled(96, 7), NO_LABEL);
     byte[] pkSeed = Arrays.copyOf(keys.publicKey().bytes(), 32);
 
-    byte[] first =
-        new BcSlhDsaSha2256s(new FixedDraws(filled(32, 1))).sign(keys.privateKey(), MESSAGE);
-    byte[] second =
-        new BcSlhDsaSha2256s(new FixedDraws(filled(32, 2))).sign(keys.privateKey(), MESSAGE);
-    byte[] deterministic =
-        new BcSlhDsaSha2256s(new FixedDraws(pkSeed)).sign(keys.privateKey(), MESSAGE);
+    // BouncyCastle's own signature without a random source, for the comparison below
+    byte[] bcKey =
+        concat(keys.privateKey().bytes(), Arrays.copyOfRange(keys.publicKey().bytes(), 32, 64));
+
+    // four independent signatures of seconds each: side by side
+    CompletableFuture<byte[]> firstSigning = signing(keys, filled(32, 1));
+    CompletableFuture<byte[]> secondSigning = signing(keys, filled(32, 2));
+    CompletableFuture<byte[]> deterministicSigning = signing(keys, pkSeed);
+    byte[] bcDeterministic = bcSign(bcKey, new byte[0], null, MESSAGE);
+    byte[] first = firstSigning.join();
+    byte[] second = secondSigning.join();
+    byte[] deterministic = deterministicSigning.join();
 
     assertThat(first).isNotEqualTo(second);
     assertThat(slhDsa.verify(keys.publicKey(), MESSAGE, first)).isTrue();
     assertThat(slhDsa.verify(keys.publicKey(), MESSAGE, second)).isTrue();
     // opt_rand = PK.seed is the FIPS 205 deterministic variant, which BouncyCastle uses without
     // a random source.
-    byte[] bcKey =
-        concat(keys.privateKey().bytes(), Arrays.copyOfRange(keys.publicKey().bytes(), 32, 64));
-    assertThat(deterministic).isEqualTo(bcSign(bcKey, new byte[0], null, MESSAGE));
+    assertThat(deterministic).isEqualTo(bcDeterministic);
+  }
+
+  private static CompletableFuture<byte[]> signing(KeyPair keys, byte[] optRand) {
+    return CompletableFuture.supplyAsync(
+        () -> {
+          try {
+            return new BcSlhDsaSha2256s(new FixedDraws(optRand)).sign(keys.privateKey(), MESSAGE);
+          } catch (InvalidKeyException e) {
+            throw new IllegalStateException(e);
+          }
+        });
   }
 
   @Test
@@ -313,8 +329,8 @@ class BcSlhDsaSha2256sTest extends SignatureContract {
 
   @Test
   void verifyIsFalseForHostileInputOfTheRightLength() throws Exception {
-    KeyPair keys = slhDsa.deriveKeyPair(filled(96, 5), NO_LABEL);
-    byte[] signature = slhDsa.sign(keys.privateKey(), MESSAGE);
+    KeyPair keys = sharedKeys();
+    byte[] signature = sharedSignature(MESSAGE);
     PublicKey garbageKey = slhDsa.publicKey(filled(64, 0xff));
 
     assertThat(slhDsa.verify(keys.publicKey(), MESSAGE, filled(29792, 0))).isFalse();
