@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.List;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.io.TempDir;
  * A light client asks a running node for a channel record and names that same node as the first hop
  * of the return path: the answer arrives in the client's mailbox.
  */
+@Tag("pr")
 public class SelfReturnHopE2EIT {
 
   private static final OnionSuite SUITE = Protocol23Suites.onion();
