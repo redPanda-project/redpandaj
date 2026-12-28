@@ -10,11 +10,13 @@ import im.redpanda.crypto.proto.KeyBundle;
 import im.redpanda.crypto.proto.MalformedCryptoMessageException;
 import im.redpanda.crypto.proto.TypedKey;
 import im.redpanda.crypto.suite.BundleLimits;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * The decoded {@code KeyBundle} of SPEC-crypto-agility §3.2 together with its exact bytes, which
@@ -237,6 +239,18 @@ public final class BundleContent {
   /** The static key-agreement keys of algorithms this build knows, ascending. */
   public List<PublicKey> kemKeys() {
     return kemKeys;
+  }
+
+  /**
+   * The key to seal an onion layer of this suite to: empty unless the bundle announces the suite
+   * and holds a key of its key agreement.
+   */
+  public Optional<PublicKey> hopKey(OnionSuite suite) {
+    if (!suites.contains(suite.id())) {
+      return Optional.empty();
+    }
+    AlgId algId = suite.keyAgreement().algId();
+    return kemKeys.stream().filter(key -> key.algId().equals(algId)).findFirst();
   }
 
   /** ONION suites in preference order; may name suites this build does not ship. */

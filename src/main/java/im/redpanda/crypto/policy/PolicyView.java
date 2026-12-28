@@ -4,8 +4,11 @@ import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.SigSetPolicy;
+import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Suite;
+import im.redpanda.crypto.suite.SuiteRegistry;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * What a policy allows this build to use (spec section 6.2). A policy chooses only among the suites
@@ -36,6 +39,17 @@ public interface PolicyView extends SigSetPolicy {
    */
   default boolean accepts(Suite suite) {
     return accepts(suite.id());
+  }
+
+  /**
+   * The ONION suites of {@link #preferenceOrder} as registry rows, for protocol code, which holds
+   * suites and no ids.
+   */
+  default List<OnionSuite> onionPreference(SuiteRegistry registry) {
+    return preferenceOrder(Layer.ONION).stream()
+        .map(registry::onion)
+        .flatMap(Optional::stream)
+        .toList();
   }
 
   /**
