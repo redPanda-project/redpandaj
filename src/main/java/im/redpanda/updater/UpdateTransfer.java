@@ -257,11 +257,13 @@ public final class UpdateTransfer {
    * and the version before that did {@code lock(); put(); unlock();} with no {@code finally}, so a
    * disconnect in that window did not only NPE, it left the lock permanently held).
    *
-   * @return {@code true} if the command was queued, {@code false} if the peer is gone
+   * @return {@code true} if the command was queued, {@code false} if the peer is gone or its write
+   *     buffer is full
    */
   public static boolean requestUpdateContent(Peer peer, byte command) {
     if (!peer.enqueueCommand(command)) {
-      logger.info("peer disconnected before the update could be requested, aborting");
+      logger.info(
+          "could not request the update: peer disconnected or its write buffer is full, aborting");
       return false;
     }
     return true;

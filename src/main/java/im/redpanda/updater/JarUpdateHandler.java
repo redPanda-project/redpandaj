@@ -54,11 +54,12 @@ public class JarUpdateHandler {
     }
     long timestamp = serverContext.getLocalSettings().getUpdateTimestamp();
     if (!peer.enqueueTimestamp(Command.UPDATE_ANSWER_TIMESTAMP, timestamp)) {
-      // The peer disconnected between sending the request and us answering it. Nothing to repair
-      // — it will ask again after reconnecting — but the drop used to be entirely silent, which
+      // The peer disconnected between sending the request and us answering it, or its write buffer
+      // is full. Nothing to repair here, but the drop used to be entirely silent, which
       // during a deploy looks exactly like a node that refuses to answer.
       logger.debug(
-          "could not queue UPDATE_ANSWER_TIMESTAMP for {}: peer already disconnected", peer);
+          "could not queue UPDATE_ANSWER_TIMESTAMP for {}: peer disconnected or its write buffer is full",
+          peer);
     }
     return 1;
   }

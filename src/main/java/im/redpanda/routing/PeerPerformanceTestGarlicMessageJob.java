@@ -131,7 +131,9 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
     // TD110: a drop here means the probe never leaves; the job then times out and scores every
     // edge on the chosen path down as if the path were bad. Log the reason instead.
     if (!flaschenPostInsertPeer.enqueueFrame(Command.FLASCHENPOST_PUT, putMsg.toByteArray())) {
-      logger.debug("peer {} is gone, garlic performance probe not sent", flaschenPostInsertPeer);
+      logger.debug(
+          "peer {} is gone or its write buffer is full, garlic performance probe not sent",
+          flaschenPostInsertPeer);
     }
   }
 

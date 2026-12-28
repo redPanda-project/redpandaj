@@ -6,7 +6,9 @@ import com.google.protobuf.ByteString;
 import im.redpanda.outbound.v1.MailItem;
 import java.io.File;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.TreeMap;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -226,6 +228,27 @@ public class OutboundMailboxStoreTest {
             store.addMessage(
                 ohId, MailItem.newBuilder().setPayload(ByteString.copyFromUtf8("y")).build()))
         .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+  }
+
+  /** Unreadable entries in front must not leave a page empty, or the cursor never passes them. */
+  @Test
+  void fetchMessages_unreadableEntriesDoNotUseUpThePage() {
+    TreeMap<String, byte[]> items = new TreeMap<>();
+    OutboundMailboxStore damaged =
+        new OutboundMailboxStore(OutboundStore.inMemory(), items, new HashMap<>());
+    for (int i = 0; i < 4; i++) {
+      damaged.addMessage(ohId, msg("m" + i));
+    }
+    // a length-delimited field that says it is longer than what follows
+    byte[] unreadable = new byte[1_000];
+    unreadable[0] = 0x0a;
+    unreadable[1] = 0x7f;
+    unreadable[2] = 0x7f;
+    items.keySet().stream().limit(2).toList().forEach(key -> items.put(key, unreadable.clone()));
+
+    assertThat(damaged.fetchMessages(ohId, 2, 0, 500))
+        .extracting(MailItem::getSequenceId)
+        .containsExactly(3L, 4L);
   }
 
   // --- MS02b AC: per-item size limit ---

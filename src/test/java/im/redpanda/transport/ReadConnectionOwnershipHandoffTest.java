@@ -124,13 +124,9 @@ class ReadConnectionOwnershipHandoffTest {
     };
   }
 
-  private ConnectionReaderThread newUnstartedReaderThread() {
+  private ConnectionReaderThread newReaderThread() {
     return ConnectionReaderThread.newUnstartedForTest(
         new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
-  }
-
-  private ConnectionReaderThread newReaderThread() {
-    return new ConnectionReaderThread(new ServerContext(), ConnectionReaderThread.STD_TIMEOUT);
   }
 
   /** Encrypts the given plaintext with the peer's (loopback) streams and sends it to the peer. */
@@ -278,7 +274,7 @@ class ReadConnectionOwnershipHandoffTest {
           };
       sendEncrypted(peer, new byte[] {Command.PONG, 0, Command.PONG});
 
-      newUnstartedReaderThread().readConnection(peer);
+      newReaderThread().readConnection(peer);
 
       assertThat(onPong[0]).as("the swap has run").isNull();
       assertThat(peerSide.isOpen()).isFalse();
@@ -321,7 +317,7 @@ class ReadConnectionOwnershipHandoffTest {
     while (garbage.hasRemaining()) {
       remoteSide.write(garbage);
     }
-    ConnectionReaderThread reader = newUnstartedReaderThread();
+    ConnectionReaderThread reader = newReaderThread();
 
     assertThatThrownBy(() -> reader.readConnection(peer)).isInstanceOf(PeerProtocolException.class);
 
@@ -341,7 +337,7 @@ class ReadConnectionOwnershipHandoffTest {
     ByteBuffer preBorrowed = ByteBufferPool.borrowObject(1024);
     peer.readBuffer = preBorrowed;
     remoteSide.write(ByteBuffer.wrap(new byte[] {1}));
-    ConnectionReaderThread reader = newUnstartedReaderThread();
+    ConnectionReaderThread reader = newReaderThread();
 
     assertThatThrownBy(() -> reader.readConnection(peer)).isSameAs(failure);
 

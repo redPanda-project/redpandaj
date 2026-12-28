@@ -107,6 +107,21 @@ class PeerFrameApiTest {
     assertThat(PeerTestSupport.writeBuffer(peer).hasRemaining()).isFalse();
   }
 
+  /** A frame larger than the buffer of a connection is too large, not one to send later. */
+  @Test
+  void aFrameFitsUpToTheSizeOfTheWriteBuffer() {
+    Peer peer = new Peer("127.0.0.1", 59558);
+    PeerTestSupport.initWriteBuffer(peer);
+    int largest = Peer.WRITE_BUFFER_BYTES - 1 - 4;
+
+    assertThat(peer.fitsFrame(Command.KADEMLIA_STORE, largest)).isTrue();
+    assertThat(peer.enqueueFrame(Command.KADEMLIA_STORE, new byte[largest])).isTrue();
+    assertThat(PeerTestSupport.writeBuffer(peer).hasRemaining()).isFalse();
+
+    assertThat(peer.fitsFrame(Command.KADEMLIA_STORE, largest + 1)).isFalse();
+    assertThat(peer.fitsFrame(Command.KADEMLIA_STORE, Integer.MAX_VALUE)).isFalse();
+  }
+
   @Test
   void aTimestampThatDoesNotFitLeavesTheBufferAsItWas() {
     Peer peer = peerWithBuffer(8);
