@@ -88,6 +88,8 @@ public final class OwnIdentity {
 
   private volatile long epochWithoutSignatureSet = -1;
 
+  private volatile String hopKeyChangeLeftOut;
+
   private record Followed(Object policy, long epoch) {}
 
   /** The published bundle with the keys that belong to it, replaced as a whole. */
@@ -233,6 +235,14 @@ public final class OwnIdentity {
   }
 
   /**
+   * If the last {@link #refresh()} signed a bundle that keeps the hop keys although their change
+   * was due, because too many replaced ones are kept: how many, and when the first can be dropped.
+   */
+  public Optional<String> hopKeyChangeLeftOut() {
+    return Optional.ofNullable(hopKeyChangeLeftOut);
+  }
+
+  /**
    * Makes sure there is a stored bundle that is not due for renewal and fits the policy. Blocks
    * while it signs; never call it on the selector thread.
    *
@@ -247,6 +257,7 @@ public final class OwnIdentity {
   }
 
   private Optional<String> refreshLocked() throws GeneralSecurityException {
+    hopKeyChangeLeftOut = null;
     OwnBundlePolicy.Demand demand = policy == null ? null : policy.current();
     IdentityState read = state != null ? state : store.load().orElse(null);
     if (published == null && read != null) {
@@ -293,7 +304,8 @@ public final class OwnIdentity {
     long carriedUntil =
         carried ? later(reserved.hopKeyNotAfter(), present.notAfter()) : reserved.hopKeyNotAfter();
     long notAfter = now + registry.bundleLimits().maxLifetimeSeconds();
-    boolean replace = carried && isOfAge(present, now) && retired.size() < MAX_RETIRED_HOP_KEYS;
+    boolean changeDue = carried && isOfAge(present, now);
+    boolean replace = changeDue && retired.size() < MAX_RETIRED_HOP_KEYS;
     // the new keys exist only here until the bundle that carries them is stored with them
     IdentityState prepared =
         replace
@@ -315,6 +327,14 @@ public final class OwnIdentity {
     keys = signing;
     publish(next, signing, complete);
     follow(demand);
+    if (changeDue && !replace) {
+      long first = Long.MAX_VALUE;
+      for (IdentityState.RetiredKey key : retired) {
+        first = key.keepUntil() < first ? key.keepUntil() : first;
+      }
+      hopKeyChangeLeftOut =
+          retired.size() + " replaced hop keys are kept, the first until Unix time " + first;
+    }
     return Optional.of("fingerprint " + next.fingerprint() + ", seq " + seq);
   }
 
