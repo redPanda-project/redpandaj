@@ -11,6 +11,8 @@ import com.google.gson.JsonParser;
 import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.KeyPair;
 import im.redpanda.crypto.SuiteId;
+import im.redpanda.dht.ChannelDht;
+import im.redpanda.mailbox.OhDht;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +51,13 @@ class CryptoRegistryTest {
         CryptoRegistry.renderJson(standard), resource(CryptoRegistry.JSON_RESOURCE), OUT_OF_DATE);
   }
 
+  /** The records of protocol 24 keep the sizes of the records of protocol 23. */
+  @Test
+  void theDhtRecordSizesAreThoseOfTheRecordsInUse() {
+    assertEquals(ChannelDht.RECORD_SIZE_BYTES, DhtRecordLimits.STANDARD.channelRecordBytes());
+    assertEquals(OhDht.RECORD_SIZE_BYTES, DhtRecordLimits.STANDARD.mailboxRecordBytes());
+  }
+
   @Test
   void theMarkdownEndsWithTheValuesSection() {
     assertThat(CryptoRegistry.renderMarkdown(standard))
@@ -62,7 +71,8 @@ class CryptoRegistryTest {
                 + " policyMaxSigSetAlgorithms 8, handshakeIdentityMaxBytes 65536,"
                 + " handshakeVerifyMaxBytes 65536, handshakeOfferMaxBytes 49152,"
                 + " handshakeAlertMaxBytes 49152, handshakeMessageMaxBytes 4096,"
-                + " handshakeEarlyFramesMaxBytes 65536, bundleFetchesPerConnectionAndDay 256\n"
+                + " handshakeEarlyFramesMaxBytes 65536, bundleFetchesPerConnectionAndDay 256,"
+                + " dhtChannelRecordBytes 1024, dhtMailboxRecordBytes 256\n"
                 + "- lifetimes: bundleMaxLifetimeSeconds 2592000, bundleNotAfterToleranceSeconds"
                 + " 86400, bundleRenewAfterSeconds 1296000, nodeBundleNegativeCacheSeconds 600,"
                 + " handshakeDeadlineSeconds 10, returnPathMaxLifetimeSeconds 86400\n"
@@ -153,7 +163,8 @@ class CryptoRegistryTest {
                 + "\"handshakeVerifyMaxBytes\":65536,\"handshakeOfferMaxBytes\":49152,"
                 + "\"handshakeAlertMaxBytes\":49152,\"handshakeMessageMaxBytes\":4096,"
                 + "\"handshakeEarlyFramesMaxBytes\":65536,"
-                + "\"bundleFetchesPerConnectionAndDay\":256}");
+                + "\"bundleFetchesPerConnectionAndDay\":256,"
+                + "\"dhtChannelRecordBytes\":1024,\"dhtMailboxRecordBytes\":256}");
     assertThat(values.getAsJsonObject("rootProfiles").toString())
         .isEqualTo(
             "{\"root-v1\":{\"id\":\"0x0001\",\"algorithms\":[\"0x0201\",\"0x0210\"],"
@@ -398,7 +409,11 @@ class CryptoRegistryTest {
         .contains("policyMaxSigSetAlgorithms bounds both")
         .contains("the entries of root_sigs")
         .contains("over \"rp-policy-v1\" || policy bytes");
-    assertThat(notes).hasSize(16);
+    assertThat(notes).hasSize(17);
+    assertThat(notes.get(16))
+        .startsWith("DHT records")
+        .contains("dhtChannelRecordBytes long")
+        .contains("exactly dhtMailboxRecordBytes.");
     assertThat(notes.get(15))
         .startsWith("Key bundle exchange")
         .contains("bundleFetchesPerConnectionAndDay");
@@ -530,6 +545,9 @@ class CryptoRegistryTest {
             4096L,
             65536L,
             // nor is the bundle fetch limit
+            256L,
+            // nor are the DHT record sizes
+            1024L,
             256L);
     JsonObject profiles = values.getAsJsonObject("rootProfiles");
     assertThat(profiles.getAsJsonObject("root-other").get("id").getAsString()).isEqualTo("0x7FFF");
@@ -546,6 +564,7 @@ class CryptoRegistryTest {
                 + PolicyLimits.class.getRecordComponents().length
                 + HandshakeLimits.class.getRecordComponents().length
                 + BundleFetchLimits.class.getRecordComponents().length
+                + DhtRecordLimits.class.getRecordComponents().length
                 // and the return path lifetime, which is a value of its own
                 + 1);
   }

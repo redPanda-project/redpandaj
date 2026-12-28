@@ -5059,6 +5059,31 @@ class BoundedContextArchitectureTest {
               targetsTheCryptoCore(access)
                   && !CRYPTO_MEMBERS_USED_OUTSIDE.contains(memberKey(access.getTarget())));
 
+  /**
+   * protoc's code for the messages of other schemas that embed {@code TypedKey} or {@code
+   * SignatureBlock} of {@code crypto.proto} handles those two messages itself. Hand-written code
+   * that reads them out of such a message still needs a listed member.
+   */
+  private static final DescribedPredicate<JavaAccess<?>> A_SCHEMA_EMBEDDING_A_CRYPTO_MESSAGE =
+      DescribedPredicate.describe(
+          "protoc's code of a message that embeds a message of crypto.proto",
+          access ->
+              classOrNestedIn(
+                          "im.redpanda.outbound.v1.AckFetchRequest",
+                          "im.redpanda.outbound.v1.FetchRequest",
+                          "im.redpanda.outbound.v1.OutboundProtoV1",
+                          "im.redpanda.outbound.v1.RegisterOhRequest",
+                          "im.redpanda.outbound.v1.RevokeOhRequest",
+                          "im.redpanda.outbound.v1.SubscribeRequest",
+                          "im.redpanda.proto.Commands",
+                          "im.redpanda.proto.DhtRecord")
+                      .test(access.getOriginOwner())
+                  && classOrNestedIn(
+                          "im.redpanda.crypto.proto.CryptoProto",
+                          "im.redpanda.crypto.proto.SignatureBlock",
+                          "im.redpanda.crypto.proto.TypedKey")
+                      .test(access.getTargetOwner()));
+
   /** The members of the crypto core that classes outside it access, as {@link #memberKey}. */
   static SortedSet<String> cryptoMembersUsedOutside(JavaClasses classes) {
     SortedSet<String> result = new TreeSet<>();
@@ -5092,7 +5117,9 @@ class BoundedContextArchitectureTest {
         .that()
         .resideOutsideOfPackage(CRYPTO_CORE)
         .should()
-        .accessTargetWhere(A_CRYPTO_MEMBER_OFF_THE_LIST)
+        .accessTargetWhere(
+            A_CRYPTO_MEMBER_OFF_THE_LIST.and(
+                DescribedPredicate.not(A_SCHEMA_EMBEDDING_A_CRYPTO_MESSAGE)))
         .because(
             "an id handed out as an Object, bytes, text or a number is still an id to branch on"
                 + " (MS-CA §8.2); protocol code uses the crypto core through the members of"
