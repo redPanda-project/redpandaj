@@ -99,6 +99,11 @@ final class StoreWriter {
     return open.durable;
   }
 
+  /** Whether {@link #close} was called. The store lock is held. */
+  boolean closing() {
+    return closing;
+  }
+
   /**
    * Whether a new deposit or registration has to be refused: too much is waiting for the file, or
    * the store is closing. The store lock is held.
@@ -167,7 +172,12 @@ final class StoreWriter {
         }
         write(batch);
       } catch (Throwable t) {
-        fail(batch, t);
+        try {
+          fail(batch, t);
+        } catch (Throwable again) {
+          // nothing may end this thread: without it no change would ever be written
+          logger.error("Failing a batch of the outbound store failed", again);
+        }
       }
     }
   }
@@ -210,25 +220,26 @@ final class StoreWriter {
    */
   private void fail(Batch batch, Throwable failure) {
     List<Batch> lost = new ArrayList<>();
-    lock.lock();
     try {
-      if (batch != null) {
-        lost.add(batch);
+      lock.lock();
+      try {
+        if (batch != null) {
+          lost.add(batch);
+        }
+        lost.add(open);
+        open = new Batch();
+        pendingOperations = 0;
+        pendingBytes = 0;
+        recover.run();
+      } catch (Throwable t) {
+        failure.addSuppressed(t);
+      } finally {
+        lock.unlock();
       }
-      lost.add(open);
-      open = new Batch();
-      pendingOperations = 0;
-      pendingBytes = 0;
-      recover.run();
-    } catch (Throwable t) {
-      failure.addSuppressed(t);
-    } finally {
-      lock.unlock();
-    }
-    try {
       Log.sentry(failure);
       logger.error("Writing the outbound store failed", failure);
     } finally {
+      // whatever happened above, nobody is left waiting
       lost.forEach(b -> b.durable.completeExceptionally(failure));
     }
   }

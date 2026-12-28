@@ -11,8 +11,13 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -66,11 +71,11 @@ public class OutboundMailboxStore {
     /** Changes not yet committed. While there are any, the file is behind. */
     int unwritten;
 
-    /** Reads of the file running for this mailbox. */
-    int loads;
-
-    /** Removals so far: a read of the file that one overtook is repeated. */
-    long removals;
+    /**
+     * While the file is being read for this mailbox: the callers waiting for that read, else {@code
+     * null}. A mailbox with a read under way is not evicted.
+     */
+    List<Consumer<Throwable>> waiting;
   }
 
   /** Every mailbox that has items or an assigned sequence id. */
@@ -81,8 +86,17 @@ public class OutboundMailboxStore {
 
   private long cachedBytes;
 
+  /** Reads of the file that are running or waiting for their turn. */
   private int loads;
+
   private final Object loadsDone = new Object();
+
+  private static final int MAX_PARALLEL_READS = 2;
+
+  private final Semaphore readPlaces = new Semaphore(MAX_PARALLEL_READS, true);
+
+  /** Run before a mailbox is read from the file; a test holds the read up here. */
+  volatile Consumer<String> beforeRead = ohKey -> {};
 
   /**
    * Transient overflow flags: ohId_hex of OHs that had deposits rejected (mailbox full or byte
@@ -219,6 +233,7 @@ public class OutboundMailboxStore {
             return AddResult.REJECTED_BYTE_QUOTA;
           }
           if (owner.refusesWrites()) {
+            overflowFlags.add(ohKey);
             return AddResult.REJECTED_BUSY;
           }
           add(ohKey, seqId, serialized);
@@ -291,7 +306,7 @@ public class OutboundMailboxStore {
     if (boxes.get(ohKey) != box) {
       return;
     }
-    if (box.unwritten == 0 && box.loads == 0) {
+    if (box.unwritten == 0 && box.waiting == null) {
       if (box.lastSeq == 0 && box.count == 0) {
         drop(box);
         boxes.remove(ohKey);
@@ -310,7 +325,7 @@ public class OutboundMailboxStore {
     }
     List<Box> victims = new ArrayList<>();
     for (Box box : cached.keySet()) {
-      if (box != keep && box.unwritten == 0 && box.loads == 0) {
+      if (box != keep && box.unwritten == 0 && box.waiting == null) {
         victims.add(box);
         excess -= box.held;
         if (excess <= 0) {
@@ -322,41 +337,102 @@ public class OutboundMailboxStore {
   }
 
   /**
-   * Reads all items of a mailbox from the file and puts them into memory, unless the mailbox lost
-   * items meanwhile; the caller looks again. The read is made without the store lock (unless the
-   * caller holds it): it may wait for a running commit, but holds up nobody else.
+   * Runs {@code action} under the store lock with the items of the mailbox in memory. A mailbox is
+   * read once for all callers that wait for it, at most {@link #MAX_PARALLEL_READS} at a time, and
+   * {@code action} runs in the lock section that finishes the read, so on the thread that read. The
+   * read is made without the store lock (unless the caller holds it): it may wait for a running
+   * commit, but holds up nobody else.
+   *
+   * @return what {@code action} returned, or {@code refused} if the mailbox would have to be read
+   *     and the store is closed
    */
-  private void load(String ohKey) {
-    synchronized (loadsDone) {
-      loads++;
+  private <T> T withItems(String ohKey, Supplier<T> action, T refused) {
+    while (true) {
+      boolean nested = owner.holdsLock();
+      CompletableFuture<T> answer = new CompletableFuture<>();
+      Box toRead =
+          owner.read(
+              () -> {
+                Box box = boxes.get(ohKey);
+                if (box != null && !box.complete) {
+                  if (owner.closed()) {
+                    answer.complete(refused);
+                    return null;
+                  }
+                  if (!nested) {
+                    return await(box, ohKey, action, answer);
+                  }
+                  // nobody to wait for while holding the lock
+                  holdAll(box, readStored(ohKey));
+                }
+                answer.complete(action.get());
+                return null;
+              });
+      if (toRead != null) {
+        read(ohKey, toRead);
+      }
+      T result = OutboundStore.join(answer);
+      // null: the mailbox was replaced meanwhile and has to be looked at again
+      if (result != null) {
+        return result;
+      }
     }
+  }
+
+  /**
+   * Adds the caller to those waiting for the read of the mailbox.
+   *
+   * @return the mailbox if the caller has to read it, {@code null} if another one does
+   */
+  private <T> Box await(Box box, String ohKey, Supplier<T> action, CompletableFuture<T> answer) {
+    boolean first = box.waiting == null;
+    if (first) {
+      box.waiting = new ArrayList<>();
+      synchronized (loadsDone) {
+        loads++;
+      }
+    }
+    box.waiting.add(
+        failure -> {
+          Box now = boxes.get(ohKey);
+          if (owner.stale()) {
+            // memory must not be used; looking again throws why
+            answer.complete(null);
+            return;
+          }
+          if (now != null && !now.complete) {
+            if (now == box && failure != null) {
+              answer.completeExceptionally(failure);
+            } else {
+              answer.complete(null);
+            }
+            return;
+          }
+          try {
+            answer.complete(action.get());
+          } catch (Throwable e) {
+            answer.completeExceptionally(e);
+          }
+        });
+    return first ? box : null;
+  }
+
+  /** Reads the mailbox from the file and answers everybody who waits for it. */
+  private void read(String ohKey, Box box) {
+    readPlaces.acquireUninterruptibly();
     try {
-      Box box = owner.read(() -> startLoad(ohKey));
-      if (box == null) {
-        return;
-      }
-      long removals = owner.read(() -> box.removals);
-      Map<Long, byte[]> stored = new HashMap<>();
-      boolean read = false;
+      Map<Long, byte[]> stored = null;
+      Throwable failure = null;
       try {
-        mailboxItems
-            .subMap(ohPrefix(ohKey), true, ohCeiling(ohKey), false)
-            .forEach((key, value) -> stored.put(sequenceOf(key), value));
-        read = true;
-      } catch (RuntimeException e) {
-        // a rollback after a failed commit can cut into the read; then the mailbox is a new one
-        if (owner.read(() -> boxes.get(ohKey) == box)) {
-          throw e;
-        }
-      } finally {
-        boolean complete = read;
-        owner.read(
-            () -> {
-              finishLoad(ohKey, box, removals, complete ? stored : null);
-              return null;
-            });
+        beforeRead.accept(ohKey);
+        stored = readStored(ohKey);
+      } catch (Throwable e) {
+        // also a rollback after a failed commit can cut into the read
+        failure = e;
       }
+      finishRead(ohKey, box, stored, failure);
     } finally {
+      readPlaces.release();
       synchronized (loadsDone) {
         loads--;
         loadsDone.notifyAll();
@@ -364,41 +440,82 @@ public class OutboundMailboxStore {
     }
   }
 
-  private Box startLoad(String ohKey) {
-    Box box = boxes.get(ohKey);
-    if (box == null || box.complete) {
-      return null;
-    }
-    box.loads++;
-    return box;
+  private Map<Long, byte[]> readStored(String ohKey) {
+    Map<Long, byte[]> stored = new HashMap<>();
+    mailboxItems
+        .subMap(ohPrefix(ohKey), true, ohCeiling(ohKey), false)
+        .forEach((key, value) -> stored.put(sequenceOf(key), value));
+    return stored;
   }
 
-  private void finishLoad(String ohKey, Box box, long removals, Map<Long, byte[]> stored) {
-    box.loads--;
-    if (boxes.get(ohKey) != box || box.complete) {
-      return;
-    }
-    if (stored != null && box.removals == removals) {
-      stored.forEach((seqId, value) -> hold(box, seqId, value));
-      box.complete = true;
-      evict(box);
-    } else if (box.unwritten == 0 && box.loads == 0) {
-      drop(box);
-    }
+  private void holdAll(Box box, Map<Long, byte[]> stored) {
+    stored.forEach((seqId, value) -> hold(box, seqId, value));
+    box.complete = true;
   }
 
-  /** Waits for running reads of the file, so that it can be closed. */
-  void awaitLoads() {
+  private void finishRead(String ohKey, Box box, Map<Long, byte[]> stored, Throwable readFailure) {
+    owner.locked(
+        stale -> {
+          Throwable failure = readFailure;
+          // a mailbox that became complete meanwhile is newer than what was read
+          if (stale == null && stored != null && boxes.get(ohKey) == box && !box.complete) {
+            try {
+              holdAll(box, stored);
+            } catch (Throwable e) {
+              // the waiting callers have to be answered in any case
+              failure = e;
+            }
+          }
+          for (Consumer<Throwable> waiter : box.waiting) {
+            waiter.accept(failure);
+          }
+          box.waiting = null;
+          if (boxes.get(ohKey) == box) {
+            if (!box.complete && box.unwritten == 0) {
+              drop(box);
+            }
+            evict(null);
+          }
+        });
+  }
+
+  /**
+   * Waits for the reads of the file, so that it can be closed; at most {@code maxNanos}.
+   *
+   * @return whether there is none left
+   */
+  boolean awaitLoads(long maxNanos) {
+    long start = System.nanoTime();
     synchronized (loadsDone) {
       while (loads > 0) {
+        long left = maxNanos - (System.nanoTime() - start);
+        if (left <= 0) {
+          return false;
+        }
         try {
-          loadsDone.wait();
+          TimeUnit.NANOSECONDS.timedWait(loadsDone, left);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
-          return;
+          return false;
         }
       }
+      return true;
     }
+  }
+
+  /** Callers waiting for the running read of this mailbox, for tests. */
+  int waitingFor(OhId ohId) {
+    String ohKey = ohId.toHex();
+    return owner.read(
+        () -> {
+          Box box = boxes.get(ohKey);
+          return box == null || box.waiting == null ? 0 : box.waiting.size();
+        });
+  }
+
+  /** Reads waiting for their turn, for tests. */
+  int queuedReads() {
+    return readPlaces.getQueueLength();
   }
 
   /**
@@ -423,14 +540,11 @@ public class OutboundMailboxStore {
   List<MailItem> fetchMessages(OhId ohId, int limit, long afterSequence, int maxBytes) {
     String ohKey = ohId.toHex();
     Map<Long, byte[]> unreadable = new LinkedHashMap<>();
-    List<MailItem> items;
-    while (true) {
-      items =
-          owner.read(() -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put));
-      if (items != null) {
-        break;
-      }
-      load(ohKey);
+    Supplier<List<MailItem>> fetch =
+        () -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put);
+    List<MailItem> items = owner.read(fetch);
+    if (items == null) {
+      items = withItems(ohKey, fetch, new ArrayList<>());
     }
     if (!unreadable.isEmpty()) {
       try {
@@ -499,9 +613,9 @@ public class OutboundMailboxStore {
                 removed.get(removed.size() - 1));
           }
         };
-    withItems(
-        ohKey,
-        () ->
+    Supplier<Object> later =
+        () -> {
+          if (!owner.closed()) {
             owner
                 .txLater(
                     () -> {
@@ -514,22 +628,11 @@ public class OutboundMailboxStore {
                       if (failure != null) {
                         logger.error("Could not remove unreadable MailItems", failure);
                       }
-                    }));
-  }
-
-  /** Runs {@code action} under the store lock with the items of the mailbox in memory. */
-  private void withItems(String ohKey, Runnable action) {
-    while (!owner.read(
-        () -> {
-          Box box = boxes.get(ohKey);
-          if (box != null && !box.complete) {
-            return false;
+                    });
           }
-          action.run();
           return true;
-        })) {
-      load(ohKey);
-    }
+        };
+    withItems(ohKey, later, true);
   }
 
   /** Removes one item held in memory. */
@@ -539,7 +642,6 @@ public class OutboundMailboxStore {
     box.count--;
     box.bytes = Math.max(0, box.bytes - serialized.length);
     box.unwritten++;
-    box.removals++;
     owner.change(
         () -> {
           hold(box, seqId, serialized);
@@ -561,31 +663,32 @@ public class OutboundMailboxStore {
    * Deletes all items with {@code sequence_id <= sequenceId} for the given OH.
    *
    * <p>Used by AckFetch to implement delete-after-acknowledge.
+   *
+   * @return {@code false} if nothing was deleted because the store is closed
    */
-  public void deleteUpTo(OhId ohId, long sequenceId) {
+  public boolean deleteUpTo(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
-    Runnable delete =
+    Supplier<Boolean> delete =
         () -> {
+          if (owner.closed()) {
+            return false;
+          }
           Box box = boxes.get(ohKey);
           if (box != null) {
             for (Long seqId : new ArrayList<>(box.items.headMap(sequenceId, true).keySet())) {
               remove(ohKey, box, seqId);
             }
           }
-        };
-    // The items have to be in memory first; the transaction itself only waits for the disk once
-    // the lock is free again.
-    while (!owner.tx(
-        () -> {
-          Box box = boxes.get(ohKey);
-          if (box != null && !box.complete) {
-            return false;
-          }
-          delete.run();
           return true;
-        })) {
-      load(ohKey);
-    }
+        };
+    // The items have to be in memory first; the disk is waited for once the lock is free again.
+    OutboundStore.Committed<Boolean> deleted =
+        withItems(
+            ohKey,
+            () -> owner.txLater(delete),
+            new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null)));
+    OutboundStore.join(deleted.durable());
+    return deleted.value();
   }
 
   /**
@@ -604,6 +707,9 @@ public class OutboundMailboxStore {
   void deleteAll(String ohIdHex) {
     owner.tx(
         () -> {
+          if (owner.closed()) {
+            return;
+          }
           overflowFlags.remove(ohIdHex);
           // T40: this is the handle-removal path — the whole mailbox is gone and the client is
           // forced through NOT_FOUND, which resets its cursor to 0 on re-register. Drop the

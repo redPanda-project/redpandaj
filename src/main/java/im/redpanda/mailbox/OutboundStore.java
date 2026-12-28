@@ -182,7 +182,14 @@ public final class OutboundStore {
 
         @Override
         public HandleRecord deserialize(DataInput2 in, int available) throws IOException {
-          return HandleRecord.fromJsonBytes(Serializer.BYTE_ARRAY.deserialize(in, available));
+          byte[] json = Serializer.BYTE_ARRAY.deserialize(in, available);
+          try {
+            return HandleRecord.fromJsonBytes(json);
+          } catch (IOException | RuntimeException e) {
+            // thrown on, it would fail every put and remove of this key: MapDB reads the old value
+            logger.error("Unreadable handle record", e);
+            return OutboundHandleStore.unreadable();
+          }
         }
       };
 
@@ -231,17 +238,23 @@ public final class OutboundStore {
    * Removes a handle together with its whole mailbox in one transaction (revoke, and the per-handle
    * step of the expiry cleanup). This is the only way to remove a handle: invariant 1 above cannot
    * be violated by a caller, and a crash mid-way leaves either both or neither.
+   *
+   * @return {@code false} if nothing was removed because the store is closed
    */
-  public void removeHandle(OhId ohId) {
-    removeHandle(ohId.toHex());
+  public boolean removeHandle(OhId ohId) {
+    return removeHandle(ohId.toHex());
   }
 
   /** {@link #removeHandle(OhId)} by persisted key, see {@link #cleanupExpiredHandles(long)}. */
-  private void removeHandle(String key) {
-    tx(
+  private boolean removeHandle(String key) {
+    return tx(
         () -> {
+          if (closed()) {
+            return false;
+          }
           handleStore.remove(key);
           mailboxStore.deleteAll(key);
+          return true;
         });
   }
 
@@ -258,6 +271,9 @@ public final class OutboundStore {
   public int cleanupExpiredHandles(long now) {
     return tx(
         () -> {
+          if (closed()) {
+            return 0;
+          }
           // Snapshot first: the removals below mutate the handle map. Raw keys, so a pre-T129
           // handle whose oh_id is not 20 bytes (no longer a valid OhId) still expires (T129).
           List<String> expired = handleStore.expiredKeysBefore(now);
@@ -303,8 +319,14 @@ public final class OutboundStore {
    */
   <T> T tx(Supplier<T> body) {
     Committed<T> committed = txLater(body);
+    join(committed.durable());
+    return committed.value();
+  }
+
+  /** {@link CompletableFuture#join()} that throws what failed, unwrapped. */
+  static <T> T join(CompletableFuture<T> future) {
     try {
-      committed.durable().join();
+      return future.join();
     } catch (CompletionException e) {
       if (e.getCause() instanceof RuntimeException cause) {
         throw cause;
@@ -314,7 +336,6 @@ public final class OutboundStore {
       }
       throw e;
     }
-    return committed.value();
   }
 
   /**
@@ -370,6 +391,35 @@ public final class OutboundStore {
     return writer.refuses();
   }
 
+  /**
+   * Runs {@code body} under the store lock like {@link #read}, but also if the state in memory
+   * cannot be rebuilt; {@code body} is given that failure, else {@code null}.
+   */
+  void locked(Consumer<Throwable> body) {
+    lock.lock();
+    try {
+      Throwable failure = null;
+      try {
+        refreshIfStale();
+      } catch (Throwable t) {
+        failure = t;
+      }
+      body.accept(failure);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Whether the state in memory could not be rebuilt. The store lock is held. */
+  boolean stale() {
+    return stale;
+  }
+
+  /** Whether the store is closing or closed and changes nothing any more. */
+  boolean closed() {
+    return read(writer::closing);
+  }
+
   /** Whether the running thread holds the store lock. */
   boolean holdsLock() {
     return lock.isHeldByCurrentThread();
@@ -415,11 +465,12 @@ public final class OutboundStore {
   }
 
   private void close(long maxNanos) {
-    if (!writer.close(maxNanos)) {
-      logger.warn("outbound store not closed: the disk is still writing");
+    long start = System.nanoTime();
+    if (!writer.close(maxNanos)
+        || !mailboxStore.awaitLoads(maxNanos - (System.nanoTime() - start))) {
+      logger.warn("outbound store not closed: the disk is still busy");
       return;
     }
-    mailboxStore.awaitLoads();
     lock.lock();
     try {
       closeQuietly(db);

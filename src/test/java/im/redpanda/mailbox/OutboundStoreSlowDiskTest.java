@@ -6,11 +6,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.ByteString;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.MailItem;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -18,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -34,6 +42,9 @@ class OutboundStoreSlowDiskTest {
   private static final OhId OH_A = OhId.fromHex("aa".repeat(OhId.GARLIC_BYTES));
   private static final OhId OH_B = OhId.fromHex("bb".repeat(OhId.GARLIC_BYTES));
   private static final long WAIT_SECONDS = 3;
+
+  /** For what needs a real commit; only guards against hanging. */
+  private static final long GUARD_SECONDS = 20;
 
   @TempDir Path dir;
 
@@ -141,7 +152,7 @@ class OutboundStoreSlowDiskTest {
     assertThat(first.isDone()).isFalse();
     assertThat(second.isDone()).isFalse();
     gate.open();
-    second.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    second.get(GUARD_SECONDS, TimeUnit.SECONDS);
   }
 
   @Test
@@ -157,9 +168,9 @@ class OutboundStoreSlowDiskTest {
     assertThat(more).noneMatch(Future::isDone);
     gate.open();
 
-    first.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    first.get(GUARD_SECONDS, TimeUnit.SECONDS);
     for (Future<?> deposit : more) {
-      deposit.get(WAIT_SECONDS, TimeUnit.SECONDS);
+      deposit.get(GUARD_SECONDS, TimeUnit.SECONDS);
     }
     assertThat(gate.commits.get() - before).isEqualTo(2);
   }
@@ -171,7 +182,7 @@ class OutboundStoreSlowDiskTest {
     assertThat(store.mailbox().fetchMessages(OH_A, 10)).isEmpty();
     assertThat(deposit.isDone()).isFalse();
     gate.open();
-    deposit.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    deposit.get(GUARD_SECONDS, TimeUnit.SECONDS);
 
     assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(1);
   }
@@ -196,7 +207,7 @@ class OutboundStoreSlowDiskTest {
     gate.open();
 
     for (Future<?> deposit : List.of(first, second)) {
-      assertThatThrownBy(() -> deposit.get(WAIT_SECONDS, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> deposit.get(GUARD_SECONDS, TimeUnit.SECONDS))
           .hasRootCauseMessage("disk full");
     }
     assertThat(store.mailbox().lastAssignedSeq(OH_A)).isZero();
@@ -225,7 +236,7 @@ class OutboundStoreSlowDiskTest {
     assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1);
     assertThat(store.mailbox().fetchMessages(OH_B, 10)).hasSize(1);
     gate.open();
-    first.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    first.get(GUARD_SECONDS, TimeUnit.SECONDS);
     store.close();
     store = OutboundStore.fileBacked(dir.resolve("o.mapdb").toString());
     assertThat(store.handles().count()).isEqualTo(2);
@@ -276,8 +287,8 @@ class OutboundStoreSlowDiskTest {
     await(() -> store.refusesWrites());
     assertThat(closing.isDone()).isFalse();
     gate.open();
-    closing.get(WAIT_SECONDS, TimeUnit.SECONDS);
-    deposit.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    closing.get(GUARD_SECONDS, TimeUnit.SECONDS);
+    deposit.get(GUARD_SECONDS, TimeUnit.SECONDS);
     refused.cancel(true);
 
     store = OutboundStore.fileBacked(dir.resolve("o.mapdb").toString());
@@ -398,8 +409,219 @@ class OutboundStoreSlowDiskTest {
     }
   }
 
+  @Test
+  void aMailboxIsReadOnceForAllFetchesThatWaitForIt() throws Exception {
+    OhId third = OhId.fromHex("cc".repeat(OhId.GARLIC_BYTES));
+    reopenedWith(OH_A, OH_B, third);
+    CountDownLatch release = new CountDownLatch(1);
+    List<String> reads = new CopyOnWriteArrayList<>();
+    store.mailbox().beforeRead =
+        ohKey -> {
+          reads.add(ohKey);
+          awaitLatch(release);
+        };
+
+    List<Future<Integer>> fetches = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      fetches.add(pool.submit(() -> store.mailbox().fetchMessages(OH_A, 10).size()));
+    }
+    await(() -> store.mailbox().waitingFor(OH_A) == 8);
+    fetches.add(pool.submit(() -> store.mailbox().fetchMessages(OH_B, 10).size()));
+    await(() -> reads.size() == 2);
+    fetches.add(pool.submit(() -> store.mailbox().fetchMessages(third, 10).size()));
+    await(() -> store.mailbox().queuedReads() == 1);
+    assertThat(reads).containsExactly(OH_A.toHex(), OH_B.toHex());
+    release.countDown();
+
+    for (Future<Integer> fetch : fetches) {
+      assertThat(fetch.get(GUARD_SECONDS, TimeUnit.SECONDS)).isEqualTo(1);
+    }
+    assertThat(reads).containsExactly(OH_A.toHex(), OH_B.toHex(), third.toHex());
+  }
+
+  @Test
+  void aCloseWithADeadlineDoesNotWaitForARead() throws Exception {
+    reopenedWith(OH_A);
+    CountDownLatch reading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        ohKey -> {
+          reading.countDown();
+          awaitLatch(release);
+        };
+    Future<Integer> fetch = pool.submit(() -> store.mailbox().fetchMessages(OH_A, 10).size());
+    assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+    Future<?> closing = pool.submit(() -> store.closeBy(System.nanoTime() + 50_000_000L));
+
+    closing.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    release.countDown();
+    assertThat(fetch.get(GUARD_SECONDS, TimeUnit.SECONDS)).isEqualTo(1);
+  }
+
+  @Test
+  void aClosedStoreRefusesWithoutThrowing() {
+    reopenedWith(OH_A, OH_B);
+    assertThat(store.mailbox().fetchMessages(OH_B, 10)).hasSize(1);
+    store.close();
+
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).isEmpty();
+    assertThat(store.mailbox().deleteUpTo(OH_A, 1)).isFalse();
+    assertThat(store.mailbox().deleteUpTo(OH_B, 1)).isFalse();
+    assertThat(store.removeHandle(OH_B)).isFalse();
+    assertThat(store.cleanupExpiredHandles(Long.MAX_VALUE)).isZero();
+    store.handles().put(OH_A, handle());
+    assertThat(store.mailbox().addMessage(OH_A, msg("late")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10))
+        .isEqualTo(OutboundHandleStore.PutOutcome.REFUSED_BUSY);
+  }
+
+  @Test
+  void anUnreadableHandleRecordDoesNotFailItsNeighbours() throws Exception {
+    OhId bad = OhId.fromHex("cc".repeat(OhId.GARLIC_BYTES));
+    String path = dir.resolve("o.mapdb").toString();
+    store = OutboundStore.fileBacked(path);
+    store.handles().put(OH_A, handle());
+    store.close();
+    DB raw = DBMaker.fileDB(path).transactionEnable().make();
+    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY)
+        .createOrOpen()
+        .put(bad.toHex(), "garbage".getBytes(StandardCharsets.UTF_8));
+    raw.commit();
+    raw.close();
+    store = OutboundStore.fileBacked(path, gate);
+    assertThat(store.handles().get(bad).getExpiresAtMs()).isZero();
+    assertThat(store.handles().listActiveOhIds(5)).containsExactly(OH_A);
+
+    gate.close();
+    Future<?> first = pool.submit(() -> store.mailbox().addMessage(OH_A, msg("1")));
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    var registration = store.txLater(() -> store.handles().putWithinCap(bad, handle(), 10));
+    var neighbour = store.txLater(() -> store.mailbox().addMessage(OH_A, msg("2")));
+    gate.open();
+
+    first.get(GUARD_SECONDS, TimeUnit.SECONDS);
+    registration.durable().get(GUARD_SECONDS, TimeUnit.SECONDS);
+    neighbour.durable().get(GUARD_SECONDS, TimeUnit.SECONDS);
+    assertThat(store.handles().get(bad).getExpiresAtMs()).isEqualTo(Long.MAX_VALUE);
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void theCleanupRemovesAnUnreadableHandleRecord() {
+    String path = dir.resolve("o.mapdb").toString();
+    // the store creates the map, which records its serializer
+    OutboundStore.fileBacked(path).close();
+    DB raw = DBMaker.fileDB(path).transactionEnable().make();
+    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY)
+        .createOrOpen()
+        .put(OH_A.toHex(), "garbage".getBytes(StandardCharsets.UTF_8));
+    raw.commit();
+    raw.close();
+    store = OutboundStore.fileBacked(path);
+
+    assertThat(store.cleanupExpiredHandles(5)).isEqualTo(1);
+    store.close();
+    store = OutboundStore.fileBacked(path);
+    assertThat(store.handles().count()).isZero();
+  }
+
+  @Test
+  void aFailedReadOfTheFileDoesNotMarkAHandle() {
+    store = OutboundStore.inMemory();
+    AtomicBoolean fail = new AtomicBoolean();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public HandleRecord get(Object key) {
+            if (fail.get()) {
+              throw new UncheckedIOException(new IOException("read error"));
+            }
+            return super.get(key);
+          }
+        };
+    persisted.put(OH_A.toHex(), handle());
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+
+    fail.set(true);
+    assertThatThrownBy(handles::reload).isInstanceOf(UncheckedIOException.class);
+    fail.set(false);
+    handles.reload();
+
+    assertThat(handles.get(OH_A).getExpiresAtMs()).isEqualTo(Long.MAX_VALUE);
+  }
+
+  @Test
+  void aDepositRefusedAsBusySetsTheOverflowFlag() throws Exception {
+    hangingDeposit();
+    store.closeBy(System.nanoTime());
+
+    store.mailbox().addMessage(OH_B, msg("late"));
+
+    assertThat(store.mailbox().checkAndClearOverflow(OH_B)).isTrue();
+  }
+
+  @Test
+  void theWriterSurvivesAFailureWhileItFailsABatch() throws Exception {
+    ReentrantLock lock = new ReentrantLock();
+    IllegalStateException failure = new IllegalStateException("disk full");
+    AtomicBoolean fail = new AtomicBoolean(true);
+    // recovering throws the failure itself, which cannot be attached to itself
+    StoreWriter writer =
+        new StoreWriter(
+            lock,
+            () -> {
+              if (fail.get()) {
+                throw failure;
+              }
+            },
+            () -> {
+              if (fail.getAndSet(false)) {
+                throw failure;
+              }
+            });
+    StoreWriter.Change change = new StoreWriter.Change(() -> {}, () -> {}, 0);
+    CompletableFuture<Void> lost = submit(writer, lock, change);
+    assertThatThrownBy(() -> lost.get(GUARD_SECONDS, TimeUnit.SECONDS)).hasCause(failure);
+
+    submit(writer, lock, change).get(GUARD_SECONDS, TimeUnit.SECONDS);
+
+    assertThat(writer.close(TimeUnit.SECONDS.toNanos(GUARD_SECONDS))).isTrue();
+  }
+
+  private static CompletableFuture<Void> submit(
+      StoreWriter writer, ReentrantLock lock, StoreWriter.Change change) {
+    lock.lock();
+    try {
+      return writer.submit(List.of(change));
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** A store just opened, so that no mailbox is in memory, with one entry in each of these. */
+  private void reopenedWith(OhId... ids) {
+    String path = dir.resolve("o.mapdb").toString();
+    store = OutboundStore.fileBacked(path);
+    for (OhId id : ids) {
+      store.handles().put(id, handle());
+      store.mailbox().addMessage(id, msg("x"));
+    }
+    store.close();
+    store = OutboundStore.fileBacked(path);
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await(GUARD_SECONDS, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   private static void await(BooleanSupplier condition) throws InterruptedException {
-    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(GUARD_SECONDS);
     while (!condition.getAsBoolean()) {
       assertThat(System.nanoTime()).isLessThan(end);
       Thread.sleep(1);

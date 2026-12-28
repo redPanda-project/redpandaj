@@ -150,10 +150,23 @@ public class OutboundHandleStore {
     reload();
   }
 
+  /**
+   * Stands in for a stored record that cannot be read. It counts as expired: no request passes it,
+   * the cleanup removes it with its mailbox, and a new registration replaces it.
+   */
+  static HandleRecord unreadable() {
+    return new HandleRecord(new byte[0], 0L, 0L);
+  }
+
   /** Registers (or renews — idempotent overwrite) the handle for an oh_id. */
   public void put(OhId ohId, HandleRecord record) {
     String handleKey = ohId.toHex();
-    owner.tx(() -> store(handleKey, record));
+    owner.tx(
+        () -> {
+          if (!owner.closed()) {
+            store(handleKey, record);
+          }
+        });
   }
 
   private void store(String handleKey, HandleRecord record) {
@@ -186,12 +199,15 @@ public class OutboundHandleStore {
    * created while fewer than {@code maxPerCreator} handles are attributed to {@code creator}; the
    * new handle is then attributed to {@code creator} until it is removed.
    *
-   * <p>Renewing an existing handle is never refused, neither by {@code maxHandles} nor by {@code
-   * maxPerCreator}. A renewal does not change an existing attribution; a handle that has none (it
-   * existed before the store was opened, or {@link #put} stored it) is attributed to {@code
-   * creator} by the renewal, even when that takes {@code creator} to or past {@code maxPerCreator}.
-   * So after a restart a source that keeps its handles alive gets its share back through its
-   * renewals and is then refused new handles again; only its renewals keep succeeding.
+   * <p>While too much waits to be written, or once the store is closing, every call is answered
+   * {@link PutOutcome#REFUSED_BUSY}, renewals included.
+   *
+   * <p>Renewing an existing handle is otherwise never refused, neither by {@code maxHandles} nor by
+   * {@code maxPerCreator}. A renewal does not change an existing attribution; a handle that has
+   * none (it existed before the store was opened, or {@link #put} stored it) is attributed to
+   * {@code creator} by the renewal, even when that takes {@code creator} to or past {@code
+   * maxPerCreator}. So after a restart a source that keeps its handles alive gets its share back
+   * through its renewals and is then refused new handles again; only its renewals keep succeeding.
    *
    * @param creator the source the register came from, or {@code null} for no attribution
    */
@@ -247,14 +263,9 @@ public class OutboundHandleStore {
    */
   void reload() {
     handles.clear();
+    // a failure to read the file is thrown: the store then tries again
     for (String key : persisted.keySet()) {
-      try {
-        handles.put(key, persisted.get(key));
-      } catch (RuntimeException e) {
-        logger.error("Unreadable handle record", e);
-        // counts as expired: no request passes it, and the cleanup removes it with its mailbox
-        handles.put(key, new HandleRecord(new byte[0], 0L, 0L));
-      }
+      handles.put(key, persisted.get(key));
     }
     creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
     createdBySource.clear();

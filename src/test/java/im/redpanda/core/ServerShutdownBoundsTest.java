@@ -3,6 +3,7 @@ package im.redpanda.core;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import im.redpanda.mailbox.HeldUpStore;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.Saver;
 import java.nio.file.Path;
@@ -120,6 +121,19 @@ class ServerShutdownBoundsTest {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  @Test
+  void theMailboxStoreLeavesHalfOfTheBudgetToTheOtherSteps(@TempDir Path directory) {
+    Server.shutdownBudgetMillis = 4_000;
+    serverContext.setOutboundStore(
+        HeldUpStore.withPendingChange(directory.resolve("o.mapdb"), release));
+    long start = System.nanoTime();
+
+    Server.shutdown(serverContext);
+
+    assertThat(System.nanoTime() - start).isBetween(millis(2_000), millis(3_900));
+    assertThat(warnings).isEmpty();
   }
 
   @Test

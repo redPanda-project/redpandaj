@@ -267,7 +267,12 @@ public class Server {
     }
     OutboundStore outboundStore = serverContext.getOutboundStore();
     if (outboundStore != null) {
-      runStep(attempt, "mailbox store", () -> outboundStore.closeBy(state.deadlineNanos));
+      // at most half of the budget, so that a slow disk leaves time for the node cache
+      long share = TimeUnit.MILLISECONDS.toNanos(state.budgetMillis) / 2;
+      runStep(
+          attempt,
+          "mailbox store",
+          () -> outboundStore.closeBy(System.nanoTime() + Math.min(share, state.nanosLeft())));
     }
     runStep(
         attempt,

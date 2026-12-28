@@ -469,9 +469,10 @@ public class OutboundService {
     }
 
     // T109: one transaction — handle and mailbox are removed together or not at all.
-    store.removeHandle(ohId);
+    boolean removed = store.removeHandle(ohId);
 
-    sendRevokeResponse(peer, Status.OK);
+    // not removed: the node is shutting down
+    sendRevokeResponse(peer, removed ? Status.OK : Status.RATE_LIMIT);
   }
 
   /**
@@ -622,8 +623,9 @@ public class OutboundService {
       return;
     }
 
-    mailboxStore.deleteUpTo(ohId, ackedSeqId);
-    sendAckFetchResponse(peer, Status.OK);
+    boolean deleted = mailboxStore.deleteUpTo(ohId, ackedSeqId);
+    // not deleted: the node is shutting down
+    sendAckFetchResponse(peer, deleted ? Status.OK : Status.RATE_LIMIT);
   }
 
   /**
