@@ -42,11 +42,12 @@ import java.util.Objects;
  * <p>One suite holds for all layers of a packet, so the inner layers name none: a relay rebuilds
  * the packet with the suite of the packet it peeled. The layer plaintexts and their command bytes
  * are those of {@link FlaschenpostV2}; a {@link FlaschenpostV2#CMD_FORWARD} plaintext is {@code
- * [cmd][20 next_hop][nonce][ephemeral_pub][4 ciphertext_len][ciphertext + tag]}.
+ * [cmd][20 next_hop][nonce][ephemeral_pub][4 ciphertext_len][ciphertext + tag]}. What differs is
+ * the return path block inside the ack layer: on protocol 24 it is a {@code ReturnPathV24}.
  *
  * <p><b>Policy.</b> {@link #parse} only asks whether this build ships the suite. Whether the policy
  * accepts it is for the caller to decide before it opens the layer: it hands {@link #getSuite()} to
- * the policy, which answers for a suite, so that no suite id leaves {@code im.redpanda.crypto}.
+ * {@code PolicyView.accepts(Suite)}, so that no suite id leaves {@code im.redpanda.crypto}.
  */
 public final class OnionPacketV24 {
 

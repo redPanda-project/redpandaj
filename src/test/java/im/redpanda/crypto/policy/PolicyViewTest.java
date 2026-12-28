@@ -147,6 +147,17 @@ class PolicyViewTest {
   }
 
   @Test
+  void aSuiteIsAnsweredForLikeItsId() {
+    AppliedPolicy view =
+        view(testnet, rule(O_C1, SuiteState.ACTIVE), rule(O_C2, SuiteState.FORBIDDEN));
+
+    assertThat(view.accepts(TestPolicies.SUITES.onion(O_C1).orElseThrow())).isTrue();
+    assertThat(view.accepts(TestPolicies.SUITES.onion(O_C2).orElseThrow())).isFalse();
+    // no rule at all
+    assertThat(view.accepts(TestPolicies.SUITES.link(L_H1).orElseThrow())).isFalse();
+  }
+
+  @Test
   void theViewOfASignedPolicyNeedsTheRootOfThePublicKeys() {
     byte[] signed = testnet.signed(3);
 

@@ -4,6 +4,7 @@ import im.redpanda.crypto.AlgId;
 import im.redpanda.crypto.Layer;
 import im.redpanda.crypto.SuiteId;
 import im.redpanda.crypto.identity.SigSetPolicy;
+import im.redpanda.crypto.suite.Suite;
 import java.util.List;
 
 /**
@@ -29,6 +30,13 @@ public interface PolicyView extends SigSetPolicy {
 
   /** Whether the suite is in the {@link #acceptanceOrder} of its layer. */
   boolean accepts(SuiteId suite);
+
+  /**
+   * {@link #accepts(SuiteId)} of a registry row, for protocol code, which holds suites and no ids.
+   */
+  default boolean accepts(Suite suite) {
+    return accepts(suite.id());
+  }
 
   /**
    * Whether an identity may sign with these algorithms: all members of at least one accepted set,
