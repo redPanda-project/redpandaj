@@ -1,6 +1,8 @@
 syntax = "proto3";
 package im.redpanda.outbound.v1;
 
+import "crypto.proto";
+
 option java_multiple_files = true;
 option java_package = "im.redpanda.outbound.v1";
 option java_outer_classname = "OutboundProtoV1";
@@ -18,6 +20,31 @@ enum Status {
   OH_ID_MISMATCH = 9;           // oh_id is not derived from oh_auth_public_key
 }
 
+// Protocol 24 (only with the protocol-24 switch)
+//
+// Protocol 23 neither sets nor reads auth_keys and auth_signature. Protocol 24 neither sets nor reads
+// oh_auth_public_key, signature and owner_signature, and ignores them if present. All integers are
+// big endian.
+//
+// The mailbox owner is a direct identity: a typed key set with exactly one key for each algorithm of
+// the registry's signature set S-C, strictly ascending by alg_id.
+//   tlv  = for each key: u16(alg_id) || u16(len) || key
+//   oh_id = SHA-256("redpanda.oh.v1" || tlv)[0..20], checked at register (OH_ID_MISMATCH)
+//
+// auth_signature of all five requests is a SignatureBlock of that key set (rp-sig-v1, see
+// values.signatureSets of the crypto registry) over
+//   u16(len tlv) || tlv || host fingerprint (32) || oh_id (20) || i64 timestamp_ms ||
+//   u8(len nonce) || nonce || fields
+// where the host fingerprint is the full 32-byte fingerprint of the node asked, so a request counts
+// for that node only. Context and fields per request:
+//   request            context               fields
+//   RegisterOhRequest  "mailbox register"    i64 requested_expires_at
+//   FetchRequest       "mailbox fetch"       u32 limit || u64 cursor
+//   AckFetchRequest    "mailbox ack"         u64 acked_sequence_id
+//   RevokeOhRequest    "mailbox revoke"      none
+//   SubscribeRequest   "mailbox subscribe"   none
+// Only RegisterOhRequest carries the keys; the others are checked against the set stored at register.
+//
 // MS03 signing-byte format (master spec §8) for all signed outbound commands:
 //   v2 (current):  signature = Ed25519 (64 bytes) over [0x02 | CMD_BYTE | fields | timestamp | nonce]
 //                  oh_auth_public_key = 32-byte Ed25519 verify key
@@ -41,6 +68,8 @@ message RegisterOhRequest {
   bytes nonce = 5;              // 16-32 bytes
   bytes signature = 6;          // 64-byte Ed25519 over the signing bytes (see above)
   bytes owner_signature = 7;    // 64-byte Ed25519, see above
+  repeated im.redpanda.crypto.proto.TypedKey auth_keys = 8;    // protocol 24, see above
+  im.redpanda.crypto.proto.SignatureBlock auth_signature = 9;  // protocol 24, see above
 }
 
 message RegisterOhResponse {
@@ -57,6 +86,7 @@ message FetchRequest {
   int64 timestamp_ms = 4;
   bytes nonce = 5;
   bytes signature = 6;
+  im.redpanda.crypto.proto.SignatureBlock auth_signature = 7;  // protocol 24, see RegisterOhRequest
 }
 
 message MailItem {
@@ -84,6 +114,7 @@ message AckFetchRequest {
   int64 timestamp_ms = 3;
   bytes nonce = 4;
   bytes signature = 5;
+  im.redpanda.crypto.proto.SignatureBlock auth_signature = 6;  // protocol 24, see RegisterOhRequest
 }
 
 message AckFetchResponse {
@@ -108,7 +139,7 @@ message FlaschenpostPutResponse {
 // anyone who knows the oh_id can compute the lookup key — and only they can. The serialized
 // record is padded to a fixed size so record size does not reveal which OH is announced.
 //
-// T234: owner_proof lets a resolver that knows the oh_id verify record -> auth key -> oh_id:
+// T234, protocol 23 only so far: owner_proof lets a resolver that knows the oh_id verify record -> auth key -> oh_id:
 //   owner_proof = nonce(12) | AES-256-GCM(K, nonce, oh_auth_public_key(32) | expires_at_ms(8) |
 //                 owner_signature(64))       K = SHA-256("redpanda.oh.owner.proof.v1" | oh_id)
 // no associated data, the 16-byte tag at the end. owner_signature covers the oh_id, this node_id
@@ -142,6 +173,7 @@ message RevokeOhRequest {
   int64 timestamp_ms = 2;
   bytes nonce = 3;
   bytes signature = 4;
+  im.redpanda.crypto.proto.SignatureBlock auth_signature = 5;  // protocol 24, see RegisterOhRequest
 }
 
 message RevokeOhResponse {
@@ -162,6 +194,7 @@ message SubscribeRequest {
   int64 timestamp_ms = 2;
   bytes nonce = 3;
   bytes signature = 4;
+  im.redpanda.crypto.proto.SignatureBlock auth_signature = 5;  // protocol 24, see RegisterOhRequest
 }
 
 message SubscribeResponse {

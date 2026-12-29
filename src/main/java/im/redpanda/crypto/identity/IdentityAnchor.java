@@ -30,8 +30,6 @@ public final class IdentityAnchor {
   private static final byte[] FINGERPRINT_PREFIX =
       "rp-identity-v1".getBytes(StandardCharsets.US_ASCII);
 
-  private static final int ENTRY_HEADER_LENGTH = AlgId.ENCODED_LENGTH + Short.BYTES;
-
   private final byte[] tlv;
   private final List<PublicKey> keys;
   private final SignatureSet signatureSet;
@@ -53,17 +51,8 @@ public final class IdentityAnchor {
   public static IdentityAnchor of(SuiteRegistry registry, List<PublicKey> keys) {
     List<PublicKey> sorted = new ArrayList<>(keys);
     sorted.sort((a, b) -> order(a.algId()) - order(b.algId()));
-    int length = 0;
-    for (PublicKey key : sorted) {
-      length += ENTRY_HEADER_LENGTH + key.length();
-    }
-    ByteBuffer buffer = ByteBuffer.allocate(length);
-    for (PublicKey key : sorted) {
-      key.algId().writeTo(buffer);
-      buffer.putShort((short) key.length()).put(key.bytes());
-    }
     try {
-      return decode(registry, buffer.array());
+      return decode(registry, KeyTlv.encode(sorted));
     } catch (BundleException e) {
       throw new IllegalArgumentException(e.getMessage(), e);
     }
@@ -81,7 +70,7 @@ public final class IdentityAnchor {
     List<byte[]> encodedKeys = new ArrayList<>();
     int previous = -1;
     while (buffer.hasRemaining()) {
-      if (buffer.remaining() < ENTRY_HEADER_LENGTH) {
+      if (buffer.remaining() < KeyTlv.ENTRY_HEADER_LENGTH) {
         throw new BundleException(Reason.ANCHOR_MALFORMED);
       }
       AlgId algId = AlgId.readFrom(buffer);

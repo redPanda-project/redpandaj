@@ -5,13 +5,16 @@ import static com.google.protobuf.ByteString.copyFrom;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.ops.Job;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaIdProto;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerList;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
@@ -47,18 +50,37 @@ public class KademliaSearchJob extends Job {
 
   private final KademliaId id;
 
+  /** The signer of the searched record on protocol 24, {@code null} on protocol 23. */
+  private final byte[] signerId;
+
+  /** The newest answer for exactly this pair, protocol 24. Guarded by {@link #contents}. */
+  private StoredRecord found;
+
   // ConcurrentSkipListMap: ack() is called from network threads while work()
   // iterates this map on a job thread (Sentry REDPANDAJ-2E9)
   private ConcurrentNavigableMap<Peer, Integer> peers = null;
   private final ArrayList<KadContent> contents = new ArrayList<>();
 
   public KademliaSearchJob(ServerContext serverContext, KademliaId id) {
+    this(serverContext, id, null);
+  }
+
+  /** On protocol 24 a search names the location and the signer id of the record. */
+  public KademliaSearchJob(ServerContext serverContext, KademliaId id, byte[] signerId) {
     super(serverContext);
     this.id = id;
+    this.signerId = signerId == null ? null : signerId.clone();
   }
 
   @Override
   public void init() {
+
+    if (serverContext.isProtocol24() != (signerId != null)) {
+      logger.debug("a search for {} without the signer of this protocol, not started", id);
+      fail();
+      done();
+      return;
+    }
 
     /*
      * Check whether this KademliaId was searched recently, so that no search loops occur. After a
@@ -67,12 +89,13 @@ public class KademliaSearchJob extends Job {
      * we can send an answer to all of them.
      */
     long currentTimeMillis = System.currentTimeMillis();
+    KademliaId pauseKey = pauseKey();
 
     kademliaIdSearchBlacklistLock.lock();
     try {
-      Long blacklistedTill = kademliaIdSearchBlacklist.get(id);
+      Long blacklistedTill = kademliaIdSearchBlacklist.get(pauseKey);
       if (blacklistedTill == null || currentTimeMillis - blacklistedTill >= 0) {
-        kademliaIdSearchBlacklist.put(id, currentTimeMillis + BLACKLIST_KEY_FOR);
+        kademliaIdSearchBlacklist.put(pauseKey, currentTimeMillis + BLACKLIST_KEY_FOR);
       } else if (!rejectsBlacklistedKey()) {
         // locally originated lookup (see rejectsBlacklistedKey): runs anyway, the entry stays
         // so peer-triggered searches for this key keep being cut off
@@ -156,12 +179,15 @@ public class KademliaSearchJob extends Job {
 
       if (p.isConnected() && p.isIntegrated()) {
 
-        var getMsg =
+        var builder =
             KademliaGet.newBuilder()
                 .setJobId(getJobId())
                 .setSearchedId(
-                    KademliaIdProto.newBuilder().setKeyBytes(copyFrom(id.getBytes())).build())
-                .build();
+                    KademliaIdProto.newBuilder().setKeyBytes(copyFrom(id.getBytes())).build());
+        if (signerId != null) {
+          builder.setSignerId(copyFrom(signerId));
+        }
+        var getMsg = builder.build();
 
         try {
           // lets not wait too long for a lock, since this job may timeout otherwise — a peer
@@ -190,6 +216,23 @@ public class KademliaSearchJob extends Job {
   }
 
   protected void fail() {}
+
+  /** What the pause between searches counts by: the pair of location and signer. */
+  private KademliaId pauseKey() {
+    if (signerId == null) {
+      return id;
+    }
+    ByteBuffer pair = ByteBuffer.allocate(KademliaId.ID_LENGTH_BYTES + signerId.length);
+    pair.put(id.getBytes()).put(signerId);
+    return KademliaId.fromFirstBytes(Sha256Hash.create(pair.array()).getBytes());
+  }
+
+  /** The newest record of the searched pair that was answered, protocol 24. */
+  protected Optional<StoredRecord> found() {
+    synchronized (contents) {
+      return Optional.ofNullable(found);
+    }
+  }
 
   /**
    * Whether a search for a key that is still on the anti-loop blacklist fails right away. The
@@ -226,6 +269,29 @@ public class KademliaSearchJob extends Job {
     synchronized (contents) {
       contents.add(c);
     }
+    countAnswer(p);
+  }
+
+  /** Whether this is a record of the searched pair, protocol 24. */
+  boolean searches(StoredRecord record) {
+    return signerId != null && record.key().equals(StoredRecord.Key.of(id, signerId));
+  }
+
+  /** An answer of protocol 24; one for another pair than the searched is ignored. */
+  public void answeredWith(StoredRecord record, Peer p) {
+    if (!searches(record)) {
+      logger.debug("job {}: {} answered with another record than the searched", getJobId(), p);
+      return;
+    }
+    synchronized (contents) {
+      if (found == null || record.getTimestamp() > found.getTimestamp()) {
+        found = record;
+      }
+    }
+    countAnswer(p);
+  }
+
+  private void countAnswer(Peer p) {
     // Same two holes the insert job had, reachable from KADEMLIA_GET_ANSWER: peers is null until
     // init() has run (Job.start() registers the job first) and on the blacklisted-key path above,
     // and the map's PeerComparator dereferences getKademliaId(), which is null for a peer that

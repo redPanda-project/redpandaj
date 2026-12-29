@@ -22,9 +22,9 @@ import java.util.Objects;
  * hop_count x [20 kademlia_id][key-agreement public key, length of the suite]
  * </pre>
  *
- * <p>On protocol 24 this is also what {@code FlaschenpostPut.return_path} carries; the comment on
- * that field in the proto file describes the protocol-23 block. A node passes the bytes on
- * unchanged and, once the path is no longer usable, stores the message without an R-ACK.
+ * <p>On protocol 24 this is also what {@code FlaschenpostPut.return_path} carries. A node passes
+ * the bytes on unchanged and, once the path is no longer usable, stores the message without an
+ * R-ACK.
  *
  * <p>Parsing only asks whether the block is well-formed and of a suite this build ships. Before the
  * block is used, {@link #isValidAt} and the policy have to accept it.

@@ -39,14 +39,13 @@ class DhtProtocol24Test {
         };
     other.setConnected(true);
     serverContext.getPeerList().add(other);
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content = new KadContent(author.exportPublic(), new byte[1]);
-    content.signWith(author);
+    DhtRecordV24 content = record();
 
     KademliaInsertJob insert = new KademliaInsertJob(serverContext, content);
     insert.init();
     insert.work();
-    KademliaSearchJob search = new KademliaSearchJob(serverContext, content.getId());
+    KademliaSearchJob search =
+        new KademliaSearchJob(serverContext, content.getId(), content.signerId());
     search.init();
     search.work();
 
@@ -94,10 +93,7 @@ class DhtProtocol24Test {
     List<Byte> second = new CopyOnWriteArrayList<>();
     Peer before = linked(node, false, first);
     serverContext.getPeerList().add(before);
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content = new KadContent(author.exportPublic(), new byte[1]);
-    content.signWith(author);
-    KademliaInsertJob insert = new KademliaInsertJob(serverContext, content);
+    KademliaInsertJob insert = new KademliaInsertJob(serverContext, record());
     insert.init();
     // too fresh a link to be asked yet
     insert.work();
@@ -139,7 +135,7 @@ class DhtProtocol24Test {
   void aStoreWaitsForABusyNearestNodeAndDoesNotGoToFartherOnesInstead() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     serverContext.setProtocol24(true);
-    KadContent content = record();
+    DhtRecordV24 content = record();
     AtomicBoolean busy = new AtomicBoolean(true);
     List<List<Byte>> sent = new ArrayList<>();
     List<Peer> ranked = new ArrayList<>();
@@ -182,17 +178,13 @@ class DhtProtocol24Test {
     assertThat(ended).isTrue();
   }
 
-  private static KadContent record() {
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content = new KadContent(author.exportPublic(), new byte[1]);
-    content.signWith(author);
-    return content;
+  private static DhtRecordV24 record() {
+    return TestRecords.channelRecord();
   }
 
   @Test
   void anAnswerAboveTheFrameLimitDoesNotStopTheSmallerOnesAfterIt() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setProtocol24(true);
     List<Integer> sent = new CopyOnWriteArrayList<>();
     Peer asker =
         new Peer("127.0.0.1", 1) {
@@ -226,7 +218,6 @@ class DhtProtocol24Test {
   @Test
   void theStoreNeedsNoOwnIdUnderSpacePressure() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setProtocol24(true);
     KadStoreManager store = serverContext.getKadStoreManager();
     KadContent last = null;
     for (int i = 0; i < 11; i++) {

@@ -282,35 +282,32 @@ public class OutboundService {
     // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and fewer than
     // MAX_MAILBOXES_PER_SOURCE are attributed to this source; a renewal always (and attributes an
     // unattributed handle to this source, so the share survives a restart).
-    OutboundStore.Committed<PutOutcome> put =
-        store.txLater(
-            () ->
-                handleStore.putWithinCap(
-                    ohId,
-                    handleRecord,
-                    MailboxLimits.MAX_MAILBOXES,
-                    SourceRateLimiter.sourceOf(source),
-                    MailboxLimits.MAX_MAILBOXES_PER_SOURCE));
-    PutOutcome outcome = put.value();
-    if (outcome == PutOutcome.REFUSED_BUSY) {
-      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
-      return;
-    }
-    if (outcome == PutOutcome.REFUSED_CAP) {
-      mailboxCapHits.record(source);
-      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
-      return;
-    }
-    if (outcome == PutOutcome.REFUSED_SOURCE_SHARE) {
-      mailboxShareHits.record(source);
-      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
-      return;
-    }
-
+    CompletableFuture<PutOutcome> put =
+        handleStore.putWithinCapLater(
+            ohId,
+            handleRecord,
+            MailboxLimits.MAX_MAILBOXES,
+            SourceRateLimiter.sourceOf(source),
+            MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    // whether the handle is stored is certain only once the change is durable
     answerWhenDone(
         answers.open(peer, Command.OUTBOUND_REGISTER_OH_RES),
-        put.durable(),
-        (answer, done) -> {
+        put,
+        (answer, outcome) -> {
+          if (outcome == PutOutcome.REFUSED_BUSY) {
+            sendRegisterResponse(answer, Status.RATE_LIMIT, 0);
+            return;
+          }
+          if (outcome == PutOutcome.REFUSED_CAP) {
+            mailboxCapHits.record(source);
+            sendRegisterResponse(answer, Status.RATE_LIMIT, 0);
+            return;
+          }
+          if (outcome == PutOutcome.REFUSED_SOURCE_SHARE) {
+            mailboxShareHits.record(source);
+            sendRegisterResponse(answer, Status.RATE_LIMIT, 0);
+            return;
+          }
           // MS02b: make the fresh handle resolvable via the DHT announce. Best-effort — a failing
           // announce hook must never break the register flow (the handle is already stored).
           try {
@@ -497,7 +494,7 @@ public class OutboundService {
 
     // T109: one transaction — handle and mailbox are removed together or not at all.
     OutboundStore.Committed<Boolean> removed = store.removeHandleLater(ohId);
-    // not removed: the node is shutting down
+    // not removed: the node is shutting down, or the stored record is not yet replaced
     answerWhenDone(
         answers.open(peer, Command.OUTBOUND_REVOKE_OH_RES),
         removed.durable(),
