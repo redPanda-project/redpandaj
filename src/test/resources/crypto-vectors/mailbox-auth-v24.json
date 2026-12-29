@@ -1,0 +1,548 @@
+{
+  "formatVersion": 1,
+  "derivation": "SHAKE256(ASCII(\"rp-crypto-vectors-v1/mailbox-auth-v24.json/<field>/<index>\"), <length>)",
+  "note": "Test keys only. Times are Unix milliseconds.",
+  "now": 1800000000000,
+  "hostFingerprint": "3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f",
+  "identity": {
+    "seed": "75fe1b8fa64dda5fb5f325656cad0f5a2f8f8c2f7d10b547f69bc87f4f1ad140",
+    "publicKey": "542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c",
+    "tlv": "02010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c",
+    "signerId": "b8293d1793aa840793c75d556836fcb1a3e26a0caecbcd96c79706572dbbc9ba",
+    "ohId": "37e17b8a9040ae37450a0c4b0cfec611f65a9821"
+  },
+  "requests": [
+    {
+      "request": "register",
+      "context": "mailbox register",
+      "timestampMs": 1800000000000,
+      "nonce": "f2a7eab36cacc63b8e7f69594c0cf83c",
+      "fields": "000001a318933e80",
+      "message": "002402010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f37e17b8a9040ae37450a0c4b0cfec611f65a9821000001a3185c500010f2a7eab36cacc63b8e7f69594c0cf83c000001a318933e80",
+      "authSignature": "0a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "request": "fetch",
+      "context": "mailbox fetch",
+      "timestampMs": 1800000000000,
+      "nonce": "3d0629fe417cb75eef34580cac3f4b46",
+      "fields": "0000000a0000000000000001",
+      "message": "002402010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f37e17b8a9040ae37450a0c4b0cfec611f65a9821000001a3185c5000103d0629fe417cb75eef34580cac3f4b460000000a0000000000000001",
+      "authSignature": "0a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "request": "subscribe",
+      "context": "mailbox subscribe",
+      "timestampMs": 1800000000000,
+      "nonce": "8bccb21e1d1a27c90eccc3526a23d027",
+      "fields": "",
+      "message": "002402010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f37e17b8a9040ae37450a0c4b0cfec611f65a9821000001a3185c5000108bccb21e1d1a27c90eccc3526a23d027",
+      "authSignature": "0a450881041240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f"
+    },
+    {
+      "request": "ack",
+      "context": "mailbox ack",
+      "timestampMs": 1800000000000,
+      "nonce": "67b3b2a5dd57c8e7d0dbd30c968ee258",
+      "fields": "0000000000000001",
+      "message": "002402010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f37e17b8a9040ae37450a0c4b0cfec611f65a9821000001a3185c50001067b3b2a5dd57c8e7d0dbd30c968ee2580000000000000001",
+      "authSignature": "0a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "request": "revoke",
+      "context": "mailbox revoke",
+      "timestampMs": 1800000000000,
+      "nonce": "e92e2b1712aa18df3a1c4213a79fa2c9",
+      "fields": "",
+      "message": "002402010020542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c3e524950b48abcfb84a8f91766c8b5e7420529cf048c3a1bddb19c07a0e7da1f37e17b8a9040ae37450a0c4b0cfec611f65a9821000001a3185c500010e92e2b1712aa18df3a1c4213a79fa2c9",
+      "authSignature": "0a4508810412405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a4508810412405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f"
+    }
+  ],
+  "negative": [
+    {
+      "name": "register-protocol23Signature",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c1880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c3240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-signedForAnotherHost",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a4508810412404875b260e8331fdb3e53e628475d34686ea0677a07e4f30a3b5852ba022543d372690a6659b5bc8beb7be8f7d103e45b730859546d1dd459d410bc9764b8750b"
+    },
+    {
+      "name": "register-contextOfAnotherRequest",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a45088104124069fcdbdffed30b1214a4de939873c077a4e47f3100c3da7ace083dbda7e581227965c9e69b187850c80001159a6ca1eb360928e62da9e6511141b178bb5c1f0b"
+    },
+    {
+      "name": "register-signedByAnotherKey",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d975b92240760ec548beceff6b59b09fb2e9aef5d5e28236d90c458dd306c2bba220cd80b194f65f800b1b6b8487d8b7a3cb61ad161c1d6750459d15f29f650c"
+    },
+    {
+      "name": "register-trailingByteInTheSignedKeySet",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a4508810412409d7d232d256f0b1f485a830ab7cb971782976b80fb77a1aeaa72e47a8ed815af25fc794d3022e587e0671e6336fac55f3dd1e360a494efdca597617cbec4930d"
+    },
+    {
+      "name": "register-wrongOhId",
+      "request": "register",
+      "expect": "OH_ID_MISMATCH",
+      "protobuf": "0a14bf76ee89bc2d57bb61608a9b57bf618a67a055841880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-signedForAnotherOhId",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240b37a9571bfa0869b9f54cd4f8fec8fc66d17c75110aa610e8e861b64f7daec3a10dfae08cd14d2dcf2a58256bd427fd152a59413d84c6fe7c75abac9397d9708"
+    },
+    {
+      "name": "register-changedTimestamp",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342081a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-changedNonce",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a1025e4be104d12fad084aae1bb8f7ab57142250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-tooOld",
+      "request": "register",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b134209ff8dec2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240fa8e117eb8565cdfe5d12178732da40e81065bc9f425f2f1b4c5a0448c09b2f507eb84652af78aaa4629b55cb10d288c47bc17e771e21aa4df77e07cb75b9a0e"
+    },
+    {
+      "name": "register-tooFarAhead",
+      "request": "register",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b13420e1c783c3b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240eac4fd2f040ae8c3bee8012d0ace8593e02ac1077d3b5d2ab4187b21950dab87a0db17b78a04651e032572150e3e28a98312befddbe52898321ba5e4254bc109"
+    },
+    {
+      "name": "register-truncatedSignature",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a460a44088104123fd3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b1"
+    },
+    {
+      "name": "register-noSignature",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a00"
+    },
+    {
+      "name": "fetch-protocol23Signature",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "fetch-signedForAnotherHost",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a45088104124004dae68c58aafd71d2bfa0469a19163b2b30aadd1cdb4be59538e6581ad34f87a77c70badf28f4723474191e9874c03ea58a3c8959989d0c596ea86f14adb60e"
+    },
+    {
+      "name": "fetch-contextOfAnotherRequest",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a45088104124067d068f1d6efef0c1f9922442064f42f06ac9283770cee852c89963d9676d0338e30d853eef60342a5c2423f8c8aa7cf1f5923e2937e93ad00797fc9614f090e"
+    },
+    {
+      "name": "fetch-signedByAnotherKey",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a4508810412400130c01a4f83df6a2a3333feb485a320aac8698daf33c793e1cf1f781e9bf8ec268207a1c8f75b32d5fcf853d215c00a8b8a5ca8da46b8604d224ebd4940fe07"
+    },
+    {
+      "name": "fetch-trailingByteInTheSignedKeySet",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240ffa615a84a4c0b1e8dcc22950b8331f89596d53e4cc83b3f1e2ae79f00c179b3a0a6adbd543371aa348b1708319067954605c1b7dd8de111266e7e7a70f26a01"
+    },
+    {
+      "name": "fetch-wrongOhId",
+      "request": "fetch",
+      "expect": "NOT_FOUND",
+      "protobuf": "0a14bf76ee89bc2d57bb61608a9b57bf618a67a05584100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "fetch-signedForAnotherOhId",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a45088104124082a95bce45a776cba807ff48f366419de4d944f429f1705b83176b55bd72d4dd34d715c18a1d6ecd962aa232b576df02a0648777d90d5c61b452c10c842eda07"
+    },
+    {
+      "name": "fetch-changedTimestamp",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012081a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "fetch-changedNonce",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a1025e4be104d12fad084aae1bb8f7ab5713a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "fetch-tooOld",
+      "request": "fetch",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a1801209ff8dec2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240c05afeadda0c2d2a245a33bb2652806392db6ad92eae4433bd315d2d92bcb3949f662d4bd2658a0804632614483db21f581a96a459a636e88f981b3116293e0e"
+    },
+    {
+      "name": "fetch-tooFarAhead",
+      "request": "fetch",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a180120e1c783c3b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240cfe48588b50dac2b956f03e330c31352338b7d0753551c2cdc1f2b2d5642fc21c7ddb619321bf261dcfcd51b8a2dbeb58deb036e523df4c7ea48d3ae05f6ac09"
+    },
+    {
+      "name": "fetch-truncatedSignature",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a460a44088104123fe16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a"
+    },
+    {
+      "name": "fetch-noSignature",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a00"
+    },
+    {
+      "name": "subscribe-protocol23Signature",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f"
+    },
+    {
+      "name": "subscribe-signedForAnotherHost",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a4508810412409ce85ef0e53bc5b3e55231ebbdadd27067e0cd60af760f4e67275ded350824a891357dd32e001f91a1ca4bd562da809eed8b83096fcc7a8e39f554a39138c00e"
+    },
+    {
+      "name": "subscribe-contextOfAnotherRequest",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240db0442acfaac0ac0b35ec77dae89e176c703e22f5a3f7c8224033d02152bff0b80eec7a69f7a022af14f7634a96697176666babae2ce7cfba427e945a19ad503"
+    },
+    {
+      "name": "subscribe-signedByAnotherKey",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a45088104124007132e1daf49514fb8ea661933e17dc23720136d2c6702cf77813f61f01ec3ceecf329b67c92da5da7b4f497cc5238bd179e814151dbde3428672a8dfbb75c05"
+    },
+    {
+      "name": "subscribe-trailingByteInTheSignedKeySet",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240af4128e6f6e083fc63185dc4a6943531c40f8e25d165f7ae1371f63f547943d4dcef45b4dc7b6831f6bed72991666d5d29df28fdba9fadced81d177df666930d"
+    },
+    {
+      "name": "subscribe-wrongOhId",
+      "request": "subscribe",
+      "expect": "NOT_FOUND",
+      "protobuf": "0a14bf76ee89bc2d57bb61608a9b57bf618a67a055841080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f"
+    },
+    {
+      "name": "subscribe-signedForAnotherOhId",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240c3c4f632c49cb704fc56c1d41ec9711cf25fab5ab58ea3291b6321d17e0253669fdaf4b66a520cf1fd58399e69e749efa302e7411c848d44e8bbb7ff26b4e701"
+    },
+    {
+      "name": "subscribe-changedTimestamp",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211081a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f"
+    },
+    {
+      "name": "subscribe-changedNonce",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a1025e4be104d12fad084aae1bb8f7ab5712a470a450881041240ad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f7537470f"
+    },
+    {
+      "name": "subscribe-tooOld",
+      "request": "subscribe",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821109ff8dec2b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a4508810412405d1e4169f08c41583e24dbc0b038e343a69ed1a87e8f7ab82d739601af16477b0c4e8cf3b82a26891367cb8a2b38e602cd30dfc326bd993077d189ab961dc506"
+    },
+    {
+      "name": "subscribe-tooFarAhead",
+      "request": "subscribe",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110e1c783c3b1341a108bccb21e1d1a27c90eccc3526a23d0272a470a450881041240eb00c3c4d356b15f5fad2c4991e998c3f3db4d4749f9ebc9bc44e31628f0579aea88da44bcd7fdcf26fea5613717736f80837de57a25635caeb8d564a2dda909"
+    },
+    {
+      "name": "subscribe-truncatedSignature",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a460a44088104123fad3ae0c7281d30f337bfbdcd3320a9864b29e82263701136b07824b05b05c5811670c22dc3eff19f37bf499b307bee1a541525bfd8a4e73dccebcb3f753747"
+    },
+    {
+      "name": "subscribe-noSignature",
+      "request": "subscribe",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a108bccb21e1d1a27c90eccc3526a23d0272a00"
+    },
+    {
+      "name": "ack-protocol23Signature",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee2582a405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "name": "ack-signedForAnotherHost",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a450881041240f180d8396fad4a93cebb1509f8fcc313028c59db76011f395337984f3800a92e5019f9fc56bb1654d0cf8b329e22ac4a1642d523b6ace219455bca16ee2bcf05"
+    },
+    {
+      "name": "ack-contextOfAnotherRequest",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a450881041240663ba7e75811abcd3ac09e6c0fa919060a737e619a62c3e61dc172eaa7839c6b77d965f6a76aa6e61c2713af8a887a0e6f4e897368d91b2e0a80dac82ccfd90b"
+    },
+    {
+      "name": "ack-signedByAnotherKey",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a450881041240bad0975583350f75bd89ebd4478c565059978b7d0e7f96cca2ed0a92f2eb535294ce66769ba50dcb735f9b092b29f293d4b911090d77ebfb5f3014797bde380f"
+    },
+    {
+      "name": "ack-trailingByteInTheSignedKeySet",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a45088104124040d886868c8cf892e5e1792e33bc281e5ef062705e8422584a9f2b098c3bc17c440bcf804e9d02f92ef84bad43526266cc2416e6e2093d61bdf7647b57aa020f"
+    },
+    {
+      "name": "ack-wrongOhId",
+      "request": "ack",
+      "expect": "NOT_FOUND",
+      "protobuf": "0a14bf76ee89bc2d57bb61608a9b57bf618a67a0558410011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "name": "ack-signedForAnotherOhId",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a450881041240b469568bec1c49383532fcc5c685d16e604a8cd70cce2e3791a03f835d3dd56a73365e5380b3fccf70ec40344b05f8a6d19965d8d5e066b4996373b4023ca205"
+    },
+    {
+      "name": "ack-changedTimestamp",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011881a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "name": "ack-changedNonce",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221025e4be104d12fad084aae1bb8f7ab57132470a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "name": "ack-tooOld",
+      "request": "ack",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211001189ff8dec2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a4508810412405ba7c63c1337c9476aee02b63c8e7b0b48acc85bf343f46f8a75e447cfd13c227c9b1cb09e01d43dc7c9a08ef349a81760e51d6937574ec3dce1bd2690c25706"
+    },
+    {
+      "name": "ack-tooFarAhead",
+      "request": "ack",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100118e1c783c3b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a45088104124010edabd7ffa9a1b6ed0a8f94e85af453d7dd5dbd2b525b44e815c67a5ecb22e90d65eb98fe224e255294aa4273cdc4efdc58bbbee2a1ee5441be48c84edf670f"
+    },
+    {
+      "name": "ack-truncatedSignature",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832460a44088104123f5ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd70"
+    },
+    {
+      "name": "ack-noSignature",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110011880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee2583200"
+    },
+    {
+      "name": "revoke-protocol23Signature",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c922405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f"
+    },
+    {
+      "name": "revoke-signedForAnotherHost",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a4508810412405d8508b4320821ff103e1424c4c48b29dc0849612e7c3fd5bd0f7cd3f6d1f8cfb6874f08a88d21d51fd57d4a310064071faffe259bb9ce280ea4a1627afa8c01"
+    },
+    {
+      "name": "revoke-contextOfAnotherRequest",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a45088104124001650bc696be6b07d3cfbc941b48ad21141671cfbff0d01724a5a3316c0a7048c2844a53285db7e94aae1bc060abe4b99bb27cd178a911cd9ce36fde43731a08"
+    },
+    {
+      "name": "revoke-signedByAnotherKey",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a45088104124085e03c65d04165fead0afa14637f7477702d9a563206edabfc11635d482c20fbe1c258e98a2af941a66d6e51a8af608d17724fb875ca832993a73a4552876d0d"
+    },
+    {
+      "name": "revoke-trailingByteInTheSignedKeySet",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a4508810412400ac34448224767542ce6dda2f054c4b0557455ae069418105bc66ac45db5d14787ec4f8b4a18d0c26198544eab6f784c80bc62e5f17b5c58aa66b9d1d6bffd02"
+    },
+    {
+      "name": "revoke-wrongOhId",
+      "request": "revoke",
+      "expect": "NOT_FOUND",
+      "protobuf": "0a14bf76ee89bc2d57bb61608a9b57bf618a67a055841080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a4508810412405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f"
+    },
+    {
+      "name": "revoke-signedForAnotherOhId",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a450881041240533ebccfeeef2b3db7859dfd0d83914d7c6b07cfb7caee20ed45c19348ba3e0bf7ca9bf4d7a1a741cef3c67d8ecd9da9d55282ca0ebe14a93c6927abc41c0b05"
+    },
+    {
+      "name": "revoke-changedTimestamp",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211081a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a4508810412405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f"
+    },
+    {
+      "name": "revoke-changedNonce",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a1025e4be104d12fad084aae1bb8f7ab5712a470a4508810412405bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a920f"
+    },
+    {
+      "name": "revoke-tooOld",
+      "request": "revoke",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821109ff8dec2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a450881041240b3b8aebb28a4e2c75fbdc3c6a8a96c62ff34bce12dd42b007ea30ccc8b433278b28f64ae025e369260cb1bd006e903acb5357d2916f92c5f939457ff84fd2105"
+    },
+    {
+      "name": "revoke-tooFarAhead",
+      "request": "revoke",
+      "expect": "INVALID_TIMESTAMP",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110e1c783c3b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a470a450881041240e2a0e51372196eaf4e3c99d55885fea84ea8aafd9519f0cdf9b4a9655e546d2e418ab0c538cbc77213b3e60cc743ff446464f1201ea53f513a082d46af2a4e03"
+    },
+    {
+      "name": "revoke-truncatedSignature",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a460a44088104123f5bad24fe0c1df1ad7efb122a3f19fb7389c2746acb46c9f3c3c713e0f1c17185871940564ec124cda38f9b13b1383f1013b758f0bbacd2637f2d8e087a2a92"
+    },
+    {
+      "name": "revoke-noSignature",
+      "request": "revoke",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211080a0f1c2b1341a10e92e2b1712aa18df3a1c4213a79fa2c92a00"
+    },
+    {
+      "name": "register-changedExpiry",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211881fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "fetch-changedLimit",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100b18012080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "fetch-changedCursor",
+      "request": "fetch",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a9821100a18022080a0f1c2b1342a103d0629fe417cb75eef34580cac3f4b463a470a450881041240e16ab90f174bbca30f48e6c13771440c6d2e749fa114e39933a7cdcc4b0903f3691b35416f79f2f8ffd6776bbe9d77446e9e497c2d6ec4525707d0f643085a03"
+    },
+    {
+      "name": "ack-changedSequence",
+      "request": "ack",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a982110021880a0f1c2b134221067b3b2a5dd57c8e7d0dbd30c968ee25832470a4508810412405ad4b71e727531b778f6b93948118287557d0f6b8f8ea52e6896015cca4792e34a13dfd7bb47817cd148a1d1be1ff6697fccae16652355d3c28329c34ccd7004"
+    },
+    {
+      "name": "register-noKey",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-duplicateKey",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-unorderedKeys",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250883041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-additionalKey",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c42250883041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-unknownAlgorithm",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c422508ff051220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-keyWithTrailingByte",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42260881041221542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c004a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-shortKey",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c4224088104121f542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-invalidPublicKey",
+      "request": "register",
+      "expect": "BAD_REQUEST",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f4a470a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-duplicateSignature",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a8e010a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e0a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-additionalSignature",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a8e010a450881041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e0a450883041240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    },
+    {
+      "name": "register-signatureOfUnknownAlgorithm",
+      "request": "register",
+      "expect": "INVALID_SIGNATURE",
+      "protobuf": "0a1437e17b8a9040ae37450a0c4b0cfec611f65a98211880fdccc4b1342080a0f1c2b1342a10f2a7eab36cacc63b8e7f69594c0cf83c42250881041220542f71dda68f6c41a84ecd17682689dceefbf9699e6e8d6282f94419e941fd7c4a470a4508ff051240d3d59d48ceb1a7cc7db55172512709c2f80e128451fd5ce5382f521fdaa5805135e6f7791a9635cfa3bdbb6d9a73820cc8404dff9fa6b389528381be9687b10e"
+    }
+  ]
+}
