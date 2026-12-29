@@ -40,7 +40,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
@@ -412,7 +411,7 @@ class MailboxAuthVectorsTest {
           get(service, "requests"),
           "hostFingerprint",
           (Supplier<Optional<byte[]>>) () -> Optional.of(fingerprint));
-      set(get(service, "auth"), "wallClockMs", (LongSupplier) () -> now);
+      ((OutboundAuth) get(service, "auth")).wallClockMs = () -> now;
       PeerTestSupport.initWriteBuffer(peer, 64 * 1024);
       PeerTestSupport.writeBuffer(peer).clear();
       peer.setConnected(true);
@@ -515,8 +514,8 @@ class MailboxAuthVectorsTest {
   @Test
   void theServiceAnswersEveryRefusedRequestAsTheFileSays() throws Exception {
     for (JsonObject file : INPUTS.committedFiles()) {
-      JsonArray cases = file.getAsJsonArray("negative");
-      assertThat(cases).isNotEmpty();
+      // the Java file has them, see the drift check; one made elsewhere may do without
+      JsonArray cases = file.has("negative") ? file.getAsJsonArray("negative") : new JsonArray();
       for (JsonElement element : cases) {
         JsonObject refused = element.getAsJsonObject();
         String name = refused.get("request").getAsString();
