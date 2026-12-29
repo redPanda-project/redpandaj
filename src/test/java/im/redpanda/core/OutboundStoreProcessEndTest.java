@@ -14,8 +14,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * T237: {@link Server#shutdown} does not close the outbound store; every operation is committed, so
- * it has to survive a process which ends without {@code close()}.
+ * T237: every operation is committed when it returns, so it has to survive a process which ends
+ * without {@code close()} of the outbound store (a kill, or a shutdown that hangs).
  */
 class OutboundStoreProcessEndTest {
 

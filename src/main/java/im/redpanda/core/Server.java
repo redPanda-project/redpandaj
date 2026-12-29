@@ -1,6 +1,7 @@
 package im.redpanda.core;
 
 import im.redpanda.identity.KademliaId;
+import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Settings;
 import im.redpanda.routing.PeerPerformanceTestSchedulerJob;
 import im.redpanda.routing.graph.NodeStoreMaintainJob;
@@ -116,9 +117,10 @@ public class Server {
   }
 
   /**
-   * Persists the node's state (settings, peers, node graph, node cache) and closes the {@code
-   * NodeStore}. Every production path calls it twice: {@code ServerRestartJob} and the console call
-   * it and then {@code System.exit(0)}, which runs the JVM hook of {@code App}.
+   * Persists the node's state (settings, peers, node graph, node cache) and closes the mailbox
+   * store and the {@code NodeStore}. Every production path calls it twice: {@code ServerRestartJob}
+   * and the console call it and then {@code System.exit(0)}, which runs the JVM hook of {@code
+   * App}.
    *
    * <ul>
    *   <li>The work runs once; a call after it completed returns at once.
@@ -262,6 +264,15 @@ public class Server {
     BundleCacheKeeper bundleCache = serverContext.getBundleCache();
     if (bundleCache != null) {
       runStep(attempt, "key bundle cache", bundleCache::saveIfChanged);
+    }
+    OutboundStore outboundStore = serverContext.getOutboundStore();
+    if (outboundStore != null) {
+      // at most half of the budget, so that a slow disk leaves time for the node cache
+      long share = TimeUnit.MILLISECONDS.toNanos(state.budgetMillis) / 2;
+      runStep(
+          attempt,
+          "mailbox store",
+          () -> outboundStore.closeBy(System.nanoTime() + Math.min(share, state.nanosLeft())));
     }
     runStep(
         attempt,

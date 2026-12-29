@@ -284,6 +284,10 @@ public class OutboundService {
             MailboxLimits.MAX_MAILBOXES,
             SourceRateLimiter.sourceOf(source),
             MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    if (outcome == PutOutcome.REFUSED_BUSY) {
+      sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
+      return;
+    }
     if (outcome == PutOutcome.REFUSED_CAP) {
       mailboxCapHits.record(source);
       sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
@@ -465,9 +469,10 @@ public class OutboundService {
     }
 
     // T109: one transaction — handle and mailbox are removed together or not at all.
-    store.removeHandle(ohId);
+    boolean removed = store.removeHandle(ohId);
 
-    sendRevokeResponse(peer, Status.OK);
+    // not removed: the node is shutting down, or the stored record is not yet replaced
+    sendRevokeResponse(peer, removed ? Status.OK : Status.RATE_LIMIT);
   }
 
   /**
@@ -618,8 +623,9 @@ public class OutboundService {
       return;
     }
 
-    mailboxStore.deleteUpTo(ohId, ackedSeqId);
-    sendAckFetchResponse(peer, Status.OK);
+    boolean deleted = mailboxStore.deleteUpTo(ohId, ackedSeqId);
+    // not deleted: the node is shutting down
+    sendAckFetchResponse(peer, deleted ? Status.OK : Status.RATE_LIMIT);
   }
 
   /**
@@ -656,6 +662,10 @@ public class OutboundService {
     if (sessionTag.length != 0 && sessionTag.length != SESSION_TAG_BYTES) {
       return DepositResult.BAD_REQUEST;
     }
+    if (store.unusable()) {
+      // answered as busy
+      return DepositResult.QUOTA_EXCEEDED;
+    }
     long now = System.currentTimeMillis();
     MailItem item =
         MailItem.newBuilder()
@@ -678,7 +688,9 @@ public class OutboundService {
               return switch (mailboxStore.addMessage(ohId, item)) {
                 case ADDED -> DepositResult.DEPOSITED;
                 case REJECTED_ITEM_TOO_LARGE -> DepositResult.BAD_REQUEST;
-                case REJECTED_MAILBOX_FULL, REJECTED_BYTE_QUOTA -> DepositResult.QUOTA_EXCEEDED;
+                // busy has no result of its own yet: the sender has to come back later either way
+                case REJECTED_MAILBOX_FULL, REJECTED_BYTE_QUOTA, REJECTED_BUSY ->
+                    DepositResult.QUOTA_EXCEEDED;
               };
             });
     // Connection-Notify (T38): signal the subscribed connection (if any) that new mail arrived.
