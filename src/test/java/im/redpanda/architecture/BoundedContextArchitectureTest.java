@@ -75,6 +75,8 @@ import im.redpanda.crypto.identity.BundleCacheStore;
 import im.redpanda.crypto.identity.BundleContent;
 import im.redpanda.crypto.identity.BundleException;
 import im.redpanda.crypto.identity.BundleVerifier;
+import im.redpanda.crypto.identity.DirectIdentity;
+import im.redpanda.crypto.identity.DirectSigner;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdByValueFixture;
 import im.redpanda.crypto.identity.IdentityLibraryFixture;
@@ -134,6 +136,7 @@ import im.redpanda.crypto.provider.bc.BcProviderRegistration;
 import im.redpanda.crypto.suite.BundleFetchLimits;
 import im.redpanda.crypto.suite.CryptoRegistry;
 import im.redpanda.crypto.suite.CryptoRegistry$DollarFixture;
+import im.redpanda.crypto.suite.DhtRecordLimits;
 import im.redpanda.crypto.suite.E2eSuite;
 import im.redpanda.crypto.suite.HandshakeLimits;
 import im.redpanda.crypto.suite.LinkSuite;
@@ -4605,6 +4608,24 @@ class BoundedContextArchitectureTest {
    */
   private static final SortedSet<String> CRYPTO_MEMBERS_USED_OUTSIDE =
       Stream.of(
+              // the DHT records of protocol 24 are signed by a direct identity of their secret
+              members(
+                  DirectSigner.class,
+                  "fromSeed(SuiteRegistry, byte[])",
+                  "identity()",
+                  "sign(byte[], byte[])"),
+              members(
+                  DirectIdentity.class,
+                  "fromProto(SuiteRegistry, List)",
+                  "signerId()",
+                  "tlv()",
+                  "toProto()",
+                  "verify(byte[], byte[], SignatureBlock)"),
+              members(
+                  DhtRecordLimits.class,
+                  "STANDARD",
+                  "channelRecordBytes()",
+                  "mailboxRecordBytes()"),
               // T221: the protocol-24 handshake negotiates the suite, runs its KEM, resolves and
               // verifies bundles and signs with the node's speaker
               members(

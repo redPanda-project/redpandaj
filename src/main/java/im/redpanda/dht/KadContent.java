@@ -1,15 +1,18 @@
 package im.redpanda.dht;
 
+import com.google.protobuf.ByteString;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Sha256Hash;
+import im.redpanda.proto.KademliaGetAnswer;
+import im.redpanda.proto.KademliaStore;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.TimeZone;
 
-public class KadContent {
+public class KadContent implements StoredRecord {
 
   public static final String pattern = "dd.MM.yy";
 
@@ -64,10 +67,29 @@ public class KadContent {
     this.content = content;
   }
 
+  @Override
+  public void writeTo(KademliaStore.Builder store) {
+    store
+        .setTimestamp(timestamp)
+        .setPublicKey(ByteString.copyFrom(pubkey))
+        .setContent(ByteString.copyFrom(content))
+        .setSignature(ByteString.copyFrom(getSignature()));
+  }
+
+  @Override
+  public void writeTo(KademliaGetAnswer.Builder answer) {
+    answer
+        .setTimestamp(timestamp)
+        .setPublicKey(ByteString.copyFrom(pubkey))
+        .setContent(ByteString.copyFrom(content))
+        .setSignature(ByteString.copyFrom(getSignature()));
+  }
+
   public byte[] getPubkey() {
     return pubkey;
   }
 
+  @Override
   public KademliaId getId() {
     if (id == null) {
       id = createKademliaId(timestamp, pubkey);
@@ -102,10 +124,12 @@ public class KadContent {
     this.id = id;
   }
 
+  @Override
   public long getTimestamp() {
     return timestamp;
   }
 
+  @Override
   public byte[] getContent() {
     return content;
   }

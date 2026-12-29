@@ -10,20 +10,22 @@ import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.crypto.policy.MemoryPolicyStore;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
-import im.redpanda.dht.KadContent;
+import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.KademliaCommandHandler;
 import im.redpanda.dht.KademliaInsertJob;
+import im.redpanda.dht.StoredRecord;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OhAnnounceJob;
-import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundService.DepositResult;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
+import im.redpanda.mailbox.TestHosts;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
 import im.redpanda.outbound.v1.MailItem;
@@ -33,6 +35,7 @@ import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
 import im.redpanda.proto.KademliaIdProto;
+import im.redpanda.proto.KademliaStore;
 import im.redpanda.routing.RoutingDrops;
 import im.redpanda.routing.graph.NodeConnectionPointsSeenJob;
 import im.redpanda.transport.LinkTestNodes.Logged;
@@ -132,13 +135,8 @@ class LinksV24RoutingTest {
     return node.links.servicePeers().node(other.speaker.fingerprint()).orElseThrow();
   }
 
-  private static void awaitAnnouncement(Node node, OhId ohId) {
-    await(
-        () ->
-            node.context
-                    .getKadStoreManager()
-                    .get(OhDht.announceKademliaId(ohId, System.currentTimeMillis()))
-                != null);
+  private static void knowHost(Node node, OhId ohId, Node host) {
+    TestHosts.know(node.context, ohId, host.context.getOwnNodeId());
   }
 
   @ParameterizedTest
@@ -152,9 +150,10 @@ class LinksV24RoutingTest {
       assertThat(receiver.subscribe()).isEqualTo(Status.OK);
       assertThat(acks.register()).isEqualTo(Status.OK);
       assertThat(acks.subscribe()).isEqualTo(Status.OK);
-      // put: each host announces its mailbox to the nodes around it
-      awaitAnnouncement(line.b(), receiver.ohId());
-      awaitAnnouncement(line.c(), acks.ohId());
+      knowHost(line.a(), receiver.ohId(), line.c());
+      knowHost(line.b(), receiver.ohId(), line.c());
+      knowHost(line.c(), acks.ohId(), line.b());
+      knowHost(line.a(), acks.ohId(), line.b());
       byte[] content = SecureRandoms.randomBytes(2_000);
       ReturnPathV24 returnPath = returnPathTo(acks);
 
@@ -290,7 +289,11 @@ class LinksV24RoutingTest {
   }
 
   /** Sends a KADEMLIA_GET by hand and collects what comes back. */
-  private static List<KademliaGetAnswer> ask(Node from, Node to, KademliaId key) {
+  private static boolean has(Node node, StoredRecord record) {
+    return node.context.getKadStoreManager().get(record.getId(), record.signerId()) != null;
+  }
+
+  private static List<KademliaGetAnswer> ask(Node from, Node to, StoredRecord record) {
     List<KademliaGetAnswer> answers = new CopyOnWriteArrayList<>();
     from.links
         .commands()
@@ -302,7 +305,9 @@ class LinksV24RoutingTest {
         KademliaGet.newBuilder()
             .setJobId(1)
             .setSearchedId(
-                KademliaIdProto.newBuilder().setKeyBytes(ByteString.copyFrom(key.getBytes())))
+                KademliaIdProto.newBuilder()
+                    .setKeyBytes(ByteString.copyFrom(record.getId().getBytes())))
+            .setSignerId(ByteString.copyFrom(record.signerId()))
             .build()
             .toByteArray();
     assertThat(peerOf(from, to).enqueueFrame(CommandV24.KADEMLIA_GET.type(), get)).isTrue();
@@ -317,25 +322,55 @@ class LinksV24RoutingTest {
     }
   }
 
-  private static KadContent record(int length) {
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content = new KadContent(author.exportPublic(), new byte[length]);
-    content.signWith(author);
-    return content;
+  /** A record of any size, which only a sender can have: no receiver takes it. */
+  private static StoredRecord oversized(int length) {
+    DhtRecordV24 record = TestRecords.channelRecord();
+    byte[] content = new byte[length];
+    return new StoredRecord() {
+      @Override
+      public KademliaId getId() {
+        return record.getId();
+      }
+
+      @Override
+      public byte[] signerId() {
+        return record.signerId();
+      }
+
+      @Override
+      public long getTimestamp() {
+        return record.getTimestamp();
+      }
+
+      @Override
+      public byte[] getContent() {
+        return content;
+      }
+
+      @Override
+      public void writeTo(KademliaStore.Builder store) {
+        store.setRecord(record.toProto().toBuilder().setContent(ByteString.copyFrom(content)));
+      }
+
+      @Override
+      public void writeTo(KademliaGetAnswer.Builder answer) {
+        answer.setRecord(record.toProto().toBuilder().setContent(ByteString.copyFrom(content)));
+      }
+    };
   }
 
   @Test
   void aNodeAnswersLaterWithWhatItHasFoundFurtherOn() {
     Line line = line();
-    KadContent content = record(100);
+    DhtRecordV24 content = TestRecords.channelRecord();
     line.c().context.getKadStoreManager().put(content);
 
-    List<KademliaGetAnswer> answers = ask(line.a(), line.b(), content.getId());
+    List<KademliaGetAnswer> answers = ask(line.a(), line.b(), content);
 
     // b waits for its search, which ends after some seconds
     await(() -> !answers.isEmpty());
     assertThat(answers.get(0).getAckId()).isOne();
-    assertThat(answers.get(0).getContent().size()).isEqualTo(100);
+    assertThat(answers.get(0).getRecord()).isEqualTo(content.toProto());
   }
 
   @Test
@@ -343,22 +378,22 @@ class LinksV24RoutingTest {
     Node a = node(nodes.speakers.node());
     Node b = node(nodes.speakers.node());
     connect(a, b);
-    KadContent large = record(65_500);
-    KadContent small = record(60_000);
+    StoredRecord large = oversized(65_500);
+    DhtRecordV24 small = TestRecords.channelRecord();
     b.context.getKadStoreManager().put(large);
     a.context.getKadStoreManager().put(small);
     try (Logged logged =
         new Logged(Level.DEBUG, KademliaCommandHandler.class, KademliaInsertJob.class)) {
-      List<KademliaGetAnswer> answers = ask(a, b, large.getId());
+      List<KademliaGetAnswer> answers = ask(a, b, large);
       new KademliaInsertJob(b.context, large).start();
       new KademliaInsertJob(a.context, small).start();
 
       for (String command : List.of("KADEMLIA_GET_ANSWER", "KADEMLIA_STORE")) {
         await(() -> logged.messages.stream().anyMatch(message -> message.startsWith(command)));
       }
-      await(() -> b.context.getKadStoreManager().get(small.getId()) != null);
+      await(() -> has(b, small));
       assertThat(answers).isEmpty();
-      assertThat(a.context.getKadStoreManager().get(large.getId())).isNull();
+      assertThat(has(a, large)).isFalse();
       assertThat(peerOf(a, b).isConnected()).isTrue();
     }
   }
@@ -373,10 +408,9 @@ class LinksV24RoutingTest {
     connect(b, c);
     connect(c, a);
     OhId ohId = OhId.fromBytes(NodeId.generateWithSimpleKey().getKademliaId().getBytes());
-    KadContent announcement =
-        OhDht.buildAnnounceContent(ohId, new KademliaId(), System.currentTimeMillis());
+    KademliaId host = new KademliaId();
     for (Node node : List.of(a, b, c)) {
-      node.context.getKadStoreManager().put(announcement);
+      TestHosts.know(node.context, ohId, host);
     }
     try (LightClientV24 acks = client(a);
         LightClientV24 sender = client(a)) {
@@ -425,8 +459,8 @@ class LinksV24RoutingTest {
           LightClientV24 sender = client(a)) {
         assertThat(receiver.register()).isEqualTo(Status.OK);
         assertThat(acks.register()).isEqualTo(Status.OK);
-        awaitAnnouncement(a, receiver.ohId());
-        awaitAnnouncement(b, acks.ohId());
+        knowHost(a, receiver.ohId(), b);
+        knowHost(b, acks.ohId(), a);
         ReturnPathV24 returnPath = returnPathTo(acks);
         long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count();
         int deposits = 12;
@@ -484,10 +518,10 @@ class LinksV24RoutingTest {
     Node a = node(nodes.speakers.node());
     Node b = node(nodes.speakers.node());
     connect(a, b);
-    List<KadContent> records = new ArrayList<>();
+    List<DhtRecordV24> records = new ArrayList<>();
     for (int i = 0; i < 3_000; i++) {
-      // an author each: the key of a record comes from its author
-      KadContent content = record(256);
+      // a secret each, and so a location each
+      DhtRecordV24 content = TestRecords.mailboxRecord();
       records.add(content);
       a.context.getKadStoreManager().put(content);
     }
@@ -500,9 +534,7 @@ class LinksV24RoutingTest {
       records.forEach(content -> new KademliaInsertJob(a.context, content).start());
     }
 
-    await(
-        () ->
-            records.stream().allMatch(r -> b.context.getKadStoreManager().get(r.getId()) != null));
+    await(() -> records.stream().allMatch(r -> has(b, r)));
     assertThat(link.isEstablished()).isTrue();
     if (hourlyRefresh) {
       // spread over time: 3000 starts, 2 ms apart
@@ -514,15 +546,15 @@ class LinksV24RoutingTest {
   void aRecordReachesANodeThatLinksUpAfterTheJobHasStarted() throws InterruptedException {
     Node a = node(nodes.speakers.node());
     Node b = node(nodes.speakers.node());
-    KadContent content = record(100);
+    DhtRecordV24 content = TestRecords.channelRecord();
     KademliaInsertJob job = new KademliaInsertJob(a.context, content);
     job.start();
     // the job has its first candidates, none, before the link comes up
-    await(() -> a.context.getKadStoreManager().get(content.getId()) != null);
+    await(() -> has(a, content));
 
     connect(a, b);
 
-    await(() -> b.context.getKadStoreManager().get(content.getId()) != null);
+    await(() -> has(b, content));
     job.done();
   }
 
@@ -542,8 +574,6 @@ class LinksV24RoutingTest {
       assertThat(client.fetch(10, 0).getItemsCount()).isOne();
       new PeerJobs(a.context).runOnce();
       new NodeConnectionPointsSeenJob(a.context).work();
-      // the announcement of its mailbox reaches the other node
-      awaitAnnouncement(b, client.ohId());
 
       assertThat(a.context.getPeerList().snapshot()).containsExactlyInAnyOrderElementsOf(peers);
       assertThat(b.context.getPeerList().snapshot())

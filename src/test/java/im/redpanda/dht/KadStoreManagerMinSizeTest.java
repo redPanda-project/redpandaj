@@ -52,7 +52,7 @@ class KadStoreManagerMinSizeTest {
 
     assertThat(kadStoreManager.put(freshContent())).isTrue();
 
-    assertThat(rawEntries().containsKey(ancient.getId())).isFalse();
+    assertThat(rawEntries().containsKey(ancient.key())).isFalse();
   }
 
   /**
@@ -118,7 +118,7 @@ class KadStoreManagerMinSizeTest {
     KadContent ancient = storeDirectly(100L * ONE_DAY_MS, null);
 
     assertThat(kadStoreManager.get(ancient.getId())).isNull();
-    assertThat(rawEntries().containsKey(ancient.getId())).isFalse();
+    assertThat(rawEntries().containsKey(ancient.key())).isFalse();
   }
 
   private KadContent freshContent() {
@@ -151,7 +151,7 @@ class KadStoreManagerMinSizeTest {
       content.setId(forcedId);
     }
 
-    rawEntries().put(content.getId(), content);
+    rawEntries().put(content.key(), content);
     setField("size", currentSize() + payload.length);
 
     return content;
@@ -168,10 +168,10 @@ class KadStoreManagerMinSizeTest {
   }
 
   @SuppressWarnings("unchecked")
-  private Map<KademliaId, KadContent> rawEntries() throws Exception {
+  private Map<StoredRecord.Key, StoredRecord> rawEntries() throws Exception {
     Field entriesField = KadStoreManager.class.getDeclaredField("entries");
     entriesField.setAccessible(true);
-    return (Map<KademliaId, KadContent>) entriesField.get(kadStoreManager);
+    return (Map<StoredRecord.Key, StoredRecord>) entriesField.get(kadStoreManager);
   }
 
   /**

@@ -5,8 +5,8 @@ import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.InvalidProtocolBufferException;
-import im.redpanda.dht.KadContent;
-import im.redpanda.identity.NodeId;
+import im.redpanda.dht.DhtRecordV24;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.FetchResponse;
@@ -202,26 +202,21 @@ class LinksV24CommandsTest {
     a.awaitDialed(peer);
     await(() -> a.links.servicePeers().node(b.speaker.fingerprint()).isPresent());
     Peer other = a.links.servicePeers().node(b.speaker.fingerprint()).orElseThrow();
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content =
-        new KadContent(System.currentTimeMillis(), author.exportPublic(), new byte[] {1});
-    content.signWith(author);
+    DhtRecordV24 content = TestRecords.channelRecord();
+    b.context.setSuiteRegistry(TestRecords.SUITES);
 
     assertThat(
             other.enqueueFrame(
                 CommandV24.KADEMLIA_STORE.type(),
                 KademliaStore.newBuilder()
                     .setJobId(77)
-                    .setTimestamp(content.getTimestamp())
-                    .setPublicKey(copyFrom(content.getPubkey()))
-                    .setContent(copyFrom(content.getContent()))
-                    .setSignature(copyFrom(content.getSignature()))
+                    .setRecord(content.toProto())
                     .build()
                     .toByteArray()))
         .isTrue();
 
     await(() -> acks.equals(List.of(77)));
-    assertThat(b.context.getKadStoreManager().get(content.getId())).isNotNull();
+    assertThat(b.context.getKadStoreManager().get(content.getId(), content.signerId())).isNotNull();
   }
 
   private static int jobId(byte[] body) {
