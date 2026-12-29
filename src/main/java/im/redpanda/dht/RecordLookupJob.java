@@ -1,7 +1,5 @@
 package im.redpanda.dht;
 
-import static com.google.protobuf.ByteString.copyFrom;
-
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
@@ -28,6 +26,9 @@ import org.apache.logging.log4j.Logger;
  * status = 1} carries the newest valid record ({@link ChannelDht#extractNewest}) so the client can
  * re-verify it self-certifyingly and decrypt it; {@code status = 0} means "no record", nothing
  * follows.
+ *
+ * <p>On protocol 24 a lookup names location and signer id, and the {@link KademliaStore} of the
+ * answer holds the {@code record} field only.
  */
 public class RecordLookupJob extends KademliaSearchJob {
 
@@ -43,13 +44,23 @@ public class RecordLookupJob extends KademliaSearchJob {
   static final long LOOKUP_DELAY_JITTER_MS = Duration.ofMillis(1500).toMillis();
 
   private final KademliaId searchedKey;
+  private final byte[] signerId;
   private final List<AckPath> returnPaths;
   private boolean answered = false;
 
   /** One search for {@code searchedKey}, answering every return path in {@code returnPaths}. */
   RecordLookupJob(ServerContext serverContext, KademliaId searchedKey, List<AckPath> returnPaths) {
-    super(serverContext, searchedKey);
+    this(serverContext, searchedKey, null, returnPaths);
+  }
+
+  private RecordLookupJob(
+      ServerContext serverContext,
+      KademliaId searchedKey,
+      byte[] signerId,
+      List<AckPath> returnPaths) {
+    super(serverContext, searchedKey, signerId);
     this.searchedKey = searchedKey;
+    this.signerId = signerId;
     this.returnPaths = List.copyOf(returnPaths);
   }
 
@@ -61,23 +72,34 @@ public class RecordLookupJob extends KademliaSearchJob {
    */
   public static void lookup(
       ServerContext serverContext, KademliaId searchedKey, AckPath returnPath) {
+    lookup(serverContext, searchedKey, null, returnPath);
+  }
+
+  /** Like {@link #lookup(ServerContext, KademliaId, AckPath)}, on protocol 24 with the signer. */
+  public static void lookup(
+      ServerContext serverContext, KademliaId searchedKey, byte[] signerId, AckPath returnPath) {
     long now = System.currentTimeMillis();
-    KadContent local = serverContext.getKadStoreManager().get(searchedKey);
-    if (local != null && ChannelDht.extractNewest(List.of(local), searchedKey, now) != null) {
+    StoredRecord local =
+        signerId == null
+            ? serverContext.getKadStoreManager().get(searchedKey)
+            : serverContext.getKadStoreManager().get(searchedKey, signerId);
+    if (local != null && servable(local, searchedKey, now) != null) {
       respond(serverContext, searchedKey, returnPath, local);
       return;
     }
     RecordLookupCoalescer coalescer = serverContext.getRecordLookupCoalescer();
-    RecordLookupCoalescer.Window window = coalescer.join(searchedKey, returnPath, now);
+    // lookups of two signers at one location are two searches
+    KademliaId pair = pairKey(searchedKey, signerId);
+    RecordLookupCoalescer.Window window = coalescer.join(pair, returnPath, now);
     if (window == null) {
       return; // attached to the search already scheduled for this key
     }
     try {
-      new DelayedSearchJob(serverContext, searchedKey, window).start();
+      new DelayedSearchJob(serverContext, searchedKey, signerId, window).start();
     } catch (RuntimeException e) {
       // scheduling failed (executor shutting down): close the window so later lookups open a new
       // one; the attached lookups get no answer, as before when the job could not be scheduled
-      coalescer.close(searchedKey, window);
+      coalescer.close(pair, window);
       logger.debug("could not schedule channel record lookup: {}", e.getMessage());
     }
   }
@@ -85,7 +107,10 @@ public class RecordLookupJob extends KademliaSearchJob {
   @Override
   protected ArrayList<KadContent> success() {
     ArrayList<KadContent> contents = super.success();
-    KadContent record = ChannelDht.extractNewest(contents, searchedKey, System.currentTimeMillis());
+    StoredRecord record =
+        signerId == null
+            ? ChannelDht.extractNewest(contents, searchedKey, System.currentTimeMillis())
+            : found().orElse(null);
     fireAnswer(record);
     return contents;
   }
@@ -108,7 +133,7 @@ public class RecordLookupJob extends KademliaSearchJob {
     return false;
   }
 
-  private synchronized void fireAnswer(KadContent record) {
+  private synchronized void fireAnswer(StoredRecord record) {
     if (!answered) {
       answered = true;
       for (AckPath returnPath : returnPaths) {
@@ -124,39 +149,50 @@ public class RecordLookupJob extends KademliaSearchJob {
 
   /** Frames the answer and sends it back through the return path. {@code record} may be null. */
   static void respond(
-      ServerContext serverContext, KademliaId searchedKey, AckPath returnPath, KadContent record) {
-    KadContent valid =
-        record == null
-            ? null
-            : ChannelDht.extractNewest(List.of(record), searchedKey, System.currentTimeMillis());
-    byte[] payload;
-    if (valid == null) {
-      payload = new byte[] {RESPONSE_NOT_FOUND};
-    } else {
-      byte[] store =
-          KademliaStore.newBuilder()
-              .setTimestamp(valid.getTimestamp())
-              .setPublicKey(copyFrom(valid.getPubkey()))
-              .setContent(copyFrom(valid.getContent()))
-              .setSignature(copyFrom(valid.getSignature()))
-              .build()
-              .toByteArray();
-      payload = ByteBuffer.allocate(1 + store.length).put(RESPONSE_FOUND).put(store).array();
-    }
-    ReverseGarlic.answer(serverContext, returnPath, payload);
+      ServerContext serverContext,
+      KademliaId searchedKey,
+      AckPath returnPath,
+      StoredRecord record) {
+    StoredRecord valid =
+        record == null ? null : servable(record, searchedKey, System.currentTimeMillis());
+    ReverseGarlic.answer(serverContext, returnPath, answer(valid));
     logger.debug("answered channel record lookup, found={}", valid != null);
+  }
+
+  /** The payload of an answer; {@code null} for "no record". */
+  public static byte[] answer(StoredRecord record) {
+    if (record == null) {
+      return new byte[] {RESPONSE_NOT_FOUND};
+    }
+    KademliaStore.Builder message = KademliaStore.newBuilder();
+    record.writeTo(message);
+    byte[] store = message.build().toByteArray();
+    return ByteBuffer.allocate(1 + store.length).put(RESPONSE_FOUND).put(store).array();
+  }
+
+  /** The record if it may be handed out as the channel record at this key, else {@code null}. */
+  private static StoredRecord servable(StoredRecord record, KademliaId searchedKey, long now) {
+    if (record instanceof KadContent content) {
+      return ChannelDht.extractNewest(List.of(content), searchedKey, now);
+    }
+    return ChannelDht.isServable(record, now) ? record : null;
   }
 
   /** One-shot job adding the randomized anti-profiling delay before the actual DHT search. */
   static class DelayedSearchJob extends Job {
 
     private final KademliaId searchedKey;
+    private final byte[] signerId;
     private final RecordLookupCoalescer.Window window;
 
     DelayedSearchJob(
-        ServerContext serverContext, KademliaId searchedKey, RecordLookupCoalescer.Window window) {
+        ServerContext serverContext,
+        KademliaId searchedKey,
+        byte[] signerId,
+        RecordLookupCoalescer.Window window) {
       super(serverContext, SecureRandoms.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
       this.searchedKey = searchedKey;
+      this.signerId = signerId;
       this.window = window;
     }
 
@@ -170,11 +206,11 @@ public class RecordLookupJob extends KademliaSearchJob {
       try {
         // the window closes now: lookups arriving from here on get their own, newer search
         List<AckPath> returnPaths =
-            serverContext.getRecordLookupCoalescer().close(searchedKey, window);
+            serverContext.getRecordLookupCoalescer().close(pairKey(searchedKey, signerId), window);
         if (returnPaths.isEmpty()) {
           return; // taken over by a newer window
         }
-        new RecordLookupJob(serverContext, searchedKey, returnPaths).start();
+        new RecordLookupJob(serverContext, searchedKey, signerId, returnPaths).start();
         logger.debug(
             "started delayed channel record lookup search for {} lookup(s)", returnPaths.size());
       } finally {

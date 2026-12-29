@@ -19,13 +19,13 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OhAnnounceJob;
+import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundService.DepositResult;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
-import im.redpanda.mailbox.TestHosts;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
 import im.redpanda.outbound.v1.MailItem;
@@ -135,8 +135,10 @@ class LinksV24RoutingTest {
     return node.links.servicePeers().node(other.speaker.fingerprint()).orElseThrow();
   }
 
-  private static void knowHost(Node node, OhId ohId, Node host) {
-    TestHosts.know(node.context, ohId, host.context.getOwnNodeId());
+  private static void awaitAnnouncement(Node node, OhId ohId) {
+    StoredRecord.Key key =
+        OhDht.announceKey(node.context.getSuiteRegistry(), ohId, System.currentTimeMillis());
+    await(() -> node.context.getKadStoreManager().get(key.location(), key.signer()) != null);
   }
 
   @ParameterizedTest
@@ -150,10 +152,9 @@ class LinksV24RoutingTest {
       assertThat(receiver.subscribe()).isEqualTo(Status.OK);
       assertThat(acks.register()).isEqualTo(Status.OK);
       assertThat(acks.subscribe()).isEqualTo(Status.OK);
-      knowHost(line.a(), receiver.ohId(), line.c());
-      knowHost(line.b(), receiver.ohId(), line.c());
-      knowHost(line.c(), acks.ohId(), line.b());
-      knowHost(line.a(), acks.ohId(), line.b());
+      // put: each host announces its mailbox to the nodes around it
+      awaitAnnouncement(line.b(), receiver.ohId());
+      awaitAnnouncement(line.c(), acks.ohId());
       byte[] content = SecureRandoms.randomBytes(2_000);
       ReturnPathV24 returnPath = returnPathTo(acks);
 
@@ -408,9 +409,11 @@ class LinksV24RoutingTest {
     connect(b, c);
     connect(c, a);
     OhId ohId = OhId.fromBytes(NodeId.generateWithSimpleKey().getKademliaId().getBytes());
-    KademliaId host = new KademliaId();
+    DhtRecordV24 announcement =
+        OhDht.buildAnnounceRecord(
+            a.context.getSuiteRegistry(), ohId, new KademliaId(), System.currentTimeMillis());
     for (Node node : List.of(a, b, c)) {
-      TestHosts.know(node.context, ohId, host);
+      node.context.getKadStoreManager().put(announcement);
     }
     try (LightClientV24 acks = client(a);
         LightClientV24 sender = client(a)) {
@@ -459,8 +462,8 @@ class LinksV24RoutingTest {
           LightClientV24 sender = client(a)) {
         assertThat(receiver.register()).isEqualTo(Status.OK);
         assertThat(acks.register()).isEqualTo(Status.OK);
-        knowHost(a, receiver.ohId(), b);
-        knowHost(b, acks.ohId(), a);
+        awaitAnnouncement(a, receiver.ohId());
+        awaitAnnouncement(b, acks.ohId());
         ReturnPathV24 returnPath = returnPathTo(acks);
         long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count();
         int deposits = 12;
@@ -574,6 +577,8 @@ class LinksV24RoutingTest {
       assertThat(client.fetch(10, 0).getItemsCount()).isOne();
       new PeerJobs(a.context).runOnce();
       new NodeConnectionPointsSeenJob(a.context).work();
+      // the announcement of its mailbox reaches the other node
+      awaitAnnouncement(b, client.ohId());
 
       assertThat(a.context.getPeerList().snapshot()).containsExactlyInAnyOrderElementsOf(peers);
       assertThat(b.context.getPeerList().snapshot())
