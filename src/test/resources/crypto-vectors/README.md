@@ -1402,7 +1402,8 @@ Inputs: `seed` 0 is the owner, `seed` 1 another key; `host` 0 is the fingerprint
   receiver refuses. A record holds the same two fields, so the light client runs its reader over
   these cases too: the key sets from `noKey` to `invalidPublicKey`, and the blocks
   `duplicateSignature`, `additionalSignature`, `signatureOfUnknownAlgorithm`, `truncatedSignature`
-  and `noSignature`. In the other cases both fields are well-formed.
+  and `noSignature`. The `protocol23Signature` cases have neither field; in all other cases the
+  fields that are present are well-formed.
 
 ### `dht-record-v24.json`
 
