@@ -197,9 +197,12 @@ public class OutboundHandleStore {
           }
         },
         () -> {
+          // another registration of this id may be in the same batch, with its own outcome
           if (!notStored.get()) {
             unreadableKeys.remove(handleKey);
-          } else if (handles.remove(handleKey) != null) {
+            handles.putIfAbsent(handleKey, record);
+          } else if (unreadableKeys.contains(handleKey) && handles.get(handleKey) == record) {
+            handles.remove(handleKey);
             forgetCreator(handleKey);
           }
         },
@@ -304,8 +307,8 @@ public class OutboundHandleStore {
    * failure to walk the keys is thrown.
    */
   void reload() {
-    handles.clear();
-    unreadableKeys.clear();
+    Map<String, HandleRecord> loaded = new HashMap<>();
+    Set<String> unreadable = new HashSet<>();
     for (String key : persisted.keySet()) {
       HandleRecord record;
       try {
@@ -313,12 +316,17 @@ public class OutboundHandleStore {
       } catch (Throwable t) {
         record = UNREADABLE;
       }
-      if (record == UNREADABLE) {
-        unreadableKeys.add(key);
+      // null for a key that the walk found is unreadable too
+      if (record == null || record == UNREADABLE) {
+        unreadable.add(key);
       } else {
-        handles.put(key, record);
+        loaded.put(key, record);
       }
     }
+    handles.clear();
+    handles.putAll(loaded);
+    unreadableKeys.clear();
+    unreadableKeys.addAll(unreadable);
     creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
     createdBySource.clear();
     for (Source creator : creatorByKey.values()) {

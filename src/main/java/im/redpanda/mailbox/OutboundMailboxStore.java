@@ -15,6 +15,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -165,6 +166,11 @@ public class OutboundMailboxStore {
    * <p>The sequence counter has two inputs: {@code max(persistedLastAssigned, maxSurvivingItemSeq)}
    * (T40). A fully-acked mailbox has no surviving items, so only the persisted value keeps the
    * sequence from restarting at 1 after a restart.
+   *
+   * <p>If that value cannot be read, the numbers go on from the current time in milliseconds (or
+   * from the highest item, if that is higher): above everything assigned before, and rising from
+   * one restart to the next, so that no client cursor is ahead of new items. Such a value often
+   * cannot be replaced either.
    */
   void reload() {
     Map<String, Box> loaded = new HashMap<>();
@@ -180,13 +186,18 @@ public class OutboundMailboxStore {
       }
     }
     unreadableCounters.clear();
+    long now = System.currentTimeMillis();
     for (String key : seqCountersPersisted.keySet()) {
       Long lastSeq;
       try {
         lastSeq = seqCountersPersisted.get(key);
       } catch (Throwable t) {
+        lastSeq = null;
+      }
+      // also null for a key that the walk found
+      if (lastSeq == null) {
         unreadableCounters.add(key);
-        continue;
+        lastSeq = now;
       }
       Box box = loaded.computeIfAbsent(key, k -> new Box());
       box.lastSeq = Math.max(box.lastSeq, lastSeq);
@@ -208,8 +219,10 @@ public class OutboundMailboxStore {
   /**
    * Writes a sequence id, or removes it for {@code null}. MapDB reads the old value first, which
    * fails for one that cannot be read: that must not fail the whole batch.
+   *
+   * @return whether it is written
    */
-  private void writeCounter(String ohKey, Long seqId) {
+  private boolean writeCounter(String ohKey, Long seqId) {
     try {
       if (seqId == null) {
         seqCountersPersisted.remove(ohKey);
@@ -221,6 +234,15 @@ public class OutboundMailboxStore {
         throw e;
       }
       logger.error("Could not replace an unreadable sequence counter", e);
+      return false;
+    }
+    return true;
+  }
+
+  /** A write of the counter is committed: a later failure to write it is a real one. */
+  private void counterCommitted(String ohKey, AtomicBoolean replaced) {
+    if (replaced.get()) {
+      unreadableCounters.remove(ohKey);
     }
   }
 
@@ -292,6 +314,7 @@ public class OutboundMailboxStore {
     box.bytes += serialized.length;
     box.unwritten++;
     hold(box, seqId, serialized);
+    AtomicBoolean counterWritten = new AtomicBoolean();
     owner.change(
         () -> {
           release(box, seqId);
@@ -306,9 +329,10 @@ public class OutboundMailboxStore {
         },
         () -> {
           mailboxItems.put(itemKey(ohKey, seqId), serialized);
-          writeCounter(ohKey, seqId);
+          counterWritten.set(writeCounter(ohKey, seqId));
         },
         () -> {
+          counterCommitted(ohKey, counterWritten);
           box.durableSeq = seqId;
           written(ohKey, box);
         },
@@ -764,6 +788,7 @@ public class OutboundMailboxStore {
           boolean wasCached = cached.remove(box) != null;
           cachedBytes -= box.held;
           boxes.put(ohIdHex, empty);
+          AtomicBoolean counterRemoved = new AtomicBoolean();
           owner.change(
               () -> {
                 boxes.put(ohIdHex, box);
@@ -777,9 +802,12 @@ public class OutboundMailboxStore {
                     .subMap(ohPrefix(ohIdHex), true, ohCeiling(ohIdHex), false)
                     .keySet()
                     .clear();
-                writeCounter(ohIdHex, null);
+                counterRemoved.set(writeCounter(ohIdHex, null));
               },
-              () -> written(ohIdHex, empty),
+              () -> {
+                counterCommitted(ohIdHex, counterRemoved);
+                written(ohIdHex, empty);
+              },
               0);
         });
   }

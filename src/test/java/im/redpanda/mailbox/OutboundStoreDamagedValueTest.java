@@ -13,6 +13,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -147,13 +149,7 @@ class OutboundStoreDamagedValueTest {
 
   @Test
   void aDamagedSequenceCounterFailsNeitherTheOpenNorADeposit() {
-    // made before the store opens the map, or MapDB would keep its own serializer
-    DB raw = raw();
-    raw.hashMap("seqCountersV1", Serializer.STRING, WRONG_LENGTH)
-        .createOrOpen()
-        .put(OH_A.toHex(), new byte[1]);
-    raw.commit();
-    raw.close();
+    damageCounter(OH_A);
     open();
     store.handles().put(OH_A, handle());
     store.handles().put(OH_B, handle());
@@ -162,11 +158,170 @@ class OutboundStoreDamagedValueTest {
         .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
     assertThat(store.mailbox().addMessage(OH_B, msg("1")))
         .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+    long assigned = store.mailbox().lastAssignedSeq(OH_A);
     store.close();
     open();
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1);
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isGreaterThanOrEqualTo(assigned);
     assertThat(store.removeHandle(OH_A)).isTrue();
     assertThat(store.handles().count()).isEqualTo(1);
+  }
+
+  @Test
+  void newMailStaysAboveTheOldCursorWithADamagedCounter() {
+    damageCounter(OH_A);
+    open();
+    store.handles().put(OH_A, handle());
+    store.mailbox().addMessage(OH_A, msg("1"));
+    long cursor = store.mailbox().fetchMessages(OH_A, 10).get(0).getSequenceId();
+    store.mailbox().deleteUpTo(OH_A, cursor);
+    store.close();
+
+    reopenLaterThan(cursor);
+
+    assertThreeNewItemsAfter(cursor);
+  }
+
+  @Test
+  void aDamagedCounterWithoutItemsStartsAboveAnyEarlierNumber() {
+    damageCounter(OH_A);
+    open();
+    store.handles().put(OH_A, handle());
+
+    // the cursor of a client that has had 500 items before the damage
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isGreaterThan(500);
+    assertThreeNewItemsAfter(500);
+  }
+
+  private void assertThreeNewItemsAfter(long cursor) {
+    for (String payload : new String[] {"2", "3", "4"}) {
+      store.mailbox().addMessage(OH_A, msg(payload));
+    }
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isGreaterThan(cursor);
+    assertThat(store.mailbox().fetchMessages(OH_A, 10, cursor)).hasSize(3);
+  }
+
+  /** The numbers follow the clock, so it has to have passed the cursor, as after any restart. */
+  private void reopenLaterThan(long cursor) {
+    while (System.currentTimeMillis() <= cursor) {
+      Thread.onSpinWait();
+    }
+    open();
+  }
+
+  @Test
+  void aCounterThatWasReplacedFailsItsWritesAgain() {
+    store = OutboundStore.inMemory();
+    AtomicBoolean failWrite = new AtomicBoolean();
+    Map<String, Long> counters =
+        new HashMap<>() {
+          @Override
+          public Long get(Object key) {
+            throw new UncheckedIOException(new IOException("read error"));
+          }
+
+          @Override
+          public Long put(String key, Long value) {
+            if (failWrite.get()) {
+              throw new IllegalStateException("write error");
+            }
+            return super.put(key, value);
+          }
+        };
+    counters.putAll(Map.of(OH_A.toHex(), 1L));
+    OutboundMailboxStore mailbox = new OutboundMailboxStore(store, new TreeMap<>(), counters);
+
+    mailbox.addMessage(OH_A, msg("1"));
+    failWrite.set(true);
+
+    assertThatThrownBy(() -> mailbox.addMessage(OH_A, msg("2"))).hasMessage("write error");
+  }
+
+  @Test
+  void aCounterReadAsNullCountsAsUnreadable() {
+    store = OutboundStore.inMemory();
+    Map<String, Long> counters =
+        new HashMap<>() {
+          @Override
+          public Long get(Object key) {
+            return null;
+          }
+        };
+    counters.putAll(Map.of(OH_A.toHex(), 1L));
+
+    OutboundMailboxStore mailbox = new OutboundMailboxStore(store, new TreeMap<>(), counters);
+
+    assertThat(mailbox.lastAssignedSeq(OH_A)).isGreaterThan(1);
+  }
+
+  @Test
+  void aRecordReadAsNullCountsAsUnreadable() {
+    store = OutboundStore.inMemory();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public HandleRecord get(Object key) {
+            return null;
+          }
+        };
+    persisted.putAll(Map.of(OH_A.toHex(), handle()));
+
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+
+    assertThat(handles.count()).isZero();
+    assertThat(handles.unreadableCount()).isEqualTo(1);
+  }
+
+  @Test
+  void theSecondOfTwoRegistrationsInOneBatchStaysIfTheFirstIsNotWritten() {
+    store = OutboundStore.inMemory();
+    AtomicBoolean failPut = new AtomicBoolean();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public HandleRecord put(String key, HandleRecord value) {
+            if (failPut.compareAndSet(true, false)) {
+              throw new IllegalStateException("write error");
+            }
+            return super.put(key, value);
+          }
+        };
+    persisted.put(OH_A.toHex(), OutboundHandleStore.UNREADABLE);
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+    HandleRecord second = handle();
+    failPut.set(true);
+
+    store.tx(
+        () -> {
+          handles.putWithinCap(OH_A, handle(), 10);
+          handles.putWithinCap(OH_A, second, 10);
+        });
+
+    assertThat(handles.get(OH_A)).isSameAs(second);
+    assertThat(persisted.get(OH_A.toHex())).isSameAs(second);
+    assertThat(handles.unreadableCount()).isZero();
+  }
+
+  @Test
+  void aWalkThatFailsLeavesTheHandlesAsTheyWere() {
+    store = OutboundStore.inMemory();
+    AtomicBoolean failWalk = new AtomicBoolean();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public Set<String> keySet() {
+            if (failWalk.get()) {
+              throw new IllegalStateException("walk failed");
+            }
+            return super.keySet();
+          }
+        };
+    persisted.put(OH_A.toHex(), handle());
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+    failWalk.set(true);
+
+    assertThatThrownBy(handles::reload).hasMessage("walk failed");
+
+    assertThat(handles.get(OH_A)).isNotNull();
   }
 
   @Test
@@ -258,6 +413,16 @@ class OutboundStoreDamagedValueTest {
     assertThat(handles.get(OH_A)).isNull();
     assertThat(handles.unreadableCount()).isEqualTo(1);
     assertThat(handles.get(OH_B)).isNotNull();
+  }
+
+  /** Before the store opens the map, or MapDB would keep its own serializer. */
+  private void damageCounter(OhId id) {
+    DB raw = raw();
+    raw.hashMap("seqCountersV1", Serializer.STRING, WRONG_LENGTH)
+        .createOrOpen()
+        .put(id.toHex(), new byte[1]);
+    raw.commit();
+    raw.close();
   }
 
   private static MailItem msg(String payload) {

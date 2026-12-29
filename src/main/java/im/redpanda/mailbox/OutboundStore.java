@@ -59,12 +59,13 @@ import org.slf4j.LoggerFactory;
  *   <li>The state in memory is the persisted maps plus the changes that are not yet written. It is
  *       loaded on open and again after a failed commit (see {@link OutboundHandleStore#reload()}
  *       and {@link OutboundMailboxStore#reload()}). A throwing transaction takes back its own
- *       changes only. A stored value that cannot be read is never deleted: it counts as not there
- *       and, for a handle record, its mailbox is kept with it. The source each handle is attributed
- *       to (T211, {@link OutboundHandleStore#createdBy}: its creator, or the first source that
- *       renews it while unattributed) is in memory only, empty on open, and after a failed commit
- *       keeps only the handles that still exist. The overflow flags are deliberately transient
- *       (they mean "deposits were rejected since the last fetch").
+ *       changes only. A handle record that cannot be read is never deleted: it counts as not there
+ *       and its mailbox is kept with it. For a sequence watermark that cannot be read, the numbers
+ *       go on from the current time, see {@link OutboundMailboxStore#reload()}. The source each
+ *       handle is attributed to (T211, {@link OutboundHandleStore#createdBy}: its creator, or the
+ *       first source that renews it while unattributed) is in memory only, empty on open, and after
+ *       a failed commit keeps only the handles that still exist. The overflow flags are
+ *       deliberately transient (they mean "deposits were rejected since the last fetch").
  * </ol>
  *
  * <p><b>Storage format:</b> the database file is {@code data/outbound_v2_<port>.mapdb}; every value
