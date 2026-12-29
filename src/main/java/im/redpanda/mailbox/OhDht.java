@@ -2,7 +2,11 @@ package im.redpanda.mailbox;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import im.redpanda.crypto.suite.DhtRecordLimits;
+import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.KadContent;
+import im.redpanda.dht.StoredRecord;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
@@ -31,6 +35,9 @@ import java.util.List;
  * <p>Anti-profiling: records are padded to a fixed {@link #RECORD_SIZE_BYTES} so stored/answered
  * record sizes do not reveal which OH is being announced or resolved; announce and lookup jobs add
  * randomized delays (see {@code OhAnnounceJob} / {@code OhResolveJob}).
+ *
+ * <p>On protocol 24 the record is a {@link DhtRecordV24} of kind 2 with the oh_id as its secret;
+ * its content is the same padded {@link OhNodeRecord}.
  */
 public final class OhDht {
 
@@ -73,13 +80,7 @@ public final class OhDht {
    * via the regular NodeInfo lookup, so a single record reveals as little as possible.
    */
   public static KadContent buildAnnounceContent(OhId ohId, KademliaId hostNodeId, long nowMs) {
-    OhNodeRecord.Builder record =
-        OhNodeRecord.newBuilder()
-            .setOhIdHash(ByteString.copyFrom(Sha256Hash.create(ohId.toBytes()).getBytes()))
-            .setNodeId(ByteString.copyFrom(hostNodeId.getBytes()))
-            .setAnnouncedAtMs(nowMs);
-
-    byte[] padded = padToFixedSize(record);
+    byte[] padded = padToFixedSize(record(ohId, hostNodeId, nowMs), RECORD_SIZE_BYTES);
 
     NodeId announceNodeId = deriveAnnounceNodeId(ohId);
     KadContent kadContent = new KadContent(nowMs, announceNodeId.exportPublic(), padded);
@@ -87,23 +88,76 @@ public final class OhDht {
     return kadContent;
   }
 
-  /** Pads the record with random bytes so the serialized size is exactly RECORD_SIZE_BYTES. */
-  private static byte[] padToFixedSize(OhNodeRecord.Builder record) {
+  /** Where the announce record of protocol 24 is on the day of the timestamp, and its signer. */
+  public static StoredRecord.Key announceKey(SuiteRegistry registry, OhId ohId, long timestampMs) {
+    long day = DhtRecordV24.dayOf(timestampMs);
+    byte[] secret = ohId.toBytes();
+    return StoredRecord.Key.of(
+        DhtRecordV24.location(DhtRecordV24.KIND_MAILBOX, secret, day),
+        DhtRecordV24.signer(registry, DhtRecordV24.KIND_MAILBOX, secret, day)
+            .identity()
+            .signerId());
+  }
+
+  /** Like {@link #buildAnnounceContent}, the record of protocol 24. */
+  public static DhtRecordV24 buildAnnounceRecord(
+      SuiteRegistry registry, OhId ohId, KademliaId hostNodeId, long nowMs) {
+    byte[] padded =
+        padToFixedSize(
+            record(ohId, hostNodeId, nowMs), DhtRecordLimits.STANDARD.mailboxRecordBytes());
+    return DhtRecordV24.create(registry, DhtRecordV24.KIND_MAILBOX, ohId.toBytes(), padded, nowMs);
+  }
+
+  /**
+   * The announcement in a record of protocol 24 that was stored or found under the pair of {@link
+   * #announceKey}, so its signature is checked already.
+   *
+   * @return the parsed record, or {@code null} if it is stale or not an announcement of this
+   *     mailbox
+   */
+  static OhNodeRecord readRecord(StoredRecord record, OhId ohId, long nowMs) {
+    if (record.kind() != DhtRecordV24.KIND_MAILBOX
+        || nowMs - record.getTimestamp() > MAX_RECORD_AGE_MS) {
+      return null;
+    }
+    return parse(record.getContent(), ohId);
+  }
+
+  private static OhNodeRecord.Builder record(OhId ohId, KademliaId hostNodeId, long nowMs) {
+    return OhNodeRecord.newBuilder()
+        .setOhIdHash(ByteString.copyFrom(Sha256Hash.create(ohId.toBytes()).getBytes()))
+        .setNodeId(ByteString.copyFrom(hostNodeId.getBytes()))
+        .setAnnouncedAtMs(nowMs);
+  }
+
+  private static OhNodeRecord parse(byte[] content, OhId ohId) {
+    OhNodeRecord record;
+    try {
+      record = OhNodeRecord.parseFrom(content);
+    } catch (InvalidProtocolBufferException e) {
+      return null;
+    }
+    byte[] expectedHash = Sha256Hash.create(ohId.toBytes()).getBytes();
+    return Arrays.equals(record.getOhIdHash().toByteArray(), expectedHash)
+            && record.getNodeId().size() == KademliaId.ID_LENGTH_BYTES
+        ? record
+        : null;
+  }
+
+  /** Pads the record with random bytes so the serialized size is exactly {@code size}. */
+  private static byte[] padToFixedSize(OhNodeRecord.Builder record, int size) {
     int unpadded = record.clearPadding().build().getSerializedSize();
     // Search the padding length whose field overhead (tag + length varint) lands exactly on the
     // target; the varint length can shift by one byte around the 127-byte boundary.
-    for (int padLen = Math.max(0, RECORD_SIZE_BYTES - unpadded - 3);
-        padLen <= RECORD_SIZE_BYTES - unpadded;
-        padLen++) {
+    for (int padLen = Math.max(0, size - unpadded - 3); padLen <= size - unpadded; padLen++) {
       byte[] padding = new byte[padLen];
       SecureRandoms.nextBytes(padding);
       byte[] serialized = record.setPadding(ByteString.copyFrom(padding)).build().toByteArray();
-      if (serialized.length == RECORD_SIZE_BYTES) {
+      if (serialized.length == size) {
         return serialized;
       }
     }
-    throw new IllegalStateException(
-        "OhNodeRecord does not fit RECORD_SIZE_BYTES=" + RECORD_SIZE_BYTES);
+    throw new IllegalStateException("OhNodeRecord does not fit " + size + " bytes");
   }
 
   /**
@@ -122,7 +176,6 @@ public final class OhDht {
       return null;
     }
     byte[] announcePubkey = deriveAnnounceNodeId(ohId).exportPublic();
-    byte[] expectedHash = Sha256Hash.create(ohId.toBytes()).getBytes();
 
     OhNodeRecord best = null;
     long bestTimestamp = Long.MIN_VALUE;
@@ -139,14 +192,8 @@ public final class OhDht {
       if (!Arrays.equals(content.getPubkey(), announcePubkey) || !content.verify()) {
         continue;
       }
-      OhNodeRecord record;
-      try {
-        record = OhNodeRecord.parseFrom(content.getContent());
-      } catch (InvalidProtocolBufferException e) {
-        continue;
-      }
-      if (!Arrays.equals(record.getOhIdHash().toByteArray(), expectedHash)
-          || record.getNodeId().size() != KademliaId.ID_LENGTH_BYTES) {
+      OhNodeRecord record = parse(content.getContent(), ohId);
+      if (record == null) {
         continue;
       }
       best = record;

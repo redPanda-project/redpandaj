@@ -219,11 +219,16 @@ public class KademliaSearchJob extends Job {
 
   /** What the pause between searches counts by: the pair of location and signer. */
   private KademliaId pauseKey() {
+    return pairKey(id, signerId);
+  }
+
+  /** One id for a location and a signer id; the location itself without a signer. */
+  static KademliaId pairKey(KademliaId location, byte[] signerId) {
     if (signerId == null) {
-      return id;
+      return location;
     }
     ByteBuffer pair = ByteBuffer.allocate(KademliaId.ID_LENGTH_BYTES + signerId.length);
-    pair.put(id.getBytes()).put(signerId);
+    pair.put(location.getBytes()).put(signerId);
     return KademliaId.fromFirstBytes(Sha256Hash.create(pair.array()).getBytes());
   }
 

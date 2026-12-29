@@ -3,7 +3,7 @@ package im.redpanda.mailbox;
 import im.redpanda.core.ServerContext;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaSearchJob;
-import im.redpanda.identity.KademliaId;
+import im.redpanda.dht.StoredRecord;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import im.redpanda.outbound.v1.OhNodeRecord;
@@ -39,10 +39,50 @@ public class OhResolveJob extends KademliaSearchJob {
       OhId ohId,
       Consumer<OhNodeRecord> onResolved,
       Runnable onFailed) {
-    super(serverContext, OhDht.announceKademliaId(ohId, System.currentTimeMillis()));
+    this(
+        serverContext,
+        ohId,
+        onResolved,
+        onFailed,
+        announcement(serverContext, ohId, System.currentTimeMillis()));
+  }
+
+  private OhResolveJob(
+      ServerContext serverContext,
+      OhId ohId,
+      Consumer<OhNodeRecord> onResolved,
+      Runnable onFailed,
+      StoredRecord.Key announcement) {
+    super(serverContext, announcement.location(), announcement.signer());
     this.ohId = ohId;
     this.onResolved = onResolved;
     this.onFailed = onFailed;
+  }
+
+  /**
+   * What the announcement of {@code ohId} is stored and searched by now.
+   *
+   * @throws IllegalStateException on protocol 24 without a crypto registry
+   */
+  private static StoredRecord.Key announcement(ServerContext serverContext, OhId ohId, long now) {
+    if (!serverContext.isProtocol24()) {
+      return StoredRecord.Key.of(OhDht.announceKademliaId(ohId, now), null);
+    }
+    if (serverContext.getSuiteRegistry() == null) {
+      throw new IllegalStateException("no crypto registry");
+    }
+    return OhDht.announceKey(serverContext.getSuiteRegistry(), ohId, now);
+  }
+
+  /** The announcement of {@code ohId} this node holds itself, or {@code null}. */
+  private static OhNodeRecord held(ServerContext serverContext, OhId ohId, long now) {
+    StoredRecord.Key key = announcement(serverContext, ohId, now);
+    if (key.signerId() == null) {
+      KadContent local = serverContext.getKadStoreManager().get(key.location());
+      return local == null ? null : OhDht.extractValidRecord(List.of(local), ohId, now);
+    }
+    StoredRecord local = serverContext.getKadStoreManager().get(key.location(), key.signer());
+    return local == null ? null : OhDht.readRecord(local, ohId, now);
   }
 
   /**
@@ -57,15 +97,14 @@ public class OhResolveJob extends KademliaSearchJob {
       Consumer<OhNodeRecord> onResolved,
       Runnable onFailed) {
     long now = System.currentTimeMillis();
-    KademliaId announceId = OhDht.announceKademliaId(ohId, now);
-
-    KadContent local = serverContext.getKadStoreManager().get(announceId);
+    if (serverContext.isProtocol24() && serverContext.getSuiteRegistry() == null) {
+      onFailed.run();
+      return;
+    }
+    OhNodeRecord local = held(serverContext, ohId, now);
     if (local != null) {
-      OhNodeRecord record = OhDht.extractValidRecord(List.of(local), ohId, now);
-      if (record != null) {
-        onResolved.accept(record);
-        return;
-      }
+      onResolved.accept(local);
+      return;
     }
 
     OhResolveCoalescer coalescer = serverContext.getOhResolveCoalescer();
@@ -98,7 +137,11 @@ public class OhResolveJob extends KademliaSearchJob {
   @Override
   protected ArrayList<KadContent> success() {
     ArrayList<KadContent> contents = super.success();
-    OhNodeRecord record = OhDht.extractValidRecord(contents, ohId, System.currentTimeMillis());
+    long now = System.currentTimeMillis();
+    OhNodeRecord record =
+        serverContext.isProtocol24()
+            ? found().map(answer -> OhDht.readRecord(answer, ohId, now)).orElse(null)
+            : OhDht.extractValidRecord(contents, ohId, now);
     if (record != null) {
       fireResolved(record);
     } else {

@@ -10,8 +10,13 @@ public interface StoredRecord {
 
   /** A record is stored and searched by this: on protocol 23 the signer is {@code null}. */
   record Key(KademliaId location, ByteBuffer signerId) {
-    static Key of(KademliaId location, byte[] signerId) {
+    public static Key of(KademliaId location, byte[] signerId) {
       return new Key(location, signerId == null ? null : ByteBuffer.wrap(signerId.clone()));
+    }
+
+    /** A copy of the signer id, {@code null} on protocol 23. */
+    public byte[] signer() {
+      return signerId == null ? null : signerId.array().clone();
     }
   }
 

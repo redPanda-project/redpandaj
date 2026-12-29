@@ -1,9 +1,11 @@
 package im.redpanda.dht;
 
+import im.redpanda.crypto.suite.DhtRecordLimits;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.mailbox.OhDht;
+import im.redpanda.proto.DhtRecord;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -147,6 +149,8 @@ public final class ChannelDht {
     VALID,
     /** No record or no content bytes at all (malformed input). */
     MISSING_CONTENT,
+    /** Protocol 24: a record of another kind than a channel record. */
+    WRONG_KIND,
     /**
      * Content is not exactly {@link #RECORD_SIZE_BYTES}: the sender speaks a different record
      * format version (the size is a breaking protocol constant, see {@link #RECORD_SIZE_BYTES}).
@@ -179,13 +183,45 @@ public final class ChannelDht {
     if (content.getContent().length != RECORD_SIZE_BYTES) {
       return RecordValidation.WRONG_SIZE;
     }
-    if (nowMs - content.getTimestamp() > MAX_RECORD_AGE_MS) {
-      return RecordValidation.EXPIRED;
-    }
-    if (content.getTimestamp() - nowMs > MAX_FUTURE_SKEW_MS) {
-      return RecordValidation.FUTURE_DATED;
+    RecordValidation age = checkAge(content.getTimestamp(), nowMs);
+    if (age != RecordValidation.VALID) {
+      return age;
     }
     return content.verify() ? RecordValidation.VALID : RecordValidation.BAD_SIGNATURE;
+  }
+
+  /**
+   * The checks of {@link #validateRecord} on a record message of protocol 24, in the same order and
+   * with the kind first. The signature is left to {@link DhtRecordV24#read}: {@code VALID} here
+   * means that it is the next thing to check.
+   */
+  public static RecordValidation checkBeforeSignature(DhtRecord record, long nowMs) {
+    if (record.getContent().isEmpty()) {
+      return RecordValidation.MISSING_CONTENT;
+    }
+    if (record.getKind() != DhtRecordV24.KIND_CHANNEL) {
+      return RecordValidation.WRONG_KIND;
+    }
+    if (record.getContent().size() != DhtRecordLimits.STANDARD.channelRecordBytes()) {
+      return RecordValidation.WRONG_SIZE;
+    }
+    return checkAge(record.getTimestampMs(), nowMs);
+  }
+
+  /** A held or found record of protocol 24 that may be handed out as a channel record. */
+  static boolean isServable(StoredRecord record, long nowMs) {
+    return record.kind() == DhtRecordV24.KIND_CHANNEL
+        && checkAge(record.getTimestamp(), nowMs) == RecordValidation.VALID;
+  }
+
+  private static RecordValidation checkAge(long timestamp, long nowMs) {
+    if (nowMs - timestamp > MAX_RECORD_AGE_MS) {
+      return RecordValidation.EXPIRED;
+    }
+    if (timestamp - nowMs > MAX_FUTURE_SKEW_MS) {
+      return RecordValidation.FUTURE_DATED;
+    }
+    return RecordValidation.VALID;
   }
 
   /** Boolean convenience over {@link #validateRecord} for callers that don't need the reason. */
