@@ -31,26 +31,31 @@ public class OutboundCommandHandler {
 
   /** Command 150: register an outbound handle (mailbox lease). */
   public void handleRegister(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
-    outboundService.handleRegister(peer, RegisterOhRequest.parseFrom(payload));
+    RegisterOhRequest request = RegisterOhRequest.parseFrom(payload);
+    AnswerOrder.closingIfItThrows(peer, () -> outboundService.handleRegister(peer, request));
   }
 
   /** Command 152: fetch queued mailbox items. */
   public void handleFetch(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
-    outboundService.handleFetch(peer, FetchRequest.parseFrom(payload));
+    FetchRequest request = FetchRequest.parseFrom(payload);
+    AnswerOrder.closingIfItThrows(peer, () -> outboundService.handleFetch(peer, request));
   }
 
   /** Command 154: revoke an outbound handle. */
   public void handleRevoke(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
-    outboundService.handleRevoke(peer, RevokeOhRequest.parseFrom(payload));
+    RevokeOhRequest request = RevokeOhRequest.parseFrom(payload);
+    AnswerOrder.closingIfItThrows(peer, () -> outboundService.handleRevoke(peer, request));
   }
 
   /** Command 156: commit the fetch cursor. */
   public void handleAckFetch(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
-    outboundService.handleAckFetch(peer, AckFetchRequest.parseFrom(payload));
+    AckFetchRequest request = AckFetchRequest.parseFrom(payload);
+    AnswerOrder.closingIfItThrows(peer, () -> outboundService.handleAckFetch(peer, request));
   }
 
   /** Command 159 (T38 connection-notify): opt-in subscribe. */
   public void handleSubscribe(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
-    outboundService.handleSubscribe(peer, SubscribeRequest.parseFrom(payload));
+    SubscribeRequest request = SubscribeRequest.parseFrom(payload);
+    AnswerOrder.closingIfItThrows(peer, () -> outboundService.handleSubscribe(peer, request));
   }
 }

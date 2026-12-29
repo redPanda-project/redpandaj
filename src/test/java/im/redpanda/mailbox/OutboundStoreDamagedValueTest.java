@@ -2,6 +2,7 @@ package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
@@ -9,9 +10,17 @@ import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
 import im.redpanda.outbound.v1.MailItem;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -19,10 +28,12 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mapdb.DB;
+import org.mapdb.DBException;
 import org.mapdb.DBMaker;
 import org.mapdb.DataInput2;
 import org.mapdb.DataOutput2;
@@ -436,19 +447,181 @@ class OutboundStoreDamagedValueTest {
   }
 
   @Test
-  void aFileWhoseKeysCannotBeWalkedIsClosedAndLeftAlone() {
+  void aFileWhoseKeysCannotBeWalkedIsRenamedAndANewOneTakesItsPlace() throws Exception {
+    writeUnwalkableFile();
+    byte[] damaged = Files.readAllBytes(Path.of(path()));
+    Path wal = Path.of(path() + ".wal.7");
+    Files.write(wal, new byte[] {1, 2, 3});
+
+    open();
+
+    Path first = backups().get(0);
+    assertThat(backups()).containsExactly(first, Path.of(first + ".wal.7"));
+    assertThat(Files.readAllBytes(first)).isEqualTo(damaged);
+    assertThat(wal).doesNotExist();
+    assertThat(store.handles().count()).isZero();
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.CREATED);
+    assertThat(store.mailbox().addMessage(OH_A, msg("new")))
+        .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+    store.close();
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(1);
+    store.close();
+
+    // damaged once more, now so that it cannot even be opened: the first backup stays as it is
+    Files.write(Path.of(path()), "not a database".getBytes(StandardCharsets.UTF_8));
+    open();
+    assertThat(backups()).hasSize(3);
+    assertThat(Files.readAllBytes(first)).isEqualTo(damaged);
+  }
+
+  @Test
+  void aLockedFileIsLeftAloneAndEverythingIsRefused() throws Exception {
+    seed();
+    byte[] before = Files.readAllBytes(Path.of(path()));
+    try (FileChannel channel = FileChannel.open(Path.of(path()), StandardOpenOption.WRITE);
+        FileLock lock = channel.lock()) {
+      open();
+
+      assertRefusesEverything();
+      assertThat(backups()).isEmpty();
+    }
+    store.close();
+    assertThat(Files.readAllBytes(Path.of(path()))).isEqualTo(before);
+  }
+
+  @Test
+  void withoutAFileEverythingIsRefused() throws Exception {
+    Path notADirectory = Files.createFile(dir.resolve("file"));
+
+    store = OutboundStore.fileBacked(notADirectory.resolve("o.mapdb").toString());
+
+    assertRefusesEverything();
+  }
+
+  @Test
+  void aFileThatWasSetAsideIsPutBackOverWhatIsLeftOfTheNewOne() throws Exception {
+    Path file = Path.of(path());
+    Path log = Path.of(path() + ".wal.0");
+    Files.writeString(file, "old");
+    Files.writeString(log, "old log");
+    Path backup = OutboundStore.setAside(file);
+    assertThat(file).doesNotExist();
+    assertThat(log).doesNotExist();
+    Files.writeString(file, "new");
+    Files.writeString(log, "new log");
+    Files.writeString(Path.of(path() + ".wal.1"), "new log");
+
+    OutboundStore.putBack(file, backup);
+
+    assertThat(file).hasContent("old");
+    assertThat(log).hasContent("old log");
+    try (Stream<Path> files = Files.list(dir)) {
+      assertThat(files).containsExactlyInAnyOrder(file, log);
+    }
+  }
+
+  @Test
+  void onlyWhatSpeaksOfTheContentIsDamage() {
+    assertThat(OutboundStore.damaged(new DBException.DataCorruption("x"))).isTrue();
+    assertThat(OutboundStore.damaged(new ArrayIndexOutOfBoundsException())).isTrue();
+    assertThat(
+            OutboundStore.damaged(new DBException.VolumeIOError("x", new java.io.EOFException())))
+        .isTrue();
+    assertThat(OutboundStore.damaged(new DBException.VolumeIOError("disk full"))).isFalse();
+    assertThat(OutboundStore.damaged(new UncheckedIOException(new IOException()))).isFalse();
+    assertThat(OutboundStore.damaged(new DBException.Interrupted(new InterruptedException())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new DBException.VolumeClosedByInterrupt(new IOException())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new IllegalStateException("bad"))).isFalse();
+    assertThat(OutboundStore.damaged(new OutOfMemoryError())).isFalse();
+    assertThat(OutboundStore.damaged(new DBException.OutOfMemory(new OutOfMemoryError())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new AssertionError(new OutOfMemoryError()))).isFalse();
+  }
+
+  @Test
+  void aFileWithoutPermissionIsLeftAloneAndUsableOnceItHasIt() throws Exception {
+    seed();
+    Path file = Path.of(path());
+    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(file);
+    Files.setPosixFilePermissions(file, Set.of());
+    try {
+      assumeFalse(Files.isReadable(file), "permissions do not hold back root");
+
+      open();
+
+      assertRefusesEverything();
+      assertThat(backups()).isEmpty();
+      store.close();
+    } finally {
+      Files.setPosixFilePermissions(file, permissions);
+    }
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void aFileOfANewerFormatIsLeftAloneAndUsableByWhatCanReadIt() throws Exception {
+    seed();
+    byte[] readable = Files.readAllBytes(Path.of(path()));
+    byte[] newer = readable.clone();
+    newer[2]++; // the format version in the file header
+    Files.write(Path.of(path()), newer);
+
+    open();
+
+    assertRefusesEverything();
+    assertThat(backups()).isEmpty();
+    store.close();
+    assertThat(Files.readAllBytes(Path.of(path()))).isEqualTo(newer);
+    // under a new inode: MapDB keeps the lock of a file it failed to open while the process runs
+    Path restored = Files.write(dir.resolve("restored"), readable);
+    Files.move(restored, Path.of(path()), StandardCopyOption.REPLACE_EXISTING);
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void aTruncatedFileIsRenamed() throws Exception {
+    seed();
+    byte[] whole = Files.readAllBytes(Path.of(path()));
+    Files.write(Path.of(path()), Arrays.copyOf(whole, whole.length / 2));
+
+    open();
+
+    assertThat(backups()).hasSize(1);
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.CREATED);
+  }
+
+  private void assertRefusesEverything() {
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.REFUSED_BUSY);
+    assertThat(store.mailbox().addMessage(OH_A, msg("x")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
+    assertThat(new OutboundService(store).depositMessage(OH_B, new byte[1]))
+        .isEqualTo(OutboundService.DepositResult.BUSY);
+  }
+
+  /**
+   * A new file with all three maps, so that opening it writes nothing, and an entry whose node the
+   * walk over the keys cannot read.
+   */
+  private void writeUnwalkableFile() {
     DB raw = raw();
+    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY).createOrOpen();
+    raw.hashMap("seqCountersV1", Serializer.STRING, Serializer.LONG).createOrOpen();
     raw.treeMap("mailboxItemsV2", Serializer.STRING, new WrongLengthInNode())
         .createOrOpen()
         .put(OH_A.toHex() + ":" + String.format("%019d", 9), new byte[1]);
     raw.commit();
     raw.close();
+  }
 
-    open();
-
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isZero();
-    // the file is closed again, so it can be opened
-    raw().close();
+  private List<Path> backups() throws IOException {
+    try (Stream<Path> files = Files.list(dir)) {
+      return files.filter(p -> p.getFileName().toString().contains(".damaged-")).sorted().toList();
+    }
   }
 
   @Test

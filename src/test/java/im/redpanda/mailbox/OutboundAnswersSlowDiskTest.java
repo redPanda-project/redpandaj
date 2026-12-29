@@ -28,6 +28,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -116,9 +117,12 @@ class OutboundAnswersSlowDiskTest {
     peer =
         new Peer("127.0.0.1", 9500) {
           @Override
-          public void closeAfterFailedCommand() {
-            writtenAtFailure = written().size();
-            failedCommands.incrementAndGet();
+          public void disconnectConnection(SocketChannel connection, String reason) {
+            if (connection == getSocketChannel()) {
+              writtenAtFailure = written().size();
+              failedCommands.incrementAndGet();
+            }
+            super.disconnectConnection(connection, reason);
           }
         };
     peer.setConnected(true);
@@ -209,7 +213,7 @@ class OutboundAnswersSlowDiskTest {
   }
 
   @Test
-  void aFailedCommitLeavesTheRequestUnansweredAndTheLaterOnesInOrder() throws Exception {
+  void aFailedCommitClosesTheConnectionBeforeLaterAnswersAreLetGo() throws Exception {
     gate.close();
 
     put(clientA);
@@ -223,10 +227,9 @@ class OutboundAnswersSlowDiskTest {
     gate.fail.set(true);
     gate.open();
 
-    List<Frame> frames = answers(1);
-    assertThat(putStatus(frames.get(0))).isEqualTo(Status.BAD_REQUEST);
     await(() -> failedCommands.get() == 1 && service.openAnswerLanes() == 0);
-    // where the link ends with the failure, what waited behind it must not be out before
+    assertThat(peer.isConnected()).isFalse();
+    // neither the answer to the failed request nor the one behind it is out
     assertThat(writtenAtFailure).isZero();
   }
 
@@ -247,7 +250,7 @@ class OutboundAnswersSlowDiskTest {
   }
 
   @Test
-  void aForwardThatThrowsHoldsUpNoLaterAnswer() throws Exception {
+  void aForwardThatThrowsClosesTheConnection() {
     Peer broken =
         new Peer("127.0.0.1", 9501) {
           @Override
@@ -261,13 +264,104 @@ class OutboundAnswersSlowDiskTest {
     peer = broken;
 
     assertThatThrownBy(() -> put(NodeId.generateWithSimpleKey())).hasMessage("forwarding fails");
-    MailboxDepositPolicy.handlePut(
-        context,
-        service,
-        putMessage(clientA).setOhId(ByteString.copyFrom(new byte[3])).build(),
-        peer);
 
-    assertThat(putStatus(answers(1).get(0))).isEqualTo(Status.BAD_REQUEST);
+    assertThat(broken.isConnected()).isFalse();
+    assertThat(service.openAnswerLanes()).isZero();
+  }
+
+  @Test
+  void aRequestThatThrowsInItsHandlerClosesItsConnection() throws Exception {
+    store.beforeRollback =
+        () -> {
+          throw new IllegalStateException("rollback failed");
+        };
+    gate.close();
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    gate.fail.set(true);
+    gate.open();
+    await(() -> failedCommands.get() == 1);
+
+    OutboundCommandHandler handler = new OutboundCommandHandler(service);
+    assertClosesItsConnection(
+        connection -> handler.handleRegister(connection, register(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleFetch(connection, fetch(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleRevoke(connection, revoke(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleAckFetch(connection, ack(clientA, clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleSubscribe(connection, subscribe(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection ->
+            MailboxDepositPolicy.handlePut(
+                context, service, putMessage(clientA).build(), connection));
+  }
+
+  private interface Command23 {
+    void run(Peer connection) throws Exception;
+  }
+
+  private static void assertClosesItsConnection(Command23 command) {
+    Peer connection = newPeer();
+    assertThatThrownBy(() -> command.run(connection)).hasMessage("rollback failed");
+    assertThat(connection.isConnected()).isFalse();
+  }
+
+  @Test
+  void aFetchStillKnowsItsMailboxAfterItWasLoadedAgain() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      failACommit(() -> store.mailbox().addMessage(oh(clientB), item("lost")));
+      assertThat(store.removeHandle(oh(clientA))).isTrue();
+      store.handles().put(oh(clientA), handle(clientA));
+      store.mailbox().addMessage(oh(clientA), item("new"));
+    } finally {
+      read.countDown();
+    }
+
+    FetchResponse response = FetchResponse.parseFrom(answers(1).get(0).body());
+    assertThat(response.getStatus()).isEqualTo(Status.NOT_FOUND);
+  }
+
+  @Test
+  void aFetchReadsAMailboxWhoseRemovalWasNotWritten() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      failACommit(() -> store.removeHandle(oh(clientA)));
+    } finally {
+      read.countDown();
+    }
+
+    FetchResponse response = FetchResponse.parseFrom(answers(1).get(0).body());
+    assertThat(response.getStatus()).isEqualTo(Status.OK);
+    assertThat(response.getItemsCount()).isEqualTo(1);
+  }
+
+  private void failACommit(Runnable operation) {
+    gate.fail.set(true);
+    assertThatThrownBy(operation::run).hasMessage("disk full");
   }
 
   @Test
@@ -399,12 +493,207 @@ class OutboundAnswersSlowDiskTest {
     assertThat(peer.isConnected()).isFalse();
   }
 
+  @Test
+  void aFailedCommitLeavesALaterConnectionOpen() throws Exception {
+    peer = newPeer();
+    gate.close();
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+    try (SocketChannel next = SocketChannel.open()) {
+      peer.setSocketChannel(next);
+      gate.fail.set(true);
+      gate.open();
+
+      await(() -> service.openAnswerLanes() == 0);
+      assertThat(peer.isConnected()).isTrue();
+      assertThat(next.isOpen()).isTrue();
+    }
+  }
+
+  @Test
+  void heldFetchesAreBoundedPerMailboxAndForTheNode() throws Exception {
+    List<NodeId> mailboxes = new ArrayList<>();
+    int full = MailboxLimits.MAX_HELD_FETCHES / MailboxLimits.MAX_HELD_FETCHES_PER_MAILBOX;
+    for (int i = 0; i <= full; i++) {
+      NodeId mailbox = NodeId.generateWithSimpleKey();
+      store.handles().put(oh(mailbox), handle(mailbox));
+      store.mailbox().addMessage(oh(mailbox), item("x"));
+      mailboxes.add(mailbox);
+    }
+    store.close();
+    open();
+    NodeId cached = NodeId.generateWithSimpleKey();
+    store.handles().put(oh(cached), handle(cached));
+    CountDownLatch read = new CountDownLatch(1);
+    store.mailbox().beforeRead = key -> awaitLatch(read);
+    List<Peer> waiting = new ArrayList<>();
+    try {
+      for (int i = 0; i < full; i++) {
+        Peer connection = newPeer();
+        for (int j = 0; j < MailboxLimits.MAX_HELD_FETCHES_PER_MAILBOX; j++) {
+          service.handleFetch(connection, fetch(mailboxes.get(i)));
+        }
+        assertThat(written(connection)).isEmpty();
+        waiting.add(connection);
+        if (i == 0) {
+          assertFetchStatus(mailboxes.get(0), Status.RATE_LIMIT); // the mailbox is full
+        }
+      }
+      assertFetchStatus(mailboxes.get(full), Status.RATE_LIMIT); // the node is full
+      assertFetchStatus(cached, Status.OK); // nothing to hold
+    } finally {
+      read.countDown();
+    }
+
+    for (Peer connection : waiting) {
+      await(() -> written(connection).size() == MailboxLimits.MAX_HELD_FETCHES_PER_MAILBOX);
+    }
+    await(() -> service.openAnswerLanes() == 0);
+    // the places are free again
+    store.close();
+    open();
+    CountDownLatch again = new CountDownLatch(1);
+    store.mailbox().beforeRead = key -> awaitLatch(again);
+    try {
+      service.handleFetch(peer, fetch(mailboxes.get(full)));
+      assertThat(written()).isEmpty();
+    } finally {
+      again.countDown();
+    }
+    assertThat(FetchResponse.parseFrom(answers(1).get(0).body()).getStatus()).isEqualTo(Status.OK);
+  }
+
+  private void assertFetchStatus(NodeId mailbox, Status status) throws IOException {
+    Peer connection = newPeer();
+    service.handleFetch(connection, fetch(mailbox));
+    await(() -> written(connection).size() == 1);
+    assertThat(FetchResponse.parseFrom(written(connection).get(0).body()).getStatus())
+        .isEqualTo(status);
+  }
+
+  @Test
+  void aFetchOfAClosedConnectionIsNotAnswered() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    store.mailbox().beforeRead = key -> awaitLatch(read);
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      peer.setConnected(false);
+    } finally {
+      read.countDown();
+    }
+
+    await(() -> service.openAnswerLanes() == 0);
+    assertThat(written()).isEmpty();
+  }
+
+  @Test
+  void aWaitingFetchDoesNotReadAMailboxRegisteredAnew() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      assertThat(store.removeHandle(oh(clientA))).isTrue();
+      store.handles().put(oh(clientA), handle(clientA));
+      store.mailbox().addMessage(oh(clientA), item("new"));
+    } finally {
+      read.countDown();
+    }
+
+    FetchResponse response = FetchResponse.parseFrom(answers(1).get(0).body());
+    assertThat(response.getStatus()).isEqualTo(Status.NOT_FOUND);
+    assertThat(response.getItemsCount()).isZero();
+  }
+
+  @Test
+  void theStoreIsFreeBetweenTheAnswersOfWaitingFetches() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    store.mailbox().beforeRead = key -> awaitLatch(read);
+    AtomicInteger sections = new AtomicInteger();
+    AtomicInteger free = new AtomicInteger();
+    store.mailbox().betweenWaiters =
+        () -> {
+          sections.incrementAndGet();
+          Thread other = Thread.ofVirtual().start(() -> store.handles().count());
+          try {
+            if (other.join(Duration.ofSeconds(WAIT_SECONDS))) {
+              free.incrementAndGet();
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      service.handleFetch(peer, fetch(clientA));
+    } finally {
+      read.countDown();
+    }
+
+    answers(2);
+    assertThat(sections).hasValue(2);
+    assertThat(free).hasValue(2);
+  }
+
+  @Test
+  void anAnswerThatCannotBeWrittenHoldsUpNothingAndEndsTheConnection() {
+    AtomicBoolean failing = new AtomicBoolean(true);
+    AtomicInteger written = new AtomicInteger();
+    Peer broken =
+        new Peer("127.0.0.1", 9502) {
+          @Override
+          public boolean enqueueFrameOn(SocketChannel connection, byte command, byte[] payload) {
+            if (failing.getAndSet(false)) {
+              throw new IllegalStateException("write fails");
+            }
+            written.incrementAndGet();
+            return true;
+          }
+        };
+    broken.setConnected(true);
+    AnswerOrder order = new AnswerOrder();
+    AnswerOrder.Answer first = order.open(broken, Command.OUTBOUND_FETCH_RES);
+    AnswerOrder.Answer second = order.open(broken, Command.OUTBOUND_FETCH_RES);
+    second.send(new byte[1]);
+
+    first.send(new byte[1]);
+
+    assertThat(order.lanes()).isZero();
+    // nothing follows on the answer that is missing
+    assertThat(written).hasValue(0);
+    assertThat(broken.isConnected()).isFalse();
+  }
+
   // --- helpers ---
+
+  private static Peer newPeer() {
+    Peer connection = new Peer("127.0.0.1", 9503);
+    connection.setConnected(true);
+    connection.setLightClient(true);
+    PeerTestSupport.initWriteBuffer(connection, 65536);
+    return connection;
+  }
 
   private record Frame(byte command, byte[] body) {}
 
   /** The frames written to the peer so far. */
   private List<Frame> written() {
+    return written(peer);
+  }
+
+  private static List<Frame> written(Peer peer) {
     PeerTestSupport.writeBufferLock(peer).lock();
     try {
       ByteBuffer copy = PeerTestSupport.writeBuffer(peer).duplicate().flip();

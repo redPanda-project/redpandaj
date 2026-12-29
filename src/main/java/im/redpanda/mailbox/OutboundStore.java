@@ -3,7 +3,9 @@ package im.redpanda.mailbox;
 import im.redpanda.core.ServerContext;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.ops.Log;
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -20,7 +22,9 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import org.mapdb.DB;
+import org.mapdb.DBException;
 import org.mapdb.DBMaker;
 import org.mapdb.DataInput2;
 import org.mapdb.DataOutput2;
@@ -80,6 +84,12 @@ import org.slf4j.LoggerFactory;
  * map name, because keeping the mailbox items of a file whose handles are unreadable would break
  * invariant 1 below.
  *
+ * <p><b>A file whose content is damaged</b>, so that it cannot be opened or walked, is renamed to
+ * {@code <name>.damaged-<time>}, together with what MapDB keeps beside it, and a new one is
+ * started. A failure that says nothing about the content (permissions, the disk, a newer format, a
+ * lock, memory) renames nothing, see {@link #damaged}. If no new file can be made, the old one is
+ * put back. Without a file the store runs in memory and refuses every registration and deposit.
+ *
  * <p><b>In-memory mode</b> ({@link #inMemory()}, tests only) uses plain Java maps. It has the same
  * locking and undo, but no writer thread: changes reach the maps at the end of the transaction.
  */
@@ -89,13 +99,15 @@ public final class OutboundStore {
 
   private static final String DB_SUFFIX = ".mapdb";
 
-  /** {@code null} in in-memory mode. */
+  /** {@code null} in in-memory mode and if the store is {@link #unusable}. */
   private final DB db;
 
+  /** The store should be on file and is not: nothing it took would survive a restart. */
+  private final boolean unusable;
+
   /**
-   * The three persisted maps of this store. Not {@code final} only because the constructor falls
-   * back to in-memory maps when the database cannot be opened; they are assigned exactly once and
-   * never replaced afterwards.
+   * The three persisted maps of this store. Not {@code final} only because the constructor may try
+   * a second file or take in-memory maps; they are never replaced afterwards.
    */
   private Map<String, HandleRecord> handleMap;
 
@@ -140,41 +152,18 @@ public final class OutboundStore {
   private static final long CACHE_BYTES = 32L * 1024 * 1024;
 
   private OutboundStore(String dbPath, Consumer<Runnable> commit, long cacheBytes) {
+    Opened file = dbPath == null ? null : openOrStartAnew(dbPath);
+    this.unusable = dbPath != null && file == null;
     DB opened = null;
-    OutboundHandleStore handles = null;
-    OutboundMailboxStore mailbox = null;
-    if (dbPath != null) {
-      try {
-        Path parent = Path.of(dbPath).getParent();
-        if (parent != null) {
-          Files.createDirectories(parent);
-        }
-        opened = DBMaker.fileDB(dbPath).transactionEnable().make();
-        handleMap = openHandles(opened);
-        itemMap =
-            opened
-                .treeMap("mailboxItemsV2", Serializer.STRING, Serializer.BYTE_ARRAY)
-                .createOrOpen();
-        seqWatermarkMap =
-            opened.hashMap("seqCountersV1", Serializer.STRING, Serializer.LONG).createOrOpen();
-        // Commit the (possibly just created) map structures immediately. createOrOpen writes the
-        // map roots inside the open transaction; without this commit the first rollback would
-        // discard them and every later access to the map would fail with DBException$GetVoid.
-        opened.commit();
-        handles = new OutboundHandleStore(this, handleMap);
-        mailbox = new OutboundMailboxStore(this, itemMap, seqWatermarkMap);
-      } catch (Throwable e) {
-        // a damaged file also fails with errors
-        Log.sentry(e);
-        logger.error("Failed to open the outbound store at {}, falling back to memory", dbPath, e);
-        closeQuietly(opened);
-        opened = null;
-      }
-    }
-    if (opened == null) {
-      // All-or-nothing fallback: either all three maps are database-backed or none of them is. A
-      // mixed state (open database, in-memory map) would silently drop writes of one map on
-      // restart.
+    OutboundHandleStore handles;
+    OutboundMailboxStore mailbox;
+    if (file != null) {
+      opened = file.db();
+      handles = file.handles();
+      mailbox = file.mailbox();
+    } else {
+      // All-or-nothing: either all three maps are database-backed or none of them is. A mixed
+      // state (open database, in-memory map) would silently drop writes of one map on restart.
       handleMap = new ConcurrentHashMap<>();
       itemMap = new ConcurrentSkipListMap<>();
       seqWatermarkMap = new ConcurrentHashMap<>();
@@ -192,6 +181,181 @@ public final class OutboundStore {
             lock, database == null ? null : () -> commit.accept(database::commit), this::recover);
     handleStore.reportUnreadable();
     mailboxStore.reportUnreadable();
+  }
+
+  private record Opened(DB db, OutboundHandleStore handles, OutboundMailboxStore mailbox) {}
+
+  /** Opens the file and loads the state in memory from it; closes the file again if that fails. */
+  private Opened openFile(String dbPath) throws IOException {
+    Path parent = Path.of(dbPath).getParent();
+    if (parent != null) {
+      Files.createDirectories(parent);
+    }
+    DB opened = DBMaker.fileDB(dbPath).transactionEnable().make();
+    boolean done = false;
+    try {
+      handleMap = openHandles(opened);
+      itemMap =
+          opened.treeMap("mailboxItemsV2", Serializer.STRING, Serializer.BYTE_ARRAY).createOrOpen();
+      seqWatermarkMap =
+          opened.hashMap("seqCountersV1", Serializer.STRING, Serializer.LONG).createOrOpen();
+      // Commit the (possibly just created) map structures immediately. createOrOpen writes the
+      // map roots inside the open transaction; without this commit the first rollback would
+      // discard them and every later access to the map would fail with DBException$GetVoid.
+      opened.commit();
+      Opened result =
+          new Opened(
+              opened,
+              new OutboundHandleStore(this, handleMap),
+              new OutboundMailboxStore(this, itemMap, seqWatermarkMap));
+      done = true;
+      return result;
+    } finally {
+      if (!done) {
+        closeQuietly(opened);
+      }
+    }
+  }
+
+  /**
+   * Opens the store file. A damaged one is renamed, never deleted, and a new one takes its place.
+   *
+   * @return {@code null} if there is no file to work with
+   */
+  private Opened openOrStartAnew(String dbPath) {
+    Path backup = null;
+    try {
+      reportSetAside(Path.of(dbPath));
+      try {
+        return openFile(dbPath);
+      } catch (Throwable e) {
+        // a damaged file also fails with errors
+        if (!damaged(e) || !Files.isRegularFile(Path.of(dbPath))) {
+          throw e;
+        }
+        Log.sentry(e);
+        backup = setAside(Path.of(dbPath));
+        Opened fresh;
+        try {
+          fresh = openFile(dbPath);
+        } catch (Throwable noNewFile) {
+          // then the file was perhaps not what failed, for example on a full disk
+          putBack(Path.of(dbPath), backup);
+          backup = null;
+          throw noNewFile;
+        }
+        logger.error(
+            "The outbound store at {} could not be read and was renamed to {}; going on with a new,"
+                + " empty one",
+            dbPath,
+            backup,
+            e);
+        return fresh;
+      }
+    } catch (Throwable e) {
+      Log.sentry(e);
+      logger.error(
+          "Failed to open the outbound store at {}{}; refusing all registrations and deposits",
+          dbPath,
+          backup == null ? "" : " (the old file is now " + backup + ")",
+          e);
+      return null;
+    }
+  }
+
+  /**
+   * Whether a failure to open says that the content of the file is damaged. Anything else, a
+   * failure not known here included, leaves the file as it is.
+   */
+  static boolean damaged(Throwable failure) {
+    boolean content = false;
+    for (Throwable t = failure; t != null; t = t.getCause()) {
+      if (t instanceof OutOfMemoryError) {
+        return false;
+      }
+      content |=
+          t instanceof DBException.DataCorruption
+              || t instanceof DBException.GetVoid
+              || t instanceof DBException.SerializationError
+              || t instanceof DBException.WrongFormat
+              // a file that ends too early
+              || t instanceof DBException.VolumeEOF
+              || t instanceof EOFException
+              // what reading nonsense ends in
+              || t instanceof AssertionError
+              || t instanceof IndexOutOfBoundsException
+              || t instanceof NegativeArraySizeException
+              || t instanceof BufferUnderflowException
+              || t instanceof IllegalArgumentException
+              || t instanceof ClassCastException
+              || t instanceof NullPointerException;
+    }
+    return content;
+  }
+
+  /** A start without a store file, but with one that was set aside, is worth a look. */
+  private static void reportSetAside(Path file) throws IOException {
+    Path directory = file.toAbsolutePath().getParent();
+    if (Files.exists(file) || !Files.isDirectory(directory)) {
+      return;
+    }
+    String prefix = file.getFileName() + ".damaged-";
+    try (Stream<Path> siblings = Files.list(directory)) {
+      List<Path> setAside =
+          siblings
+              .filter(p -> p.getFileName().toString().startsWith(prefix))
+              .filter(p -> !p.getFileName().toString().contains(".wal"))
+              .sorted()
+              .toList();
+      if (!setAside.isEmpty()) {
+        logger.error("There is no outbound store at {}, but it was set aside: {}", file, setAside);
+      }
+    }
+  }
+
+  /**
+   * Renames the file, and what MapDB keeps beside it ({@code <name>.wal.<n>}), to a name that is
+   * free. Nothing that is there is overwritten.
+   *
+   * @return the new name of the file
+   */
+  static Path setAside(Path file) throws IOException {
+    String name = file.getFileName().toString();
+    String stem = name + ".damaged-" + System.currentTimeMillis();
+    Path backup = file.resolveSibling(stem);
+    for (int i = 1; Files.exists(backup); i++) {
+      backup = file.resolveSibling(stem + "-" + i);
+    }
+    logger.warn("Renaming the outbound store {} to {}", file, backup);
+    move(file, backup);
+    return backup;
+  }
+
+  /** Undoes {@link #setAside}; what the failed attempt to make a new file left is removed. */
+  static void putBack(Path file, Path backup) throws IOException {
+    Files.deleteIfExists(file);
+    for (Path path : beside(file)) {
+      Files.delete(path);
+    }
+    move(backup, file);
+  }
+
+  private static void move(Path from, Path to) throws IOException {
+    List<Path> beside = beside(from);
+    Files.move(from, to);
+    for (Path path : beside) {
+      String suffix =
+          path.getFileName().toString().substring(from.getFileName().toString().length());
+      Files.move(path, to.resolveSibling(to.getFileName() + suffix));
+    }
+  }
+
+  /** What MapDB keeps beside the file. */
+  private static List<Path> beside(Path file) throws IOException {
+    String prefix = file.getFileName() + ".wal";
+    try (Stream<Path> siblings = Files.list(file.toAbsolutePath().getParent())) {
+      return siblings.filter(p -> p.getFileName().toString().startsWith(prefix)).toList();
+    }
   }
 
   /**
@@ -471,9 +635,20 @@ public final class OutboundStore {
     txChanges.add(new StoreWriter.Change(write, durable, bytes));
   }
 
-  /** Whether new deposits and registrations are refused, see {@link StoreWriter#refuses()}. */
+  /**
+   * Whether new deposits and registrations are refused: the store is {@link #unusable}, or see
+   * {@link StoreWriter#refuses()}.
+   */
   boolean refusesWrites() {
-    return writer.refuses();
+    return unusable || writer.refuses();
+  }
+
+  /**
+   * Whether the file of the store could not be opened. Which mailboxes are here is not known then,
+   * so no deposit may count as accepted, not even one for forwarding.
+   */
+  boolean unusable() {
+    return unusable;
   }
 
   /**

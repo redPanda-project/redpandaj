@@ -7,6 +7,7 @@ import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMParser;
 import im.redpanda.routing.OhForwarder;
 import im.redpanda.transport.Peer;
+import java.nio.channels.SocketChannel;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -51,6 +52,19 @@ public final class MailboxDepositPolicy {
    * @param peer the sending peer (receives the opt-in status response)
    */
   public static void handlePut(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer) {
+    if (peer != null && putMsg.getWantResponse() && peer.isLightClient()) {
+      AnswerOrder.closingIfItThrows(
+          peer, () -> apply(serverContext, outboundService, putMsg, peer));
+    } else {
+      apply(serverContext, outboundService, putMsg, peer);
+    }
+  }
+
+  private static void apply(
       ServerContext serverContext,
       OutboundService outboundService,
       FlaschenpostPut putMsg,
@@ -155,8 +169,10 @@ public final class MailboxDepositPolicy {
       AckPath returnPath) {
     boolean wanted = putMsg.getWantResponse() && peer.isLightClient();
     AnswerOrder.Answer answer = wanted ? outboundService.openPutResponse(peer) : null;
+    SocketChannel connection = peer == null ? null : peer.getSocketChannel();
     // whether the answer is left to the deposit itself, which may still wait for the disk
     boolean later = false;
+    boolean returned = false;
     try {
       later =
           outboundService.depositLater(
@@ -170,13 +186,14 @@ public final class MailboxDepositPolicy {
                       if (answer != null) {
                         answer.fail();
                       } else {
-                        peer.closeAfterFailedCommand();
+                        peer.closeAfterFailedCommand(connection);
                       }
                       return;
                     }
                     if (result != OutboundService.DepositResult.DEPOSITED) {
                       log.debug("FlaschenpostPut deposit not stored: {}", result);
                     }
+                    boolean sent = false;
                     try {
                       if (returnPath != null) {
                         // MS06: this node made the final deposit decision — send the R-ACK
@@ -186,9 +203,10 @@ public final class MailboxDepositPolicy {
                         outboundService.sendFlaschenpostPutResponse(
                             answer, OutboundService.depositResultToStatus(result));
                       }
+                      sent = true;
                     } finally {
                       if (answer != null) {
-                        answer.skip();
+                        end(answer, sent);
                       }
                     }
                   })
@@ -205,11 +223,21 @@ public final class MailboxDepositPolicy {
             returnPath,
             answer);
       }
+      returned = true;
     } finally {
       // whatever threw, the answers behind this one must not wait for it
-      if (!later && answer != null) {
-        answer.skip();
+      if (answer != null && !(later && returned)) {
+        end(answer, returned);
       }
+    }
+  }
+
+  /** Frees the place of an answer; after something was thrown, the connection is closed. */
+  private static void end(AnswerOrder.Answer answer, boolean handled) {
+    if (handled) {
+      answer.skip();
+    } else {
+      answer.fail();
     }
   }
 
