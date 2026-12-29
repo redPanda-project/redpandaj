@@ -75,12 +75,6 @@ public class KademliaSearchJob extends Job {
   @Override
   public void init() {
 
-    /*
-     * Check whether this KademliaId was searched recently, so that no search loops occur. After a
-     * search the key stays blacklisted for BLACKLIST_KEY_FOR; while it is, only direct searches are
-     * answered for that key. TODO: maybe we should keep a list of "requesters" per search so that
-     * we can send an answer to all of them.
-     */
     if (serverContext.isProtocol24() != (signerId != null)) {
       logger.debug("a search for {} without the signer of this protocol, not started", id);
       fail();
@@ -88,6 +82,12 @@ public class KademliaSearchJob extends Job {
       return;
     }
 
+    /*
+     * Check whether this KademliaId was searched recently, so that no search loops occur. After a
+     * search the key stays blacklisted for BLACKLIST_KEY_FOR; while it is, only direct searches are
+     * answered for that key. TODO: maybe we should keep a list of "requesters" per search so that
+     * we can send an answer to all of them.
+     */
     long currentTimeMillis = System.currentTimeMillis();
     KademliaId pauseKey = pauseKey();
 
@@ -272,9 +272,14 @@ public class KademliaSearchJob extends Job {
     countAnswer(p);
   }
 
+  /** Whether this is a record of the searched pair, protocol 24. */
+  boolean searches(StoredRecord record) {
+    return signerId != null && record.key().equals(StoredRecord.Key.of(id, signerId));
+  }
+
   /** An answer of protocol 24; one for another pair than the searched is ignored. */
   public void answeredWith(StoredRecord record, Peer p) {
-    if (signerId == null || !record.key().equals(StoredRecord.Key.of(id, signerId))) {
+    if (!searches(record)) {
       logger.debug("job {}: {} answered with another record than the searched", getJobId(), p);
       return;
     }

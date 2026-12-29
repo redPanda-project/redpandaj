@@ -16,12 +16,12 @@ import java.util.concurrent.locks.ReentrantLock;
 public class KadStoreManager {
 
   /**
-   * Total stored content size (without keys) above which the eviction sweep additionally applies
-   * the shorter, distance-based {@code keepTime} (space pressure). Below this threshold entries are
-   * kept for the full {@link #MAX_KEEP_TIME}: for a random id the XOR distance to our node is
-   * almost always ~160, which would collapse the distance-based retention to its 61-minute floor
-   * and effectively wipe small stores (the pre-L6 behavior, see PR #279). A trailing {@code * 0}
-   * used to zero this threshold out by accident.
+   * Total stored size ({@link StoredRecord#storedSize()}) above which the eviction sweep
+   * additionally applies the shorter, distance-based {@code keepTime} (space pressure). Below this
+   * threshold entries are kept for the full {@link #MAX_KEEP_TIME}: for a random id the XOR
+   * distance to our node is almost always ~160, which would collapse the distance-based retention
+   * to its 61-minute floor and effectively wipe small stores (the pre-L6 behavior, see PR #279). A
+   * trailing {@code * 0} used to zero this threshold out by accident.
    *
    * <p>T67 retention decision: expiry at {@code MAX_KEEP_TIME} is enforced on every node regardless
    * of store size — by the periodic sweep in {@link #put(StoredRecord)} and lazily in {@link
@@ -36,7 +36,10 @@ public class KadStoreManager {
    */
   private static final long MAX_KEEP_TIME = 1000L * 60L * 60L * 24L * 14L;
 
-  /** Store limits of protocol 24: so many signers at one location, so much content in all. */
+  /** A record may be dated this far ahead of the clock of this node. */
+  private static final long MAX_AHEAD = 1000L * 60L * 15L;
+
+  /** Store limits of protocol 24: so many signers at one location, so many record bytes in all. */
   static final int MAX_SIGNERS_PER_LOCATION = 8;
 
   static final int MAX_SIZE_V24 = 1024 * 1024 * 32;
@@ -66,9 +69,10 @@ public class KadStoreManager {
 
   /**
    * basic put operation into our DHT Storage, if entry exists with same KadId (on protocol 24: same
-   * KadId and signer), only the one with the highest timestamp is kept. If timestamp is too far in
-   * the future, the content is ignored! So is a record of the protocol the node does not run, and
-   * on protocol 24 a record of a new pair that is above a store limit.
+   * KadId and signer), only the one with the highest timestamp is kept; on protocol 24 only a
+   * record of the same kind replaces it. If timestamp is too far in the future, the content is
+   * ignored! So is a record of the protocol the node does not run, and on protocol 24 a record of a
+   * new pair that is above a store limit.
    *
    * @param content
    */
@@ -82,7 +86,7 @@ public class KadStoreManager {
 
     long currTime = System.currentTimeMillis();
 
-    if (content.getTimestamp() - currTime > 1000L * 60L * 15L) {
+    if (content.getTimestamp() - currTime > MAX_AHEAD) {
       Log.put("Content for DHT entry is too new!", 50);
       return false;
     } else if (content.getTimestamp() < currTime - MAX_KEEP_TIME) {
@@ -98,11 +102,12 @@ public class KadStoreManager {
 
       if (foundContent == null
           ? hasRoomFor(content)
-          : content.getTimestamp() > foundContent.getTimestamp()) {
+          : content.kind() == foundContent.kind()
+              && content.getTimestamp() > foundContent.getTimestamp()) {
         entries.put(key, content);
-        size += content.getContent().length;
+        size += content.storedSize();
         if (foundContent != null) {
-          size -= foundContent.getContent().length;
+          size -= foundContent.storedSize();
         } else if (content.signerId() != null) {
           signersAt.merge(content.getId(), 1, Integer::sum);
         }
@@ -168,6 +173,20 @@ public class KadStoreManager {
     return find(StoredRecord.Key.of(location, signerId));
   }
 
+  /** Whether a record of this timestamp is neither too old nor too far ahead to be stored. */
+  static boolean hasValidAge(long timestamp) {
+    long now = System.currentTimeMillis();
+    return timestamp - now <= MAX_AHEAD && timestamp >= now - MAX_KEEP_TIME;
+  }
+
+  /** Whether the pair of this record is held, in its kind, as new as the record or newer. */
+  boolean holds(StoredRecord record) {
+    StoredRecord held = find(record.key());
+    return held != null
+        && held.kind() == record.kind()
+        && held.getTimestamp() >= record.getTimestamp();
+  }
+
   private StoredRecord find(StoredRecord.Key key) {
     lock.lock();
     try {
@@ -190,12 +209,12 @@ public class KadStoreManager {
   private boolean hasRoomFor(StoredRecord content) {
     return content.signerId() == null
         || signersAt.getOrDefault(content.getId(), 0) < MAX_SIGNERS_PER_LOCATION
-            && size + content.getContent().length <= MAX_SIZE_V24;
+            && size + content.storedSize() <= MAX_SIZE_V24;
   }
 
   /** The accounting for a removed entry. Callers must hold {@link #lock}. */
   private void forget(StoredRecord content) {
-    size -= content.getContent().length;
+    size -= content.storedSize();
     if (content.signerId() != null) {
       signersAt.computeIfPresent(content.getId(), (id, count) -> count > 1 ? count - 1 : null);
     }

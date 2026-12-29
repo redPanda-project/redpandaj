@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.DirectSigner;
 import im.redpanda.identity.KademliaId;
@@ -105,6 +106,45 @@ class DhtRecordV24Test {
     }
   }
 
+  private static final UnknownFieldSet EXTRA =
+      UnknownFieldSet.newBuilder()
+          .addField(
+              99,
+              UnknownFieldSet.Field.newBuilder()
+                  .addLengthDelimited(ByteString.copyFrom(new byte[100]))
+                  .build())
+          .build();
+
+  /** The message with fields the format does not have, at the top and in the nested ones. */
+  private static DhtRecord withExtras(DhtRecord record) {
+    var sig = record.getSignature().getSigs(0).toBuilder().setUnknownFields(EXTRA);
+    return record.toBuilder()
+        .setKeys(0, record.getKeys(0).toBuilder().setUnknownFields(EXTRA))
+        .setSignature(record.getSignature().toBuilder().setSigs(0, sig).setUnknownFields(EXTRA))
+        .setUnknownFields(EXTRA)
+        .build();
+  }
+
+  @Test
+  void aRecordIsKeptInItsCanonicalForm() throws InvalidProtocolBufferException {
+    ServerContext context = node24();
+    DhtRecordV24 built = record(TestRecords.secret(), now(), 5);
+    DhtRecord sent = withExtras(built.toProto());
+
+    new KademliaCommandHandler(context)
+        .handleKademliaStore(
+            new Wire(),
+            KademliaStore.newBuilder()
+                .setRecord(DhtRecord.parseFrom(sent.toByteArray()))
+                .build()
+                .toByteArray());
+
+    DhtRecordV24 held =
+        (DhtRecordV24) context.getKadStoreManager().get(built.getId(), built.signerId());
+    assertThat(held.toProto()).isEqualTo(built.toProto()).isNotEqualTo(sent);
+    assertThat(held.storedSize()).isEqualTo(built.toProto().getSerializedSize());
+  }
+
   private static ByteString flipped(ByteString bytes) {
     byte[] copy = bytes.toByteArray();
     copy[copy.length - 1] ^= 1;
@@ -173,6 +213,11 @@ class DhtRecordV24Test {
   /** A record that is not signed, for the store alone. */
   private static StoredRecord unsigned(
       KademliaId location, int signer, long timestamp, int length) {
+    return unsigned(location, signer, timestamp, length, CHANNEL, length);
+  }
+
+  private static StoredRecord unsigned(
+      KademliaId location, int signer, long timestamp, int length, int kind, int storedSize) {
     byte[] signerId = java.nio.ByteBuffer.allocate(32).putInt(signer).array();
     byte[] content = length == 1 << 20 ? MEGABYTE : new byte[length];
     return new StoredRecord() {
@@ -184,6 +229,16 @@ class DhtRecordV24Test {
       @Override
       public byte[] signerId() {
         return signerId;
+      }
+
+      @Override
+      public int kind() {
+        return kind;
+      }
+
+      @Override
+      public int storedSize() {
+        return storedSize;
       }
 
       @Override
@@ -269,6 +324,203 @@ class DhtRecordV24Test {
 
     assertThat(store.put(unsigned(location, 8, now(), 10))).isTrue();
     assertThat(store.put(unsigned(location, 9, now(), 10))).isFalse();
+  }
+
+  @Test
+  void thePairTakesAnUpdateOfTheSameKindOnly() {
+    KadStoreManager store = node24().getKadStoreManager();
+    KademliaId location = new KademliaId();
+    long time = now() - 1_000;
+    StoredRecord held = unsigned(location, 0, time, 10);
+    assertThat(store.put(held)).isTrue();
+
+    assertThat(store.put(unsigned(location, 0, time + 1, 10, MAILBOX, 10))).isFalse();
+
+    assertThat(store.get(location, held.signerId())).isSameAs(held);
+  }
+
+  @Test
+  void theSpaceLimitCountsTheSerializedLength() {
+    KadStoreManager store = node24().getKadStoreManager();
+    long time = now() - 1_000;
+    int all = KadStoreManager.MAX_SIZE_V24;
+
+    assertThat(store.put(unsigned(new KademliaId(), 0, time, 10, CHANNEL, all - 100))).isTrue();
+
+    assertThat(store.put(unsigned(new KademliaId(), 1, time, 10, CHANNEL, 101))).isFalse();
+    assertThat(store.put(unsigned(new KademliaId(), 1, time, 10, CHANNEL, 100))).isTrue();
+  }
+
+  /** Lets the next put of the store sweep it; the sweeps are 10 s apart. */
+  private static void sweepOnNextPut(KadStoreManager store) throws ReflectiveOperationException {
+    var lastCleanup = KadStoreManager.class.getDeclaredField("lastCleanup");
+    lastCleanup.setAccessible(true);
+    lastCleanup.set(store, 0L);
+  }
+
+  private static void assertOnePlaceFree(KadStoreManager store, KademliaId location) {
+    assertThat(store.put(unsigned(location, 8, now(), 10))).isTrue();
+    assertThat(store.put(unsigned(location, 9, now(), 10))).isFalse();
+  }
+
+  @Test
+  void theSweepOfOldRecordsFreesTheirPlace() throws ReflectiveOperationException {
+    KadStoreManager store = node24().getKadStoreManager();
+    KademliaId location = new KademliaId();
+    long end = now() + 200;
+    assertThat(store.put(unsigned(location, 0, end - Duration.ofDays(14).toMillis(), 10))).isTrue();
+    for (int signer = 1; signer < KadStoreManager.MAX_SIGNERS_PER_LOCATION; signer++) {
+      assertThat(store.put(unsigned(location, signer, now(), 10))).isTrue();
+    }
+    while (now() <= end) {
+      Thread.onSpinWait();
+    }
+
+    sweepOnNextPut(store);
+    store.put(unsigned(new KademliaId(), 0, now(), 10));
+
+    assertOnePlaceFree(store, location);
+  }
+
+  @Test
+  void theSweepUnderSpacePressureFreesThePlaceOfADistantRecord()
+      throws ReflectiveOperationException {
+    ServerContext context = node24();
+    KadStoreManager store = context.getKadStoreManager();
+    // no identity of protocol 24 here: the own id is filed by hand
+    KademliaId own = new KademliaId();
+    var ownId = ServerContext.class.getDeclaredField("ownNodeIdV24");
+    ownId.setAccessible(true);
+    ownId.set(context, own);
+    byte[] bytes = own.getBytes().clone();
+    bytes[0] ^= (byte) 0x80;
+    KademliaId far = new KademliaId(bytes);
+    for (int i = 0; i < 11; i++) {
+      assertThat(store.put(unsigned(new KademliaId(), i, now(), 1 << 20))).isTrue();
+    }
+    long old = now() - Duration.ofDays(2).toMillis();
+    assertThat(store.put(unsigned(far, 0, old, 10))).isTrue();
+    for (int signer = 1; signer < KadStoreManager.MAX_SIGNERS_PER_LOCATION; signer++) {
+      assertThat(store.put(unsigned(far, signer, now(), 10))).isTrue();
+    }
+
+    sweepOnNextPut(store);
+    store.put(unsigned(new KademliaId(), 0, now(), 10));
+
+    assertOnePlaceFree(store, far);
+  }
+
+  private static KademliaStore store(int job, DhtRecord record) {
+    return KademliaStore.newBuilder().setJobId(job).setRecord(record).build();
+  }
+
+  /** The number of JOB_ACKs the node answers the store of this record with. */
+  private static int acks(ServerContext context, DhtRecord record)
+      throws InvalidProtocolBufferException {
+    Wire peer = new Wire();
+    new KademliaCommandHandler(context).handleKademliaStore(peer, store(1, record).toByteArray());
+    return peer.frames.size();
+  }
+
+  @Test
+  void aRecordThatIsHeldAsNewIsAcknowledged() throws InvalidProtocolBufferException {
+    ServerContext context = node24();
+    byte[] secret = TestRecords.secret();
+    long time = Duration.ofDays(DhtRecordV24.dayOf(now())).toMillis();
+    DhtRecord older = record(secret, time, 1).toProto();
+    DhtRecord newer = record(secret, time + 1, 2).toProto();
+
+    assertThat(acks(context, newer)).isEqualTo(1);
+    assertThat(acks(context, newer)).isEqualTo(1);
+    assertThat(acks(context, older)).isEqualTo(1);
+    // what is held is not verified again: a signature of another record passes
+    assertThat(
+            acks(
+                context,
+                newer.toBuilder()
+                    .setSignature(record(secret, time, 3).toProto().getSignature())
+                    .build()))
+        .isEqualTo(1);
+  }
+
+  @Test
+  void aRecordThatIsRefusedIsNotAcknowledged() throws InvalidProtocolBufferException {
+    ServerContext context = node24();
+    KadStoreManager store = context.getKadStoreManager();
+    long time = now() - 1_000;
+    DhtRecordV24 record = record(TestRecords.secret(), time, 1);
+
+    // age
+    assertThat(acks(context, record(TestRecords.secret(), now() + 3_600_000, 1).toProto()))
+        .isZero();
+    assertThat(
+            acks(
+                context,
+                record(TestRecords.secret(), now() - Duration.ofDays(15).toMillis(), 1).toProto()))
+        .isZero();
+    // kind: the pair is held with another one
+    StoredRecord other = new Delegate(record, MAILBOX);
+    assertThat(store.put(other)).isTrue();
+    assertThat(acks(context, record.toProto())).isZero();
+    // room
+    DhtRecordV24 late = record(TestRecords.secret(), time, 1);
+    assertThat(
+            store.put(
+                unsigned(
+                    new KademliaId(),
+                    0,
+                    time,
+                    10,
+                    CHANNEL,
+                    KadStoreManager.MAX_SIZE_V24 - other.storedSize())))
+        .isTrue();
+    assertThat(acks(context, late.toProto())).isZero();
+  }
+
+  /** The place of a record, taken by a record of another kind. */
+  private record Delegate(DhtRecordV24 of, int kind) implements StoredRecord {
+    @Override
+    public KademliaId getId() {
+      return of.getId();
+    }
+
+    @Override
+    public byte[] signerId() {
+      return of.signerId();
+    }
+
+    @Override
+    public long getTimestamp() {
+      return of.getTimestamp();
+    }
+
+    @Override
+    public byte[] getContent() {
+      return of.getContent();
+    }
+
+    @Override
+    public void writeTo(KademliaStore.Builder store) {}
+
+    @Override
+    public void writeTo(KademliaGetAnswer.Builder answer) {}
+  }
+
+  @Test
+  void aFullStoreWithoutAnOwnIdKeepsItsLimit() throws ReflectiveOperationException {
+    ServerContext context = new ServerContext();
+    context.setProtocol24(true);
+    assertThat(context.getOwnNodeId()).isNull();
+    KadStoreManager store = context.getKadStoreManager();
+    long time = now() - Duration.ofDays(2).toMillis();
+    int megabytes = KadStoreManager.MAX_SIZE_V24 >> 20;
+    for (int i = 0; i < megabytes; i++) {
+      assertThat(store.put(unsigned(new KademliaId(), i, time, 1 << 20))).isTrue();
+    }
+
+    sweepOnNextPut(store);
+
+    assertThat(store.put(unsigned(new KademliaId(), 99, time, 1))).isFalse();
   }
 
   @Test

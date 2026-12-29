@@ -27,9 +27,19 @@ public interface StoredRecord {
     return Key.of(getId(), signerId());
   }
 
+  /** The kind of a record of protocol 24; 0 on protocol 23. */
+  default int kind() {
+    return 0;
+  }
+
   long getTimestamp();
 
   byte[] getContent();
+
+  /** What the record counts in the size of the store. */
+  default int storedSize() {
+    return getContent().length;
+  }
 
   void writeTo(KademliaStore.Builder store);
 

@@ -1,6 +1,7 @@
 package im.redpanda.dht;
 
 import com.google.protobuf.ByteString;
+import im.redpanda.crypto.SignatureBlock;
 import im.redpanda.crypto.identity.DirectIdentity;
 import im.redpanda.crypto.identity.DirectSigner;
 import im.redpanda.crypto.proto.CryptoProtoCodec;
@@ -17,10 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /**
  * A DHT record of protocol 24, see {@code DhtRecord} in {@code commands.proto} for the format. An
- * instance is either built and signed here or has passed every check of {@link #read}.
+ * instance that is handed out is either built and signed here or has passed every check of {@link
+ * #read}. Its message is in canonical form: it holds the fields of the format and no others.
  */
 public final class DhtRecordV24 implements StoredRecord {
 
@@ -34,16 +37,26 @@ public final class DhtRecordV24 implements StoredRecord {
 
   private final KademliaId location;
   private final byte[] signerId;
-  private final long timestamp;
-  private final byte[] content;
   private final DhtRecord proto;
 
-  private DhtRecordV24(DirectIdentity identity, DhtRecord proto) {
-    this.location = new KademliaId(proto.getLocation().toByteArray());
+  private DhtRecordV24(
+      DirectIdentity identity,
+      int kind,
+      KademliaId location,
+      long timestampMs,
+      ByteString content,
+      SignatureBlock signature) {
+    this.location = location;
     this.signerId = identity.signerId();
-    this.timestamp = proto.getTimestampMs();
-    this.content = proto.getContent().toByteArray();
-    this.proto = proto;
+    this.proto =
+        DhtRecord.newBuilder()
+            .setKind(kind)
+            .setLocation(ByteString.copyFrom(location.getBytes()))
+            .setTimestampMs(timestampMs)
+            .addAllKeys(identity.toProto())
+            .setContent(content)
+            .setSignature(CryptoProtoCodec.toProto(signature))
+            .build();
   }
 
   /** The day of a timestamp: UTC days since 1970. */
@@ -79,18 +92,25 @@ public final class DhtRecordV24 implements StoredRecord {
     byte[] message = signedMessage(identity, kind, location.getBytes(), timestampMs, content);
     return new DhtRecordV24(
         identity,
-        DhtRecord.newBuilder()
-            .setKind(kind)
-            .setLocation(ByteString.copyFrom(location.getBytes()))
-            .setTimestampMs(timestampMs)
-            .addAllKeys(identity.toProto())
-            .setContent(ByteString.copyFrom(content))
-            .setSignature(CryptoProtoCodec.toProto(signer.sign(SIGNATURE_CONTEXT, message)))
-            .build());
+        kind,
+        location,
+        timestampMs,
+        ByteString.copyFrom(content),
+        signer.sign(SIGNATURE_CONTEXT, message));
   }
 
   /** The record of a message, or empty if it is not a valid one. */
   public static Optional<DhtRecordV24> read(SuiteRegistry registry, DhtRecord proto) {
+    return read(registry, proto, record -> true);
+  }
+
+  /**
+   * Like {@link #read(SuiteRegistry, DhtRecord)}, and empty also if the caller does not want the
+   * record. {@code wanted} is asked before the signature is verified: what it is given is not
+   * checked yet and must not be kept.
+   */
+  static Optional<DhtRecordV24> read(
+      SuiteRegistry registry, DhtRecord proto, Predicate<DhtRecordV24> wanted) {
     int kind = proto.getKind();
     int length = contentLength(kind);
     if (length == 0
@@ -108,10 +128,18 @@ public final class DhtRecordV24 implements StoredRecord {
               proto.getLocation().toByteArray(),
               proto.getTimestampMs(),
               proto.getContent().toByteArray());
+      SignatureBlock signature = CryptoProtoCodec.fromProto(proto.getSignature());
+      DhtRecordV24 record =
+          new DhtRecordV24(
+              identity,
+              kind,
+              new KademliaId(proto.getLocation().toByteArray()),
+              proto.getTimestampMs(),
+              proto.getContent(),
+              signature);
       // the most expensive check last
-      return identity.verify(
-              SIGNATURE_CONTEXT, message, CryptoProtoCodec.fromProto(proto.getSignature()))
-          ? Optional.of(new DhtRecordV24(identity, proto))
+      return wanted.test(record) && identity.verify(SIGNATURE_CONTEXT, message, signature)
+          ? Optional.of(record)
           : Optional.empty();
     } catch (InvalidKeyException | MalformedCryptoMessageException e) {
       return Optional.empty();
@@ -159,14 +187,20 @@ public final class DhtRecordV24 implements StoredRecord {
 
   @Override
   public long getTimestamp() {
-    return timestamp;
+    return proto.getTimestampMs();
   }
 
   @Override
   public byte[] getContent() {
-    return content;
+    return proto.getContent().toByteArray();
   }
 
+  @Override
+  public int storedSize() {
+    return proto.getSerializedSize();
+  }
+
+  @Override
   public int kind() {
     return proto.getKind();
   }

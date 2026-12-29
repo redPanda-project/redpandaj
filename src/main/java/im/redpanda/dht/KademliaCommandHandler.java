@@ -10,6 +10,7 @@ import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.Peer;
+import java.util.function.Predicate;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -88,25 +89,52 @@ public class KademliaCommandHandler {
   public void handleKademliaStore(Peer peer, byte[] payload) throws InvalidProtocolBufferException {
     KademliaStore storeMsg = KademliaStore.parseFrom(payload);
     int jobId = storeMsg.getJobId();
-    StoredRecord kadContent;
     if (serverContext.isProtocol24()) {
-      kadContent = readRecord(peer, storeMsg.getRecord());
-    } else {
-      var content =
-          new KadContent(
-              storeMsg.getTimestamp(),
-              storeMsg.getPublicKey().toByteArray(),
-              storeMsg.getContent().toByteArray(),
-              storeMsg.getSignature().toByteArray());
-      kadContent = content.verify() ? content : null;
-      if (kadContent == null) {
-        logger.error("Kademlia content verification failed!");
-      }
+      storeRecord(peer, storeMsg.getRecord(), jobId);
+      return;
     }
-    if (kadContent == null) {
+    var kadContent =
+        new KadContent(
+            storeMsg.getTimestamp(),
+            storeMsg.getPublicKey().toByteArray(),
+            storeMsg.getContent().toByteArray(),
+            storeMsg.getSignature().toByteArray());
+    if (!kadContent.verify()) {
+      logger.error("Kademlia content verification failed!");
       return;
     }
     serverContext.getKadStoreManager().put(kadContent);
+    acknowledge(peer, jobId);
+  }
+
+  /**
+   * Stores a record of protocol 24. It is acknowledged if its pair is held afterwards as new as the
+   * record or newer; one that is held so already is not verified again.
+   */
+  private void storeRecord(Peer peer, DhtRecord message, int jobId) {
+    var store = serverContext.getKadStoreManager();
+    boolean[] held = {false};
+    DhtRecordV24 record =
+        readRecord(
+            peer,
+            message,
+            candidate -> {
+              if (!KadStoreManager.hasValidAge(candidate.getTimestamp())) {
+                return false;
+              }
+              held[0] = store.holds(candidate);
+              return !held[0];
+            });
+    if (record != null) {
+      store.put(record);
+      held[0] = store.holds(record);
+    }
+    if (held[0]) {
+      acknowledge(peer, jobId);
+    }
+  }
+
+  private void acknowledge(Peer peer, int jobId) {
     if (jobId != 0) {
       var ackMsg = JobAck.newBuilder().setJobId(jobId).build();
       if (!peer.enqueueFrame(Command.JOB_ACK, ackMsg.toByteArray())) {
@@ -123,7 +151,7 @@ public class KademliaCommandHandler {
       // nothing is verified for an answer no search waits for
       if (serverContext.getJobRegistry().get(answerMsg.getAckId())
           instanceof KademliaSearchJob job) {
-        DhtRecordV24 found = readRecord(peer, answerMsg.getRecord());
+        DhtRecordV24 found = readRecord(peer, answerMsg.getRecord(), job::searches);
         if (found != null) {
           job.answeredWith(found, peer);
         }
@@ -146,13 +174,17 @@ public class KademliaCommandHandler {
     }
   }
 
-  /** The record of protocol 24 of a message, {@code null} if it is not a valid one. */
-  private DhtRecordV24 readRecord(Peer peer, DhtRecord record) {
+  /**
+   * The record of protocol 24 of a message, {@code null} if it is not a valid one or not wanted,
+   * see {@link DhtRecordV24#read(im.redpanda.crypto.suite.SuiteRegistry, DhtRecord, Predicate)}.
+   */
+  private DhtRecordV24 readRecord(Peer peer, DhtRecord record, Predicate<DhtRecordV24> wanted) {
     var registry = serverContext.getSuiteRegistry();
-    DhtRecordV24 read = registry == null ? null : DhtRecordV24.read(registry, record).orElse(null);
+    DhtRecordV24 read =
+        registry == null ? null : DhtRecordV24.read(registry, record, wanted).orElse(null);
     if (read == null) {
       // debug: whoever sends decides how often this is reached
-      logger.debug("DHT record from {} rejected", peer);
+      logger.debug("DHT record from {} not taken", peer);
     }
     return read;
   }
