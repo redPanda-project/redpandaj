@@ -31,6 +31,7 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -125,6 +126,12 @@ public class OutboundService {
   private final LimitHitLog fetchConnectionHits;
   private final LimitHitLog ackConnectionHits;
   private final LimitHitLog subscribeConnectionHits;
+  private final LimitHitLog heldFetchHits;
+
+  /** Fetches whose answer is held, per mailbox; guards {@code heldFetchCount} too. */
+  private final Map<OhId, Integer> heldFetches = new HashMap<>();
+
+  private int heldFetchCount;
 
   /**
    * Register timestamps per connection. WeakHashMap so entries vanish with the Peer object after
@@ -193,6 +200,7 @@ public class OutboundService {
     this.fetchConnectionHits = new LimitHitLog("fetch per connection", nanoClock);
     this.ackConnectionHits = new LimitHitLog("ack per connection", nanoClock);
     this.subscribeConnectionHits = new LimitHitLog("subscribe per connection", nanoClock);
+    this.heldFetchHits = new LimitHitLog("held fetches", nanoClock);
   }
 
   /**
@@ -410,12 +418,39 @@ public class OutboundService {
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
     int maxBytes = peer.maxFetchResponseBytes();
     long afterSequence = cursor;
-    CompletableFuture<List<MailItem>> read =
-        mailboxStore.fetchMessagesLater(ohId, limit, afterSequence, maxBytes);
+    // an answer that waits for the file, or behind one that does, is held in memory
+    Runnable release = () -> {};
+    if (answers.openAnswers(peer, Command.OUTBOUND_FETCH_RES) > 0
+        || mailboxStore.needsRead(ohId, afterSequence)) {
+      release = holdFetch(ohId);
+      if (release == null) {
+        heldFetchHits.record(sourceAddress.apply(peer));
+        sendFetchResponse(peer, Status.RATE_LIMIT, 0, List.of(), false);
+        return;
+      }
+    }
+    AnswerOrder.Answer place = answers.open(peer, Command.OUTBOUND_FETCH_RES);
+    place.whenGone(release);
+    CompletableFuture<List<MailItem>> read;
+    try {
+      read =
+          mailboxStore.fetchMessagesLater(ohId, limit, afterSequence, maxBytes, place::abandoned);
+    } catch (RuntimeException | Error e) {
+      place.fail();
+      throw e;
+    }
+    boolean waits = !read.isDone();
     answerWhenDone(
-        answers.open(peer, Command.OUTBOUND_FETCH_RES),
+        place,
         read,
         (answer, found) -> {
+          if (found == OutboundMailboxStore.ABANDONED || waits && answer.abandoned()) {
+            return;
+          }
+          if (found == OutboundMailboxStore.REMOVED) {
+            sendFetchResponse(answer, Status.NOT_FOUND, 0, List.of(), false);
+            return;
+          }
           // cut by length like by a smaller limit, so before next_cursor is taken
           List<MailItem> items = fitting(found, maxBytes);
           // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never
@@ -425,6 +460,30 @@ public class OutboundService {
           boolean overflow = mailboxStore.checkAndClearOverflow(ohId);
           sendFetchResponse(answer, Status.OK, nextCursor, items, overflow);
         });
+  }
+
+  /**
+   * Takes a place among the fetches whose answer is held, see {@link
+   * MailboxLimits#MAX_HELD_FETCHES}.
+   *
+   * @return gives the place back, or {@code null} if there is none
+   */
+  private Runnable holdFetch(OhId ohId) {
+    synchronized (heldFetches) {
+      int ofMailbox = heldFetches.getOrDefault(ohId, 0);
+      if (heldFetchCount >= MailboxLimits.MAX_HELD_FETCHES
+          || ofMailbox >= MailboxLimits.MAX_HELD_FETCHES_PER_MAILBOX) {
+        return null;
+      }
+      heldFetches.put(ohId, ofMailbox + 1);
+      heldFetchCount++;
+    }
+    return () -> {
+      synchronized (heldFetches) {
+        heldFetches.computeIfPresent(ohId, (id, count) -> count > 1 ? count - 1 : null);
+        heldFetchCount--;
+      }
+    };
   }
 
   /**
@@ -720,8 +779,8 @@ public class OutboundService {
       return DepositResult.BAD_REQUEST;
     }
     if (store.unusable()) {
-      // answered as busy
-      return DepositResult.QUOTA_EXCEEDED;
+      then.accept(DepositResult.BUSY, null);
+      return DepositResult.BUSY;
     }
     long now = System.currentTimeMillis();
     MailItem item =

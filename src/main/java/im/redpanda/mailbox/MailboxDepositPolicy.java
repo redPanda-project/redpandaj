@@ -7,6 +7,7 @@ import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMParser;
 import im.redpanda.routing.OhForwarder;
 import im.redpanda.transport.Peer;
+import java.nio.channels.SocketChannel;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -155,6 +156,7 @@ public final class MailboxDepositPolicy {
       AckPath returnPath) {
     boolean wanted = putMsg.getWantResponse() && peer.isLightClient();
     AnswerOrder.Answer answer = wanted ? outboundService.openPutResponse(peer) : null;
+    SocketChannel connection = peer == null ? null : peer.getSocketChannel();
     // whether the answer is left to the deposit itself, which may still wait for the disk
     boolean later = false;
     try {
@@ -170,7 +172,7 @@ public final class MailboxDepositPolicy {
                       if (answer != null) {
                         answer.fail();
                       } else {
-                        peer.closeAfterFailedCommand();
+                        peer.closeAfterFailedCommand(connection);
                       }
                       return;
                     }

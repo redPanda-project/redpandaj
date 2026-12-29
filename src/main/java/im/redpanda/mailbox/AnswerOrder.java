@@ -1,5 +1,6 @@
 package im.redpanda.mailbox;
 
+import im.redpanda.ops.Log;
 import im.redpanda.transport.Peer;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
@@ -32,6 +33,9 @@ final class AnswerOrder {
     int open;
     long bytes;
     boolean removed;
+
+    /** An answer could not be written: none goes out after it. */
+    boolean broken;
   }
 
   private final ConcurrentHashMap<Key, Lane> lanes = new ConcurrentHashMap<>();
@@ -43,16 +47,36 @@ final class AnswerOrder {
     /** {@code null} for a connection that is being closed: nothing to send. */
     private final Lane lane;
 
+    /** Whether the peer was connected when the request came. */
+    private final boolean connected;
+
     private byte[] payload;
     private boolean ready;
+    private Runnable gone = () -> {};
 
     private Answer(Key key, Lane lane) {
       this.key = key;
       this.lane = lane;
+      this.connected = key.peer().isConnected();
     }
 
     void send(byte[] answer) {
       complete(this, answer);
+    }
+
+    /** Runs {@code then} once this answer is no longer held here. */
+    void whenGone(Runnable then) {
+      if (lane == null) {
+        then.run();
+      } else {
+        gone = then;
+      }
+    }
+
+    /** Whether the connection of the request is gone, so that no answer can reach it. */
+    boolean abandoned() {
+      return key.peer().getSocketChannel() != key.connection()
+          || connected && !key.peer().isConnected();
     }
 
     /** No answer to this request; those behind it move up. */
@@ -62,9 +86,9 @@ final class AnswerOrder {
 
     /** The request could not be carried out: no answer, and what its protocol does then. */
     void fail() {
-      // the link ends first, so that none of the answers waiting behind this one follows on it
+      // the connection ends first: an answer following on it would be taken for this one's
       try {
-        key.peer().closeAfterFailedCommand();
+        key.peer().disconnectConnection(key.connection(), "command failed");
       } finally {
         skip();
       }
@@ -120,6 +144,7 @@ final class AnswerOrder {
     if (lane == null) {
       return;
     }
+    boolean broke = false;
     lane.lock.lock();
     try {
       if (answer.ready) {
@@ -133,8 +158,12 @@ final class AnswerOrder {
         Answer next = lane.waiting.poll();
         if (next.payload != null) {
           lane.bytes -= next.payload.length;
-          write(next.key, next.payload);
+          if (!lane.broken && !write(next.key, next.payload)) {
+            lane.broken = true;
+            broke = true;
+          }
         }
+        next.gone.run();
       }
       if (lane.waiting.isEmpty()) {
         lane.removed = true;
@@ -143,13 +172,27 @@ final class AnswerOrder {
     } finally {
       lane.lock.unlock();
     }
+    if (broke) {
+      // outside the lane lock, as closing takes locks of the transport
+      answer.key.peer().disconnectConnection(answer.key.connection(), "could not write an answer");
+    }
   }
 
-  private static void write(Key key, byte[] payload) {
-    if (!key.peer().enqueueFrameOn(key.connection(), key.command(), payload)) {
-      logger.debug(
-          "could not queue the response for {}: client disconnected or its write buffer is full",
-          key.peer());
+  /**
+   * @return {@code false} if writing failed; an answer that is only not queued does not count
+   */
+  private static boolean write(Key key, byte[] payload) {
+    try {
+      if (!key.peer().enqueueFrameOn(key.connection(), key.command(), payload)) {
+        logger.debug(
+            "could not queue the response for {}: client disconnected or its write buffer is full",
+            key.peer());
+      }
+      return true;
+    } catch (Throwable e) {
+      Log.sentry(e);
+      logger.error("Writing a response failed", e);
+      return false;
     }
   }
 }

@@ -145,6 +145,18 @@ final class MailboxLimits {
   static final int MAX_OPEN_FETCHES = 32;
 
   /**
+   * Fetches of the whole node whose answer is held in memory: those waiting for the file, and those
+   * queued behind one of them. More are answered RATE_LIMIT.
+   *
+   * <p>One such fetch holds at most the items read (128 KiB and one item of 64 KiB) and its
+   * response (128 KiB), 320 KiB; 96 of them are 30 MiB.
+   */
+  static final int MAX_HELD_FETCHES = 96;
+
+  /** As {@link #MAX_HELD_FETCHES}, for the fetches of one mailbox. */
+  static final int MAX_HELD_FETCHES_PER_MAILBOX = 32;
+
+  /**
    * Fetches one connection may send at once. Checked before the store lookup and the signature
    * check, so unauthenticated fetches count too, but only against the connection that sent them.
    *

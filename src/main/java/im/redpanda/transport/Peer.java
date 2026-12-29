@@ -880,10 +880,11 @@ public class Peer implements Comparable<Peer> {
   }
 
   /**
-   * A command of this connection failed after its handler returned. Protocol 23 leaves it
-   * unanswered, as when the handler throws; protocol 24 closes the link then.
+   * A command of {@code connection} that expects no answer failed after its handler returned.
+   * Protocol 23 keeps the connection, there is no order of answers to break; protocol 24 closes the
+   * link, unless another one has replaced it.
    */
-  public void closeAfterFailedCommand() {
+  public void closeAfterFailedCommand(SocketChannel connection) {
     // the connection stays
   }
 

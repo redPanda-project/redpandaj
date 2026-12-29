@@ -509,7 +509,7 @@ class OutboundStoreDamagedValueTest {
     assertThat(store.mailbox().addMessage(OH_A, msg("x")))
         .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
     assertThat(new OutboundService(store).depositMessage(OH_B, new byte[1]))
-        .isEqualTo(OutboundService.DepositResult.QUOTA_EXCEEDED);
+        .isEqualTo(OutboundService.DepositResult.BUSY);
   }
 
   /**

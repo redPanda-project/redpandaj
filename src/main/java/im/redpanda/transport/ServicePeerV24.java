@@ -95,8 +95,8 @@ final class ServicePeerV24 extends Peer {
   }
 
   @Override
-  public void closeAfterFailedCommand() {
-    disconnect("command failed");
+  public void closeAfterFailedCommand(SocketChannel connection) {
+    disconnectConnection(connection, "command failed");
   }
 
   /**
