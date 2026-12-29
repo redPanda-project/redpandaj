@@ -350,14 +350,22 @@ public final class GarlicRouter {
     if (outboundService == null) {
       return;
     }
-    OutboundService.DepositResult result =
-        outboundService.depositMessage(ohId, payload, sessionTag);
-    if (result == OutboundService.DepositResult.NOT_FOUND) {
+    OutboundService.DepositResult decided =
+        outboundService.depositLater(
+            ohId,
+            payload,
+            sessionTag,
+            (result, failure) -> {
+              if (failure != null) {
+                log.debug("flaschenpost v2 deliver failed", failure);
+              } else if (result != OutboundService.DepositResult.DEPOSITED) {
+                log.debug("flaschenpost v2 deliver not stored: {}", result);
+              }
+            });
+    if (decided == OutboundService.DepositResult.NOT_FOUND) {
       // the final garlic hop does not have to be the OH host — reuse the MS02b forwarding
       // (the session tag rides along on the FlaschenpostPut, see OhForwarder)
       OhForwarder.forward(serverContext, ohId, payload, 0, sessionTag);
-    } else if (result != OutboundService.DepositResult.DEPOSITED) {
-      log.debug("flaschenpost v2 deliver not stored: {}", result);
     }
   }
 
@@ -410,16 +418,24 @@ public final class GarlicRouter {
     if (outboundService == null) {
       return;
     }
-    OutboundService.DepositResult result =
-        outboundService.depositMessage(ohId, payload, sessionTag);
-    if (result == OutboundService.DepositResult.NOT_FOUND) {
+    OutboundService.DepositResult decided =
+        outboundService.depositLater(
+            ohId,
+            payload,
+            sessionTag,
+            (result, failure) -> {
+              if (failure != null) {
+                log.debug("flaschenpost v2 acked deliver failed", failure);
+              } else {
+                RoutingAckSender.sendFor(serverContext, returnPath, result);
+              }
+            });
+    if (decided == OutboundService.DepositResult.NOT_FOUND) {
       // not our OH — the MS02b forward conserves the return path so the host node acks.
       // The hop budget starts at 0 here, so the forward is always accepted; the hop-limit
       // handle_expired R-ACK is handled on the FlaschenpostPut path (InboundCommandProcessor).
       OhForwarder.forward(serverContext, ohId, payload, 0, sessionTag, returnPath.serialize());
-      return;
     }
-    RoutingAckSender.send(serverContext, returnPath, RoutingAckSender.statusFor(result));
   }
 
   /**

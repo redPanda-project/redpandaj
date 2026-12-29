@@ -3,14 +3,19 @@ package im.redpanda.transport;
 import static com.google.protobuf.ByteString.copyFrom;
 import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.TestRecords;
+import im.redpanda.identity.NodeId;
+import im.redpanda.mailbox.HeldUpStore;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.Status;
+import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaIdProto;
@@ -25,6 +30,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -39,6 +45,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** The commands a protocol-24 link carries, over real sockets. */
 class LinksV24CommandsTest {
@@ -789,5 +796,42 @@ class LinksV24CommandsTest {
     }
     await(() -> link.backlog() == 0);
     assertThat(link.isEstablished()).isTrue();
+  }
+
+  @Test
+  void aFailedCommitEndsTheLinkAndNoLaterAnswerFollows(@TempDir Path dir) throws Exception {
+    AtomicBoolean fail = new AtomicBoolean();
+    OutboundStore store = HeldUpStore.failing(dir.resolve("o.mapdb"), fail, release);
+    try {
+      Node a = nodes.node(new Settings24());
+      a.context.setOutboundService(new OutboundService(store));
+      try (LightClientV24 client = new LightClientV24(nodes, a, NodeId.generateWithSimpleKey())) {
+        assertThat(client.register()).isEqualTo(Status.OK);
+        fail.set(true);
+        client.send(CommandV24.FLASCHENPOST_PUT, put(client.ohId().toByteString()));
+        // refused at once, but their answers wait behind the one of the deposit
+        for (int i = 0; i < 50; i++) {
+          client.send(CommandV24.FLASCHENPOST_PUT, put(copyFrom(new byte[3])));
+        }
+        assertThat(client.commandsUntilPong()).isEmpty();
+
+        release.countDown();
+
+        assertThatThrownBy(() -> client.next(CommandV24.FLASCHENPOST_PUT_RES))
+            .isInstanceOf(IOException.class);
+      }
+    } finally {
+      release.countDown();
+      store.close();
+    }
+  }
+
+  private static byte[] put(ByteString ohId) {
+    return FlaschenpostPut.newBuilder()
+        .setOhId(ohId)
+        .setContent(ByteString.copyFromUtf8("hello"))
+        .setWantResponse(true)
+        .build()
+        .toByteArray();
   }
 }

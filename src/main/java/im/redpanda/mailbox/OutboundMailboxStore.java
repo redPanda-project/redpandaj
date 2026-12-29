@@ -4,6 +4,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.outbound.v1.MailItem;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,10 +14,14 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -74,6 +79,15 @@ public class OutboundMailboxStore {
     /** Bytes of {@code items}. */
     long held;
 
+    /** The mailbox was removed with its handle; another one may have its place. */
+    boolean dropped;
+
+    /** For the one that took the place of a removed mailbox, while that is not committed. */
+    Box removed;
+
+    /** The same mailbox as loaded again from the file, after a failed commit. */
+    Box rebuilt;
+
     /** Changes not yet committed. While there are any, the file is behind. */
     int unwritten;
 
@@ -83,6 +97,12 @@ public class OutboundMailboxStore {
      */
     List<Consumer<Throwable>> waiting;
   }
+
+  /** The result of a fetch whose mailbox was removed while it waited; compared by identity. */
+  static final List<MailItem> REMOVED = Collections.unmodifiableList(new ArrayList<>());
+
+  /** The result of a fetch nobody waits for any more; compared by identity. */
+  static final List<MailItem> ABANDONED = Collections.unmodifiableList(new ArrayList<>());
 
   /** Every mailbox that has items or an assigned sequence id. */
   private final Map<String, Box> boxes = new HashMap<>();
@@ -100,6 +120,9 @@ public class OutboundMailboxStore {
   private static final int MAX_PARALLEL_READS = 2;
 
   private final Semaphore readPlaces = new Semaphore(MAX_PARALLEL_READS, true);
+
+  /** Run before each lock section that serves a waiting caller, for tests. */
+  volatile Runnable betweenWaiters = () -> {};
 
   /** Run before a mailbox is read from the file; a test holds the read up here. */
   volatile Consumer<String> beforeRead = ohKey -> {};
@@ -202,10 +225,36 @@ public class OutboundMailboxStore {
       box.lastSeq = Math.max(box.lastSeq, lastSeq);
     }
     loaded.values().forEach(box -> box.durableSeq = box.lastSeq);
+    boxes.forEach((key, box) -> replace(box, loaded.get(key)));
     boxes.clear();
     boxes.putAll(loaded);
     cached.clear();
     cachedBytes = 0;
+  }
+
+  /**
+   * Those who wait hold the box of their request: tells them which one it is now. A removal that
+   * was not committed is taken back, so it is the removed one that the file holds again.
+   */
+  private static void replace(Box box, Box loaded) {
+    Box stored = box;
+    while (stored.removed != null) {
+      stored = stored.removed;
+    }
+    stored.dropped = loaded == null;
+    stored.rebuilt = loaded;
+    if (stored != box) {
+      box.dropped = true;
+    }
+  }
+
+  /** Whether the mailbox that was there is gone, also if it was loaded again since. */
+  private static boolean removed(Box meant) {
+    Box box = meant;
+    while (box.rebuilt != null) {
+      box = box.rebuilt;
+    }
+    return box.dropped;
   }
 
   /** Reports the sequence ids that cannot be read, once after opening. */
@@ -401,35 +450,57 @@ public class OutboundMailboxStore {
    */
   private <T> T withItems(String ohKey, Supplier<T> action, T refused) {
     while (true) {
-      boolean nested = owner.holdsLock();
-      CompletableFuture<T> answer = new CompletableFuture<>();
-      Box toRead =
-          owner.read(
-              () -> {
-                Box box = boxes.get(ohKey);
-                if (box != null && !box.complete) {
-                  if (owner.closed()) {
-                    answer.complete(refused);
-                    return null;
-                  }
-                  if (!nested) {
-                    return await(box, ohKey, action, answer);
-                  }
-                  // nobody to wait for while holding the lock
-                  holdAll(box, readStored(ohKey));
-                }
-                answer.complete(action.get());
-                return null;
-              });
-      if (toRead != null) {
-        read(ohKey, toRead);
-      }
-      T result = OutboundStore.join(answer);
+      T result = OutboundStore.join(lookAtItems(ohKey, action, refused, Runnable::run));
       // null: the mailbox was replaced meanwhile and has to be looked at again
       if (result != null) {
         return result;
       }
     }
+  }
+
+  /**
+   * As {@link #withItems} without the wait: a read of the file is made on a virtual thread. The
+   * callers of one mailbox are served in the order of their calls. The future is done on return if
+   * nothing had to be read, else it may be completed under the store lock.
+   */
+  private <T> CompletableFuture<T> withItemsLater(String ohKey, Supplier<T> action, T refused) {
+    return lookAtItems(ohKey, action, refused, owner.reader())
+        .thenCompose(
+            result ->
+                result != null
+                    ? CompletableFuture.completedFuture(result)
+                    : CompletableFuture.runAsync(() -> {}, Thread::startVirtualThread)
+                        .thenCompose(again -> withItemsLater(ohKey, action, refused)));
+  }
+
+  /** One look for {@link #withItems}; {@code reader} is given the read, if one has to be made. */
+  private <T> CompletableFuture<T> lookAtItems(
+      String ohKey, Supplier<T> action, T refused, Executor reader) {
+    boolean nested = owner.holdsLock();
+    CompletableFuture<T> answer = new CompletableFuture<>();
+    Box toRead =
+        owner.read(
+            () -> {
+              Box box = boxes.get(ohKey);
+              // one that is being served: behind those that wait, which keeps their order
+              if (box != null && (!box.complete || box.waiting != null && !nested)) {
+                if (owner.closed() && !box.complete) {
+                  answer.complete(refused);
+                  return null;
+                }
+                if (!nested) {
+                  return await(box, ohKey, action, answer);
+                }
+                // nobody to wait for while holding the lock
+                holdAll(box, readStored(ohKey));
+              }
+              answer.complete(action.get());
+              return null;
+            });
+    if (toRead != null) {
+      reader.execute(() -> read(ohKey, toRead));
+    }
+    return answer;
   }
 
   /**
@@ -482,6 +553,8 @@ public class OutboundMailboxStore {
       } catch (Throwable e) {
         // also a rollback after a failed commit can cut into the read
         failure = e;
+        // once for everybody who waits for it
+        logger.warn("Could not read a mailbox", e);
       }
       finishRead(ohKey, box, stored, failure);
     } finally {
@@ -506,30 +579,48 @@ public class OutboundMailboxStore {
     box.complete = true;
   }
 
+  /**
+   * Takes what was read into memory and serves those who wait, each in a lock section of its own:
+   * building an answer takes a while, and there may be many.
+   */
   private void finishRead(String ohKey, Box box, Map<Long, byte[]> stored, Throwable readFailure) {
+    Throwable[] failure = {readFailure};
     owner.locked(
         stale -> {
-          Throwable failure = readFailure;
           // a mailbox that became complete meanwhile is newer than what was read
           if (stale == null && stored != null && boxes.get(ohKey) == box && !box.complete) {
             try {
               holdAll(box, stored);
             } catch (Throwable e) {
               // the waiting callers have to be answered in any case
-              failure = e;
+              failure[0] = e;
             }
-          }
-          for (Consumer<Throwable> waiter : box.waiting) {
-            waiter.accept(failure);
-          }
-          box.waiting = null;
-          if (boxes.get(ohKey) == box) {
-            if (!box.complete && box.unwritten == 0) {
-              drop(box);
-            }
-            evict(null);
           }
         });
+    AtomicBoolean done = new AtomicBoolean();
+    while (!done.get()) {
+      betweenWaiters.run();
+      owner.locked(
+          stale -> {
+            // while some wait, the mailbox is not evicted
+            box.waiting.removeFirst().accept(failure[0]);
+            // those of a mailbox that could not be read are answered in this section: a caller
+            // added later would be given the failure without a read of its own
+            while (!box.complete && !box.waiting.isEmpty()) {
+              box.waiting.removeFirst().accept(failure[0]);
+            }
+            if (box.waiting.isEmpty()) {
+              box.waiting = null;
+              done.set(true);
+              if (boxes.get(ohKey) == box) {
+                if (!box.complete && box.unwritten == 0) {
+                  drop(box);
+                }
+                evict(null);
+              }
+            }
+          });
+    }
   }
 
   /**
@@ -554,6 +645,16 @@ public class OutboundMailboxStore {
       }
       return true;
     }
+  }
+
+  /** Whether {@link #fetchMessagesLater} after this sequence id has to wait for the file. */
+  boolean needsRead(OhId ohId, long afterSequence) {
+    String ohKey = ohId.toHex();
+    return owner.read(
+        () -> {
+          Box box = boxes.get(ohKey);
+          return box != null && !box.complete && afterSequence < box.durableSeq;
+        });
   }
 
   /** Callers waiting for the running read of this mailbox, for tests. */
@@ -599,6 +700,47 @@ public class OutboundMailboxStore {
     if (items == null) {
       items = withItems(ohKey, fetch, new ArrayList<>());
     }
+    removeAfterFetch(ohKey, unreadable);
+    return items;
+  }
+
+  /**
+   * As {@link #fetchMessages(OhId, int, long, int)} without the wait for the file, see {@link
+   * #withItemsLater}.
+   */
+  CompletableFuture<List<MailItem>> fetchMessagesLater(
+      OhId ohId, int limit, long afterSequence, int maxBytes, BooleanSupplier abandoned) {
+    String ohKey = ohId.toHex();
+    Map<Long, byte[]> unreadable = new LinkedHashMap<>();
+    Supplier<List<MailItem>> fetch =
+        () -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put);
+    Box meant = current(ohKey);
+    List<MailItem> items = owner.read(fetch);
+    if (items != null) {
+      removeAfterFetch(ohKey, unreadable);
+      return CompletableFuture.completedFuture(items);
+    }
+    Supplier<List<MailItem>> afterWait =
+        () -> {
+          if (abandoned.getAsBoolean()) {
+            return ABANDONED;
+          }
+          // a mailbox registered anew meanwhile is not the one the cursor belongs to
+          return meant != null && removed(meant) ? REMOVED : fetch.get();
+        };
+    CompletableFuture<List<MailItem>> later = withItemsLater(ohKey, afterWait, new ArrayList<>());
+    Function<List<MailItem>, List<MailItem>> removing =
+        read -> {
+          removeAfterFetch(ohKey, unreadable);
+          return read;
+        };
+    // not on the completing thread, which holds the store lock
+    return later.isDone()
+        ? later.thenApply(removing)
+        : later.thenApplyAsync(removing, Thread::startVirtualThread);
+  }
+
+  private void removeAfterFetch(String ohKey, Map<Long, byte[]> unreadable) {
     if (!unreadable.isEmpty()) {
       try {
         removeUnreadable(ohKey, unreadable);
@@ -606,7 +748,6 @@ public class OutboundMailboxStore {
         logger.error("Could not remove unreadable MailItems", e);
       }
     }
-    return items;
   }
 
   /** The durable items asked for, or {@code null} if the mailbox has to be read first. */
@@ -679,13 +820,20 @@ public class OutboundMailboxStore {
                 .whenComplete(
                     (done, failure) -> {
                       if (failure != null) {
-                        logger.error("Could not remove unreadable MailItems", failure);
+                        // a failed commit is logged once by the store
+                        logger.debug("Could not remove unreadable MailItems", failure);
                       }
                     });
           }
           return true;
         };
-    withItems(ohKey, later, true);
+    withItemsLater(ohKey, later, true)
+        .whenComplete(
+            (done, failure) -> {
+              if (failure != null) {
+                logger.error("Could not remove unreadable MailItems", failure);
+              }
+            });
   }
 
   /** Removes one item held in memory. */
@@ -721,27 +869,51 @@ public class OutboundMailboxStore {
    */
   public boolean deleteUpTo(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
-    Supplier<Boolean> delete =
+    // The items have to be in memory first; the disk is waited for once the lock is free again.
+    Box meant = current(ohKey);
+    OutboundStore.Committed<Boolean> deleted =
+        withItems(ohKey, () -> delete(ohKey, meant, sequenceId), notDeleted());
+    OutboundStore.join(deleted.durable());
+    return deleted.value();
+  }
+
+  /**
+   * As {@link #deleteUpTo} without the wait: the future gives the result once it is durable. It may
+   * be completed by the writer thread or under the store lock.
+   */
+  CompletableFuture<Boolean> deleteUpToLater(OhId ohId, long sequenceId) {
+    String ohKey = ohId.toHex();
+    Box meant = current(ohKey);
+    return withItemsLater(ohKey, () -> delete(ohKey, meant, sequenceId), notDeleted())
+        .thenCompose(deleted -> deleted.durable().thenApply(done -> deleted.value()));
+  }
+
+  private static OutboundStore.Committed<Boolean> notDeleted() {
+    return new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null));
+  }
+
+  private Box current(String ohKey) {
+    return owner.read(() -> boxes.get(ohKey));
+  }
+
+  /**
+   * @param meant the mailbox at the time of the request; if it was removed while its items were
+   *     being read, the request is not for the one that is there now
+   */
+  private OutboundStore.Committed<Boolean> delete(String ohKey, Box meant, long sequenceId) {
+    return owner.txLater(
         () -> {
           if (owner.closed()) {
             return false;
           }
           Box box = boxes.get(ohKey);
-          if (box != null) {
+          if (box != null && (meant == null || !removed(meant))) {
             for (Long seqId : new ArrayList<>(box.items.headMap(sequenceId, true).keySet())) {
               remove(ohKey, box, seqId);
             }
           }
           return true;
-        };
-    // The items have to be in memory first; the disk is waited for once the lock is free again.
-    OutboundStore.Committed<Boolean> deleted =
-        withItems(
-            ohKey,
-            () -> owner.txLater(delete),
-            new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null)));
-    OutboundStore.join(deleted.durable());
-    return deleted.value();
+        });
   }
 
   /**
@@ -774,12 +946,15 @@ public class OutboundMailboxStore {
           // a new one, so that nothing still under way for the old one touches it
           Box empty = new Box();
           empty.unwritten = 1;
+          empty.removed = box;
           boolean wasCached = cached.remove(box) != null;
           cachedBytes -= box.held;
           boxes.put(ohIdHex, empty);
+          box.dropped = true;
           owner.change(
               () -> {
                 boxes.put(ohIdHex, box);
+                box.dropped = false;
                 cachedBytes += box.held;
                 if (wasCached) {
                   cached.put(box, Boolean.TRUE);
@@ -793,6 +968,7 @@ public class OutboundMailboxStore {
                 writeCounter(ohIdHex, null);
               },
               () -> {
+                empty.removed = null;
                 written(ohIdHex, empty);
               },
               0);

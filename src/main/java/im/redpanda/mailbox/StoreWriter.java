@@ -237,7 +237,10 @@ final class StoreWriter {
         lock.unlock();
       }
       Log.sentry(failure);
-      logger.error("Writing the outbound store failed", failure);
+      logger.error(
+          "Writing the outbound store failed, {} operation(s) lost",
+          lost.stream().mapToInt(b -> b.operations).sum(),
+          failure);
     } finally {
       // whatever happened above, nobody is left waiting
       lost.forEach(b -> b.durable.completeExceptionally(failure));

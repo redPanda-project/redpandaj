@@ -16,7 +16,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -137,6 +140,11 @@ public final class OutboundStore {
   volatile Runnable beforeRollback = () -> {};
 
   private final StoreWriter writer;
+
+  /** Follow-ups of {@link #whenDone} not yet run; guarded by {@code followUpsDone}. */
+  private int followUps;
+
+  private final Object followUpsDone = new Object();
 
   /** Items are cached up to this many bytes; a test may set less. */
   private final long cacheBytes;
@@ -464,6 +472,67 @@ public final class OutboundStore {
         });
   }
 
+  /** As {@link #removeHandle(OhId)} without the wait, see {@link #txLater}. */
+  Committed<Boolean> removeHandleLater(OhId ohId) {
+    return txLater(() -> removeHandle(ohId.toHex()));
+  }
+
+  /**
+   * Runs {@code then} once {@code future} is done: at once on the calling thread if it is already,
+   * else on a virtual thread of its own, as it may block and the future may be completed by the
+   * writer thread or under the store lock. {@link #close} waits for it.
+   */
+  <T> void whenDone(CompletableFuture<T> future, BiConsumer<T, Throwable> then) {
+    if (future.isDone()) {
+      T value = null;
+      Throwable failure = null;
+      try {
+        value = join(future);
+      } catch (RuntimeException | Error e) {
+        failure = e;
+      }
+      then.accept(value, failure);
+      return;
+    }
+    synchronized (followUpsDone) {
+      followUps++;
+    }
+    future.whenCompleteAsync(
+        (value, failure) -> {
+          try {
+            then.accept(value, failure);
+          } catch (Throwable t) {
+            Log.sentry(t);
+            logger.error("Following up on the outbound store failed", t);
+          } finally {
+            synchronized (followUpsDone) {
+              followUps--;
+              followUpsDone.notifyAll();
+            }
+          }
+        },
+        Thread::startVirtualThread);
+  }
+
+  /** Waits for what {@link #whenDone} has still to run, at most {@code maxNanos}. */
+  private void awaitFollowUps(long maxNanos) {
+    long start = System.nanoTime();
+    synchronized (followUpsDone) {
+      while (followUps > 0) {
+        long left = maxNanos - (System.nanoTime() - start);
+        if (left <= 0) {
+          return;
+        }
+        try {
+          TimeUnit.NANOSECONDS.timedWait(followUpsDone, left);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
+    }
+  }
+
   /** The result of a transaction and when its changes are durable. */
   record Committed<T>(T value, CompletableFuture<Void> durable) {}
 
@@ -621,6 +690,11 @@ public final class OutboundStore {
     return lock.isHeldByCurrentThread();
   }
 
+  /** Where a read of the items is made for a caller that does not wait: in memory, at once. */
+  Executor reader() {
+    return db == null ? Runnable::run : Thread::startVirtualThread;
+  }
+
   long cacheBytes() {
     return cacheBytes;
   }
@@ -676,6 +750,7 @@ public final class OutboundStore {
       logger.warn("outbound store not closed: the disk is still busy");
       return;
     }
+    awaitFollowUps(maxNanos - (System.nanoTime() - start));
     lock.lock();
     try {
       try {

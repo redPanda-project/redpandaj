@@ -600,7 +600,7 @@ class OutboundStoreDamagedValueTest {
     assertThat(store.mailbox().addMessage(OH_A, msg("x")))
         .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
     assertThat(new OutboundService(store).depositMessage(OH_B, new byte[1]))
-        .isEqualTo(OutboundService.DepositResult.QUOTA_EXCEEDED);
+        .isEqualTo(OutboundService.DepositResult.BUSY);
   }
 
   /**
@@ -693,6 +693,9 @@ class OutboundStoreDamagedValueTest {
     OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
 
     assertThat(handles.putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.REFUSED_BUSY);
+    // also for a registration that does not wait, which is what a request makes
+    assertThat(OutboundStore.join(handles.putWithinCapLater(OH_A, handle(), 10, null, 10)))
+        .isEqualTo(PutOutcome.REFUSED_BUSY);
 
     assertThat(handles.get(OH_A)).isNull();
     assertThat(handles.unreadableCount()).isEqualTo(1);

@@ -122,12 +122,20 @@ public final class ReverseGarlic {
     if (outboundService == null) {
       return;
     }
-    OutboundService.DepositResult result =
-        outboundService.depositMessage(ackOhId, payload, ackSessionTag);
-    if (result == OutboundService.DepositResult.NOT_FOUND) {
+    OutboundService.DepositResult decided =
+        outboundService.depositLater(
+            ackOhId,
+            payload,
+            ackSessionTag,
+            (result, failure) -> {
+              if (failure != null) {
+                log.debug("deposit of a reverse-garlic payload failed", failure);
+              } else if (result != OutboundService.DepositResult.DEPOSITED) {
+                log.debug("reverse-garlic payload not stored locally: {}", result);
+              }
+            });
+    if (decided == OutboundService.DepositResult.NOT_FOUND) {
       OhForwarder.forward(serverContext, ackOhId, payload, 0, ackSessionTag);
-    } else if (result != OutboundService.DepositResult.DEPOSITED) {
-      log.debug("reverse-garlic payload not stored locally: {}", result);
     }
   }
 

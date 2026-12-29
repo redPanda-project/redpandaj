@@ -13,6 +13,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
@@ -261,10 +262,19 @@ public class OutboundHandleStore {
    */
   public PutOutcome putWithinCap(
       OhId ohId, HandleRecord record, int maxHandles, Source creator, int maxPerCreator) {
+    return OutboundStore.join(putWithinCapLater(ohId, record, maxHandles, creator, maxPerCreator));
+  }
+
+  /**
+   * As {@link #putWithinCap(OhId, HandleRecord, int, Source, int)} without the wait: the future
+   * gives the outcome once the change is durable. It may be completed by the writer thread.
+   */
+  CompletableFuture<PutOutcome> putWithinCapLater(
+      OhId ohId, HandleRecord record, int maxHandles, Source creator, int maxPerCreator) {
     String handleKey = ohId.toHex();
     AtomicBoolean notStored = new AtomicBoolean();
-    PutOutcome outcome =
-        owner.tx(
+    OutboundStore.Committed<PutOutcome> put =
+        owner.txLater(
             () -> {
               if (owner.refusesWrites()) {
                 return PutOutcome.REFUSED_BUSY;
@@ -288,7 +298,7 @@ public class OutboundHandleStore {
               }
               return PutOutcome.CREATED;
             });
-    return notStored.get() ? PutOutcome.REFUSED_BUSY : outcome;
+    return put.durable().thenApply(done -> notStored.get() ? PutOutcome.REFUSED_BUSY : put.value());
   }
 
   /**

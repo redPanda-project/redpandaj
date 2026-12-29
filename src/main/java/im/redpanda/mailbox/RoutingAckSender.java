@@ -43,7 +43,16 @@ public final class RoutingAckSender {
       case QUOTA_EXCEEDED -> STATUS_MAILBOX_FULL;
       case NOT_FOUND -> STATUS_HANDLE_EXPIRED;
       case BAD_REQUEST -> STATUS_REJECTED;
+      case BUSY -> throw new IllegalStateException("a busy deposit is not acknowledged");
     };
+  }
+
+  /** Sends the R-ACK of a deposit decision, none for {@code BUSY}: the sender then sends again. */
+  public static void sendFor(
+      ServerContext serverContext, AckPath returnPath, OutboundService.DepositResult result) {
+    if (result != OutboundService.DepositResult.BUSY) {
+      send(serverContext, returnPath, statusFor(result));
+    }
   }
 
   /**

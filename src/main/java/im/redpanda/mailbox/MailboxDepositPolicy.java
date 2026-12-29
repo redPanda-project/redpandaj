@@ -7,6 +7,7 @@ import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMParser;
 import im.redpanda.routing.OhForwarder;
 import im.redpanda.transport.Peer;
+import java.nio.channels.SocketChannel;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -51,6 +52,19 @@ public final class MailboxDepositPolicy {
    * @param peer the sending peer (receives the opt-in status response)
    */
   public static void handlePut(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer) {
+    if (peer != null && putMsg.getWantResponse() && peer.isLightClient()) {
+      AnswerOrder.closingIfItThrows(
+          peer, () -> apply(serverContext, outboundService, putMsg, peer));
+    } else {
+      apply(serverContext, outboundService, putMsg, peer);
+    }
+  }
+
+  private static void apply(
       ServerContext serverContext,
       OutboundService outboundService,
       FlaschenpostPut putMsg,
@@ -111,38 +125,7 @@ public final class MailboxDepositPolicy {
         }
       }
       byte[] content = contentBytes.toByteArray();
-      OutboundService.DepositResult result =
-          outboundService.depositMessage(ohId, content, sessionTag);
-      if (result == OutboundService.DepositResult.NOT_FOUND) {
-        // MS02b: not our OH — forward toward the host node (resolved via the DHT announce),
-        // preserving the oh_id (and MS05 session tag / MS06 return path) on every hop.
-        // Best-effort: OK means "accepted for forwarding".
-        boolean accepted =
-            OhForwarder.forward(
-                serverContext,
-                ohId,
-                content,
-                putMsg.getHopCount(),
-                sessionTag,
-                returnPathBytes.isEmpty() ? null : returnPathBytes.toByteArray(),
-                peer == null ? null : peer.getKademliaId());
-        if (!accepted && returnPath != null) {
-          // final station for this packet (hop limit) and the OH is unknown here — tell the
-          // sender the handle could not be resolved instead of leaving it to the timeout
-          RoutingAckSender.send(serverContext, returnPath, RoutingAckSender.STATUS_HANDLE_EXPIRED);
-        }
-        respondToDeposit(outboundService, peer, putMsg, accepted ? Status.OK : Status.NOT_FOUND);
-        return;
-      }
-      if (result != OutboundService.DepositResult.DEPOSITED) {
-        log.debug("FlaschenpostPut deposit not stored: {}", result);
-      }
-      if (returnPath != null) {
-        // MS06: this node made the final deposit decision — send the R-ACK
-        RoutingAckSender.send(serverContext, returnPath, RoutingAckSender.statusFor(result));
-      }
-      respondToDeposit(
-          outboundService, peer, putMsg, OutboundService.depositResultToStatus(result));
+      deposit(serverContext, outboundService, putMsg, peer, ohId, content, sessionTag, returnPath);
       return;
     }
 
@@ -169,6 +152,126 @@ public final class MailboxDepositPolicy {
     }
 
     GMParser.parse(serverContext, content);
+  }
+
+  /**
+   * The local deposit, or the forward if the OH is not here. R-ACK and response of a stored item
+   * follow once it is durable; the response keeps its place among those of the connection.
+   */
+  private static void deposit(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer,
+      OhId ohId,
+      byte[] content,
+      byte[] sessionTag,
+      AckPath returnPath) {
+    boolean wanted = putMsg.getWantResponse() && peer.isLightClient();
+    AnswerOrder.Answer answer = wanted ? outboundService.openPutResponse(peer) : null;
+    SocketChannel connection = peer == null ? null : peer.getSocketChannel();
+    // whether the answer is left to the deposit itself, which may still wait for the disk
+    boolean later = false;
+    boolean returned = false;
+    try {
+      later =
+          outboundService.depositLater(
+                  ohId,
+                  content,
+                  sessionTag,
+                  (result, failure) -> {
+                    if (failure != null) {
+                      // a failed commit is logged once by the store
+                      log.debug("FlaschenpostPut deposit failed", failure);
+                      if (answer != null) {
+                        answer.fail();
+                      } else {
+                        peer.closeAfterFailedCommand(connection);
+                      }
+                      return;
+                    }
+                    if (result != OutboundService.DepositResult.DEPOSITED) {
+                      log.debug("FlaschenpostPut deposit not stored: {}", result);
+                    }
+                    boolean sent = false;
+                    try {
+                      if (returnPath != null) {
+                        // MS06: this node made the final deposit decision — send the R-ACK
+                        RoutingAckSender.sendFor(serverContext, returnPath, result);
+                      }
+                      if (answer != null) {
+                        outboundService.sendFlaschenpostPutResponse(
+                            answer, OutboundService.depositResultToStatus(result));
+                      }
+                      sent = true;
+                    } finally {
+                      if (answer != null) {
+                        end(answer, sent);
+                      }
+                    }
+                  })
+              != OutboundService.DepositResult.NOT_FOUND;
+      if (!later) {
+        forwardDeposit(
+            serverContext,
+            outboundService,
+            putMsg,
+            peer,
+            ohId,
+            content,
+            sessionTag,
+            returnPath,
+            answer);
+      }
+      returned = true;
+    } finally {
+      // whatever threw, the answers behind this one must not wait for it
+      if (answer != null && !(later && returned)) {
+        end(answer, returned);
+      }
+    }
+  }
+
+  /** Frees the place of an answer; after something was thrown, the connection is closed. */
+  private static void end(AnswerOrder.Answer answer, boolean handled) {
+    if (handled) {
+      answer.skip();
+    } else {
+      answer.fail();
+    }
+  }
+
+  private static void forwardDeposit(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer,
+      OhId ohId,
+      byte[] content,
+      byte[] sessionTag,
+      AckPath returnPath,
+      AnswerOrder.Answer answer) {
+    // MS02b: not our OH — forward toward the host node (resolved via the DHT announce),
+    // preserving the oh_id (and MS05 session tag / MS06 return path) on every hop.
+    // Best-effort: OK means "accepted for forwarding".
+    ByteString returnPathBytes = putMsg.getReturnPath();
+    boolean accepted =
+        OhForwarder.forward(
+            serverContext,
+            ohId,
+            content,
+            putMsg.getHopCount(),
+            sessionTag,
+            returnPathBytes.isEmpty() ? null : returnPathBytes.toByteArray(),
+            peer == null ? null : peer.getKademliaId());
+    if (!accepted && returnPath != null) {
+      // final station for this packet (hop limit) and the OH is unknown here — tell the
+      // sender the handle could not be resolved instead of leaving it to the timeout
+      RoutingAckSender.send(serverContext, returnPath, RoutingAckSender.STATUS_HANDLE_EXPIRED);
+    }
+    if (answer != null) {
+      outboundService.sendFlaschenpostPutResponse(answer, accepted ? Status.OK : Status.NOT_FOUND);
+    }
   }
 
   /**
