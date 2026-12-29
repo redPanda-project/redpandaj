@@ -2,8 +2,10 @@ package im.redpanda.mailbox;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.identity.crypt.Utils;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
@@ -46,12 +48,25 @@ public final class OhId {
    */
   public static final int GARLIC_BYTES = KademliaId.ID_LENGTH_BYTES;
 
+  private static final byte[] DERIVATION_PREFIX =
+      "redpanda.oh.v1".getBytes(StandardCharsets.US_ASCII);
+
   private final byte[] bytes;
   private final String hex;
 
   private OhId(byte[] bytes) {
     this.bytes = bytes;
     this.hex = Utils.bytesToHexString(bytes);
+  }
+
+  /**
+   * The oh_id of the owner of these keys, as protocol 24 demands it: the first bytes of {@code
+   * SHA-256("redpanda.oh.v1" || tlv)}.
+   */
+  public static OhId derivedFrom(byte[] tlv) {
+    ByteBuffer input = ByteBuffer.allocate(DERIVATION_PREFIX.length + tlv.length);
+    input.put(DERIVATION_PREFIX).put(tlv);
+    return new OhId(Arrays.copyOf(Sha256Hash.create(input.array()).getBytes(), GARLIC_BYTES));
   }
 
   /**

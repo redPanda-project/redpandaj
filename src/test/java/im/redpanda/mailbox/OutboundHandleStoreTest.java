@@ -63,7 +63,7 @@ class OutboundHandleStoreTest {
     handles.put(ohId.toHex(), new OutboundHandleStore.HandleRecord(authKey, now, now + 10000));
     OutboundHandleStore legacyStore = new OutboundHandleStore(outboundStore, handles);
 
-    assertThat(legacyStore.listActiveOhIds(now)).containsExactly(ohId);
+    assertThat(legacyStore.listActiveOhIds(now, false)).containsExactly(ohId);
     assertThat(legacyStore.expiredKeysBefore(now + 20000))
         .containsExactlyInAnyOrder(legacyKey, ohId.toHex());
   }

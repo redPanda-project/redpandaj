@@ -75,7 +75,10 @@ public class OhAnnounceJob extends Job {
     if (outboundStore == null) {
       return;
     }
-    List<OhId> ohIds = outboundStore.handles().listActiveOhIds(System.currentTimeMillis());
+    List<OhId> ohIds =
+        outboundStore
+            .handles()
+            .listActiveOhIds(System.currentTimeMillis(), serverContext.isProtocol24());
     for (OhId ohId : ohIds) {
       announceSoon(serverContext, ohId);
     }
