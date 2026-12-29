@@ -334,7 +334,8 @@ class DhtRecordVectorsTest {
                     .toByteArray())
             .isEqualTo(hex(entry, "record"));
 
-        if (entry.has("recordStoreCommand")) {
+        assertThat(entry.has("recordStoreCommand")).isEqualTo(kind == DhtRecordV24.KIND_CHANNEL);
+        if (kind == DhtRecordV24.KIND_CHANNEL) {
           ByteBuffer store = ByteBuffer.wrap(hex(entry, "recordStoreCommand"));
           assertThat(store.get()).isEqualTo(FlaschenpostV2.CMD_RECORD_STORE);
           byte[] message = new byte[store.getInt()];

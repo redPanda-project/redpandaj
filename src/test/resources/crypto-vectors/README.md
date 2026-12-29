@@ -1399,7 +1399,10 @@ Inputs: `seed` 0 is the owner, `seed` 1 another key; `host` 0 is the fingerprint
 - `negative`: `request`, `protobuf` and `expect`, the name of the `Status`. Each is sent to a node
   which holds the registration of `requests` (none for a `register` case). Register cases with
   `BAD_REQUEST` are key sets that are no direct identity, those on the signature block are blocks a
-  receiver refuses.
+  receiver refuses. A record holds the same two fields, so the light client runs its reader over
+  these cases too: the key sets from `noKey` to `invalidPublicKey`, and the blocks
+  `duplicateSignature`, `additionalSignature`, `signatureOfUnknownAlgorithm`, `truncatedSignature`
+  and `noSignature`. In the other cases both fields are well-formed.
 
 ### `dht-record-v24.json`
 
@@ -1418,21 +1421,19 @@ mailbox, its `secret` the oh_id (`ohId`). Index 0 is used, index 1 is another se
   fields; `future` (more than 15 minutes ahead of `now`) and `expired` verify but are too old or new
   to be stored.
 
-A node stores a record for 14 days at most. A searcher takes a channel record up to an age of 50
+A node keeps a record for 14 days at most. By command `05` it takes only a channel record, at most
+50 hours old and 15 minutes ahead of its clock. A searcher takes a channel record up to an age of 50
 hours, and a mailbox announcement up to 26 hours. The commands: store `05 ‖ u32 length ‖
 KademliaStore`; lookup `06 ‖ location (20) ‖ signer_id (32) ‖ return path`; answer `01 ‖
 KademliaStore`, or `00` if nothing was found. The `KademliaStore` holds the record in `record`.
 
 ### `mailbox-auth-v24-dart.json`, `dht-record-v24-dart.json`
 
-The light client runs its reader of key sets and signature blocks over `auth_keys` and
-`auth_signature` of the refused requests too: a record holds the same two fields, and what a node
-refuses there every receiver refuses.
-
 Place for files of the same format made by the Dart side. There are none yet. They hold all fields
-of the Java files (all five requests in the same order); only `negative` may be absent. If one is here, the
-two tests above judge it like the Java one (not the drift check); it is copied byte for byte from
-the light client and Java does not write it.
+of the Java files (all five requests in the same order, a record of each kind, the commands of the
+channel record); only `negative` may be absent. If one is here, the two tests above judge it like
+the Java one (not the drift check); it is copied byte for byte from the light client and Java does
+not write it.
 
 ## Regenerating
 
