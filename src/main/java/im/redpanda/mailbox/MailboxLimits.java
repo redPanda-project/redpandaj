@@ -139,6 +139,12 @@ final class MailboxLimits {
   static final int MAX_FETCH_LIMIT = 250;
 
   /**
+   * Fetches of one connection that may wait for the file at the same time; more are answered
+   * RATE_LIMIT. The demand measured per connection is at most 6 fetches within 1 s.
+   */
+  static final int MAX_OPEN_FETCHES = 32;
+
+  /**
    * Fetches one connection may send at once. Checked before the store lookup and the signature
    * check, so unauthenticated fetches count too, but only against the connection that sent them.
    *

@@ -1,0 +1,492 @@
+package im.redpanda.mailbox;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.google.protobuf.ByteString;
+import im.redpanda.core.Command;
+import im.redpanda.core.ServerContext;
+import im.redpanda.identity.NodeId;
+import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
+import im.redpanda.outbound.v1.AckFetchRequest;
+import im.redpanda.outbound.v1.AckFetchResponse;
+import im.redpanda.outbound.v1.FetchRequest;
+import im.redpanda.outbound.v1.FetchResponse;
+import im.redpanda.outbound.v1.FlaschenpostPutResponse;
+import im.redpanda.outbound.v1.MailItem;
+import im.redpanda.outbound.v1.RegisterOhRequest;
+import im.redpanda.outbound.v1.Status;
+import im.redpanda.outbound.v1.SubscribeRequest;
+import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.transport.Peer;
+import im.redpanda.transport.PeerTestSupport;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * The answers of a connection while a commit of the store takes long: the commit is held up by a
+ * latch. The handlers are called on the test thread, so that they return at all shows that the
+ * connection is not held up.
+ */
+@Timeout(value = 20, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+class OutboundAnswersSlowDiskTest {
+
+  private static final long WAIT_SECONDS = 3;
+
+  @TempDir Path dir;
+
+  private final NodeId clientA = NodeId.generateWithSimpleKey();
+  private final NodeId clientB = NodeId.generateWithSimpleKey();
+  private final Gate gate = new Gate();
+  private final AtomicInteger failedCommands = new AtomicInteger();
+  private OutboundStore store;
+  private OutboundService service;
+  private ServerContext context;
+  private Peer peer;
+
+  private static final class Gate implements Consumer<Runnable> {
+    private final AtomicBoolean hold = new AtomicBoolean();
+    private final CountDownLatch release = new CountDownLatch(1);
+    final CountDownLatch held = new CountDownLatch(1);
+    final AtomicBoolean fail = new AtomicBoolean();
+
+    @Override
+    public void accept(Runnable commit) {
+      if (hold.get()) {
+        held.countDown();
+        try {
+          release.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      if (fail.compareAndSet(true, false)) {
+        throw new IllegalStateException("disk full");
+      }
+      commit.run();
+    }
+
+    void close() {
+      hold.set(true);
+    }
+
+    void open() {
+      hold.set(false);
+      release.countDown();
+    }
+  }
+
+  @BeforeEach
+  void setUp() {
+    open();
+    store.handles().put(oh(clientA), handle(clientA));
+    store.handles().put(oh(clientB), handle(clientB));
+    store.mailbox().addMessage(oh(clientA), item("a"));
+    store.mailbox().addMessage(oh(clientB), item("b"));
+  }
+
+  private void open() {
+    store = OutboundStore.fileBacked(dir.resolve("o.mapdb").toString(), gate);
+    service = new OutboundService(store);
+    context = ServerContext.buildDefaultServerContext();
+    context.setOutboundService(service);
+    peer =
+        new Peer("127.0.0.1", 9500) {
+          @Override
+          public void closeAfterFailedCommand() {
+            failedCommands.incrementAndGet();
+          }
+        };
+    peer.setConnected(true);
+    peer.setLightClient(true);
+    PeerTestSupport.initWriteBuffer(peer, 65536);
+  }
+
+  @AfterEach
+  void closeStore() {
+    gate.open();
+    store.close();
+  }
+
+  @Test
+  void otherRequestsAreAnsweredWhileADepositWaitsForTheDisk() throws Exception {
+    gate.close();
+
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    service.handleFetch(peer, fetch(clientB));
+    service.handleFetch(peer, fetch(clientA));
+    service.handleSubscribe(peer, subscribe(clientB));
+
+    assertThat(commands(answers(3)))
+        .containsExactly(
+            Command.OUTBOUND_FETCH_RES, Command.OUTBOUND_FETCH_RES, Command.OUTBOUND_SUBSCRIBE_RES);
+  }
+
+  @Test
+  void aDepositIsAnsweredAndAcknowledgedOnlyOnceItIsDurable() throws Exception {
+    service.handleSubscribe(peer, subscribe(clientA));
+    NodeId sender = NodeId.generateWithSimpleKey();
+    store.handles().put(oh(sender), handle(sender));
+    service.handleSubscribe(peer, subscribe(sender));
+    answers(2);
+    ReturnPath ackPath = new ReturnPath(oh(sender), new byte[16], List.of());
+    gate.close();
+
+    MailboxDepositPolicy.handlePut(
+        context,
+        service,
+        putMessage(clientA).setReturnPath(ByteString.copyFrom(ackPath.serialize())).build(),
+        peer);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    assertThat(written()).isEmpty();
+    assertThat(store.mailbox().lastAssignedSeq(oh(sender))).isZero();
+    gate.open();
+
+    // notify of the subscriber, answer, and the notify of the R-ACK in the sender's mailbox
+    assertThat(commands(answers(3)))
+        .containsExactlyInAnyOrder(
+            Command.OUTBOUND_NOTIFY, Command.FLASCHENPOST_PUT_RES, Command.OUTBOUND_NOTIFY);
+    assertThat(store.mailbox().fetchMessages(oh(sender), 10)).hasSize(1);
+  }
+
+  @Test
+  void aRefusedAckWaitsBehindTheOneBeforeIt() throws Exception {
+    gate.close();
+
+    service.handleAckFetch(peer, ack(clientA, clientA));
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    service.handleAckFetch(peer, ack(clientA, clientB)); // signed with the wrong key
+    assertThat(written()).isEmpty();
+    gate.open();
+
+    List<Frame> frames = answers(2);
+    assertThat(AckFetchResponse.parseFrom(frames.get(0).body()).getStatus()).isEqualTo(Status.OK);
+    assertThat(AckFetchResponse.parseFrom(frames.get(1).body()).getStatus())
+        .isEqualTo(Status.INVALID_SIGNATURE);
+    await(() -> service.openAnswerLanes() == 0);
+  }
+
+  @Test
+  void aRegistrationIsAnsweredAndAnnouncedOnlyOnceItIsDurable() throws Exception {
+    NodeId fresh = NodeId.generateWithSimpleKey();
+    AtomicInteger announced = new AtomicInteger();
+    service.setOhRegisteredListener(id -> announced.incrementAndGet());
+    gate.close();
+
+    service.handleRegister(peer, register(fresh));
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    assertThat(written()).isEmpty();
+    assertThat(announced).hasValue(0);
+    gate.open();
+
+    assertThat(commands(answers(1))).containsExactly(Command.OUTBOUND_REGISTER_OH_RES);
+    assertThat(announced).hasValue(1);
+  }
+
+  @Test
+  void aFailedCommitLeavesTheRequestUnansweredAndTheLaterOnesInOrder() throws Exception {
+    gate.close();
+
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    MailboxDepositPolicy.handlePut(
+        context,
+        service,
+        putMessage(clientA).setContent(ByteString.copyFrom(new byte[70_000])).build(),
+        peer);
+    assertThat(written()).isEmpty();
+    gate.fail.set(true);
+    gate.open();
+
+    List<Frame> frames = answers(1);
+    assertThat(putStatus(frames.get(0))).isEqualTo(Status.BAD_REQUEST);
+    await(() -> failedCommands.get() == 1 && service.openAnswerLanes() == 0);
+  }
+
+  @Test
+  void anAnswerDoesNotGoToALaterConnection() throws Exception {
+    gate.close();
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+    try (SocketChannel next = SocketChannel.open()) {
+      peer.setSocketChannel(next);
+      service.handleSubscribe(peer, subscribe(clientB));
+      gate.open();
+
+      await(() -> service.openAnswerLanes() == 0);
+      assertThat(commands(written())).containsExactly(Command.OUTBOUND_SUBSCRIBE_RES);
+    }
+  }
+
+  @Test
+  void aBusyStoreTellsTheSenderToComeAgain() throws Exception {
+    NodeId sender = NodeId.generateWithSimpleKey();
+    store.handles().put(oh(sender), handle(sender));
+    ReturnPath ackPath = new ReturnPath(oh(sender), new byte[16], List.of());
+    gate.close();
+    for (int i = 0; i < StoreWriter.MAX_PENDING_OPERATIONS; i++) {
+      int n = i;
+      store.txLater(
+          () -> {
+            store.handles().put(oh(clientB), new HandleRecord(new byte[32], n, Long.MAX_VALUE));
+            return null;
+          });
+    }
+
+    MailboxDepositPolicy.handlePut(
+        context,
+        service,
+        putMessage(clientA).setReturnPath(ByteString.copyFrom(ackPath.serialize())).build(),
+        peer);
+
+    assertThat(putStatus(answers(1).get(0))).isEqualTo(Status.RATE_LIMIT);
+    assertThat(store.mailbox().lastAssignedSeq(oh(sender))).isZero();
+  }
+
+  @Test
+  void aMailboxReadFromTheFileKeepsThePlaceOfItsAnswer() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    store.mailbox().beforeRead = key -> awaitLatch(read);
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      service.handleAckFetch(peer, ack(clientB, clientB));
+      for (int i = 1; i < MailboxLimits.MAX_OPEN_FETCHES; i++) {
+        service.handleFetch(peer, fetch(clientA));
+      }
+      service.handleFetch(peer, fetch(clientA));
+      service.handleSubscribe(peer, subscribe(clientA));
+
+      assertThat(commands(answers(1))).containsExactly(Command.OUTBOUND_SUBSCRIBE_RES);
+    } finally {
+      read.countDown();
+    }
+
+    List<Frame> frames = answers(MailboxLimits.MAX_OPEN_FETCHES + 2);
+    List<FetchResponse> fetched = new ArrayList<>();
+    for (Frame frame : frames) {
+      if (frame.command() == Command.OUTBOUND_FETCH_RES) {
+        fetched.add(FetchResponse.parseFrom(frame.body()));
+      }
+    }
+    assertThat(fetched).hasSize(MailboxLimits.MAX_OPEN_FETCHES + 1);
+    assertThat(fetched.subList(0, MailboxLimits.MAX_OPEN_FETCHES))
+        .allSatisfy(response -> assertThat(response.getItemsCount()).isEqualTo(1));
+    assertThat(fetched.get(MailboxLimits.MAX_OPEN_FETCHES).getStatus())
+        .isEqualTo(Status.RATE_LIMIT);
+  }
+
+  @Test
+  void closingSendsTheAnswersThatBecomeDurable() throws Exception {
+    gate.close();
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    assertThat(written()).isEmpty();
+    Thread release = Thread.ofVirtual().unstarted(gate::open);
+
+    release.start();
+    store.close();
+
+    assertThat(putStatus(written().get(0))).isEqualTo(Status.OK);
+  }
+
+  @Test
+  void aConnectionWithTooManyAnswersWaitingIsClosed() {
+    AnswerOrder order = new AnswerOrder();
+    order.open(peer, Command.OUTBOUND_FETCH_RES);
+    for (int i = 1; i < AnswerOrder.MAX_WAITING; i++) {
+      order.open(peer, Command.OUTBOUND_FETCH_RES).send(new byte[1]);
+    }
+    assertThat(peer.isConnected()).isTrue();
+
+    order.open(peer, Command.OUTBOUND_FETCH_RES).send(new byte[1]);
+
+    assertThat(peer.isConnected()).isFalse();
+  }
+
+  // --- helpers ---
+
+  private record Frame(byte command, byte[] body) {}
+
+  /** The frames written to the peer so far. */
+  private List<Frame> written() {
+    PeerTestSupport.writeBufferLock(peer).lock();
+    try {
+      ByteBuffer copy = PeerTestSupport.writeBuffer(peer).duplicate().flip();
+      List<Frame> frames = new ArrayList<>();
+      while (copy.hasRemaining()) {
+        byte command = copy.get();
+        byte[] body = new byte[copy.getInt()];
+        copy.get(body);
+        frames.add(new Frame(command, body));
+      }
+      return frames;
+    } finally {
+      PeerTestSupport.writeBufferLock(peer).unlock();
+    }
+  }
+
+  /** Waits for {@code count} frames, and takes them out of the buffer. */
+  private List<Frame> answers(int count) {
+    await(() -> written().size() >= count);
+    List<Frame> frames = written();
+    assertThat(frames).hasSize(count);
+    PeerTestSupport.writeBuffer(peer).clear();
+    return frames;
+  }
+
+  private static List<Byte> commands(List<Frame> frames) {
+    return frames.stream().map(Frame::command).toList();
+  }
+
+  private static Status putStatus(Frame frame) throws IOException {
+    assertThat(frame.command()).isEqualTo(Command.FLASCHENPOST_PUT_RES);
+    return FlaschenpostPutResponse.parseFrom(frame.body()).getStatus();
+  }
+
+  private static void await(BooleanSupplier condition) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+    while (!condition.getAsBoolean()) {
+      assertThat(System.nanoTime()).as("waited too long").isLessThan(deadline);
+      Thread.onSpinWait();
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await(20, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private void put(NodeId to) {
+    MailboxDepositPolicy.handlePut(context, service, putMessage(to).build(), peer);
+  }
+
+  private static FlaschenpostPut.Builder putMessage(NodeId to) {
+    return FlaschenpostPut.newBuilder()
+        .setOhId(oh(to).toByteString())
+        .setContent(ByteString.copyFromUtf8("hello"))
+        .setWantResponse(true);
+  }
+
+  private static OhId oh(NodeId node) {
+    return OhId.fromBytes(node.getKademliaId().getBytes());
+  }
+
+  private static HandleRecord handle(NodeId node) {
+    return new HandleRecord(node.getVerifyKeyBytes(), 1L, Long.MAX_VALUE);
+  }
+
+  private static MailItem item(String payload) {
+    return MailItem.newBuilder().setPayload(ByteString.copyFromUtf8(payload)).build();
+  }
+
+  private static byte[] nonce() {
+    byte[] nonce = new byte[16];
+    new SecureRandom().nextBytes(nonce);
+    return nonce;
+  }
+
+  /** The signature over version byte, command, oh_id and what {@code rest} adds. */
+  private static ByteString sign(
+      NodeId key, byte command, NodeId mailbox, int length, Consumer<ByteBuffer> rest) {
+    byte[] id = oh(mailbox).toBytes();
+    ByteBuffer buffer = ByteBuffer.allocate(2 + id.length + length);
+    buffer.put(OutboundAuth.SIGNING_VERSION_ED25519).put(command).put(id);
+    rest.accept(buffer);
+    return ByteString.copyFrom(key.sign(buffer.array()));
+  }
+
+  private static FetchRequest fetch(NodeId mailbox) {
+    long now = System.currentTimeMillis();
+    byte[] nonce = nonce();
+    return FetchRequest.newBuilder()
+        .setOhId(oh(mailbox).toByteString())
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setLimit(10)
+        .setSignature(
+            sign(
+                mailbox,
+                Command.OUTBOUND_FETCH_REQ,
+                mailbox,
+                8 + nonce.length + 4 + 8,
+                b -> b.putLong(now).put(nonce).putInt(10).putLong(0)))
+        .build();
+  }
+
+  private static SubscribeRequest subscribe(NodeId mailbox) {
+    long now = System.currentTimeMillis();
+    byte[] nonce = nonce();
+    return SubscribeRequest.newBuilder()
+        .setOhId(oh(mailbox).toByteString())
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setSignature(
+            sign(
+                mailbox,
+                Command.OUTBOUND_SUBSCRIBE_REQ,
+                mailbox,
+                8 + nonce.length,
+                b -> b.putLong(now).put(nonce)))
+        .build();
+  }
+
+  private static AckFetchRequest ack(NodeId mailbox, NodeId key) {
+    long now = System.currentTimeMillis();
+    byte[] nonce = nonce();
+    return AckFetchRequest.newBuilder()
+        .setOhId(oh(mailbox).toByteString())
+        .setAckedSequenceId(1)
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setSignature(
+            sign(
+                key,
+                Command.OUTBOUND_ACK_FETCH_REQ,
+                mailbox,
+                8 + 8 + nonce.length,
+                b -> b.putLong(1).putLong(now).put(nonce)))
+        .build();
+  }
+
+  private static RegisterOhRequest register(NodeId mailbox) {
+    long now = System.currentTimeMillis();
+    long expires = now + 3_600_000;
+    byte[] nonce = nonce();
+    return RegisterOhRequest.newBuilder()
+        .setOhId(oh(mailbox).toByteString())
+        .setOhAuthPublicKey(ByteString.copyFrom(mailbox.getVerifyKeyBytes()))
+        .setRequestedExpiresAt(expires)
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setSignature(
+            sign(
+                mailbox,
+                Command.OUTBOUND_REGISTER_OH_REQ,
+                mailbox,
+                8 + 8 + nonce.length,
+                b -> b.putLong(expires).putLong(now).put(nonce)))
+        .build();
+  }
+}

@@ -256,15 +256,19 @@ public final class OhForwarder {
     if (outboundService == null) {
       return false;
     }
-    OutboundService.DepositResult result =
-        outboundService.depositMessage(deposit.ohId(), deposit.content(), deposit.sessionTag());
-    if (result == OutboundService.DepositResult.NOT_FOUND) {
-      return false;
-    }
-    if (deposit.ackPath() != null) {
-      RoutingAckSender.send(serverContext, deposit.ackPath(), RoutingAckSender.statusFor(result));
-    }
-    return true;
+    OutboundService.DepositResult decided =
+        outboundService.depositLater(
+            deposit.ohId(),
+            deposit.content(),
+            deposit.sessionTag(),
+            (result, failure) -> {
+              if (failure != null) {
+                log.warn("deposit of a forwarded packet failed", failure);
+              } else if (deposit.ackPath() != null) {
+                RoutingAckSender.sendFor(serverContext, deposit.ackPath(), result);
+              }
+            });
+    return decided != OutboundService.DepositResult.NOT_FOUND;
   }
 
   /**

@@ -81,6 +81,24 @@ final class ServicePeerV24 extends Peer {
     return send(command, payload);
   }
 
+  /** A link is never exchanged for another one, only taken away. */
+  @Override
+  public boolean enqueueFrameOn(SocketChannel connection, byte command, byte[] payload) {
+    return getSocketChannel() == connection && send(command, payload);
+  }
+
+  @Override
+  public void disconnectConnection(SocketChannel connection, String reason) {
+    if (getSocketChannel() == connection) {
+      disconnect(reason);
+    }
+  }
+
+  @Override
+  public void closeAfterFailedCommand() {
+    disconnect("command failed");
+  }
+
   /**
    * For the Kademlia jobs, which queue many frames at once and try again: nothing is queued while
    * much waits already, so that they do not fill the queue of the link, which would close it. A

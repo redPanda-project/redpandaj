@@ -13,10 +13,12 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -348,35 +350,56 @@ public class OutboundMailboxStore {
    */
   private <T> T withItems(String ohKey, Supplier<T> action, T refused) {
     while (true) {
-      boolean nested = owner.holdsLock();
-      CompletableFuture<T> answer = new CompletableFuture<>();
-      Box toRead =
-          owner.read(
-              () -> {
-                Box box = boxes.get(ohKey);
-                if (box != null && !box.complete) {
-                  if (owner.closed()) {
-                    answer.complete(refused);
-                    return null;
-                  }
-                  if (!nested) {
-                    return await(box, ohKey, action, answer);
-                  }
-                  // nobody to wait for while holding the lock
-                  holdAll(box, readStored(ohKey));
-                }
-                answer.complete(action.get());
-                return null;
-              });
-      if (toRead != null) {
-        read(ohKey, toRead);
-      }
-      T result = OutboundStore.join(answer);
+      T result = OutboundStore.join(lookAtItems(ohKey, action, refused, Runnable::run));
       // null: the mailbox was replaced meanwhile and has to be looked at again
       if (result != null) {
         return result;
       }
     }
+  }
+
+  /**
+   * As {@link #withItems} without the wait: a read of the file is made on a virtual thread. The
+   * callers of one mailbox are served in the order of their calls. The future is done on return if
+   * nothing had to be read, else it may be completed under the store lock.
+   */
+  private <T> CompletableFuture<T> withItemsLater(String ohKey, Supplier<T> action, T refused) {
+    return lookAtItems(ohKey, action, refused, owner.reader())
+        .thenCompose(
+            result ->
+                result != null
+                    ? CompletableFuture.completedFuture(result)
+                    : CompletableFuture.runAsync(() -> {}, Thread::startVirtualThread)
+                        .thenCompose(again -> withItemsLater(ohKey, action, refused)));
+  }
+
+  /** One look for {@link #withItems}; {@code reader} is given the read, if one has to be made. */
+  private <T> CompletableFuture<T> lookAtItems(
+      String ohKey, Supplier<T> action, T refused, Executor reader) {
+    boolean nested = owner.holdsLock();
+    CompletableFuture<T> answer = new CompletableFuture<>();
+    Box toRead =
+        owner.read(
+            () -> {
+              Box box = boxes.get(ohKey);
+              if (box != null && !box.complete) {
+                if (owner.closed()) {
+                  answer.complete(refused);
+                  return null;
+                }
+                if (!nested) {
+                  return await(box, ohKey, action, answer);
+                }
+                // nobody to wait for while holding the lock
+                holdAll(box, readStored(ohKey));
+              }
+              answer.complete(action.get());
+              return null;
+            });
+    if (toRead != null) {
+      reader.execute(() -> read(ohKey, toRead));
+    }
+    return answer;
   }
 
   /**
@@ -546,6 +569,38 @@ public class OutboundMailboxStore {
     if (items == null) {
       items = withItems(ohKey, fetch, new ArrayList<>());
     }
+    removeAfterFetch(ohKey, unreadable);
+    return items;
+  }
+
+  /**
+   * As {@link #fetchMessages(OhId, int, long, int)} without the wait for the file, see {@link
+   * #withItemsLater}.
+   */
+  CompletableFuture<List<MailItem>> fetchMessagesLater(
+      OhId ohId, int limit, long afterSequence, int maxBytes) {
+    String ohKey = ohId.toHex();
+    Map<Long, byte[]> unreadable = new LinkedHashMap<>();
+    Supplier<List<MailItem>> fetch =
+        () -> readMessages(ohKey, limit, afterSequence, maxBytes, unreadable::put);
+    List<MailItem> items = owner.read(fetch);
+    if (items != null) {
+      removeAfterFetch(ohKey, unreadable);
+      return CompletableFuture.completedFuture(items);
+    }
+    CompletableFuture<List<MailItem>> later = withItemsLater(ohKey, fetch, new ArrayList<>());
+    Function<List<MailItem>, List<MailItem>> removing =
+        read -> {
+          removeAfterFetch(ohKey, unreadable);
+          return read;
+        };
+    // not on the completing thread, which holds the store lock
+    return later.isDone()
+        ? later.thenApply(removing)
+        : later.thenApplyAsync(removing, Thread::startVirtualThread);
+  }
+
+  private void removeAfterFetch(String ohKey, Map<Long, byte[]> unreadable) {
     if (!unreadable.isEmpty()) {
       try {
         removeUnreadable(ohKey, unreadable);
@@ -553,7 +608,6 @@ public class OutboundMailboxStore {
         logger.error("Could not remove unreadable MailItems", e);
       }
     }
-    return items;
   }
 
   /** The durable items asked for, or {@code null} if the mailbox has to be read first. */
@@ -632,7 +686,13 @@ public class OutboundMailboxStore {
           }
           return true;
         };
-    withItems(ohKey, later, true);
+    withItemsLater(ohKey, later, true)
+        .whenComplete(
+            (done, failure) -> {
+              if (failure != null) {
+                logger.error("Could not remove unreadable MailItems", failure);
+              }
+            });
   }
 
   /** Removes one item held in memory. */
@@ -668,7 +728,29 @@ public class OutboundMailboxStore {
    */
   public boolean deleteUpTo(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
-    Supplier<Boolean> delete =
+    // The items have to be in memory first; the disk is waited for once the lock is free again.
+    OutboundStore.Committed<Boolean> deleted =
+        withItems(ohKey, () -> delete(ohKey, sequenceId), notDeleted());
+    OutboundStore.join(deleted.durable());
+    return deleted.value();
+  }
+
+  /**
+   * As {@link #deleteUpTo} without the wait: the future gives the result once it is durable. It may
+   * be completed by the writer thread or under the store lock.
+   */
+  CompletableFuture<Boolean> deleteUpToLater(OhId ohId, long sequenceId) {
+    String ohKey = ohId.toHex();
+    return withItemsLater(ohKey, () -> delete(ohKey, sequenceId), notDeleted())
+        .thenCompose(deleted -> deleted.durable().thenApply(done -> deleted.value()));
+  }
+
+  private static OutboundStore.Committed<Boolean> notDeleted() {
+    return new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null));
+  }
+
+  private OutboundStore.Committed<Boolean> delete(String ohKey, long sequenceId) {
+    return owner.txLater(
         () -> {
           if (owner.closed()) {
             return false;
@@ -680,15 +762,7 @@ public class OutboundMailboxStore {
             }
           }
           return true;
-        };
-    // The items have to be in memory first; the disk is waited for once the lock is free again.
-    OutboundStore.Committed<Boolean> deleted =
-        withItems(
-            ohKey,
-            () -> owner.txLater(delete),
-            new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null)));
-    OutboundStore.join(deleted.durable());
-    return deleted.value();
+        });
   }
 
   /**

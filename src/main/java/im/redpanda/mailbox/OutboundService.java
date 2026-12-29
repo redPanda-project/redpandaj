@@ -34,7 +34,9 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -52,7 +54,9 @@ public class OutboundService {
     /** Mailbox full (item cap or byte quota); deposit rejected, nothing displaced. */
     QUOTA_EXCEEDED,
     /** Item exceeds the per-item size limit. */
-    BAD_REQUEST
+    BAD_REQUEST,
+    /** Too much is waiting to be written; the sender has to come again. */
+    BUSY
   }
 
   /**
@@ -70,6 +74,7 @@ public class OutboundService {
   private final OutboundHandleStore handleStore;
   private final OutboundMailboxStore mailboxStore;
   private final OutboundAuth auth;
+  private final AnswerOrder answers = new AnswerOrder();
 
   /**
    * MS02b: invoked with the oh_id after every successful register, so the host node can announce
@@ -277,13 +282,16 @@ public class OutboundService {
     // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and fewer than
     // MAX_MAILBOXES_PER_SOURCE are attributed to this source; a renewal always (and attributes an
     // unattributed handle to this source, so the share survives a restart).
-    PutOutcome outcome =
-        handleStore.putWithinCap(
-            ohId,
-            handleRecord,
-            MailboxLimits.MAX_MAILBOXES,
-            SourceRateLimiter.sourceOf(source),
-            MailboxLimits.MAX_MAILBOXES_PER_SOURCE);
+    OutboundStore.Committed<PutOutcome> put =
+        store.txLater(
+            () ->
+                handleStore.putWithinCap(
+                    ohId,
+                    handleRecord,
+                    MailboxLimits.MAX_MAILBOXES,
+                    SourceRateLimiter.sourceOf(source),
+                    MailboxLimits.MAX_MAILBOXES_PER_SOURCE));
+    PutOutcome outcome = put.value();
     if (outcome == PutOutcome.REFUSED_BUSY) {
       sendRegisterResponse(peer, Status.RATE_LIMIT, 0);
       return;
@@ -299,16 +307,21 @@ public class OutboundService {
       return;
     }
 
-    // MS02b: make the fresh handle resolvable via the DHT announce. Best-effort — a failing
-    // announce hook must never break the register flow (the handle is already stored).
-    try {
-      ohRegisteredListener.accept(ohId);
-    } catch (RuntimeException e) {
-      logger.warn("OH announce hook failed after register", e);
-    }
+    answerWhenDone(
+        answers.open(peer, Command.OUTBOUND_REGISTER_OH_RES),
+        put.durable(),
+        (answer, done) -> {
+          // MS02b: make the fresh handle resolvable via the DHT announce. Best-effort — a failing
+          // announce hook must never break the register flow (the handle is already stored).
+          try {
+            ohRegisteredListener.accept(ohId);
+          } catch (RuntimeException e) {
+            logger.warn("OH announce hook failed after register", e);
+          }
 
-    // 3. Response
-    sendRegisterResponse(peer, Status.OK, validExpiresAt);
+          // 3. Response
+          sendRegisterResponse(answer, Status.OK, validExpiresAt);
+        });
   }
 
   /** Sets the MS02b post-register hook (DHT announce trigger). */
@@ -331,6 +344,12 @@ public class OutboundService {
     // T211: per-connection limit before the store lookup and the signature check
     if (!fetchByConnection.tryAcquire(peer)) {
       fetchConnectionHits.record(sourceAddress.apply(peer));
+      sendFetchResponse(peer, Status.RATE_LIMIT, 0, List.of(), false);
+      return;
+    }
+
+    // fetches that wait for the file are bounded per connection
+    if (answers.openAnswers(peer, Command.OUTBOUND_FETCH_RES) >= MailboxLimits.MAX_OPEN_FETCHES) {
       sendFetchResponse(peer, Status.RATE_LIMIT, 0, List.of(), false);
       return;
     }
@@ -393,14 +412,22 @@ public class OutboundService {
 
     // Fetch logic — cursor is now afterSequence (the effective, possibly healed, cursor)
     int maxBytes = peer.maxFetchResponseBytes();
-    List<MailItem> items = mailboxStore.fetchMessages(ohId, limit, cursor, maxBytes);
-    // cut by length like by a smaller limit, so before next_cursor is taken
-    items = fitting(items, maxBytes);
-    // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never the
-    // raw request cursor — echoing the stale high value would defeat the heal above).
-    long nextCursor = items.isEmpty() ? cursor : items.get(items.size() - 1).getSequenceId();
-    boolean overflow = mailboxStore.checkAndClearOverflow(ohId);
-    sendFetchResponse(peer, Status.OK, nextCursor, items, overflow);
+    long afterSequence = cursor;
+    CompletableFuture<List<MailItem>> read =
+        mailboxStore.fetchMessagesLater(ohId, limit, afterSequence, maxBytes);
+    answerWhenDone(
+        answers.open(peer, Command.OUTBOUND_FETCH_RES),
+        read,
+        (answer, found) -> {
+          // cut by length like by a smaller limit, so before next_cursor is taken
+          List<MailItem> items = fitting(found, maxBytes);
+          // next_cursor = highest sequence_id returned, or the EFFECTIVE cursor if no items (never
+          // the raw request cursor — echoing the stale high value would defeat the heal above).
+          long nextCursor =
+              items.isEmpty() ? afterSequence : items.get(items.size() - 1).getSequenceId();
+          boolean overflow = mailboxStore.checkAndClearOverflow(ohId);
+          sendFetchResponse(answer, Status.OK, nextCursor, items, overflow);
+        });
   }
 
   /**
@@ -469,10 +496,13 @@ public class OutboundService {
     }
 
     // T109: one transaction — handle and mailbox are removed together or not at all.
-    boolean removed = store.removeHandle(ohId);
-
+    OutboundStore.Committed<Boolean> removed = store.removeHandleLater(ohId);
     // not removed: the node is shutting down
-    sendRevokeResponse(peer, removed ? Status.OK : Status.RATE_LIMIT);
+    answerWhenDone(
+        answers.open(peer, Command.OUTBOUND_REVOKE_OH_RES),
+        removed.durable(),
+        (answer, done) ->
+            sendRevokeResponse(answer, removed.value() ? Status.OK : Status.RATE_LIMIT));
   }
 
   /**
@@ -623,9 +653,12 @@ public class OutboundService {
       return;
     }
 
-    boolean deleted = mailboxStore.deleteUpTo(ohId, ackedSeqId);
+    CompletableFuture<Boolean> deleted = mailboxStore.deleteUpToLater(ohId, ackedSeqId);
     // not deleted: the node is shutting down
-    sendAckFetchResponse(peer, deleted ? Status.OK : Status.RATE_LIMIT);
+    answerWhenDone(
+        answers.open(peer, Command.OUTBOUND_ACK_FETCH_RES),
+        deleted,
+        (answer, done) -> sendAckFetchResponse(answer, done ? Status.OK : Status.RATE_LIMIT));
   }
 
   /**
@@ -656,10 +689,37 @@ public class OutboundService {
    *     length is rejected with {@link DepositResult#BAD_REQUEST}
    */
   public DepositResult depositMessage(OhId ohId, byte[] payload, byte[] sessionTag) {
+    CompletableFuture<DepositResult> decided = new CompletableFuture<>();
+    DepositResult result =
+        depositLater(
+            ohId,
+            payload,
+            sessionTag,
+            (stored, failure) -> {
+              if (failure == null) {
+                decided.complete(stored);
+              } else {
+                decided.completeExceptionally(failure);
+              }
+            });
+    return result == DepositResult.NOT_FOUND ? result : OutboundStore.join(decided);
+  }
+
+  /**
+   * As {@link #depositMessage(OhId, byte[], byte[])} without the wait for the disk, for a thread
+   * that serves a connection. {@code then} is given the result, at once for a refusal and for
+   * {@link DepositResult#DEPOSITED} once the item is durable and the subscriber told; if it could
+   * not be written, the failure instead. It is not called for {@link DepositResult#NOT_FOUND}.
+   *
+   * @return the result as decided now
+   */
+  public DepositResult depositLater(
+      OhId ohId, byte[] payload, byte[] sessionTag, BiConsumer<DepositResult, Throwable> then) {
     if (sessionTag == null) {
       sessionTag = EMPTY_SESSION_TAG;
     }
     if (sessionTag.length != 0 && sessionTag.length != SESSION_TAG_BYTES) {
+      then.accept(DepositResult.BAD_REQUEST, null);
       return DepositResult.BAD_REQUEST;
     }
     long now = System.currentTimeMillis();
@@ -674,8 +734,8 @@ public class OutboundService {
     // T109), a revoke or expiry cleanup landing between them would commit the removal and let this
     // deposit write an item into a mailbox whose handle is already gone — an orphan that no cleanup
     // path can ever find again, because they all iterate the handles.
-    DepositResult result =
-        store.tx(
+    OutboundStore.Committed<DepositResult> deposit =
+        store.txLater(
             () -> {
               HandleRecord handle = handleStore.get(ohId);
               if (handle == null || handle.getExpiresAtMs() < now) {
@@ -684,15 +744,26 @@ public class OutboundService {
               return switch (mailboxStore.addMessage(ohId, item)) {
                 case ADDED -> DepositResult.DEPOSITED;
                 case REJECTED_ITEM_TOO_LARGE -> DepositResult.BAD_REQUEST;
-                // busy has no result of its own yet: the sender has to come back later either way
-                case REJECTED_MAILBOX_FULL, REJECTED_BYTE_QUOTA, REJECTED_BUSY ->
-                    DepositResult.QUOTA_EXCEEDED;
+                case REJECTED_MAILBOX_FULL, REJECTED_BYTE_QUOTA -> DepositResult.QUOTA_EXCEEDED;
+                case REJECTED_BUSY -> DepositResult.BUSY;
               };
             });
-    // Connection-Notify (T38): signal the subscribed connection (if any) that new mail arrived.
-    // Only on an actual deposit — a rejected deposit stores nothing, so there is nothing to fetch.
+    DepositResult result = deposit.value();
     if (result == DepositResult.DEPOSITED) {
-      notifySubscriber(ohId);
+      store.whenDone(
+          deposit.durable(),
+          (done, failure) -> {
+            if (failure != null) {
+              then.accept(null, failure);
+              return;
+            }
+            // Connection-Notify (T38): signal the subscribed connection (if any) that new mail
+            // arrived. Only on an actual deposit — a rejected deposit stores nothing.
+            notifySubscriber(ohId);
+            then.accept(DepositResult.DEPOSITED, null);
+          });
+    } else if (result != DepositResult.NOT_FOUND) {
+      then.accept(result, null);
     }
     return result;
   }
@@ -703,12 +774,21 @@ public class OutboundService {
    * never receive command 158 — unknown commands desync their read loop).
    */
   public void sendFlaschenpostPutResponse(Peer peer, Status status) {
+    sendFlaschenpostPutResponse(answers.open(peer, Command.FLASCHENPOST_PUT_RES), status);
+  }
+
+  /** The place of the answer to a deposit whose result is not known yet. */
+  AnswerOrder.Answer openPutResponse(Peer peer) {
+    return answers.open(peer, Command.FLASCHENPOST_PUT_RES);
+  }
+
+  void sendFlaschenpostPutResponse(AnswerOrder.Answer answer, Status status) {
     FlaschenpostPutResponse res =
         FlaschenpostPutResponse.newBuilder()
             .setStatus(status)
             .setServerTimeMs(System.currentTimeMillis())
             .build();
-    writeResponse(peer, Command.FLASCHENPOST_PUT_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
   /** Maps a {@link DepositResult} to the wire status for FlaschenpostPutResponse. */
@@ -718,7 +798,35 @@ public class OutboundService {
       case NOT_FOUND -> Status.NOT_FOUND;
       case QUOTA_EXCEEDED -> Status.QUOTA_EXCEEDED;
       case BAD_REQUEST -> Status.BAD_REQUEST;
+      case BUSY -> Status.RATE_LIMIT;
     };
+  }
+
+  /** Lanes of answers that are still open, for tests. */
+  int openAnswerLanes() {
+    return answers.lanes();
+  }
+
+  /** Sends the answer once {@code future} is done; a failure of either fails the request. */
+  private <T> void answerWhenDone(
+      AnswerOrder.Answer answer,
+      CompletableFuture<T> future,
+      BiConsumer<AnswerOrder.Answer, T> send) {
+    store.whenDone(
+        future,
+        (value, failure) -> {
+          if (failure != null) {
+            logger.warn("mailbox request failed", failure);
+            answer.fail();
+            return;
+          }
+          try {
+            send.accept(answer, value);
+          } finally {
+            // nothing may stay open: the answers behind it would never go out
+            answer.skip();
+          }
+        });
   }
 
   /** Outcome of {@link #admitRegister}. */
@@ -846,6 +954,10 @@ public class OutboundService {
   }
 
   private void sendRegisterResponse(Peer peer, Status status, long expiresAt) {
+    sendRegisterResponse(answers.open(peer, Command.OUTBOUND_REGISTER_OH_RES), status, expiresAt);
+  }
+
+  private void sendRegisterResponse(AnswerOrder.Answer answer, Status status, long expiresAt) {
     RegisterOhResponse res =
         RegisterOhResponse.newBuilder()
             .setStatus(status)
@@ -853,11 +965,21 @@ public class OutboundService {
             .setExpiresAtMs(expiresAt)
             .build();
 
-    writeResponse(peer, Command.OUTBOUND_REGISTER_OH_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
   private void sendFetchResponse(
       Peer peer, Status status, long nextCursor, List<MailItem> items, boolean overflow) {
+    sendFetchResponse(
+        answers.open(peer, Command.OUTBOUND_FETCH_RES), status, nextCursor, items, overflow);
+  }
+
+  private void sendFetchResponse(
+      AnswerOrder.Answer answer,
+      Status status,
+      long nextCursor,
+      List<MailItem> items,
+      boolean overflow) {
     FetchResponse res =
         FetchResponse.newBuilder()
             .setStatus(status)
@@ -866,37 +988,50 @@ public class OutboundService {
             .addAllItems(items)
             .setMailboxOverflow(overflow)
             .build();
-    writeResponse(peer, Command.OUTBOUND_FETCH_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
   private void sendRevokeResponse(Peer peer, Status status) {
+    sendRevokeResponse(answers.open(peer, Command.OUTBOUND_REVOKE_OH_RES), status);
+  }
+
+  private void sendRevokeResponse(AnswerOrder.Answer answer, Status status) {
     RevokeOhResponse res =
         RevokeOhResponse.newBuilder()
             .setStatus(status)
             .setServerTimeMs(System.currentTimeMillis())
             .build();
-    writeResponse(peer, Command.OUTBOUND_REVOKE_OH_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
   private void sendSubscribeResponse(Peer peer, Status status) {
+    sendSubscribeResponse(answers.open(peer, Command.OUTBOUND_SUBSCRIBE_RES), status);
+  }
+
+  private void sendSubscribeResponse(AnswerOrder.Answer answer, Status status) {
     SubscribeResponse res =
         SubscribeResponse.newBuilder()
             .setStatus(status)
             .setServerTimeMs(System.currentTimeMillis())
             .build();
-    writeResponse(peer, Command.OUTBOUND_SUBSCRIBE_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
   private void sendAckFetchResponse(Peer peer, Status status) {
+    sendAckFetchResponse(answers.open(peer, Command.OUTBOUND_ACK_FETCH_RES), status);
+  }
+
+  private void sendAckFetchResponse(AnswerOrder.Answer answer, Status status) {
     AckFetchResponse res =
         AckFetchResponse.newBuilder()
             .setStatus(status)
             .setServerTimeMs(System.currentTimeMillis())
             .build();
-    writeResponse(peer, Command.OUTBOUND_ACK_FETCH_RES, res.toByteArray());
+    answer.send(res.toByteArray());
   }
 
-  // Helper to write [cmd][len][payload]. Peer owns the write-buffer locking (T115).
+  // Helper to write [cmd][len][payload] of what answers no request. Peer owns the write-buffer
+  // locking (T115).
   private void writeResponse(Peer peer, byte command, byte[] payload) {
     if (!peer.enqueueFrame(command, payload)) {
       logger.debug(

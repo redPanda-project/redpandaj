@@ -862,6 +862,32 @@ public class Peer implements Comparable<Peer> {
   }
 
   /**
+   * Like {@link #enqueueFrame(byte, byte[])}, but only while {@code connection}, an earlier {@link
+   * #getSocketChannel()}, is still the connection of this peer: for an answer that is sent later.
+   */
+  public boolean enqueueFrameOn(SocketChannel connection, byte command, byte[] payload) {
+    writeBufferLock.lock();
+    try {
+      return socketChannel == connection && enqueueFrame(command, payload);
+    } finally {
+      writeBufferLock.unlock();
+    }
+  }
+
+  /** Disconnects unless this peer has another connection than {@code connection} by now. */
+  public void disconnectConnection(SocketChannel connection, String reason) {
+    disconnectIfCurrent(connection, reason);
+  }
+
+  /**
+   * A command of this connection failed after its handler returned. Protocol 23 leaves it
+   * unanswered, as when the handler throws; protocol 24 closes the link then.
+   */
+  public void closeAfterFailedCommand() {
+    // the connection stays
+  }
+
+  /**
    * Like {@link #enqueueFrame(byte, byte[])}, but gives up if the write buffer stays busy longer
    * than the caller can afford.
    *
