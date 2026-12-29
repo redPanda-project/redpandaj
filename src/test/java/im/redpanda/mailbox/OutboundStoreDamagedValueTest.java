@@ -496,6 +496,28 @@ class OutboundStoreDamagedValueTest {
   }
 
   @Test
+  void aFileThatWasSetAsideIsPutBackOverWhatIsLeftOfTheNewOne() throws Exception {
+    Path file = Path.of(path());
+    Path log = Path.of(path() + ".wal.0");
+    Files.writeString(file, "old");
+    Files.writeString(log, "old log");
+    Path backup = OutboundStore.setAside(file);
+    assertThat(file).doesNotExist();
+    assertThat(log).doesNotExist();
+    Files.writeString(file, "new");
+    Files.writeString(log, "new log");
+    Files.writeString(Path.of(path() + ".wal.1"), "new log");
+
+    OutboundStore.putBack(file, backup);
+
+    assertThat(file).hasContent("old");
+    assertThat(log).hasContent("old log");
+    try (Stream<Path> files = Files.list(dir)) {
+      assertThat(files).containsExactlyInAnyOrder(file, log);
+    }
+  }
+
+  @Test
   void aFailureOfTheProcessIsNoDamageOfTheFile() {
     assertThat(OutboundStore.damaged(new IllegalStateException("bad"))).isTrue();
     assertThat(OutboundStore.damaged(new OutOfMemoryError())).isFalse();

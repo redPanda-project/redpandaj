@@ -84,8 +84,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>A file that cannot be opened or walked</b> is renamed to {@code <name>.damaged-<time>},
  * together with what MapDB keeps beside it, and a new one is started. A file locked by another
- * process and a lack of memory are not damage and rename nothing. Without a file the store runs in
- * memory and refuses every registration and deposit.
+ * process and a lack of memory are not damage and rename nothing. If no new file can be made, the
+ * old one is put back. Without a file the store runs in memory and refuses every registration and
+ * deposit.
  *
  * <p><b>In-memory mode</b> ({@link #inMemory()}, tests only) uses plain Java maps. It has the same
  * locking and undo, but no writer thread: changes reach the maps at the end of the transaction.
@@ -231,7 +232,15 @@ public final class OutboundStore {
         }
         Log.sentry(e);
         backup = setAside(Path.of(dbPath));
-        Opened fresh = openFile(dbPath);
+        Opened fresh;
+        try {
+          fresh = openFile(dbPath);
+        } catch (Throwable noNewFile) {
+          // then the file was perhaps not what failed, for example on a full disk
+          putBack(Path.of(dbPath), backup);
+          backup = null;
+          throw noNewFile;
+        }
         logger.error(
             "The outbound store at {} could not be read and was renamed to {}; going on with a new,"
                 + " empty one",
@@ -269,23 +278,42 @@ public final class OutboundStore {
    *
    * @return the new name of the file
    */
-  private static Path setAside(Path file) throws IOException {
+  static Path setAside(Path file) throws IOException {
     String name = file.getFileName().toString();
     String stem = name + ".damaged-" + System.currentTimeMillis();
     Path backup = file.resolveSibling(stem);
     for (int i = 1; Files.exists(backup); i++) {
       backup = file.resolveSibling(stem + "-" + i);
     }
-    List<Path> beside;
-    try (Stream<Path> siblings = Files.list(file.toAbsolutePath().getParent())) {
-      beside = siblings.filter(p -> p.getFileName().toString().startsWith(name + ".wal")).toList();
-    }
-    Files.move(file, backup);
-    for (Path path : beside) {
-      String suffix = path.getFileName().toString().substring(name.length());
-      Files.move(path, file.resolveSibling(backup.getFileName() + suffix));
-    }
+    move(file, backup);
     return backup;
+  }
+
+  /** Undoes {@link #setAside}; what the failed attempt to make a new file left is removed. */
+  static void putBack(Path file, Path backup) throws IOException {
+    Files.deleteIfExists(file);
+    for (Path path : beside(file)) {
+      Files.delete(path);
+    }
+    move(backup, file);
+  }
+
+  private static void move(Path from, Path to) throws IOException {
+    List<Path> beside = beside(from);
+    Files.move(from, to);
+    for (Path path : beside) {
+      String suffix =
+          path.getFileName().toString().substring(from.getFileName().toString().length());
+      Files.move(path, to.resolveSibling(to.getFileName() + suffix));
+    }
+  }
+
+  /** What MapDB keeps beside the file. */
+  private static List<Path> beside(Path file) throws IOException {
+    String prefix = file.getFileName() + ".wal";
+    try (Stream<Path> siblings = Files.list(file.toAbsolutePath().getParent())) {
+      return siblings.filter(p -> p.getFileName().toString().startsWith(prefix)).toList();
+    }
   }
 
   /**
