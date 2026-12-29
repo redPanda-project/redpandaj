@@ -57,10 +57,10 @@ import org.slf4j.LoggerFactory;
  * <p><b>Sequence ids</b> are never used twice for different items. The file holds per mailbox a
  * reservation above the last id used, and after an open or a failed commit the ids go on above it.
  * An item can be fetched before it is durable if its id is within the committed reservation and no
- * lower one is held back; otherwise it can once it is committed. A deposit is confirmed to its
- * sender only after the commit, also if the recipient acked it before. A failed commit can take
- * back an item the recipient already has; the sender gets no confirmation and sends it again, and
- * the recipient drops that duplicate.
+ * lower one is held back; otherwise once it, or a reservation it is within, is committed. A deposit
+ * is confirmed to its sender only after the commit, also if the recipient acked it before. A failed
+ * commit can take back an item the recipient already has; the sender gets no confirmation and sends
+ * it again, and the recipient drops that duplicate.
  *
  * <h2>Invariants</h2>
  *

@@ -255,7 +255,7 @@ class OutboundStoreSlowDiskTest {
   }
 
   @Test
-  void noNumberIsHandedOutAheadOfALowerOneThatIsHeldBack() throws Exception {
+  void aCommittedReservationReleasesWhatWasHeldBack() throws Exception {
     Semaphore commits = new Semaphore(100);
     store =
         OutboundStore.fileBacked(
@@ -270,6 +270,7 @@ class OutboundStoreSlowDiskTest {
     CompletableFuture<Void> first = addWithoutWaiting(OH_A, "1");
     await(commits::hasQueuedThreads);
     CompletableFuture<Void> second = addWithoutWaiting(OH_A, "2");
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).isEmpty();
 
     commits.release();
     first.get(GUARD_SECONDS, TimeUnit.SECONDS);
@@ -278,7 +279,8 @@ class OutboundStoreSlowDiskTest {
 
     assertThat(store.mailbox().fetchMessages(OH_A, 10))
         .extracting(MailItem::getSequenceId)
-        .containsExactly(1L);
+        .containsExactly(1L, 2L, 3L);
+    assertThat(second).isNotDone();
     commits.release(100);
     third.get(GUARD_SECONDS, TimeUnit.SECONDS);
     assertThat(second).isDone();

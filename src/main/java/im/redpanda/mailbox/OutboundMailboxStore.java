@@ -414,6 +414,8 @@ public class OutboundMailboxStore {
           box.visibleSeq = Math.max(box.visibleSeq, seqId);
           if (replaced[0]) {
             box.reserved = reservation;
+            // also those that were held back for want of a reservation
+            box.visibleSeq = Math.max(box.visibleSeq, Math.min(box.lastSeq, reservation));
           }
           written(ohKey, box);
         },
@@ -1030,9 +1032,10 @@ public class OutboundMailboxStore {
 
   /**
    * T40: no sequence id above this one was ever handed out for this OH (0 if none). It is the last
-   * one assigned, or, after an open or a failed commit, the end of the reservation. Used by the
-   * fetch handler to detect a stale client cursor that is higher than anything ever stored — a
-   * symptom of a pre-persistence node restart — and heal it by resetting to 0.
+   * one assigned, or, after an open or a failed commit, the end of the reservation; a stale cursor
+   * within the reservation is then not recognized. Used by the fetch handler to detect a stale
+   * client cursor that is higher than anything ever stored — a symptom of a pre-persistence node
+   * restart — and heal it by resetting to 0.
    */
   public long lastAssignedSeq(OhId ohId) {
     String ohKey = ohId.toHex();

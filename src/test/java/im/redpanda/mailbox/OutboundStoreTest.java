@@ -274,7 +274,7 @@ class OutboundStoreTest {
           .containsExactly(1L);
       assertThat(store.mailbox().usedBytes(OH_A)).isEqualTo(usedBytes);
       assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001L);
-      // The rebuilt sequence projection hands out the id the failed deposit had taken.
+      // The numbers go on above the reservation, in which the failed deposit had one.
       store.mailbox().addMessage(OH_A, msg("m2-retry"));
       assertThat(store.mailbox().fetchMessages(OH_A, 10, 1).get(0).getSequenceId())
           .isEqualTo(1002L);
