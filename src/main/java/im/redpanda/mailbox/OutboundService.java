@@ -662,6 +662,10 @@ public class OutboundService {
     if (sessionTag.length != 0 && sessionTag.length != SESSION_TAG_BYTES) {
       return DepositResult.BAD_REQUEST;
     }
+    if (store.unusable()) {
+      // answered as busy
+      return DepositResult.QUOTA_EXCEEDED;
+    }
     long now = System.currentTimeMillis();
     MailItem item =
         MailItem.newBuilder()

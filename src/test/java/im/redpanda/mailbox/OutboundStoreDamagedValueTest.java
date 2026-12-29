@@ -9,9 +9,14 @@ import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
 import im.redpanda.outbound.v1.MailItem;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -19,10 +24,12 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mapdb.DB;
+import org.mapdb.DBException;
 import org.mapdb.DBMaker;
 import org.mapdb.DataInput2;
 import org.mapdb.DataOutput2;
@@ -436,19 +443,94 @@ class OutboundStoreDamagedValueTest {
   }
 
   @Test
-  void aFileWhoseKeysCannotBeWalkedIsClosedAndLeftAlone() {
+  void aFileWhoseKeysCannotBeWalkedIsRenamedAndANewOneTakesItsPlace() throws Exception {
+    writeUnwalkableFile();
+    byte[] damaged = Files.readAllBytes(Path.of(path()));
+    Path wal = Path.of(path() + ".wal.7");
+    Files.write(wal, new byte[] {1, 2, 3});
+
+    open();
+
+    Path first = backups().get(0);
+    assertThat(backups()).containsExactly(first, Path.of(first + ".wal.7"));
+    assertThat(Files.readAllBytes(first)).isEqualTo(damaged);
+    assertThat(wal).doesNotExist();
+    assertThat(store.handles().count()).isZero();
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.CREATED);
+    assertThat(store.mailbox().addMessage(OH_A, msg("new")))
+        .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+    store.close();
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(1);
+    store.close();
+
+    // damaged once more, now so that it cannot even be opened: the first backup stays as it is
+    Files.write(Path.of(path()), "not a database".getBytes(StandardCharsets.UTF_8));
+    open();
+    assertThat(backups()).hasSize(3);
+    assertThat(Files.readAllBytes(first)).isEqualTo(damaged);
+  }
+
+  @Test
+  void aLockedFileIsLeftAloneAndEverythingIsRefused() throws Exception {
+    seed();
+    byte[] before = Files.readAllBytes(Path.of(path()));
+    try (FileChannel channel = FileChannel.open(Path.of(path()), StandardOpenOption.WRITE);
+        FileLock lock = channel.lock()) {
+      open();
+
+      assertRefusesEverything();
+      assertThat(backups()).isEmpty();
+    }
+    store.close();
+    assertThat(Files.readAllBytes(Path.of(path()))).isEqualTo(before);
+  }
+
+  @Test
+  void withoutAFileEverythingIsRefused() throws Exception {
+    Path notADirectory = Files.createFile(dir.resolve("file"));
+
+    store = OutboundStore.fileBacked(notADirectory.resolve("o.mapdb").toString());
+
+    assertRefusesEverything();
+  }
+
+  @Test
+  void aFailureOfTheProcessIsNoDamageOfTheFile() {
+    assertThat(OutboundStore.damaged(new IllegalStateException("bad"))).isTrue();
+    assertThat(OutboundStore.damaged(new OutOfMemoryError())).isFalse();
+    assertThat(OutboundStore.damaged(new DBException.OutOfMemory(new OutOfMemoryError())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new IllegalStateException(new OutOfMemoryError()))).isFalse();
+  }
+
+  private void assertRefusesEverything() {
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.REFUSED_BUSY);
+    assertThat(store.mailbox().addMessage(OH_A, msg("x")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
+    assertThat(new OutboundService(store).depositMessage(OH_B, new byte[1]))
+        .isEqualTo(OutboundService.DepositResult.QUOTA_EXCEEDED);
+  }
+
+  /**
+   * A new file with all three maps, so that opening it writes nothing, and an entry whose node the
+   * walk over the keys cannot read.
+   */
+  private void writeUnwalkableFile() {
     DB raw = raw();
+    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY).createOrOpen();
+    raw.hashMap("seqCountersV1", Serializer.STRING, Serializer.LONG).createOrOpen();
     raw.treeMap("mailboxItemsV2", Serializer.STRING, new WrongLengthInNode())
         .createOrOpen()
         .put(OH_A.toHex() + ":" + String.format("%019d", 9), new byte[1]);
     raw.commit();
     raw.close();
+  }
 
-    open();
-
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isZero();
-    // the file is closed again, so it can be opened
-    raw().close();
+  private List<Path> backups() throws IOException {
+    try (Stream<Path> files = Files.list(dir)) {
+      return files.filter(p -> p.getFileName().toString().contains(".damaged-")).sorted().toList();
+    }
   }
 
   @Test
