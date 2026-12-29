@@ -3,12 +3,10 @@ package im.redpanda.transport;
 import static im.redpanda.transport.LinkTestNodes.await;
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.google.protobuf.ByteString;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
-import im.redpanda.dht.KadContent;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Settings;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.LinkTestNodes.Node;
@@ -181,6 +179,7 @@ class LinksV24ServicePeerTest {
     first.links.commands().register(CommandV24.JOB_ACK, null, request -> answered.add("first"));
     second.links.commands().register(CommandV24.JOB_ACK, null, request -> answered.add("second"));
 
+    a.context.setSuiteRegistry(TestRecords.SUITES);
     a.dial(first);
     Peer peer = awaitServicePeer(a, first);
     LinkV24 older = a.awaitLink();
@@ -214,16 +213,9 @@ class LinksV24ServicePeerTest {
 
   /** A store of signed content that asks for a {@code JOB_ACK}. */
   private static byte[] store(int jobId) {
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content =
-        new KadContent(System.currentTimeMillis(), author.exportPublic(), new byte[] {1});
-    content.signWith(author);
     return KademliaStore.newBuilder()
         .setJobId(jobId)
-        .setTimestamp(content.getTimestamp())
-        .setPublicKey(ByteString.copyFrom(content.getPubkey()))
-        .setContent(ByteString.copyFrom(content.getContent()))
-        .setSignature(ByteString.copyFrom(content.getSignature()))
+        .setRecord(TestRecords.channelRecord().toProto())
         .build()
         .toByteArray();
   }

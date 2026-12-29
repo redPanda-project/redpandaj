@@ -5,10 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaSearchJob;
-import im.redpanda.identity.KademliaId;
-import im.redpanda.identity.NodeId;
+import im.redpanda.dht.StoredRecord;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.transport.LinkTestNodes.Node;
 import im.redpanda.transport.v24.CommandV24;
 import java.util.ArrayList;
@@ -124,14 +125,14 @@ class LinksV24BulkTest {
   private static final class Search extends KademliaSearchJob {
     final CompletableFuture<Integer> found = new CompletableFuture<>();
 
-    Search(ServerContext serverContext, KademliaId id) {
-      super(serverContext, id);
+    Search(ServerContext serverContext, StoredRecord record) {
+      super(serverContext, record.getId(), record.signerId());
     }
 
     @Override
     protected ArrayList<KadContent> success() {
       ArrayList<KadContent> contents = super.success();
-      found.complete(contents == null ? 0 : contents.size());
+      found.complete(found().isPresent() ? 1 : 0);
       return contents;
     }
   }
@@ -142,9 +143,8 @@ class LinksV24BulkTest {
     holdOnCommand();
     await(() -> b.links.servicePeers().node(a.speaker.fingerprint()).isPresent());
     peerOfB().connectedSince -= 60_000;
-    NodeId author = NodeId.generateWithSimpleKey();
-    KadContent content = new KadContent(author.exportPublic(), new byte[100]);
-    content.signWith(author);
+    DhtRecordV24 content = TestRecords.channelRecord();
+    a.context.setSuiteRegistry(TestRecords.SUITES);
     b.context.getKadStoreManager().put(content);
     hold();
     assertThat(peerOfB().enqueueFrame(Command.KADEMLIA_STORE, new byte[60 * 1024])).isTrue();
@@ -152,7 +152,7 @@ class LinksV24BulkTest {
     int waiting = atA.backlog();
     assertThat(waiting).isGreaterThan(LinkV24.BACKPRESSURE_BYTES);
 
-    Search search = new Search(a.context, content.getId());
+    Search search = new Search(a.context, content);
     search.start();
     await(() -> atA.backlog() > waiting);
     release.release();
