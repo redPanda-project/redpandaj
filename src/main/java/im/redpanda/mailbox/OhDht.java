@@ -166,8 +166,10 @@ public final class OhDht {
    * into the answer — the pubkey check also pins the self-certifying Kademlia key, which is derived
    * from pubkey + record date), has exactly the fixed padded size (uniformity is part of the
    * anti-profiling contract), carries the matching oh_id_hash, and is not stale. Records up to
-   * {@link #MAX_RECORD_AGE_MS} old are accepted deliberately: a record announced yesterday lives
-   * under yesterday's rotated key and stays usable across the midnight-UTC boundary.
+   * {@link #MAX_RECORD_AGE_MS} old are accepted, so a record announced yesterday is still usable
+   * after midnight UTC. The age check does not find it: it lives under yesterday's key, which
+   * {@link OhResolveJob} asks for only during the first hour of the day, after today's gave
+   * nothing.
    *
    * @return the parsed record, or {@code null} if none qualifies
    */
