@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +53,12 @@ public class OutboundHandleStore {
    * #handles}. Guarded by the store lock.
    */
   private final Set<String> unreadableKeys = new HashSet<>();
+
+  /**
+   * Of {@link #unreadableKeys}, those whose record was replaced since the last {@link #reload()}:
+   * from then on a failure to write it is a real one. Used by the writer of the store.
+   */
+  private final Set<String> replacedKeys = ConcurrentHashMap.newKeySet();
 
   /** What the serializer of the handle records returns for bytes it cannot read. */
   static final HandleRecord UNREADABLE = new HandleRecord(new byte[0], 0L, 0L);
@@ -192,16 +199,20 @@ public class OutboundHandleStore {
         () -> {
           try {
             persisted.put(handleKey, record);
+            replacedKeys.add(handleKey);
           } catch (Throwable t) {
+            if (replacedKeys.contains(handleKey)) {
+              throw t;
+            }
             logger.error("Could not replace an unreadable handle record", t);
             notStored.set(true);
           }
         },
         () -> {
-          // another registration of this id may be in the same batch, with its own outcome
+          // Another registration of this id, with its own outcome, may be in the same batch or
+          // waiting, and may have been revoked since: only this record is taken back here.
           if (!notStored.get()) {
             unreadableKeys.remove(handleKey);
-            handles.putIfAbsent(handleKey, record);
           } else if (unreadableKeys.contains(handleKey) && handles.get(handleKey) == record) {
             handles.remove(handleKey);
             forgetCreator(handleKey);
@@ -337,6 +348,7 @@ public class OutboundHandleStore {
     handles.putAll(loaded);
     unreadableKeys.clear();
     unreadableKeys.addAll(unreadable);
+    replacedKeys.clear();
     creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
     createdBySource.clear();
     for (Source creator : creatorByKey.values()) {

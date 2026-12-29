@@ -16,7 +16,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -174,8 +173,8 @@ public class OutboundMailboxStore {
    *
    * <p>If that value cannot be read, the numbers go on from the current time in milliseconds (or
    * from the highest item, if that is higher): above everything assigned before, and rising from
-   * one restart to the next, so that no client cursor is ahead of new items. Such a value often
-   * cannot be replaced either.
+   * one restart to the next (as long as the clock is not set back), so that no client cursor is
+   * ahead of new items. Such a value often cannot be replaced either.
    */
   void reload() {
     Map<String, Box> loaded = new HashMap<>();
@@ -223,31 +222,23 @@ public class OutboundMailboxStore {
 
   /**
    * Writes a sequence id, or removes it for {@code null}. MapDB reads the old value first, which
-   * fails for one that cannot be read: that must not fail the whole batch.
-   *
-   * @return whether it is written
+   * fails for one that cannot be read: that must not fail the whole batch. Once it is replaced, a
+   * failure is a real one; if the commit fails, {@link #reload()} finds it unreadable again.
    */
-  private boolean writeCounter(String ohKey, Long seqId) {
+  private void writeCounter(String ohKey, Long seqId) {
     try {
       if (seqId == null) {
         seqCountersPersisted.remove(ohKey);
       } else {
         seqCountersPersisted.put(ohKey, seqId);
       }
+      unreadableCounters.remove(ohKey);
     } catch (Throwable e) {
       if (!unreadableCounters.contains(ohKey)) {
         throw e;
       }
-      logger.error("Could not replace an unreadable sequence counter", e);
-      return false;
-    }
-    return true;
-  }
-
-  /** A write of the counter is committed: a later failure to write it is a real one. */
-  private void counterCommitted(String ohKey, AtomicBoolean replaced) {
-    if (replaced.get()) {
-      unreadableCounters.remove(ohKey);
+      // every deposit into this mailbox comes here, so without the trace
+      logger.error("Could not replace an unreadable sequence counter: {}", e.toString());
     }
   }
 
@@ -319,7 +310,6 @@ public class OutboundMailboxStore {
     box.bytes += serialized.length;
     box.unwritten++;
     hold(box, seqId, serialized);
-    AtomicBoolean counterWritten = new AtomicBoolean();
     owner.change(
         () -> {
           release(box, seqId);
@@ -334,10 +324,9 @@ public class OutboundMailboxStore {
         },
         () -> {
           mailboxItems.put(itemKey(ohKey, seqId), serialized);
-          counterWritten.set(writeCounter(ohKey, seqId));
+          writeCounter(ohKey, seqId);
         },
         () -> {
-          counterCommitted(ohKey, counterWritten);
           box.durableSeq = seqId;
           written(ohKey, box);
         },
@@ -879,7 +868,6 @@ public class OutboundMailboxStore {
           cachedBytes -= box.held;
           boxes.put(ohIdHex, empty);
           box.dropped = true;
-          AtomicBoolean counterRemoved = new AtomicBoolean();
           owner.change(
               () -> {
                 boxes.put(ohIdHex, box);
@@ -894,10 +882,9 @@ public class OutboundMailboxStore {
                     .subMap(ohPrefix(ohIdHex), true, ohCeiling(ohIdHex), false)
                     .keySet()
                     .clear();
-                counterRemoved.set(writeCounter(ohIdHex, null));
+                writeCounter(ohIdHex, null);
               },
               () -> {
-                counterCommitted(ohIdHex, counterRemoved);
                 written(ohIdHex, empty);
               },
               0);

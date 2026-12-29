@@ -15,7 +15,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -237,6 +240,38 @@ class OutboundStoreDamagedValueTest {
   }
 
   @Test
+  void aSecondDepositInTheBatchThatReplacedTheCounterFailsIfItsWriteFails() {
+    store = OutboundStore.inMemory();
+    AtomicInteger puts = new AtomicInteger();
+    Map<String, Long> counters =
+        new HashMap<>() {
+          @Override
+          public Long get(Object key) {
+            return null;
+          }
+
+          @Override
+          public Long put(String key, Long value) {
+            if (puts.incrementAndGet() == 3) {
+              throw new IllegalStateException("write error");
+            }
+            return super.put(key, value);
+          }
+        };
+    counters.put(OH_A.toHex(), 1L);
+    OutboundMailboxStore mailbox = new OutboundMailboxStore(store, new TreeMap<>(), counters);
+
+    assertThatThrownBy(
+            () ->
+                store.tx(
+                    () -> {
+                      mailbox.addMessage(OH_A, msg("1"));
+                      mailbox.addMessage(OH_A, msg("2"));
+                    }))
+        .hasMessage("write error");
+  }
+
+  @Test
   void aCounterReadAsNullCountsAsUnreadable() {
     store = OutboundStore.inMemory();
     Map<String, Long> counters =
@@ -299,6 +334,82 @@ class OutboundStoreDamagedValueTest {
     assertThat(handles.get(OH_A)).isSameAs(second);
     assertThat(persisted.get(OH_A.toHex())).isSameAs(second);
     assertThat(handles.unreadableCount()).isZero();
+  }
+
+  @Test
+  void aWriteThatFailsAfterTheRecordWasReplacedFailsItsBatch() {
+    store = OutboundStore.inMemory();
+    AtomicInteger puts = new AtomicInteger();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public HandleRecord put(String key, HandleRecord value) {
+            if (puts.incrementAndGet() == 3) {
+              throw new IllegalStateException("write error");
+            }
+            return super.put(key, value);
+          }
+        };
+    persisted.put(OH_A.toHex(), OutboundHandleStore.UNREADABLE);
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+
+    assertThatThrownBy(
+            () ->
+                store.tx(
+                    () -> {
+                      handles.put(OH_A, handle());
+                      handles.put(OH_A, handle());
+                    }))
+        .hasMessage("write error");
+  }
+
+  /** Both registrations replace the unreadable record, in two commits, and the second is held. */
+  @Test
+  void aRevokeWhileASecondRegistrationIsWrittenIsNotUndone() throws Exception {
+    seed();
+    putRecord(Serializer.BYTE_ARRAY, OH_A, NEWER_FORM);
+    Semaphore commits = new Semaphore(0);
+    AtomicInteger started = new AtomicInteger();
+    store =
+        OutboundStore.fileBacked(
+            path(),
+            commit -> {
+              started.incrementAndGet();
+              commits.acquireUninterruptibly();
+              commit.run();
+            });
+    try {
+      Thread first = Thread.startVirtualThread(() -> store.handles().put(OH_A, handle()));
+      awaitTrue(() -> started.get() == 1);
+      HandleRecord renewed = handle();
+      Thread second = Thread.startVirtualThread(() -> store.handles().put(OH_A, renewed));
+      awaitTrue(() -> store.handles().get(OH_A) == renewed);
+      commits.release();
+      first.join();
+      awaitTrue(() -> started.get() == 2);
+
+      AtomicBoolean revoked = new AtomicBoolean();
+      Thread revoke = Thread.startVirtualThread(() -> revoked.set(store.removeHandle(OH_A)));
+      awaitTrue(() -> store.handles().get(OH_A) == null);
+      commits.release();
+      second.join();
+
+      assertThat(store.handles().get(OH_A)).isNull();
+      commits.release(100);
+      revoke.join();
+      assertThat(revoked).isTrue();
+      assertThat(store.handles().get(OH_A)).isNull();
+    } finally {
+      commits.release(100);
+    }
+  }
+
+  private static void awaitTrue(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + 10_000_000_000L;
+    while (!condition.getAsBoolean()) {
+      assertThat(System.nanoTime()).isLessThan(deadline);
+      Thread.sleep(1);
+    }
   }
 
   @Test
