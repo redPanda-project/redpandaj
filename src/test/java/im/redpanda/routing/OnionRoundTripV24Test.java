@@ -51,6 +51,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -237,22 +238,8 @@ class OnionRoundTripV24Test {
     byte[] key = of.keyAgreement().generateKeyPair().publicKey().bytes();
     for (int hops = 1; hops <= ReturnPath.MAX_HOPS; hops++) {
       List<ReturnPath.Hop> path =
-          java.util.Collections.nCopies(
-              hops, new ReturnPath.Hop(new KademliaId(new byte[20]), key));
+          Collections.nCopies(hops, new ReturnPath.Hop(new KademliaId(new byte[20]), key));
       assertThat(ReverseGarlicV24.wrap(of, path, layer)).hasSize(of.cellSize());
-    }
-    // the room left with the longest path, for the numbers
-    int spare = 0;
-    List<ReturnPath.Hop> longest =
-        java.util.Collections.nCopies(
-            ReturnPath.MAX_HOPS, new ReturnPath.Hop(new KademliaId(new byte[20]), key));
-    try {
-      while (true) {
-        ReverseGarlicV24.wrap(of, longest, Arrays.copyOf(layer, layer.length + spare + 1));
-        spare++;
-      }
-    } catch (IllegalArgumentException full) {
-      System.out.println("BUDGET " + id + " answer=" + payload.length + " spare=" + spare);
     }
   }
 
