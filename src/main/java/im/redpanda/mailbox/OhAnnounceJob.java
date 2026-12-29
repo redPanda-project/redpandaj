@@ -1,8 +1,8 @@
 package im.redpanda.mailbox;
 
 import im.redpanda.core.ServerContext;
-import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
+import im.redpanda.dht.StoredRecord;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
@@ -150,7 +150,15 @@ public class OhAnnounceJob extends Job {
         if (own == null) {
           return; // the periodic run announces it once the identity is loaded
         }
-        KadContent content = OhDht.buildAnnounceContent(ohId, own, System.currentTimeMillis());
+        long now = System.currentTimeMillis();
+        StoredRecord content;
+        if (!serverContext.isProtocol24()) {
+          content = OhDht.buildAnnounceContent(ohId, own, now);
+        } else if (serverContext.getSuiteRegistry() != null) {
+          content = OhDht.buildAnnounceRecord(serverContext.getSuiteRegistry(), ohId, own, now);
+        } else {
+          return;
+        }
         new KademliaInsertJob(serverContext, content).start();
       } finally {
         done();
