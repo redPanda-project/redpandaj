@@ -49,6 +49,12 @@ public class OutboundMailboxStore {
    */
   private final Map<String, Long> seqCountersPersisted;
 
+  /**
+   * Mailboxes whose persisted sequence id cannot be read; it is left in the file. Also read by the
+   * writer thread.
+   */
+  private final Set<String> unreadableCounters = ConcurrentHashMap.newKeySet();
+
   /** One mailbox as it is in memory. Guarded by the store lock. */
   private static final class Box {
     /** The last assigned sequence id. */
@@ -173,15 +179,49 @@ public class OutboundMailboxStore {
         box.complete = false;
       }
     }
-    for (Map.Entry<String, Long> entry : seqCountersPersisted.entrySet()) {
-      Box box = loaded.computeIfAbsent(entry.getKey(), k -> new Box());
-      box.lastSeq = Math.max(box.lastSeq, entry.getValue());
+    unreadableCounters.clear();
+    for (String key : seqCountersPersisted.keySet()) {
+      Long lastSeq;
+      try {
+        lastSeq = seqCountersPersisted.get(key);
+      } catch (Throwable t) {
+        unreadableCounters.add(key);
+        continue;
+      }
+      Box box = loaded.computeIfAbsent(key, k -> new Box());
+      box.lastSeq = Math.max(box.lastSeq, lastSeq);
     }
     loaded.values().forEach(box -> box.durableSeq = box.lastSeq);
     boxes.clear();
     boxes.putAll(loaded);
     cached.clear();
     cachedBytes = 0;
+  }
+
+  /** Reports the sequence ids that cannot be read, once after opening. */
+  void reportUnreadable() {
+    if (!unreadableCounters.isEmpty()) {
+      logger.error("{} sequence counter(s) cannot be read", unreadableCounters.size());
+    }
+  }
+
+  /**
+   * Writes a sequence id, or removes it for {@code null}. MapDB reads the old value first, which
+   * fails for one that cannot be read: that must not fail the whole batch.
+   */
+  private void writeCounter(String ohKey, Long seqId) {
+    try {
+      if (seqId == null) {
+        seqCountersPersisted.remove(ohKey);
+      } else {
+        seqCountersPersisted.put(ohKey, seqId);
+      }
+    } catch (Throwable e) {
+      if (!unreadableCounters.contains(ohKey)) {
+        throw e;
+      }
+      logger.error("Could not replace an unreadable sequence counter", e);
+    }
   }
 
   private static String itemKey(String ohKey, long seqId) {
@@ -266,7 +306,7 @@ public class OutboundMailboxStore {
         },
         () -> {
           mailboxItems.put(itemKey(ohKey, seqId), serialized);
-          seqCountersPersisted.put(ohKey, seqId);
+          writeCounter(ohKey, seqId);
         },
         () -> {
           box.durableSeq = seqId;
@@ -737,7 +777,7 @@ public class OutboundMailboxStore {
                     .subMap(ohPrefix(ohIdHex), true, ohCeiling(ohIdHex), false)
                     .keySet()
                     .clear();
-                seqCountersPersisted.remove(ohIdHex);
+                writeCounter(ohIdHex, null);
               },
               () -> written(ohIdHex, empty),
               0);

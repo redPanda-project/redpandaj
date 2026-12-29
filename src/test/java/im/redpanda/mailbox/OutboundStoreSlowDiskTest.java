@@ -6,15 +6,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.ByteString;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.MailItem;
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -475,81 +470,6 @@ class OutboundStoreSlowDiskTest {
         .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
     assertThat(store.handles().putWithinCap(OH_A, handle(), 10))
         .isEqualTo(OutboundHandleStore.PutOutcome.REFUSED_BUSY);
-  }
-
-  @Test
-  void anUnreadableHandleRecordDoesNotFailItsNeighbours() throws Exception {
-    OhId bad = OhId.fromHex("cc".repeat(OhId.GARLIC_BYTES));
-    String path = dir.resolve("o.mapdb").toString();
-    store = OutboundStore.fileBacked(path);
-    store.handles().put(OH_A, handle());
-    store.close();
-    DB raw = DBMaker.fileDB(path).transactionEnable().make();
-    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY)
-        .createOrOpen()
-        .put(bad.toHex(), "garbage".getBytes(StandardCharsets.UTF_8));
-    raw.commit();
-    raw.close();
-    store = OutboundStore.fileBacked(path, gate);
-    assertThat(store.handles().get(bad).getExpiresAtMs()).isZero();
-    assertThat(store.handles().listActiveOhIds(5)).containsExactly(OH_A);
-
-    gate.close();
-    Future<?> first = pool.submit(() -> store.mailbox().addMessage(OH_A, msg("1")));
-    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
-    var registration = store.txLater(() -> store.handles().putWithinCap(bad, handle(), 10));
-    var neighbour = store.txLater(() -> store.mailbox().addMessage(OH_A, msg("2")));
-    gate.open();
-
-    first.get(GUARD_SECONDS, TimeUnit.SECONDS);
-    registration.durable().get(GUARD_SECONDS, TimeUnit.SECONDS);
-    neighbour.durable().get(GUARD_SECONDS, TimeUnit.SECONDS);
-    assertThat(store.handles().get(bad).getExpiresAtMs()).isEqualTo(Long.MAX_VALUE);
-    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
-  }
-
-  @Test
-  void theCleanupRemovesAnUnreadableHandleRecord() {
-    String path = dir.resolve("o.mapdb").toString();
-    // the store creates the map, which records its serializer
-    OutboundStore.fileBacked(path).close();
-    DB raw = DBMaker.fileDB(path).transactionEnable().make();
-    raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY)
-        .createOrOpen()
-        .put(OH_A.toHex(), "garbage".getBytes(StandardCharsets.UTF_8));
-    raw.commit();
-    raw.close();
-    store = OutboundStore.fileBacked(path);
-
-    assertThat(store.cleanupExpiredHandles(5)).isEqualTo(1);
-    store.close();
-    store = OutboundStore.fileBacked(path);
-    assertThat(store.handles().count()).isZero();
-  }
-
-  @Test
-  void aFailedReadOfTheFileDoesNotMarkAHandle() {
-    store = OutboundStore.inMemory();
-    AtomicBoolean fail = new AtomicBoolean();
-    Map<String, HandleRecord> persisted =
-        new HashMap<>() {
-          @Override
-          public HandleRecord get(Object key) {
-            if (fail.get()) {
-              throw new UncheckedIOException(new IOException("read error"));
-            }
-            return super.get(key);
-          }
-        };
-    persisted.put(OH_A.toHex(), handle());
-    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
-
-    fail.set(true);
-    assertThatThrownBy(handles::reload).isInstanceOf(UncheckedIOException.class);
-    fail.set(false);
-    handles.reload();
-
-    assertThat(handles.get(OH_A).getExpiresAtMs()).isEqualTo(Long.MAX_VALUE);
   }
 
   @Test

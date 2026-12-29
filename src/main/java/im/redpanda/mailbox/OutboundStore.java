@@ -59,11 +59,12 @@ import org.slf4j.LoggerFactory;
  *   <li>The state in memory is the persisted maps plus the changes that are not yet written. It is
  *       loaded on open and again after a failed commit (see {@link OutboundHandleStore#reload()}
  *       and {@link OutboundMailboxStore#reload()}). A throwing transaction takes back its own
- *       changes only. The source each handle is attributed to (T211, {@link
- *       OutboundHandleStore#createdBy}: its creator, or the first source that renews it while
- *       unattributed) is in memory only, empty on open, and after a failed commit keeps only the
- *       handles that still exist. The overflow flags are deliberately transient (they mean
- *       "deposits were rejected since the last fetch").
+ *       changes only. A stored value that cannot be read is never deleted: it counts as not there
+ *       and, for a handle record, its mailbox is kept with it. The source each handle is attributed
+ *       to (T211, {@link OutboundHandleStore#createdBy}: its creator, or the first source that
+ *       renews it while unattributed) is in memory only, empty on open, and after a failed commit
+ *       keeps only the handles that still exist. The overflow flags are deliberately transient
+ *       (they mean "deposits were rejected since the last fetch").
  * </ol>
  *
  * <p><b>Storage format:</b> the database file is {@code data/outbound_v2_<port>.mapdb}; every value
@@ -116,6 +117,12 @@ public final class OutboundStore {
   /** The state in memory could not be rebuilt after a failed commit and must not be used. */
   private boolean stale;
 
+  /** A commit failed and its changes are not yet rolled back in the file. */
+  private boolean rollbackDue;
+
+  /** Run before the file is rolled back; a test fails the rollback here. */
+  volatile Runnable beforeRollback = () -> {};
+
   private final StoreWriter writer;
 
   /** Items are cached up to this many bytes; a test may set less. */
@@ -125,6 +132,8 @@ public final class OutboundStore {
 
   private OutboundStore(String dbPath, Consumer<Runnable> commit, long cacheBytes) {
     DB opened = null;
+    OutboundHandleStore handles = null;
+    OutboundMailboxStore mailbox = null;
     if (dbPath != null) {
       try {
         Path parent = Path.of(dbPath).getParent();
@@ -143,7 +152,10 @@ public final class OutboundStore {
         // map roots inside the open transaction; without this commit the first rollback would
         // discard them and every later access to the map would fail with DBException$GetVoid.
         opened.commit();
-      } catch (Exception e) {
+        handles = new OutboundHandleStore(this, handleMap);
+        mailbox = new OutboundMailboxStore(this, itemMap, seqWatermarkMap);
+      } catch (Throwable e) {
+        // a damaged file also fails with errors
         Log.sentry(e);
         logger.error("Failed to open the outbound store at {}, falling back to memory", dbPath, e);
         closeQuietly(opened);
@@ -157,16 +169,20 @@ public final class OutboundStore {
       handleMap = new ConcurrentHashMap<>();
       itemMap = new ConcurrentSkipListMap<>();
       seqWatermarkMap = new ConcurrentHashMap<>();
+      handles = new OutboundHandleStore(this, handleMap);
+      mailbox = new OutboundMailboxStore(this, itemMap, seqWatermarkMap);
     }
     this.db = opened;
+    this.handleStore = handles;
+    this.mailboxStore = mailbox;
     // in memory the maps are the cache
     this.cacheBytes = opened == null ? 0 : cacheBytes;
     DB database = opened;
     this.writer =
         new StoreWriter(
             lock, database == null ? null : () -> commit.accept(database::commit), this::recover);
-    this.handleStore = new OutboundHandleStore(this, handleMap);
-    this.mailboxStore = new OutboundMailboxStore(this, itemMap, seqWatermarkMap);
+    handleStore.reportUnreadable();
+    mailboxStore.reportUnreadable();
   }
 
   /**
@@ -182,13 +198,11 @@ public final class OutboundStore {
 
         @Override
         public HandleRecord deserialize(DataInput2 in, int available) throws IOException {
-          byte[] json = Serializer.BYTE_ARRAY.deserialize(in, available);
           try {
-            return HandleRecord.fromJsonBytes(json);
-          } catch (IOException | RuntimeException e) {
-            // thrown on, it would fail every put and remove of this key: MapDB reads the old value
-            logger.error("Unreadable handle record", e);
-            return OutboundHandleStore.unreadable();
+            return HandleRecord.fromJsonBytes(Serializer.BYTE_ARRAY.deserialize(in, available));
+          } catch (Throwable e) {
+            // thrown on, it would fail every put of this key: MapDB reads the old value
+            return OutboundHandleStore.UNREADABLE;
           }
         }
       };
@@ -239,7 +253,8 @@ public final class OutboundStore {
    * step of the expiry cleanup). This is the only way to remove a handle: invariant 1 above cannot
    * be violated by a caller, and a crash mid-way leaves either both or neither.
    *
-   * @return {@code false} if nothing was removed because the store is closed
+   * @return {@code false} if nothing was removed because the store is closed or the stored record
+   *     of the handle cannot be read
    */
   public boolean removeHandle(OhId ohId) {
     return removeHandle(ohId.toHex());
@@ -249,7 +264,7 @@ public final class OutboundStore {
   private boolean removeHandle(String key) {
     return tx(
         () -> {
-          if (closed()) {
+          if (closed() || handleStore.keptUnreadable(key)) {
             return false;
           }
           handleStore.remove(key);
@@ -417,7 +432,12 @@ public final class OutboundStore {
 
   /** Whether the store is closing or closed and changes nothing any more. */
   boolean closed() {
-    return read(writer::closing);
+    lock.lock();
+    try {
+      return writer.closing();
+    } finally {
+      lock.unlock();
+    }
   }
 
   /** Whether the running thread holds the store lock. */
@@ -432,22 +452,31 @@ public final class OutboundStore {
   /** After a failed commit: rolls the file back and rebuilds the state in memory from it. */
   private void recover() {
     stale = true;
-    if (db != null && !db.isClosed()) {
-      try {
-        db.rollback();
-      } catch (Throwable t) {
-        Log.sentry(t);
-        logger.error("Rollback of the outbound store failed", t);
-      }
-    }
+    rollbackDue = true;
     refreshIfStale();
   }
 
+  /**
+   * Both steps are tried again until they succeed. Before the rollback the file still holds what
+   * was not committed, so nothing is read from it then. A closing store changes nothing any more
+   * and is left as it is; fetches stay within what was confirmed.
+   */
   private void refreshIfStale() {
-    if (stale) {
+    if (stale && !writer.closing()) {
+      rollback();
       mailboxStore.reload();
       handleStore.reload();
       stale = false;
+    }
+  }
+
+  private void rollback() {
+    if (rollbackDue) {
+      beforeRollback.run();
+      if (db != null && !db.isClosed()) {
+        db.rollback();
+      }
+      rollbackDue = false;
     }
   }
 
@@ -473,6 +502,12 @@ public final class OutboundStore {
     }
     lock.lock();
     try {
+      try {
+        rollback();
+      } catch (Throwable t) {
+        Log.sentry(t);
+        logger.error("Rollback of the outbound store failed", t);
+      }
       closeQuietly(db);
     } finally {
       lock.unlock();
@@ -481,7 +516,12 @@ public final class OutboundStore {
 
   private static void closeQuietly(DB db) {
     if (db != null && !db.isClosed()) {
-      db.close();
+      try {
+        db.close();
+      } catch (Throwable t) {
+        Log.sentry(t);
+        logger.error("Closing the outbound store failed", t);
+      }
     }
   }
 

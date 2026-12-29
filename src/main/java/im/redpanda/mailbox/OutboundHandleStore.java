@@ -9,8 +9,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,6 +44,16 @@ public class OutboundHandleStore {
    * the store lock.
    */
   private final Map<String, HandleRecord> handles = new HashMap<>();
+
+  /**
+   * Keys whose record in the file cannot be read, for example one written by a newer version. Such
+   * a record is never deleted. Until a registration replaces it, the handle is not in {@link
+   * #handles}. Guarded by the store lock.
+   */
+  private final Set<String> unreadableKeys = new HashSet<>();
+
+  /** What the serializer of the handle records returns for bytes it cannot read. */
+  static final HandleRecord UNREADABLE = new HandleRecord(new byte[0], 0L, 0L);
 
   /**
    * T211: the source each handle is attributed to (persisted key → source). {@link #putWithinCap}
@@ -150,29 +163,47 @@ public class OutboundHandleStore {
     reload();
   }
 
-  /**
-   * Stands in for a stored record that cannot be read. It counts as expired: no request passes it,
-   * the cleanup removes it with its mailbox, and a new registration replaces it.
-   */
-  static HandleRecord unreadable() {
-    return new HandleRecord(new byte[0], 0L, 0L);
-  }
-
   /** Registers (or renews — idempotent overwrite) the handle for an oh_id. */
   public void put(OhId ohId, HandleRecord record) {
     String handleKey = ohId.toHex();
     owner.tx(
         () -> {
           if (!owner.closed()) {
-            store(handleKey, record);
+            store(handleKey, record, new AtomicBoolean());
           }
         });
   }
 
-  private void store(String handleKey, HandleRecord record) {
+  /**
+   * @param notStored is set, before the change counts as done, if an unreadable record could not be
+   *     replaced
+   */
+  private void store(String handleKey, HandleRecord record, AtomicBoolean notStored) {
     HandleRecord before = handles.put(handleKey, record);
+    if (!unreadableKeys.contains(handleKey)) {
+      owner.change(
+          () -> restore(handleKey, before), () -> persisted.put(handleKey, record), () -> {}, 0);
+      return;
+    }
+    // MapDB reads the old value first, which may fail: that must not fail the whole batch
     owner.change(
-        () -> restore(handleKey, before), () -> persisted.put(handleKey, record), () -> {}, 0);
+        () -> restore(handleKey, before),
+        () -> {
+          try {
+            persisted.put(handleKey, record);
+          } catch (Throwable t) {
+            logger.error("Could not replace an unreadable handle record", t);
+            notStored.set(true);
+          }
+        },
+        () -> {
+          if (!notStored.get()) {
+            unreadableKeys.remove(handleKey);
+          } else if (handles.remove(handleKey) != null) {
+            forgetCreator(handleKey);
+          }
+        },
+        0);
   }
 
   private void restore(String handleKey, HandleRecord before) {
@@ -202,6 +233,9 @@ public class OutboundHandleStore {
    * <p>While too much waits to be written, or once the store is closing, every call is answered
    * {@link PutOutcome#REFUSED_BUSY}, renewals included.
    *
+   * <p>An oh_id whose stored record cannot be read has no handle: it is created like a new one, and
+   * answered {@link PutOutcome#REFUSED_BUSY} if the record cannot be replaced.
+   *
    * <p>Renewing an existing handle is otherwise never refused, neither by {@code maxHandles} nor by
    * {@code maxPerCreator}. A renewal does not change an existing attribution; a handle that has
    * none (it existed before the store was opened, or {@link #put} stored it) is attributed to
@@ -214,30 +248,33 @@ public class OutboundHandleStore {
   public PutOutcome putWithinCap(
       OhId ohId, HandleRecord record, int maxHandles, Source creator, int maxPerCreator) {
     String handleKey = ohId.toHex();
-    return owner.tx(
-        () -> {
-          if (owner.refusesWrites()) {
-            return PutOutcome.REFUSED_BUSY;
-          }
-          if (handles.containsKey(handleKey)) {
-            store(handleKey, record);
-            if (creator != null && !creatorByKey.containsKey(handleKey)) {
-              attribute(handleKey, creator);
-            }
-            return PutOutcome.RENEWED;
-          }
-          if (handles.size() >= maxHandles) {
-            return PutOutcome.REFUSED_CAP;
-          }
-          if (creator != null && createdBy(creator) >= maxPerCreator) {
-            return PutOutcome.REFUSED_SOURCE_SHARE;
-          }
-          store(handleKey, record);
-          if (creator != null) {
-            attribute(handleKey, creator);
-          }
-          return PutOutcome.CREATED;
-        });
+    AtomicBoolean notStored = new AtomicBoolean();
+    PutOutcome outcome =
+        owner.tx(
+            () -> {
+              if (owner.refusesWrites()) {
+                return PutOutcome.REFUSED_BUSY;
+              }
+              if (handles.containsKey(handleKey)) {
+                store(handleKey, record, notStored);
+                if (creator != null && !creatorByKey.containsKey(handleKey)) {
+                  attribute(handleKey, creator);
+                }
+                return PutOutcome.RENEWED;
+              }
+              if (handles.size() >= maxHandles) {
+                return PutOutcome.REFUSED_CAP;
+              }
+              if (creator != null && createdBy(creator) >= maxPerCreator) {
+                return PutOutcome.REFUSED_SOURCE_SHARE;
+              }
+              store(handleKey, record, notStored);
+              if (creator != null) {
+                attribute(handleKey, creator);
+              }
+              return PutOutcome.CREATED;
+            });
+    return notStored.get() ? PutOutcome.REFUSED_BUSY : outcome;
   }
 
   /**
@@ -259,19 +296,51 @@ public class OutboundHandleStore {
   /**
    * Reads the handles from the file, on open and after a failed commit, and drops the attribution
    * of every handle that is gone. A handle that is back (a removal that was lost) stays without
-   * attribution: the share of its source is then one lower than it could be, never higher.
+   * attribution, so the share of its source is lower than it could be. If the lost changes also
+   * registered the oh_id anew for another source, the handle that is back stays attributed to that
+   * one.
+   *
+   * <p>A record that cannot be read, whatever fails, is left in the file and remembered. Only a
+   * failure to walk the keys is thrown.
    */
   void reload() {
     handles.clear();
-    // a failure to read the file is thrown: the store then tries again
+    unreadableKeys.clear();
     for (String key : persisted.keySet()) {
-      handles.put(key, persisted.get(key));
+      HandleRecord record;
+      try {
+        record = persisted.get(key);
+      } catch (Throwable t) {
+        record = UNREADABLE;
+      }
+      if (record == UNREADABLE) {
+        unreadableKeys.add(key);
+      } else {
+        handles.put(key, record);
+      }
     }
     creatorByKey.keySet().removeIf(key -> !handles.containsKey(key));
     createdBySource.clear();
     for (Source creator : creatorByKey.values()) {
       createdBySource.merge(creator, 1, Integer::sum);
     }
+  }
+
+  /** Reports the records that cannot be read, once after opening. */
+  void reportUnreadable() {
+    if (!unreadableKeys.isEmpty()) {
+      logger.error("{} handle record(s) cannot be read; they are kept", unreadableKeys.size());
+    }
+  }
+
+  /** Records in the file that cannot be read, for tests. */
+  int unreadableCount() {
+    return owner.read(unreadableKeys::size);
+  }
+
+  /** Whether the record of this key in the file cannot be read and so must not be removed. */
+  boolean keptUnreadable(String handleKey) {
+    return owner.read(() -> unreadableKeys.contains(handleKey));
   }
 
   public HandleRecord get(OhId ohId) {

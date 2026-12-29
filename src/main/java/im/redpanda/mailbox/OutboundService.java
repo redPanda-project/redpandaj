@@ -471,7 +471,7 @@ public class OutboundService {
     // T109: one transaction — handle and mailbox are removed together or not at all.
     boolean removed = store.removeHandle(ohId);
 
-    // not removed: the node is shutting down
+    // not removed: the node is shutting down, or the stored record is not yet replaced
     sendRevokeResponse(peer, removed ? Status.OK : Status.RATE_LIMIT);
   }
 

@@ -1,0 +1,313 @@
+package im.redpanda.mailbox;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.google.protobuf.ByteString;
+import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
+import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
+import im.redpanda.outbound.v1.MailItem;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mapdb.DB;
+import org.mapdb.DBMaker;
+import org.mapdb.DataInput2;
+import org.mapdb.DataOutput2;
+import org.mapdb.Serializer;
+import org.mapdb.serializer.SerializerByteArray;
+
+/** Values of the store file that cannot be read. */
+class OutboundStoreDamagedValueTest {
+
+  private static final OhId OH_A = OhId.fromHex("aa".repeat(OhId.GARLIC_BYTES));
+  private static final OhId OH_B = OhId.fromHex("bb".repeat(OhId.GARLIC_BYTES));
+
+  /** A record whose fields a newer version renamed. */
+  private static final byte[] NEWER_FORM =
+      "{\"authKeys\":[\"AAAA\"],\"createdAtMs\":1,\"expiresAtMs\":2}"
+          .getBytes(StandardCharsets.UTF_8);
+
+  /** Writes a length that is longer than what follows, so reading the bytes fails. */
+  private static final Serializer<byte[]> WRONG_LENGTH =
+      new Serializer<>() {
+        @Override
+        public void serialize(DataOutput2 out, byte[] value) throws IOException {
+          out.packInt(1_000_000);
+          out.write(value);
+        }
+
+        @Override
+        public byte[] deserialize(DataInput2 in, int available) throws IOException {
+          return Serializer.BYTE_ARRAY.deserialize(in, available);
+        }
+      };
+
+  /** As {@link #WRONG_LENGTH} for the values of a tree node, which are read all at once. */
+  private static final class WrongLengthInNode extends SerializerByteArray {
+    @Override
+    public void valueArraySerialize(DataOutput2 out, Object values) throws IOException {
+      byte[][] array = (byte[][]) values;
+      out.packInt(array.length);
+      for (byte[] value : array) {
+        out.packInt(1_000_000);
+        out.write(value);
+      }
+    }
+  }
+
+  @TempDir Path dir;
+
+  private final AtomicBoolean failCommit = new AtomicBoolean();
+  private OutboundStore store;
+
+  @AfterEach
+  void closeStore() {
+    if (store != null) {
+      store.close();
+    }
+  }
+
+  @Test
+  void aRecordThatIsNotJsonCountsAsNotThereAndKeepsItsMailbox() {
+    damagedRecordKeepsItsMailbox(Serializer.BYTE_ARRAY, "garbage".getBytes());
+  }
+
+  @Test
+  void aRecordDamagedBelowTheSerializerCountsAsNotThereAndKeepsItsMailbox() {
+    damagedRecordKeepsItsMailbox(WRONG_LENGTH, new byte[3]);
+  }
+
+  private void damagedRecordKeepsItsMailbox(Serializer<byte[]> serializer, byte[] bytes) {
+    seed();
+    putRecord(serializer, OH_A, bytes);
+    open();
+
+    assertNotThere();
+    // the same after a failed commit has had everything read again
+    failOneCommit();
+    assertNotThere();
+
+    assertThat(store.cleanupExpiredHandles(Long.MAX_VALUE - 1)).isZero();
+    assertThat(store.removeHandle(OH_A)).isFalse();
+    store.close();
+    open();
+    assertThat(store.handles().unreadableCount()).isEqualTo(1);
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+
+    // the cap counts what can be read only: B is the one handle
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 1)).isEqualTo(PutOutcome.REFUSED_CAP);
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 2)).isEqualTo(PutOutcome.CREATED);
+    assertThat(store.handles().unreadableCount()).isZero();
+    assertThat(store.handles().count()).isEqualTo(2);
+    store.mailbox().addMessage(OH_A, msg("3"));
+    store.close();
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10))
+        .extracting(MailItem::getSequenceId)
+        .containsExactly(1L, 2L, 3L);
+    assertThat(store.mailbox().fetchMessages(OH_B, 10)).hasSize(1);
+  }
+
+  private void assertNotThere() {
+    assertThat(store.handles().get(OH_A)).isNull();
+    assertThat(store.handles().listActiveOhIds(5)).containsExactly(OH_B);
+    assertThat(store.handles().count()).isEqualTo(1);
+    assertThat(store.handles().unreadableCount()).isEqualTo(1);
+    assertThat(store.handles().get(OH_B)).isNotNull();
+  }
+
+  @Test
+  void aRecordOfANewerFormIsLeftAsItIs() {
+    seed();
+    putRecord(Serializer.BYTE_ARRAY, OH_A, NEWER_FORM);
+    open();
+
+    store.cleanupExpiredHandles(Long.MAX_VALUE - 1);
+    store.removeHandle(OH_A);
+    store.close();
+
+    DB raw = raw();
+    assertThat(
+            raw.hashMap("handlesV2", Serializer.STRING, Serializer.BYTE_ARRAY)
+                .open()
+                .get(OH_A.toHex()))
+        .isEqualTo(NEWER_FORM);
+    assertThat(raw.treeMap("mailboxItemsV2", Serializer.STRING, Serializer.BYTE_ARRAY).open())
+        .hasSize(3);
+    raw.close();
+  }
+
+  @Test
+  void aDamagedSequenceCounterFailsNeitherTheOpenNorADeposit() {
+    // made before the store opens the map, or MapDB would keep its own serializer
+    DB raw = raw();
+    raw.hashMap("seqCountersV1", Serializer.STRING, WRONG_LENGTH)
+        .createOrOpen()
+        .put(OH_A.toHex(), new byte[1]);
+    raw.commit();
+    raw.close();
+    open();
+    store.handles().put(OH_A, handle());
+    store.handles().put(OH_B, handle());
+
+    assertThat(store.mailbox().addMessage(OH_A, msg("1")))
+        .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+    assertThat(store.mailbox().addMessage(OH_B, msg("1")))
+        .isEqualTo(OutboundMailboxStore.AddResult.ADDED);
+    store.close();
+    open();
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1);
+    assertThat(store.removeHandle(OH_A)).isTrue();
+    assertThat(store.handles().count()).isEqualTo(1);
+  }
+
+  @Test
+  void aFileWhoseKeysCannotBeWalkedIsClosedAndLeftAlone() {
+    DB raw = raw();
+    raw.treeMap("mailboxItemsV2", Serializer.STRING, new WrongLengthInNode())
+        .createOrOpen()
+        .put(OH_A.toHex() + ":" + String.format("%019d", 9), new byte[1]);
+    raw.commit();
+    raw.close();
+
+    open();
+
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isZero();
+    // the file is closed again, so it can be opened
+    raw().close();
+  }
+
+  @Test
+  void aFailedRollbackIsTriedAgainBeforeAnythingIsRead() {
+    seed();
+    open();
+    AtomicBoolean failRollback = new AtomicBoolean(true);
+    store.beforeRollback =
+        () -> {
+          if (failRollback.get()) {
+            throw new IllegalStateException("rollback failed");
+          }
+        };
+    failCommit.set(true);
+    assertThatThrownBy(() -> store.mailbox().addMessage(OH_A, msg("lost"))).hasMessage("disk full");
+
+    assertThatThrownBy(() -> store.mailbox().fetchMessages(OH_A, 10)).hasMessage("rollback failed");
+    failRollback.set(false);
+
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void aClosedStoreDoesNotRebuild() {
+    seed();
+    open();
+    store.beforeRollback =
+        () -> {
+          throw new IllegalStateException("rollback failed");
+        };
+    failCommit.set(true);
+    assertThatThrownBy(() -> store.mailbox().addMessage(OH_A, msg("lost"))).hasMessage("disk full");
+    store.close();
+
+    assertThat(store.mailbox().addMessage(OH_A, msg("late")))
+        .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
+    assertThat(store.removeHandle(OH_A)).isFalse();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSizeLessThanOrEqualTo(2);
+    // closing did not commit what had failed
+    open();
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+  }
+
+  /** For a failure of MapDB's own read and put, which a damaged file cannot produce at will. */
+  @Test
+  void aRecordThatCannotBeReplacedRefusesOnlyThatRegistration() {
+    store = OutboundStore.inMemory();
+    Map<String, HandleRecord> persisted =
+        new HashMap<>() {
+          @Override
+          public HandleRecord get(Object key) {
+            if (OH_A.toHex().equals(key)) {
+              throw new UncheckedIOException(new IOException("read error"));
+            }
+            return super.get(key);
+          }
+
+          @Override
+          public HandleRecord put(String key, HandleRecord value) {
+            if (OH_A.toHex().equals(key) && containsKey(key)) {
+              get(key);
+            }
+            return super.put(key, value);
+          }
+        };
+    persisted.put(OH_B.toHex(), handle());
+    persisted.putIfAbsent(OH_A.toHex(), handle());
+    OutboundHandleStore handles = new OutboundHandleStore(store, persisted);
+
+    assertThat(handles.putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.REFUSED_BUSY);
+
+    assertThat(handles.get(OH_A)).isNull();
+    assertThat(handles.unreadableCount()).isEqualTo(1);
+    assertThat(handles.get(OH_B)).isNotNull();
+  }
+
+  private static MailItem msg(String payload) {
+    return MailItem.newBuilder().setPayload(ByteString.copyFromUtf8(payload)).build();
+  }
+
+  private static HandleRecord handle() {
+    return new HandleRecord(new byte[32], 1L, Long.MAX_VALUE);
+  }
+
+  private String path() {
+    return dir.resolve("o.mapdb").toString();
+  }
+
+  private DB raw() {
+    return DBMaker.fileDB(path()).transactionEnable().make();
+  }
+
+  /** Two handles, two entries for the first and one for the second. */
+  private void seed() {
+    open();
+    store.handles().put(OH_A, handle());
+    store.handles().put(OH_B, handle());
+    store.mailbox().addMessage(OH_A, msg("1"));
+    store.mailbox().addMessage(OH_A, msg("2"));
+    store.mailbox().addMessage(OH_B, msg("1"));
+    store.close();
+  }
+
+  private void putRecord(Serializer<byte[]> serializer, OhId id, byte[] bytes) {
+    DB raw = raw();
+    raw.hashMap("handlesV2", Serializer.STRING, serializer).createOrOpen().put(id.toHex(), bytes);
+    raw.commit();
+    raw.close();
+  }
+
+  private void open() {
+    store =
+        OutboundStore.fileBacked(
+            path(),
+            commit -> {
+              if (failCommit.compareAndSet(true, false)) {
+                throw new IllegalStateException("disk full");
+              }
+              commit.run();
+            });
+  }
+
+  private void failOneCommit() {
+    failCommit.set(true);
+    assertThatThrownBy(() -> store.mailbox().addMessage(OH_B, msg("lost"))).hasMessage("disk full");
+  }
+}
