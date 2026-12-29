@@ -16,6 +16,8 @@ import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.Notify;
 import im.redpanda.outbound.v1.RegisterOhRequest;
 import im.redpanda.outbound.v1.RegisterOhResponse;
+import im.redpanda.outbound.v1.RevokeOhRequest;
+import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
@@ -154,21 +156,38 @@ final class LightClientV24 implements AutoCloseable {
 
   /** The response to a fetch after {@code cursor}, as it came over the wire. */
   byte[] fetchBytes(int limit, long cursor) throws IOException, GeneralSecurityException {
+    send(CommandV24.OUTBOUND_FETCH_REQ, fetchRequest(limit, cursor).toByteArray());
+    return next(CommandV24.OUTBOUND_FETCH_RES);
+  }
+
+  /** A signed fetch of this mailbox at its node, not sent. */
+  FetchRequest fetchRequest(int limit, long cursor) {
+    long now = System.currentTimeMillis();
+    byte[] nonce = SecureRandoms.randomBytes(16);
+    return FetchRequest.newBuilder()
+        .setOhId(ohId().toByteString())
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setLimit(limit)
+        .setCursor(cursor)
+        .setAuthSignature(
+            sign("mailbox fetch", now, nonce, 12, out -> out.putInt(limit).putLong(cursor)))
+        .build();
+  }
+
+  Status revoke() throws IOException, GeneralSecurityException {
     long now = System.currentTimeMillis();
     byte[] nonce = SecureRandoms.randomBytes(16);
     send(
-        CommandV24.OUTBOUND_FETCH_REQ,
-        FetchRequest.newBuilder()
+        CommandV24.OUTBOUND_REVOKE_OH_REQ,
+        RevokeOhRequest.newBuilder()
             .setOhId(ohId().toByteString())
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
-            .setLimit(limit)
-            .setCursor(cursor)
-            .setAuthSignature(
-                sign("mailbox fetch", now, nonce, 12, out -> out.putInt(limit).putLong(cursor)))
+            .setAuthSignature(sign("mailbox revoke", now, nonce, 0, out -> {}))
             .build()
             .toByteArray());
-    return next(CommandV24.OUTBOUND_FETCH_RES);
+    return RevokeOhResponse.parseFrom(next(CommandV24.OUTBOUND_REVOKE_OH_RES)).getStatus();
   }
 
   FetchResponse fetch(int limit, long cursor)

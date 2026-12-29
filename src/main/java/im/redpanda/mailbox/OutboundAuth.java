@@ -64,6 +64,9 @@ public final class OutboundAuth {
    */
   static final int MAX_THROTTLED_ERROR_CLASSES = 16;
 
+  /** The clock the timestamps of requests are compared with; a test of fixed requests sets it. */
+  private final LongSupplier wallClockMs = System::currentTimeMillis;
+
   /** Monotonic millisecond clock of the error-line throttle; injectable for tests. */
   private final LongSupplier throttleClockMs;
 
@@ -159,7 +162,7 @@ public final class OutboundAuth {
    */
   AuthResult verify(BooleanSupplier signed, long timestampMs, OhId ohId, byte[] nonce) {
     // 1. Check Timestamp
-    long now = System.currentTimeMillis();
+    long now = wallClockMs.getAsLong();
     if (Math.abs(now - timestampMs) > TIME_WINDOW_MS) {
       logger.warn("OutboundAuth: Invalid timestamp. Client: {}, Server: {}", timestampMs, now);
       return AuthResult.INVALID_TIMESTAMP;

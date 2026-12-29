@@ -17,6 +17,8 @@ app's repository (see [here](#kem-0x0120-dartjson) and [here](#ed25519-verify-bc
 | `policy.json` | Signed crypto policies (§6) under a test testnet root and a test root of profile 1, their effect on a receiver, and accept/reject cases |
 | `policy-root-testnet.json` | The test testnet root and its baseline in the format of the node's root file. **Test keys only** |
 | `onion-v24.json` | Onion packets of protocol 24 under O-C1 and O-C2 as they reach each of three hops, return path blocks, and negative cases. **Test keys only** |
+| `mailbox-auth-v24.json` | The five signed mailbox requests of protocol 24 and requests a node refuses, with the status it answers. **Test keys only** |
+| `dht-record-v24.json` | A DHT record of protocol 24 of each kind, the commands that carry it, and records a receiver does not take. **Test keys only** |
 | `update-v2.json` | Signed update statements (§7) under the test testnet root, and accept/reject cases |
 | `handshake-v24-flows.json` | The further flows of that handshake: retry, `NeedBundle` with early frames, `PolicyOffer`, `Alert`, their must-fail cases and changed frames that are taken (`goesOn`) |
 | `handshake-v24.json` | Transcripts of the protocol-24 handshake and the first traffic frames (L-H1 and L-H2, node and light client, with and without unknown protobuf fields), and 61 must-fail cases |
@@ -1382,9 +1384,50 @@ byte) and at most `cellSize - 75`; it is read as unsigned, or a negative value i
 | `truncated`, `one_byte_more` | `cellSize - 1` or `cellSize + 1` bytes | `malformed` | a packet is exactly one cell |
 | `version_only` | the first byte alone | `malformed` | too short |
 
+### `mailbox-auth-v24.json`
+
+Written and judged by `MailboxAuthVectorsTest` (`src/test/java/im/redpanda/mailbox/`); the Dart
+side checks that it builds the same bytes. Formats: `RegisterOhRequest` in `outbound.proto`.
+Inputs: `seed` 0 is the owner, `seed` 1 another key; `host` 0 is the fingerprint of the node, `host`
+1 of another; `nonce` in the order of `requests`, 16 bytes. Times are Unix milliseconds.
+
+- `now`: the clock of the node; `hostFingerprint`: its full fingerprint.
+- `identity`: `seed`, `publicKey`, `tlv`, `signerId`, `ohId` of the owner.
+- `requests`: one per request, with `context`, `timestampMs`, `nonce`, `fields`, the signed
+  `message`, `authSignature` (a serialized `SignatureBlock`) and `protobuf` (the whole request).
+  Ed25519 is deterministic, so a sender arrives at the same bytes.
+- `negative`: `request`, `protobuf` and `expect`, the name of the `Status`. Each is sent to a node
+  which holds the registration of `requests` (none for a `register` case). Register cases with
+  `BAD_REQUEST` are key sets that are no direct identity, those on the signature block are blocks a
+  receiver refuses.
+
+### `dht-record-v24.json`
+
+Written and judged by `DhtRecordVectorsTest` (`src/test/java/im/redpanda/dht/`); the Dart side
+checks that it builds the same bytes and refuses the same records. Formats: `DhtRecord` in
+`commands.proto`. Kind 1 is a channel, its `secret` the channel secret (`channelSecret`); kind 2 a
+mailbox, its `secret` the oh_id (`ohId`). Index 0 is used, index 1 is another secret.
+
+- `records`: `kind`, `secret`, `day`, `timestampMs`, `location`, `signerSeed`, `signerKey`,
+  `signerId`, `content`, the signed `message` and `record` (a serialized `DhtRecord`). The channel
+  record also has the innermost onion layers `recordStoreCommand` and `recordLookupCommand` (with
+  `returnPath`), and the payload of the answer to a lookup, `foundAnswer` and `notFoundAnswer`.
+- `negative`: `record`, and the `expectedKind`, `secret` and `day` of the record looked for.
+  `expect`: `invalid` is refused by every receiver; `other_record` verifies but is not the record of
+  this secret and day, so a searcher must not take it; `canonical` is taken without its unknown
+  fields; `future` (more than 15 minutes ahead of `now`) and `expired` verify but are too old or new
+  to be stored.
+
+### `mailbox-auth-v24-dart.json`, `dht-record-v24-dart.json`
+
+Place for files of the same format made by the Dart side. There are none yet. If one is here, the
+two tests above judge it like the Java one (not the drift check); it is copied byte for byte from
+the light client and Java does not write it.
+
 ## Regenerating
 
-All files but `kem-0x0120-dart.json`, `ed25519-verify-bc.json` and `onion-v24.json` are written by
+All files but `kem-0x0120-dart.json`, `ed25519-verify-bc.json`, `onion-v24.json`,
+`mailbox-auth-v24.json` and `dht-record-v24.json` are written by
 `CrossLanguageVectorsTest` (`src/test/java/im/redpanda/crypto/provider/bc/`; the content of the two
 identity files comes from `IdentityVectorsTest`, which also verifies them, that of the two policy
 files from `PolicyVectorsTest`, which verifies them through the node's policy service). Normally it
@@ -1406,6 +1449,9 @@ rewrite the file after an intended change and then check it, from the project ro
 JAVA_TOOL_OPTIONS=-Dcrypto.vectors.write=true tool/t 'OnionVectorsV24Test#theCommittedFileMatchesTheGenerator'
 tool/t OnionVectorsV24Test
 ```
+
+The two files of mailbox and DHT records are written the same way, by the method
+`theCommittedFileMatchesTheGenerator` of `MailboxAuthVectorsTest` and `DhtRecordVectorsTest`.
 
 To rewrite the other files after an intended change, from the project root:
 
