@@ -2,6 +2,7 @@ package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
@@ -14,7 +15,10 @@ import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -518,12 +522,77 @@ class OutboundStoreDamagedValueTest {
   }
 
   @Test
-  void aFailureOfTheProcessIsNoDamageOfTheFile() {
-    assertThat(OutboundStore.damaged(new IllegalStateException("bad"))).isTrue();
+  void onlyWhatSpeaksOfTheContentIsDamage() {
+    assertThat(OutboundStore.damaged(new DBException.DataCorruption("x"))).isTrue();
+    assertThat(OutboundStore.damaged(new ArrayIndexOutOfBoundsException())).isTrue();
+    assertThat(
+            OutboundStore.damaged(new DBException.VolumeIOError("x", new java.io.EOFException())))
+        .isTrue();
+    assertThat(OutboundStore.damaged(new DBException.VolumeIOError("disk full"))).isFalse();
+    assertThat(OutboundStore.damaged(new UncheckedIOException(new IOException()))).isFalse();
+    assertThat(OutboundStore.damaged(new DBException.Interrupted(new InterruptedException())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new DBException.VolumeClosedByInterrupt(new IOException())))
+        .isFalse();
+    assertThat(OutboundStore.damaged(new IllegalStateException("bad"))).isFalse();
     assertThat(OutboundStore.damaged(new OutOfMemoryError())).isFalse();
     assertThat(OutboundStore.damaged(new DBException.OutOfMemory(new OutOfMemoryError())))
         .isFalse();
-    assertThat(OutboundStore.damaged(new IllegalStateException(new OutOfMemoryError()))).isFalse();
+    assertThat(OutboundStore.damaged(new AssertionError(new OutOfMemoryError()))).isFalse();
+  }
+
+  @Test
+  void aFileWithoutPermissionIsLeftAloneAndUsableOnceItHasIt() throws Exception {
+    seed();
+    Path file = Path.of(path());
+    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(file);
+    Files.setPosixFilePermissions(file, Set.of());
+    try {
+      assumeFalse(Files.isReadable(file), "permissions do not hold back root");
+
+      open();
+
+      assertRefusesEverything();
+      assertThat(backups()).isEmpty();
+      store.close();
+    } finally {
+      Files.setPosixFilePermissions(file, permissions);
+    }
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void aFileOfANewerFormatIsLeftAloneAndUsableByWhatCanReadIt() throws Exception {
+    seed();
+    byte[] readable = Files.readAllBytes(Path.of(path()));
+    byte[] newer = readable.clone();
+    newer[2]++; // the format version in the file header
+    Files.write(Path.of(path()), newer);
+
+    open();
+
+    assertRefusesEverything();
+    assertThat(backups()).isEmpty();
+    store.close();
+    assertThat(Files.readAllBytes(Path.of(path()))).isEqualTo(newer);
+    // under a new inode: MapDB keeps the lock of a file it failed to open while the process runs
+    Path restored = Files.write(dir.resolve("restored"), readable);
+    Files.move(restored, Path.of(path()), StandardCopyOption.REPLACE_EXISTING);
+    open();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
+  }
+
+  @Test
+  void aTruncatedFileIsRenamed() throws Exception {
+    seed();
+    byte[] whole = Files.readAllBytes(Path.of(path()));
+    Files.write(Path.of(path()), Arrays.copyOf(whole, whole.length / 2));
+
+    open();
+
+    assertThat(backups()).hasSize(1);
+    assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.CREATED);
   }
 
   private void assertRefusesEverything() {
