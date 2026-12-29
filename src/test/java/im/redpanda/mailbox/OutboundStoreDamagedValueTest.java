@@ -116,7 +116,7 @@ class OutboundStoreDamagedValueTest {
     store.close();
     open();
     assertThat(store.handles().unreadableCount()).isEqualTo(1);
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001);
 
     // the cap counts what can be read only: B is the one handle
     assertThat(store.handles().putWithinCap(OH_A, handle(), 1)).isEqualTo(PutOutcome.REFUSED_CAP);
@@ -128,7 +128,7 @@ class OutboundStoreDamagedValueTest {
     open();
     assertThat(store.mailbox().fetchMessages(OH_A, 10))
         .extracting(MailItem::getSequenceId)
-        .containsExactly(1L, 2L, 3L);
+        .containsExactly(1L, 2L, 1002L);
     assertThat(store.mailbox().fetchMessages(OH_B, 10)).hasSize(1);
   }
 
@@ -246,6 +246,12 @@ class OutboundStoreDamagedValueTest {
 
     mailbox.addMessage(OH_A, msg("1"));
     failWrite.set(true);
+    // the next write is due once fewer than half of the reserved numbers are left
+    for (int i = 0; i < OutboundMailboxStore.RESERVED_NUMBERS / 2; i++) {
+      mailbox.deleteUpTo(OH_A, Long.MAX_VALUE);
+      mailbox.addMessage(OH_A, msg("more"));
+    }
+    mailbox.deleteUpTo(OH_A, Long.MAX_VALUE);
 
     assertThatThrownBy(() -> mailbox.addMessage(OH_A, msg("2"))).hasMessage("write error");
   }
@@ -641,7 +647,7 @@ class OutboundStoreDamagedValueTest {
     assertThatThrownBy(() -> store.mailbox().fetchMessages(OH_A, 10)).hasMessage("rollback failed");
     failRollback.set(false);
 
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001);
     assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(2);
   }
 
@@ -663,7 +669,7 @@ class OutboundStoreDamagedValueTest {
     assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSizeLessThanOrEqualTo(2);
     // closing did not commit what had failed
     open();
-    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2);
+    assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001);
   }
 
   /** For a failure of MapDB's own read and put, which a damaged file cannot produce at will. */

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.ByteString;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.MailItem;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +18,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -183,6 +185,149 @@ class OutboundStoreSlowDiskTest {
   }
 
   @Test
+  void anEntryWithinTheReservationIsHandedOutBeforeItIsCommitted() throws Exception {
+    hangingDeposit();
+    for (int i = 0; i < 100; i++) {
+      addWithoutWaiting(OH_B, "early" + i);
+    }
+
+    assertThat(store.mailbox().fetchMessages(OH_B, 500))
+        .extracting(MailItem::getSequenceId)
+        .hasSize(101)
+        .endsWith(101L);
+
+    // the process ends here
+    Path copy = copyOfTheFile();
+    long reserved = storedCounter(copy, OH_B);
+    // an older version goes on above the stored number
+    assertThat(reserved).isGreaterThanOrEqualTo(101);
+    OutboundStore crashed = OutboundStore.fileBacked(copy.toString());
+    try {
+      assertThat(crashed.mailbox().lastAssignedSeq(OH_B)).isEqualTo(reserved);
+      assertThat(crashed.mailbox().fetchMessages(OH_B, 10, 101)).isEmpty();
+      crashed.mailbox().addMessage(OH_B, msg("sent again"));
+      assertThat(crashed.mailbox().fetchMessages(OH_B, 10, 101))
+          .extracting(MailItem::getSequenceId)
+          .containsExactly(reserved + 1);
+    } finally {
+      crashed.close();
+    }
+  }
+
+  @Test
+  void numbersHandedOutAreNotUsedAgainAfterAFailedCommit() throws Exception {
+    hangingDeposit();
+    CompletableFuture<Void> lost = addWithoutWaiting(OH_B, "lost");
+    long handedOut = store.mailbox().fetchMessages(OH_B, 10).get(1).getSequenceId();
+
+    gate.failNext.set(true);
+    gate.open();
+
+    assertThatThrownBy(() -> lost.get(GUARD_SECONDS, TimeUnit.SECONDS))
+        .hasRootCauseMessage("disk full");
+    assertThat(store.mailbox().fetchMessages(OH_B, 10, handedOut)).isEmpty();
+    store.mailbox().addMessage(OH_B, msg("sent again"));
+    assertThat(store.mailbox().fetchMessages(OH_B, 10, handedOut))
+        .singleElement()
+        .satisfies(item -> assertThat(item.getSequenceId()).isGreaterThan(handedOut));
+  }
+
+  @Test
+  void numbersBeyondTheReservationWaitForTheCommit() throws Exception {
+    hangingDeposit();
+    long last = 0;
+    CompletableFuture<Void> durable = null;
+    for (int i = 0; i < 1100; i++) {
+      durable = addWithoutWaiting(OH_B, "n" + i);
+      List<MailItem> visible = store.mailbox().fetchMessages(OH_B, 10, last);
+      if (!visible.isEmpty()) {
+        last = visible.get(visible.size() - 1).getSequenceId();
+        store.mailbox().deleteUpToLater(OH_B, last);
+      }
+    }
+
+    // the one committed item reserved up to here
+    assertThat(last).isEqualTo(1 + OutboundMailboxStore.RESERVED_NUMBERS);
+    assertThat(store.mailbox().lastAssignedSeq(OH_B)).isEqualTo(1101);
+    gate.open();
+    durable.get(GUARD_SECONDS, TimeUnit.SECONDS);
+    assertThat(store.mailbox().fetchMessages(OH_B, 500, last)).hasSize(100);
+  }
+
+  @Test
+  void aCommittedReservationReleasesWhatWasHeldBack() throws Exception {
+    Semaphore commits = new Semaphore(100);
+    store =
+        OutboundStore.fileBacked(
+            dir.resolve("o.mapdb").toString(),
+            commit -> {
+              acquire(commits);
+              commit.run();
+            });
+    store.handles().put(OH_A, handle());
+    commits.drainPermits();
+    // a new mailbox: nothing is reserved, so neither of these is handed out
+    CompletableFuture<Void> first = addWithoutWaiting(OH_A, "1");
+    await(commits::hasQueuedThreads);
+    CompletableFuture<Void> second = addWithoutWaiting(OH_A, "2");
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).isEmpty();
+
+    commits.release();
+    first.get(GUARD_SECONDS, TimeUnit.SECONDS);
+    // the reservation is committed now, the second item is not
+    CompletableFuture<Void> third = addWithoutWaiting(OH_A, "3");
+
+    assertThat(store.mailbox().fetchMessages(OH_A, 10))
+        .extracting(MailItem::getSequenceId)
+        .containsExactly(1L, 2L, 3L);
+    assertThat(second).isNotDone();
+    commits.release(100);
+    third.get(GUARD_SECONDS, TimeUnit.SECONDS);
+    assertThat(second).isDone();
+    assertThat(store.mailbox().fetchMessages(OH_A, 10)).hasSize(3);
+  }
+
+  private CompletableFuture<Void> addWithoutWaiting(OhId id, String payload) {
+    return store.txLater(() -> store.mailbox().addMessage(id, msg(payload))).durable();
+  }
+
+  private static void acquire(Semaphore semaphore) {
+    try {
+      assertThat(semaphore.tryAcquire(GUARD_SECONDS, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /** The file as it is now, as after the end of the process. */
+  private Path copyOfTheFile() throws IOException {
+    Path copy = Files.createDirectory(dir.resolve("copy"));
+    try (Stream<Path> files = Files.list(dir)) {
+      for (Path file : files.filter(Files::isRegularFile).toList()) {
+        Files.copy(file, copy.resolve(file.getFileName()));
+      }
+    }
+    return copy.resolve("o.mapdb");
+  }
+
+  private static long storedCounter(Path file, OhId id) throws IOException {
+    Path read = Files.createDirectory(file.resolveSibling("raw"));
+    try (Stream<Path> files = Files.list(file.getParent())) {
+      for (Path source : files.filter(Files::isRegularFile).toList()) {
+        Files.copy(source, read.resolve(source.getFileName()));
+      }
+    }
+    DB raw = DBMaker.fileDB(read.resolve("o.mapdb").toString()).transactionEnable().make();
+    try {
+      return raw.hashMap("seqCountersV1", Serializer.STRING, Serializer.LONG)
+          .createOrOpen()
+          .get(id.toHex());
+    } finally {
+      raw.close();
+    }
+  }
+
+  @Test
   void ownDeletionsAreGoneBeforeTheyAreCommitted() throws Exception {
     hangingDeposit();
 
@@ -206,7 +351,8 @@ class OutboundStoreSlowDiskTest {
           .hasRootCauseMessage("disk full");
     }
     assertThat(store.mailbox().lastAssignedSeq(OH_A)).isZero();
-    assertThat(store.mailbox().lastAssignedSeq(OH_B)).isEqualTo(1);
+    // the end of the reservation
+    assertThat(store.mailbox().lastAssignedSeq(OH_B)).isEqualTo(1001);
     store.mailbox().addMessage(OH_A, msg("again"));
     assertThat(store.mailbox().fetchMessages(OH_A, 10))
         .extracting(item -> item.getPayload().toStringUtf8())
@@ -398,7 +544,8 @@ class OutboundStoreSlowDiskTest {
     for (int i = 0; i < 2; i++) {
       assertThat(store.mailbox().fetchMessages(ids[i], 500)).isEqualTo(items.get(i));
       assertThat(store.mailbox().usedBytes(ids[i])).isEqualTo(counters.get(2 * i));
-      assertThat(store.mailbox().lastAssignedSeq(ids[i])).isEqualTo(counters.get(2 * i + 1));
+      assertThat(store.mailbox().lastAssignedSeq(ids[i]))
+          .isGreaterThanOrEqualTo(counters.get(2 * i + 1));
       assertThat(items.get(i).stream().mapToInt(MailItem::getSerializedSize).sum())
           .isEqualTo(counters.get(2 * i).intValue());
     }

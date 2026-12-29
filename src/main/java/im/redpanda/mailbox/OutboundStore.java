@@ -52,8 +52,15 @@ import org.slf4j.LoggerFactory;
  * that is worked on is in memory: all handles, per mailbox the next sequence id, the number of
  * items and their bytes, and the items of recently used mailboxes. An operation runs under the
  * store lock and never touches the file there; its changes go to a {@link StoreWriter}, and it
- * counts as done when they are committed, which the caller waits for outside the lock. A fetch
- * hands out durable items only, so a sequence id a client has seen is never used a second time.
+ * counts as done when they are committed, which the caller waits for outside the lock.
+ *
+ * <p><b>Sequence ids</b> are never used twice for different items. The file holds per mailbox a
+ * reservation above the last id used, and after an open or a failed commit the ids go on above it.
+ * An item can be fetched before it is durable if its id is within the committed reservation and no
+ * lower one is held back; otherwise once it, or a reservation it is within, is committed. A deposit
+ * is confirmed to its sender only after the commit, also if the recipient acked it before. A failed
+ * commit can take back an item the recipient already has; the sender gets no confirmation and sends
+ * it again, and the recipient drops that duplicate.
  *
  * <h2>Invariants</h2>
  *
@@ -709,7 +716,7 @@ public final class OutboundStore {
   /**
    * Both steps are tried again until they succeed. Before the rollback the file still holds what
    * was not committed, so nothing is read from it then. A closing store changes nothing any more
-   * and is left as it is; fetches stay within what was confirmed.
+   * and is left as it is; fetches stay within the reserved sequence ids.
    */
   private void refreshIfStale() {
     if (stale && !writer.closing()) {
