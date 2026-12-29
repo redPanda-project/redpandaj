@@ -9,12 +9,14 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
+import im.redpanda.mailbox.OutboundService.DepositResult;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.AckFetchResponse;
 import im.redpanda.outbound.v1.FetchRequest;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
 import im.redpanda.outbound.v1.MailItem;
+import im.redpanda.outbound.v1.Notify;
 import im.redpanda.outbound.v1.RegisterOhRequest;
 import im.redpanda.outbound.v1.RevokeOhRequest;
 import im.redpanda.outbound.v1.RevokeOhResponse;
@@ -31,6 +33,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -152,7 +155,7 @@ class OutboundAnswersSlowDiskTest {
   }
 
   @Test
-  void aDepositIsAnsweredAndAcknowledgedOnlyOnceItIsDurable() throws Exception {
+  void theRecipientHasADepositBeforeItsSenderGetsAnAnswer() throws Exception {
     service.handleSubscribe(peer, subscribe(clientA));
     NodeId sender = NodeId.generateWithSimpleKey();
     store.handles().put(oh(sender), handle(sender));
@@ -167,15 +170,79 @@ class OutboundAnswersSlowDiskTest {
         putMessage(clientA).setReturnPath(ByteString.copyFrom(ackPath.serialize())).build(),
         peer);
     assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
-    assertThat(written()).isEmpty();
+    // the recipient is told and can fetch; no answer and no R-ACK
+    assertThat(commands(answers(1))).containsExactly(Command.OUTBOUND_NOTIFY);
+    service.handleFetch(peer, fetch(clientA));
+    assertThat(FetchResponse.parseFrom(answers(1).get(0).body()).getItemsList()).hasSize(2);
     assertThat(store.mailbox().lastAssignedSeq(oh(sender))).isZero();
     gate.open();
 
-    // notify of the subscriber, answer, and the notify of the R-ACK in the sender's mailbox
-    assertThat(commands(answers(3)))
-        .containsExactlyInAnyOrder(
-            Command.OUTBOUND_NOTIFY, Command.FLASCHENPOST_PUT_RES, Command.OUTBOUND_NOTIFY);
+    // the answer and the notify of the R-ACK, none for the recipient again
+    List<Frame> frames = answers(2);
+    assertThat(commands(frames))
+        .containsExactlyInAnyOrder(Command.FLASCHENPOST_PUT_RES, Command.OUTBOUND_NOTIFY);
+    for (Frame frame : frames) {
+      if (frame.command() == Command.OUTBOUND_NOTIFY) {
+        assertThat(Notify.parseFrom(frame.body()).getOhId()).isEqualTo(oh(sender).toByteString());
+      }
+    }
     assertThat(store.mailbox().fetchMessages(oh(sender), 10)).hasSize(1);
+  }
+
+  @Test
+  void aDepositAckedBeforeItsCommitIsConfirmedOnceThatSucceeds() throws Exception {
+    CompletableFuture<DepositResult> confirmation = ackBeforeTheCommit();
+    assertThat(confirmation).isNotDone();
+    assertThat(written()).isEmpty();
+    gate.open();
+
+    assertThat(confirmation.get(WAIT_SECONDS, TimeUnit.SECONDS)).isEqualTo(DepositResult.DEPOSITED);
+    assertThat(commands(answers(1))).containsExactly(Command.OUTBOUND_ACK_FETCH_RES);
+    assertThat(store.mailbox().fetchMessages(oh(clientA), 10)).isEmpty();
+  }
+
+  @Test
+  void aDepositAckedBeforeItsCommitFailsIsNeitherConfirmedNorBack() throws Exception {
+    CompletableFuture<DepositResult> confirmation = ackBeforeTheCommit();
+    gate.fail.set(true);
+    gate.open();
+
+    assertThatThrownBy(() -> confirmation.get(WAIT_SECONDS, TimeUnit.SECONDS))
+        .hasRootCauseMessage("disk full");
+    await(() -> failedCommands.get() > 0 && service.openAnswerLanes() == 0);
+    // the ack is not answered either
+    assertThat(writtenAtFailure).isZero();
+    // what was committed before is there, the lost deposit is not
+    assertThat(store.mailbox().fetchMessages(oh(clientA), 10))
+        .extracting(item -> item.getPayload().toStringUtf8())
+        .containsExactly("a");
+  }
+
+  /**
+   * A deposit that the recipient fetches and acks while its commit is held up.
+   *
+   * @return what its sender is told
+   */
+  private CompletableFuture<DepositResult> ackBeforeTheCommit() throws Exception {
+    gate.close();
+    CompletableFuture<DepositResult> confirmation = new CompletableFuture<>();
+    service.depositLater(
+        oh(clientA),
+        new byte[] {1},
+        null,
+        (result, failure) -> {
+          if (failure == null) {
+            confirmation.complete(result);
+          } else {
+            confirmation.completeExceptionally(failure);
+          }
+        });
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    List<MailItem> fetched = store.mailbox().fetchMessages(oh(clientA), 10);
+    assertThat(fetched).hasSize(2);
+    service.handleAckFetch(peer, ack(clientA, clientA, fetched.get(1).getSequenceId()));
+    await(() -> store.mailbox().usedBytes(oh(clientA)) == 0);
+    return confirmation;
   }
 
   @Test
@@ -836,11 +903,15 @@ class OutboundAnswersSlowDiskTest {
   }
 
   private static AckFetchRequest ack(NodeId mailbox, NodeId key) {
+    return ack(mailbox, key, 1);
+  }
+
+  private static AckFetchRequest ack(NodeId mailbox, NodeId key, long upTo) {
     long now = System.currentTimeMillis();
     byte[] nonce = nonce();
     return AckFetchRequest.newBuilder()
         .setOhId(oh(mailbox).toByteString())
-        .setAckedSequenceId(1)
+        .setAckedSequenceId(upTo)
         .setTimestampMs(now)
         .setNonce(ByteString.copyFrom(nonce))
         .setSignature(
@@ -849,7 +920,7 @@ class OutboundAnswersSlowDiskTest {
                 Command.OUTBOUND_ACK_FETCH_REQ,
                 mailbox,
                 8 + 8 + nonce.length,
-                b -> b.putLong(1).putLong(now).put(nonce)))
+                b -> b.putLong(upTo).putLong(now).put(nonce)))
         .build();
   }
 

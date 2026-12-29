@@ -257,8 +257,8 @@ class OutboundStoreTest {
       AtomicBoolean failNextPut = new AtomicBoolean(true);
       injectFailure(
           store.mailbox(),
-          OutboundMailboxStore.class.getDeclaredField("seqCountersPersisted"),
-          Map.class,
+          OutboundMailboxStore.class.getDeclaredField("mailboxItems"),
+          NavigableMap.class,
           "put",
           true,
           failNextPut);
@@ -273,10 +273,11 @@ class OutboundStoreTest {
           .extracting(MailItem::getSequenceId)
           .containsExactly(1L);
       assertThat(store.mailbox().usedBytes(OH_A)).isEqualTo(usedBytes);
-      assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1L);
+      assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001L);
       // The rebuilt sequence projection hands out the id the failed deposit had taken.
       store.mailbox().addMessage(OH_A, msg("m2-retry"));
-      assertThat(store.mailbox().fetchMessages(OH_A, 10, 1).get(0).getSequenceId()).isEqualTo(2L);
+      assertThat(store.mailbox().fetchMessages(OH_A, 10, 1).get(0).getSequenceId())
+          .isEqualTo(1002L);
     } finally {
       store.close();
     }
@@ -286,7 +287,7 @@ class OutboundStoreTest {
       assertThat(reopened.mailbox().fetchMessages(OH_A, 10, 0))
           .extracting(item -> item.getPayload().toStringUtf8())
           .containsExactly("m1", "m2-retry");
-      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2L);
+      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2002L);
     } finally {
       reopened.close();
     }
@@ -321,9 +322,10 @@ class OutboundStoreTest {
           .extracting(MailItem::getSequenceId)
           .containsExactly(1L);
       assertThat(store.mailbox().usedBytes(OH_A)).isEqualTo(usedBytes);
-      assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1L);
+      assertThat(store.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001L);
       store.mailbox().addMessage(OH_A, msg("m2-retry"));
-      assertThat(store.mailbox().fetchMessages(OH_A, 10, 1).get(0).getSequenceId()).isEqualTo(2L);
+      assertThat(store.mailbox().fetchMessages(OH_A, 10, 1).get(0).getSequenceId())
+          .isEqualTo(1002L);
     } finally {
       store.close();
     }
@@ -333,7 +335,7 @@ class OutboundStoreTest {
       assertThat(reopened.mailbox().fetchMessages(OH_A, 10, 0))
           .extracting(item -> item.getPayload().toStringUtf8())
           .containsExactly("m1", "m2-retry");
-      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2L);
+      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2002L);
     } finally {
       reopened.close();
     }
@@ -474,16 +476,16 @@ class OutboundStoreTest {
     OutboundStore reopened = OutboundStore.fileBacked(path);
     try {
       assertThat(reopened.mailbox().usedBytes(OH_A)).isEqualTo(usedBytes);
-      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(2L);
+      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1001L);
       reopened.mailbox().addMessage(OH_A, msg("m3"));
       assertThat(reopened.mailbox().fetchMessages(OH_A, 10, 2).get(0).getSequenceId())
-          .isEqualTo(3L);
+          .isEqualTo(1002L);
       assertThat(reopened.mailbox().usedBytes(OH_A)).isGreaterThan(usedBytes);
 
       // Acking frees the byte projection again
-      reopened.mailbox().deleteUpTo(OH_A, 3);
+      reopened.mailbox().deleteUpTo(OH_A, 1002);
       assertThat(reopened.mailbox().usedBytes(OH_A)).isZero();
-      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(3L);
+      assertThat(reopened.mailbox().lastAssignedSeq(OH_A)).isEqualTo(1002L);
     } finally {
       reopened.close();
     }

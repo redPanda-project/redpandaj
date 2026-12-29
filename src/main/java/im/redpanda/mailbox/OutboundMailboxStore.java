@@ -47,10 +47,11 @@ public class OutboundMailboxStore {
   private final NavigableMap<String, byte[]> mailboxItems;
 
   /**
-   * Persisted last-assigned sequence id per mailbox: ohId_hex → last assigned sequence id (T40).
-   * Written through on every assignment so the sequence keeps climbing across a node restart even
-   * after all items of a mailbox have been acked and deleted. Without it the counter would restart
-   * at 1 and any light client holding a higher persisted cursor would never see later deposits.
+   * Persisted per mailbox: ohId_hex → a sequence id reserved up to which numbers may have been
+   * assigned (T40), up to {@link #RESERVED_NUMBERS} above the last one used. It keeps the sequence
+   * climbing across a node restart even after all items of a mailbox have been acked and deleted.
+   * Without it the counter would restart at 1 and any light client holding a higher persisted
+   * cursor would never see later deposits.
    */
   private final Map<String, Long> seqCountersPersisted;
 
@@ -65,8 +66,14 @@ public class OutboundMailboxStore {
     /** The last assigned sequence id. */
     long lastSeq;
 
-    /** Up to this sequence id the items are committed. */
-    long durableSeq;
+    /** Up to this sequence id the items are handed out: committed, or within the reservation. */
+    long visibleSeq;
+
+    /** The reservation as it is committed. */
+    long reserved;
+
+    /** The reservation as last handed to the writer. */
+    long planned;
 
     int count;
     long bytes;
@@ -171,6 +178,9 @@ public class OutboundMailboxStore {
 
   private static final String SEQ_FMT = "%019d";
 
+  /** A new reservation is written once fewer than half of these are left. */
+  static final int RESERVED_NUMBERS = 1000;
+
   OutboundMailboxStore(
       OutboundStore owner,
       NavigableMap<String, byte[]> mailboxItems,
@@ -185,9 +195,10 @@ public class OutboundMailboxStore {
    * Reads the counters of all mailboxes from the file, on open and after a failed commit; the items
    * follow when a mailbox is used.
    *
-   * <p>The sequence counter has two inputs: {@code max(persistedLastAssigned, maxSurvivingItemSeq)}
+   * <p>The sequence counter has two inputs: {@code max(persistedReservation, maxSurvivingItemSeq)}
    * (T40). A fully-acked mailbox has no surviving items, so only the persisted value keeps the
-   * sequence from restarting at 1 after a restart.
+   * sequence from restarting at 1 after a restart. Numbering goes on above the whole reservation,
+   * as any number in it may have been handed out.
    *
    * <p>If that value cannot be read, the numbers go on from the current time in milliseconds (or
    * from the highest item, if that is higher): above everything assigned before, and rising from
@@ -223,8 +234,12 @@ public class OutboundMailboxStore {
       }
       Box box = loaded.computeIfAbsent(key, k -> new Box());
       box.lastSeq = Math.max(box.lastSeq, lastSeq);
+      if (!unreadableCounters.contains(key)) {
+        box.reserved = lastSeq;
+        box.planned = lastSeq;
+      }
     }
-    loaded.values().forEach(box -> box.durableSeq = box.lastSeq);
+    loaded.values().forEach(box -> box.visibleSeq = box.lastSeq);
     boxes.forEach((key, box) -> replace(box, loaded.get(key)));
     boxes.clear();
     boxes.putAll(loaded);
@@ -268,8 +283,10 @@ public class OutboundMailboxStore {
    * Writes a sequence id, or removes it for {@code null}. MapDB reads the old value first, which
    * fails for one that cannot be read: that must not fail the whole batch. Once it is replaced, a
    * failure is a real one; if the commit fails, {@link #reload()} finds it unreadable again.
+   *
+   * @return whether it was written
    */
-  private void writeCounter(String ohKey, Long seqId) {
+  private boolean writeCounter(String ohKey, Long seqId) {
     try {
       if (seqId == null) {
         seqCountersPersisted.remove(ohKey);
@@ -277,12 +294,14 @@ public class OutboundMailboxStore {
         seqCountersPersisted.put(ohKey, seqId);
       }
       unreadableCounters.remove(ohKey);
+      return true;
     } catch (Throwable e) {
       if (!unreadableCounters.contains(ohKey)) {
         throw e;
       }
       // every deposit into this mailbox comes here, so without the trace
       logger.error("Could not replace an unreadable sequence counter: {}", e.toString());
+      return false;
     }
   }
 
@@ -343,12 +362,31 @@ public class OutboundMailboxStore {
         });
   }
 
-  /** Stores a new item; the persisted watermark (T40) rides the same commit. */
+  /**
+   * Stores a new item. It is handed out at once if its number is within the committed reservation
+   * and no lower one is held back: a client moves its cursor to the highest number it received. A
+   * new reservation, if one is due, rides the same commit.
+   */
   private void add(String ohKey, long seqId, byte[] serialized) {
     Box before = boxes.get(ohKey);
     Box box = before != null ? before : new Box();
     boxes.put(ohKey, box);
     long lastSeq = box.lastSeq;
+    long visibleSeq = box.visibleSeq;
+    long planned = box.planned;
+    boolean early = visibleSeq == lastSeq && seqId <= box.reserved;
+    // one that cannot be read is tried again with every item
+    long reservation =
+        planned - seqId < RESERVED_NUMBERS / 2 || unreadableCounters.contains(ohKey)
+            ? seqId + RESERVED_NUMBERS
+            : 0;
+    if (early) {
+      box.visibleSeq = seqId;
+    }
+    if (reservation != 0) {
+      box.planned = reservation;
+    }
+    boolean[] replaced = {false};
     box.lastSeq = seqId;
     box.count++;
     box.bytes += serialized.length;
@@ -358,6 +396,8 @@ public class OutboundMailboxStore {
         () -> {
           release(box, seqId);
           box.lastSeq = lastSeq;
+          box.visibleSeq = visibleSeq;
+          box.planned = planned;
           box.count--;
           box.bytes -= serialized.length;
           box.unwritten--;
@@ -368,10 +408,13 @@ public class OutboundMailboxStore {
         },
         () -> {
           mailboxItems.put(itemKey(ohKey, seqId), serialized);
-          writeCounter(ohKey, seqId);
+          replaced[0] = reservation != 0 && writeCounter(ohKey, reservation);
         },
         () -> {
-          box.durableSeq = seqId;
+          box.visibleSeq = Math.max(box.visibleSeq, seqId);
+          if (replaced[0]) {
+            box.reserved = reservation;
+          }
           written(ohKey, box);
         },
         serialized.length);
@@ -653,7 +696,17 @@ public class OutboundMailboxStore {
     return owner.read(
         () -> {
           Box box = boxes.get(ohKey);
-          return box != null && !box.complete && afterSequence < box.durableSeq;
+          return box != null && !box.complete && afterSequence < box.visibleSeq;
+        });
+  }
+
+  /** Whether the newest item of the mailbox is handed out. */
+  boolean newestVisible(OhId ohId) {
+    String ohKey = ohId.toHex();
+    return owner.read(
+        () -> {
+          Box box = boxes.get(ohKey);
+          return box != null && box.visibleSeq == box.lastSeq;
         });
   }
 
@@ -750,7 +803,7 @@ public class OutboundMailboxStore {
     }
   }
 
-  /** The durable items asked for, or {@code null} if the mailbox has to be read first. */
+  /** The visible items asked for, or {@code null} if the mailbox has to be read first. */
   private List<MailItem> readMessages(
       String ohKey,
       int limit,
@@ -758,7 +811,7 @@ public class OutboundMailboxStore {
       int maxBytes,
       BiConsumer<Long, byte[]> unreadable) {
     Box box = boxes.get(ohKey);
-    if (box == null || afterSequence >= box.durableSeq) {
+    if (box == null || afterSequence >= box.visibleSeq) {
       return new ArrayList<>();
     }
     if (!box.complete) {
@@ -767,7 +820,7 @@ public class OutboundMailboxStore {
     List<MailItem> result = new ArrayList<>();
     long read = 0;
     for (Map.Entry<Long, byte[]> entry :
-        box.items.subMap(afterSequence, false, box.durableSeq, true).entrySet()) {
+        box.items.subMap(afterSequence, false, box.visibleSeq, true).entrySet()) {
       if (result.size() >= limit || read > maxBytes) break;
       try {
         result.add(MailItem.parseFrom(entry.getValue()));
@@ -976,9 +1029,10 @@ public class OutboundMailboxStore {
   }
 
   /**
-   * T40: the last sequence id ever assigned for this OH (0 if none). Used by the fetch handler to
-   * detect a stale client cursor that is higher than anything ever stored — a symptom of a
-   * pre-persistence node restart — and heal it by resetting to 0.
+   * T40: no sequence id above this one was ever handed out for this OH (0 if none). It is the last
+   * one assigned, or, after an open or a failed commit, the end of the reservation. Used by the
+   * fetch handler to detect a stale client cursor that is higher than anything ever stored — a
+   * symptom of a pre-persistence node restart — and heal it by resetting to 0.
    */
   public long lastAssignedSeq(OhId ohId) {
     String ohKey = ohId.toHex();

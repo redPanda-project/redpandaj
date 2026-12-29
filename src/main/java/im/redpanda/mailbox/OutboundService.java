@@ -764,8 +764,9 @@ public class OutboundService {
   /**
    * As {@link #depositMessage(OhId, byte[], byte[])} without the wait for the disk, for a thread
    * that serves a connection. {@code then} is given the result, at once for a refusal and for
-   * {@link DepositResult#DEPOSITED} once the item is durable and the subscriber told; if it could
-   * not be written, the failure instead. It is not called for {@link DepositResult#NOT_FOUND}.
+   * {@link DepositResult#DEPOSITED} once the item is durable; if it could not be written, the
+   * failure instead. It is not called for {@link DepositResult#NOT_FOUND}. The subscriber is told
+   * as soon as the item can be fetched, which may be before it is durable.
    *
    * @return the result as decided now
    */
@@ -794,6 +795,7 @@ public class OutboundService {
     // T109), a revoke or expiry cleanup landing between them would commit the removal and let this
     // deposit write an item into a mailbox whose handle is already gone — an orphan that no cleanup
     // path can ever find again, because they all iterate the handles.
+    boolean[] early = {false};
     OutboundStore.Committed<DepositResult> deposit =
         store.txLater(
             () -> {
@@ -802,7 +804,10 @@ public class OutboundService {
                 return DepositResult.NOT_FOUND;
               }
               return switch (mailboxStore.addMessage(ohId, item)) {
-                case ADDED -> DepositResult.DEPOSITED;
+                case ADDED -> {
+                  early[0] = mailboxStore.newestVisible(ohId);
+                  yield DepositResult.DEPOSITED;
+                }
                 case REJECTED_ITEM_TOO_LARGE -> DepositResult.BAD_REQUEST;
                 case REJECTED_MAILBOX_FULL, REJECTED_BYTE_QUOTA -> DepositResult.QUOTA_EXCEEDED;
                 case REJECTED_BUSY -> DepositResult.BUSY;
@@ -810,6 +815,11 @@ public class OutboundService {
             });
     DepositResult result = deposit.value();
     if (result == DepositResult.DEPOSITED) {
+      // Connection-Notify (T38): signal the subscribed connection (if any) that new mail arrived.
+      // Only on an actual deposit — a rejected deposit stores nothing.
+      if (early[0]) {
+        notifySubscriber(ohId);
+      }
       store.whenDone(
           deposit.durable(),
           (done, failure) -> {
@@ -817,9 +827,9 @@ public class OutboundService {
               then.accept(null, failure);
               return;
             }
-            // Connection-Notify (T38): signal the subscribed connection (if any) that new mail
-            // arrived. Only on an actual deposit — a rejected deposit stores nothing.
-            notifySubscriber(ohId);
+            if (!early[0]) {
+              notifySubscriber(ohId);
+            }
             then.accept(DepositResult.DEPOSITED, null);
           });
     } else if (result != DepositResult.NOT_FOUND) {

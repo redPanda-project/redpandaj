@@ -412,7 +412,8 @@ public class OutboundMailboxStoreTest {
       reopened.addMessage(ohId, msg("m2"));
       List<MailItem> stored = reopened.fetchMessages(ohId, 10, 0);
       assertThat(stored).hasSize(1);
-      assertThat(stored.get(0).getSequenceId()).isEqualTo(2L);
+      // above the reservation of the first run
+      assertThat(stored.get(0).getSequenceId()).isEqualTo(1002L);
     } finally {
       reopenedStore.close();
     }
