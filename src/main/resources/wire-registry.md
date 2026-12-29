@@ -141,6 +141,7 @@ never assigned.
 | `commands.proto` | message | `KademliaGet` |
 | `commands.proto` | message | `KademliaGetAnswer` |
 | `commands.proto` | message | `KademliaStore` |
+| `commands.proto` | message | `DhtRecord` |
 | `commands.proto` | message | `JobAck` |
 | `commands.proto` | message | `FlaschenpostPut` |
 | `commands.proto` | message | `PandaMessage` |

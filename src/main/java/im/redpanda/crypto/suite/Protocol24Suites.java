@@ -23,4 +23,9 @@ public final class Protocol24Suites {
   public static SignatureSet nodeOperationalSet() {
     return registry().signatureSet(StandardSuites.SIGNATURE_SET_S_H).orElseThrow();
   }
+
+  /** The algorithms of a direct identity (SPEC-crypto-agility §2.3, §3.3). */
+  public static SignatureSet directIdentitySet() {
+    return registry().signatureSet(StandardSuites.SIGNATURE_SET_S_C).orElseThrow();
+  }
 }
