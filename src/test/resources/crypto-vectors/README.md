@@ -3,7 +3,7 @@
 Known-answer files of SPEC-crypto-agility §8.4 (T216). Java generates them through the production
 BouncyCastle adapters; the Dart light client verifies the same files byte for byte. The path
 `src/test/resources/crypto-vectors/` and the file names are fixed: the Dart side reads them from
-here. The exceptions are `kem-0x0120-dart.json` and `ed25519-verify-bc.json`, which come from the
+here. The exceptions are the files ending in `-dart.json` and `ed25519-verify-bc.json`, which come from the
 app's repository (see [here](#kem-0x0120-dartjson) and [here](#ed25519-verify-bcjson)).
 
 | File | Content |
@@ -19,6 +19,7 @@ app's repository (see [here](#kem-0x0120-dartjson) and [here](#ed25519-verify-bc
 | `onion-v24.json` | Onion packets of protocol 24 under O-C1 and O-C2 as they reach each of three hops, return path blocks, and negative cases. **Test keys only** |
 | `mailbox-auth-v24.json` | The five signed mailbox requests of protocol 24 and requests a node refuses, with the status it answers. **Test keys only** |
 | `dht-record-v24.json` | A DHT record of protocol 24 of each kind, the commands that carry it, and records a receiver does not take. **Test keys only** |
+| `mailbox-auth-v24-dart.json`, `dht-record-v24-dart.json` | The same two, made by the Dart light client. **Test keys only** |
 | `update-v2.json` | Signed update statements (§7) under the test testnet root, and accept/reject cases |
 | `handshake-v24-flows.json` | The further flows of that handshake: retry, `NeedBundle` with early frames, `PolicyOffer`, `Alert`, their must-fail cases and changed frames that are taken (`goesOn`) |
 | `handshake-v24.json` | Transcripts of the protocol-24 handshake and the first traffic frames (L-H1 and L-H2, node and light client, with and without unknown protobuf fields), and 61 must-fail cases |
@@ -1430,15 +1431,16 @@ KademliaStore`, or `00` if nothing was found. The `KademliaStore` holds the reco
 
 ### `mailbox-auth-v24-dart.json`, `dht-record-v24-dart.json`
 
-Place for files of the same format made by the Dart side. There are none yet. They hold all fields
-of the Java files (all five requests in the same order, a record of each kind, the commands of the
-channel record); only `negative` may be absent. If one is here, the two tests above judge it like
-the Java one (not the drift check); it is copied byte for byte from the light client and Java does
-not write it.
+Files of the same format made by the Dart side (redpanda-mobile,
+`packages/redpanda_light_client/test/crypto_core/vectors/dart/`), from other inputs and with test
+keys only. They hold all fields of the Java files (all five requests in the same order, a record of
+each kind, the commands of the channel record) but no `negative`. The two tests above judge them
+like the Java ones (not the drift check); they are copied byte for byte from the light client and
+Java does not write them.
 
 ## Regenerating
 
-All files but `kem-0x0120-dart.json`, `ed25519-verify-bc.json`, `onion-v24.json`,
+All files but the ones ending in `-dart.json`, `ed25519-verify-bc.json`, `onion-v24.json`,
 `mailbox-auth-v24.json` and `dht-record-v24.json` are written by
 `CrossLanguageVectorsTest` (`src/test/java/im/redpanda/crypto/provider/bc/`; the content of the two
 identity files comes from `IdentityVectorsTest`, which also verifies them, that of the two policy
