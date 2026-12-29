@@ -8,8 +8,12 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.UnknownFieldSet;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.DirectSigner;
+import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
+import im.redpanda.mailbox.AckPath;
+import im.redpanda.mailbox.OhId;
+import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.proto.DhtRecord;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
@@ -750,5 +754,28 @@ class DhtRecordV24Test {
 
     assertThat(peer.frames).isEmpty();
     assertThat(failed).containsExactly(true);
+  }
+
+  @Test
+  void lookupsForTwoSignersAtOneLocationDoNotMerge() {
+    ServerContext node = ServerContext.buildDefaultServerContext();
+    node.setProtocol24(true);
+    node.setSuiteRegistry(TestRecords.SUITES);
+    KademliaId location = new KademliaId();
+    AckPath path =
+        new ReturnPathV24(
+            TestRecords.SUITES.onion(TestPolicies.O_C1).orElseThrow(),
+            System.currentTimeMillis() / 1000 + 60,
+            OhId.fromBytes(new byte[20]),
+            new byte[16],
+            List.of());
+    byte[] signer = TestRecords.channelRecord().signerId();
+
+    RecordLookupJob.lookup(node, location, signer, path);
+    RecordLookupJob.lookup(node, location, signer, path);
+    assertThat(node.getRecordLookupCoalescer().searchesScheduled()).isEqualTo(1);
+
+    RecordLookupJob.lookup(node, location, TestRecords.channelRecord().signerId(), path);
+    assertThat(node.getRecordLookupCoalescer().searchesScheduled()).isEqualTo(2);
   }
 }

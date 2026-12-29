@@ -20,11 +20,13 @@ import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
+import im.redpanda.crypto.suite.DhtRecordLimits;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.TestSuites;
 import im.redpanda.dht.ChannelDht;
-import im.redpanda.dht.KadContent;
+import im.redpanda.dht.DhtRecordV24;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OhId;
@@ -37,7 +39,9 @@ import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.outbound.v1.RoutingAck;
+import im.redpanda.proto.DhtRecord;
 import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -50,7 +54,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 /** The garlic router on protocol 24. */
@@ -368,7 +371,6 @@ class GarlicRouterV24Test {
     assertThat(OhForwarder.ackPathOf(node, path(O_C1, 2 * DAY, 0).serialize())).isNull();
   }
 
-  @Disabled("a record lookup does not read the records of protocol 24 yet")
   @Test
   void aLookupWithAnUnusablePathTakesNoToken() throws Exception {
     previousLookupLimiter =
@@ -377,23 +379,79 @@ class GarlicRouterV24Test {
     byte[] secret = new byte[32];
     RANDOM.nextBytes(secret);
     long now = System.currentTimeMillis();
-    KadContent record =
-        ChannelDht.buildRecordContent(secret, new byte[ChannelDht.RECORD_SIZE_BYTES], now);
+    DhtRecordV24 record = channelRecord(secret, now);
     assertThat(node.getKadStoreManager().put(record)).isTrue();
-    KademliaId key = ChannelDht.rendezvousKademliaId(secret, now);
 
     for (long ttl : new long[] {-1, 2 * DAY, 3600}) {
       byte[] path = path(O_C1, ttl, 0).serialize();
       byte[] lookup =
-          ByteBuffer.allocate(1 + 20 + path.length)
+          ByteBuffer.allocate(1 + 20 + 32 + path.length)
               .put(FlaschenpostV2.CMD_RECORD_LOOKUP)
-              .put(key.getBytes())
+              .put(record.getId().getBytes())
+              .put(record.signerId())
               .put(path)
               .array();
       GarlicRouter.handle(node, packet(O_C1, self(), body(O_C1, identity, lookup)));
     }
 
     assertThat(payloads(ackOhId)).hasSize(1);
+  }
+
+  @Test
+  void aChannelRecordIsStored() throws Exception {
+    DhtRecordV24 record = channelRecord(TestRecords.secret(), System.currentTimeMillis());
+
+    store(record.toProto());
+
+    assertThat(node.getKadStoreManager().get(record.getId(), record.signerId())).isNotNull();
+  }
+
+  @Test
+  void aStoreTakesAChannelRecordOnly() throws Exception {
+    long now = System.currentTimeMillis();
+    DhtRecordV24 mailboxRecord =
+        DhtRecordV24.create(
+            TestSuites.registry(),
+            DhtRecordV24.KIND_MAILBOX,
+            TestRecords.secret(),
+            new byte[DhtRecordLimits.STANDARD.mailboxRecordBytes()],
+            now);
+    DhtRecordV24 expired =
+        channelRecord(TestRecords.secret(), now - ChannelDht.MAX_RECORD_AGE_MS - 60_000);
+    DhtRecordV24 ahead =
+        channelRecord(TestRecords.secret(), now + ChannelDht.MAX_FUTURE_SKEW_MS + 60_000);
+    DhtRecordV24 forged = channelRecord(TestRecords.secret(), now);
+    byte[] changed = forged.getContent();
+    changed[0] ^= 1;
+    DhtRecord otherContent =
+        forged.toProto().toBuilder().setContent(ByteString.copyFrom(changed)).build();
+
+    for (DhtRecordV24 refused : List.of(mailboxRecord, expired, ahead)) {
+      store(refused.toProto());
+      assertThat(node.getKadStoreManager().get(refused.getId(), refused.signerId())).isNull();
+    }
+    store(otherContent);
+    assertThat(node.getKadStoreManager().get(forged.getId(), forged.signerId())).isNull();
+  }
+
+  private void store(DhtRecord record) throws GeneralSecurityException {
+    byte[] message = KademliaStore.newBuilder().setRecord(record).build().toByteArray();
+    byte[] layer =
+        ByteBuffer.allocate(1 + 4 + message.length)
+            .put(FlaschenpostV2.CMD_RECORD_STORE)
+            .putInt(message.length)
+            .put(message)
+            .array();
+    GarlicRouter.handle(node, packet(O_C1, self(), body(O_C1, identity, layer)));
+  }
+
+  private static DhtRecordV24 channelRecord(byte[] secret, long timestampMs) {
+    return DhtRecordV24.create(
+        TestSuites.registry(),
+        DhtRecordV24.KIND_CHANNEL,
+        secret,
+        new byte[DhtRecordLimits.STANDARD.channelRecordBytes()],
+        timestampMs);
   }
 
   private static OnionSuite suite(SuiteId id) {

@@ -2,6 +2,7 @@ package im.redpanda.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.core.TestNodePolicies;
@@ -20,11 +21,12 @@ import im.redpanda.crypto.policy.PolicyService;
 import im.redpanda.crypto.policy.SuiteState;
 import im.redpanda.crypto.policy.TestPolicies;
 import im.redpanda.crypto.policy.TestRoots;
+import im.redpanda.crypto.suite.DhtRecordLimits;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.TestSuites;
-import im.redpanda.dht.ChannelDht;
-import im.redpanda.dht.KadContent;
+import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.RecordLookupJob;
+import im.redpanda.dht.TestRecords;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OhId;
@@ -37,6 +39,7 @@ import im.redpanda.mailbox.ReturnPathV24;
 import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.outbound.v1.RoutingAck;
+import im.redpanda.proto.KademliaStore;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.lang.reflect.Constructor;
@@ -56,7 +59,6 @@ import java.util.concurrent.locks.Lock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -145,23 +147,28 @@ class OnionRoundTripV24Test {
   }
 
   // the record with its frame does not fit the small cells of the test suite
-  @Disabled("a record lookup does not read the records of protocol 24 yet")
   @ParameterizedTest
   @MethodSource("suitesWithCellsForARecord")
-  void aRecordLookupIsAnswered(SuiteId id) throws Exception {
+  void aRecordStoredThroughAnOnionIsFoundThroughOne(SuiteId id) throws Exception {
     net = new Net(id);
     OhId ackOhId = net.s.registerOh();
-    byte[] secret = new byte[32];
-    RANDOM.nextBytes(secret);
-    long now = System.currentTimeMillis();
-    KadContent record =
-        ChannelDht.buildRecordContent(secret, new byte[ChannelDht.RECORD_SIZE_BYTES], now);
-    assertThat(net.c.context.getKadStoreManager().put(record)).isTrue();
+    DhtRecordV24 record = channelRecord(TestRecords.secret());
 
-    net.lookup(ChannelDht.rendezvousKademliaId(secret, now), ackOhId);
+    net.store(record);
+    net.pump();
+    net.lookup(record.getId(), record.signerId(), ackOhId);
     net.pump();
 
-    assertAnswer(ackOhId, RecordLookupJob.RESPONSE_FOUND);
+    assertThat(net.s.items(ackOhId))
+        .singleElement()
+        .satisfies(
+            item -> {
+              byte[] answer = item.getPayload().toByteArray();
+              assertThat(answer[0]).isEqualTo(RecordLookupJob.RESPONSE_FOUND);
+              assertThat(KademliaStore.parseFrom(ByteString.copyFrom(answer, 1, answer.length - 1)))
+                  .isEqualTo(KademliaStore.newBuilder().setRecord(record.toProto()).build());
+              assertThat(item.getSessionTag().toByteArray()).isEqualTo(net.tag);
+            });
   }
 
   @ParameterizedTest
@@ -172,8 +179,84 @@ class OnionRoundTripV24Test {
     byte[] key = new byte[KademliaId.ID_LENGTH_BYTES];
     RANDOM.nextBytes(key);
 
-    net.lookup(new KademliaId(key), ackOhId);
+    net.lookup(new KademliaId(key), TestRecords.secret(), ackOhId);
 
+    awaitNotFound(ackOhId);
+  }
+
+  @Test
+  void aRecordOfAnotherSignerAtTheLocationIsNotReturned() throws Exception {
+    net = new Net(TestPolicies.O_C1);
+    OhId ackOhId = net.s.registerOh();
+    DhtRecordV24 record = channelRecord(TestRecords.secret());
+    assertThat(net.c.context.getKadStoreManager().put(record)).isTrue();
+
+    net.lookup(record.getId(), TestRecords.secret(), ackOhId);
+
+    awaitNotFound(ackOhId);
+  }
+
+  @Test
+  void aMailboxRecordIsNotReturnedAsAChannelRecord() throws Exception {
+    net = new Net(TestPolicies.O_C1);
+    OhId ackOhId = net.s.registerOh();
+    DhtRecordV24 record =
+        DhtRecordV24.create(
+            TestSuites.registry(),
+            DhtRecordV24.KIND_MAILBOX,
+            TestRecords.secret(),
+            new byte[DhtRecordLimits.STANDARD.mailboxRecordBytes()],
+            System.currentTimeMillis());
+    assertThat(net.c.context.getKadStoreManager().put(record)).isTrue();
+
+    net.lookup(record.getId(), record.signerId(), ackOhId);
+
+    awaitNotFound(ackOhId);
+  }
+
+  /** The longest answer goes back along a return path of every allowed length. */
+  @ParameterizedTest
+  @MethodSource("suitesWithCellsForARecord")
+  void theLongestAnswerFitsEveryReturnPath(SuiteId id) throws Exception {
+    OnionSuite of = suite(id);
+    byte[] content = new byte[DhtRecordLimits.STANDARD.channelRecordBytes()];
+    Arrays.fill(content, (byte) -1);
+    byte[] payload =
+        RecordLookupJob.answer(
+            DhtRecordV24.create(
+                TestSuites.registry(),
+                DhtRecordV24.KIND_CHANNEL,
+                TestRecords.secret(),
+                content,
+                System.currentTimeMillis()));
+    byte[] layer =
+        ReverseGarlic.deliverTaggedLayer(
+            OhId.fromBytes(new byte[KademliaId.ID_LENGTH_BYTES]),
+            new byte[FlaschenpostV2.SESSION_TAG_LEN],
+            payload);
+    byte[] key = of.keyAgreement().generateKeyPair().publicKey().bytes();
+    for (int hops = 1; hops <= ReturnPath.MAX_HOPS; hops++) {
+      List<ReturnPath.Hop> path =
+          java.util.Collections.nCopies(
+              hops, new ReturnPath.Hop(new KademliaId(new byte[20]), key));
+      assertThat(ReverseGarlicV24.wrap(of, path, layer)).hasSize(of.cellSize());
+    }
+    // the room left with the longest path, for the numbers
+    int spare = 0;
+    List<ReturnPath.Hop> longest =
+        java.util.Collections.nCopies(
+            ReturnPath.MAX_HOPS, new ReturnPath.Hop(new KademliaId(new byte[20]), key));
+    try {
+      while (true) {
+        ReverseGarlicV24.wrap(of, longest, Arrays.copyOf(layer, layer.length + spare + 1));
+        spare++;
+      }
+    } catch (IllegalArgumentException full) {
+      System.out.println("BUDGET " + id + " answer=" + payload.length + " spare=" + spare);
+    }
+  }
+
+  private void awaitNotFound(OhId ackOhId) throws Exception {
     // the last node searches after a random delay, and answers from a job thread
     long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
     while (net.s.items(ackOhId).isEmpty() && System.nanoTime() < deadline) {
@@ -181,6 +264,15 @@ class OnionRoundTripV24Test {
       Thread.sleep(20);
     }
     assertAnswer(ackOhId, RecordLookupJob.RESPONSE_NOT_FOUND);
+  }
+
+  private static DhtRecordV24 channelRecord(byte[] secret) {
+    return DhtRecordV24.create(
+        TestSuites.registry(),
+        DhtRecordV24.KIND_CHANNEL,
+        secret,
+        new byte[DhtRecordLimits.STANDARD.channelRecordBytes()],
+        System.currentTimeMillis());
   }
 
   private void assertAnswer(OhId ackOhId, byte status) {
@@ -288,15 +380,28 @@ class OnionRoundTripV24Test {
     }
 
     /** Sends a lookup of {@code key} that is answered into {@code ackOhId}. */
-    void lookup(KademliaId key, OhId ackOhId) throws GeneralSecurityException {
+    void lookup(KademliaId key, byte[] signerId, OhId ackOhId) throws GeneralSecurityException {
       byte[] back = returnPath(ackOhId).serialize();
       byte[] lookup =
-          ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + back.length)
+          ByteBuffer.allocate(1 + KademliaId.ID_LENGTH_BYTES + signerId.length + back.length)
               .put(FlaschenpostV2.CMD_RECORD_LOOKUP)
               .put(key.getBytes())
+              .put(signerId)
               .put(back)
               .array();
       s.send(ReverseGarlicV24.wrap(suite, way.hops(), lookup));
+    }
+
+    /** Sends a store of {@code record} to the last node. */
+    void store(DhtRecordV24 record) throws GeneralSecurityException {
+      byte[] message = KademliaStore.newBuilder().setRecord(record.toProto()).build().toByteArray();
+      byte[] layer =
+          ByteBuffer.allocate(1 + 4 + message.length)
+              .put(FlaschenpostV2.CMD_RECORD_STORE)
+              .putInt(message.length)
+              .put(message)
+              .array();
+      s.send(ReverseGarlicV24.wrap(suite, way.hops(), layer));
     }
 
     byte[] ackedPacket(OhId ohId, OhId ackOhId) {

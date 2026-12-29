@@ -11,9 +11,11 @@ import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.dht.ChannelDht;
+import im.redpanda.dht.DhtRecordV24;
 import im.redpanda.dht.KadContent;
 import im.redpanda.dht.KademliaInsertJob;
 import im.redpanda.dht.RecordLookupJob;
+import im.redpanda.dht.StoredRecord;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.AckPath;
@@ -28,6 +30,7 @@ import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
 
@@ -77,6 +80,8 @@ public final class GarlicRouter {
 
   /** Most hop keys tried on one layer of protocol 24: the current one and eight replaced ones. */
   static final int MAX_HOP_KEYS = 9;
+
+  private static final int SIGNER_ID_LENGTH = 32;
 
   /**
    * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
@@ -458,6 +463,11 @@ public final class GarlicRouter {
       return;
     }
 
+    if (serverContext.isProtocol24()) {
+      storeRecordV24(serverContext, storeMsg, now);
+      return;
+    }
+
     KadContent record =
         new KadContent(
             storeMsg.getTimestamp(),
@@ -466,9 +476,33 @@ public final class GarlicRouter {
             storeMsg.getSignature().toByteArray());
     ChannelDht.RecordValidation validation = ChannelDht.validateRecord(record, now);
     if (validation != ChannelDht.RecordValidation.VALID) {
-      logDroppedRecordStore(validation, record, now);
+      logDroppedRecordStore(
+          validation, record.getContent() == null ? -1 : record.getContent().length, now);
       return;
     }
+    storeAndReplicate(serverContext, record);
+  }
+
+  /** The record of protocol 24 is the {@code record} field; only a channel record is taken. */
+  private static void storeRecordV24(
+      ServerContext serverContext, KademliaStore storeMsg, long now) {
+    ChannelDht.RecordValidation validation =
+        ChannelDht.checkBeforeSignature(storeMsg.getRecord(), now);
+    if (validation != ChannelDht.RecordValidation.VALID) {
+      logDroppedRecordStore(validation, storeMsg.getRecord().getContent().size(), now);
+      return;
+    }
+    SuiteRegistry registry = serverContext.getSuiteRegistry();
+    Optional<DhtRecordV24> record =
+        registry == null ? Optional.empty() : DhtRecordV24.read(registry, storeMsg.getRecord());
+    if (record.isEmpty()) {
+      logDroppedRecordStore(ChannelDht.RecordValidation.BAD_SIGNATURE, 0, now);
+      return;
+    }
+    storeAndReplicate(serverContext, record.get());
+  }
+
+  private static void storeAndReplicate(ServerContext serverContext, StoredRecord record) {
     // Store locally first so the record is immediately resolvable on this node. Only replicate if
     // the local put was accepted — KadStoreManager can still reject on its own timestamp bounds,
     // and replicating a record we ourselves won't keep would be pointless.
@@ -491,11 +525,11 @@ public final class GarlicRouter {
    * senders and stay at DEBUG to avoid a remote-triggerable log flood.
    */
   private static void logDroppedRecordStore(
-      ChannelDht.RecordValidation validation, KadContent droppedRecord, long nowMs) {
+      ChannelDht.RecordValidation validation, int actualSize, long nowMs) {
     switch (validation) {
+      case WRONG_KIND ->
+          log.debug("flaschenpost v2 record store record is not a channel record, dropping");
       case WRONG_SIZE -> {
-        int actualSize =
-            droppedRecord.getContent() == null ? -1 : droppedRecord.getContent().length;
         if (tryAcquireSizeMismatchWarn(nowMs)) {
           log.warn(
               "flaschenpost v2 record store dropped: record size {} != expected {} — client and"
@@ -543,10 +577,11 @@ public final class GarlicRouter {
   }
 
   /**
-   * CMD_RECORD_LOOKUP (T43): {@code [1 cmd][20 kademlia_key][return_path][ignored padding]}. Looks
-   * the channel-rendezvous record up in the DHT on behalf of a DHT-fremd client and returns it via
-   * the return path (reverse garlic into the client's own OH mailbox, see {@link RecordLookupJob}).
-   * The return path is only structurally validated; malformed layers are dropped silently.
+   * CMD_RECORD_LOOKUP (T43): {@code [1 cmd][20 kademlia_key][return_path][ignored padding]}, on
+   * protocol 24 {@code [1 cmd][20 location][32 signer_id][return_path][ignored padding]}. Looks the
+   * channel-rendezvous record up in the DHT on behalf of a DHT-fremd client and returns it via the
+   * return path (reverse garlic into the client's own OH mailbox, see {@link RecordLookupJob}). The
+   * return path is only structurally validated; malformed layers are dropped silently.
    *
    * <p>Rate-limited (T46): each lookup triggers a Kademlia search and a reverse-garlic answer, the
    * same DHT-query amplification the store path guards against, so it is gated on its own bucket
@@ -561,6 +596,15 @@ public final class GarlicRouter {
     ByteBuffer buffer = ByteBuffer.wrap(plaintext);
     buffer.get(); // command byte
     KademliaId searchedKey = KademliaId.fromBuffer(buffer);
+    byte[] signerId = null;
+    if (serverContext.isProtocol24()) {
+      if (buffer.remaining() < SIGNER_ID_LENGTH) {
+        log.debug("flaschenpost v2 record lookup layer too short, dropping");
+        return;
+      }
+      signerId = new byte[SIGNER_ID_LENGTH];
+      buffer.get(signerId);
+    }
     AckPath returnPath = AckPath.parse(serverContext, buffer);
     if (returnPath == null) {
       log.debug("flaschenpost v2 record lookup return path invalid, dropping");
@@ -573,7 +617,7 @@ public final class GarlicRouter {
       log.debug("channel record lookup rate limit hit, dropping");
       return;
     }
-    RecordLookupJob.lookup(serverContext, searchedKey, returnPath);
+    RecordLookupJob.lookup(serverContext, searchedKey, signerId, returnPath);
   }
 
   /**

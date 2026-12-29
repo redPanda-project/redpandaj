@@ -137,6 +137,9 @@ final class LinkTestNodes implements AutoCloseable {
       port = ((InetSocketAddress) server.getLocalAddress()).getPort();
       context.setPort(port);
       context.setProtocol24(protocol24);
+      if (protocol24) {
+        context.setSuiteRegistry(settings.registry);
+      }
       handler =
           new ConnectionHandler(context, false, settings.limiter) {
             @Override
