@@ -25,7 +25,7 @@ import org.apache.logging.log4j.Logger;
  *
  * <p>The key of a record contains the UTC date and hosts announce only about every half hour, so
  * for {@link #YESTERDAY_LOOKUP_MS} after midnight a search for today's record that gave nothing is
- * followed by one for yesterday's. That takes at most about 13 s in all, within {@link
+ * followed by one for yesterday's. That normally takes at most about 13 s in all, within {@link
  * OhResolveCoalescer#MAX_IN_FLIGHT_MS}.
  */
 public class OhResolveJob extends KademliaSearchJob {

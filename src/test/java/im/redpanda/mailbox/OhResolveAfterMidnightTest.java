@@ -17,7 +17,9 @@ import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
 import im.redpanda.transport.Peer;
 import java.time.Duration;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +45,11 @@ class OhResolveAfterMidnightTest {
     final ServerContext node = ServerContext.buildDefaultServerContext();
     final List<StoredRecord> records = new CopyOnWriteArrayList<>();
     final List<KademliaId> asked = new CopyOnWriteArrayList<>();
+
+    /** In the order of the first request: one search may ask for its key more than once. */
+    Set<KademliaId> askedKeys() {
+      return new LinkedHashSet<>(asked);
+    }
 
     /** Answers every search with every record, as a node of protocol 23 could. */
     boolean answersAnything = false;
@@ -133,7 +140,7 @@ class OhResolveAfterMidnightTest {
     net.records.add(announcement(net, oldHost, MIDNIGHT - 10 * MINUTE));
 
     assertThat(net.resolve(ohId, MIDNIGHT + 5 * MINUTE)).isEqualTo(oldHost);
-    assertThat(net.asked)
+    assertThat(net.askedKeys())
         .containsExactly(net.key(ohId, MIDNIGHT), net.key(ohId, MIDNIGHT - MINUTE));
   }
 
@@ -146,7 +153,7 @@ class OhResolveAfterMidnightTest {
         .isTrue();
 
     assertThat(net.resolve(ohId, MIDNIGHT + 5 * MINUTE)).isEqualTo(oldHost);
-    assertThat(net.asked).containsExactly(net.key(ohId, MIDNIGHT));
+    assertThat(net.askedKeys()).containsExactly(net.key(ohId, MIDNIGHT));
   }
 
   @ParameterizedTest
@@ -159,7 +166,7 @@ class OhResolveAfterMidnightTest {
     net.records.add(announcement(net, newHost, MIDNIGHT + MINUTE));
 
     assertThat(net.resolve(ohId, MIDNIGHT + 5 * MINUTE)).isEqualTo(newHost);
-    assertThat(net.asked).containsExactly(net.key(ohId, MIDNIGHT));
+    assertThat(net.askedKeys()).containsExactly(net.key(ohId, MIDNIGHT));
   }
 
   @ParameterizedTest
@@ -171,7 +178,7 @@ class OhResolveAfterMidnightTest {
     net.records.add(yesterdays);
 
     assertThat(net.resolve(ohId, MIDNIGHT + OhResolveJob.YESTERDAY_LOOKUP_MS)).isNull();
-    assertThat(net.asked).containsExactly(net.key(ohId, MIDNIGHT));
+    assertThat(net.askedKeys()).containsExactly(net.key(ohId, MIDNIGHT));
   }
 
   /** Protocol 24 takes an answer of the searched pair only, so none is this old there. */
