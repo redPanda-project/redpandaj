@@ -52,7 +52,8 @@ public final class OhResolveCoalescer {
 
   /**
    * A lookup older than this is treated as lost (a lookup ends after at most ~1.5 s jitter + the 5
-   * s search timeout); the next caller starts a fresh one.
+   * s search timeout, shortly after midnight UTC twice that timeout); the next caller starts a
+   * fresh one.
    */
   static final long MAX_IN_FLIGHT_MS = 20_000;
 
