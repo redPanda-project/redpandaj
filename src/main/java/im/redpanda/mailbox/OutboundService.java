@@ -719,6 +719,10 @@ public class OutboundService {
       then.accept(DepositResult.BAD_REQUEST, null);
       return DepositResult.BAD_REQUEST;
     }
+    if (store.unusable()) {
+      // answered as busy
+      return DepositResult.QUOTA_EXCEEDED;
+    }
     long now = System.currentTimeMillis();
     MailItem item =
         MailItem.newBuilder()
