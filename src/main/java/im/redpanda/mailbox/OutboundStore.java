@@ -3,7 +3,9 @@ package im.redpanda.mailbox;
 import im.redpanda.core.ServerContext;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.ops.Log;
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -79,11 +81,11 @@ import org.slf4j.LoggerFactory;
  * map name, because keeping the mailbox items of a file whose handles are unreadable would break
  * invariant 1 below.
  *
- * <p><b>A file that cannot be opened or walked</b> is renamed to {@code <name>.damaged-<time>},
- * together with what MapDB keeps beside it, and a new one is started. A file locked by another
- * process and a lack of memory are not damage and rename nothing. If no new file can be made, the
- * old one is put back. Without a file the store runs in memory and refuses every registration and
- * deposit.
+ * <p><b>A file whose content is damaged</b>, so that it cannot be opened or walked, is renamed to
+ * {@code <name>.damaged-<time>}, together with what MapDB keeps beside it, and a new one is
+ * started. A failure that says nothing about the content (permissions, the disk, a newer format, a
+ * lock, memory) renames nothing, see {@link #damaged}. If no new file can be made, the old one is
+ * put back. Without a file the store runs in memory and refuses every registration and deposit.
  *
  * <p><b>In-memory mode</b> ({@link #inMemory()}, tests only) uses plain Java maps. It has the same
  * locking and undo, but no writer thread: changes reach the maps at the end of the transaction.
@@ -215,6 +217,7 @@ public final class OutboundStore {
   private Opened openOrStartAnew(String dbPath) {
     Path backup = null;
     try {
+      reportSetAside(Path.of(dbPath));
       try {
         return openFile(dbPath);
       } catch (Throwable e) {
@@ -252,16 +255,54 @@ public final class OutboundStore {
     }
   }
 
-  /** Whether a failure to open says something about the file and not about this process. */
+  /**
+   * Whether a failure to open says that the content of the file is damaged. Anything else, a
+   * failure not known here included, leaves the file as it is.
+   */
   static boolean damaged(Throwable failure) {
+    boolean content = false;
     for (Throwable t = failure; t != null; t = t.getCause()) {
-      if (t instanceof DBException.FileLocked
-          || t instanceof DBException.OutOfMemory
-          || t instanceof OutOfMemoryError) {
+      if (t instanceof OutOfMemoryError) {
         return false;
       }
+      content |=
+          t instanceof DBException.DataCorruption
+              || t instanceof DBException.GetVoid
+              || t instanceof DBException.SerializationError
+              || t instanceof DBException.WrongFormat
+              // a file that ends too early
+              || t instanceof DBException.VolumeEOF
+              || t instanceof EOFException
+              // what reading nonsense ends in
+              || t instanceof AssertionError
+              || t instanceof IndexOutOfBoundsException
+              || t instanceof NegativeArraySizeException
+              || t instanceof BufferUnderflowException
+              || t instanceof IllegalArgumentException
+              || t instanceof ClassCastException
+              || t instanceof NullPointerException;
     }
-    return true;
+    return content;
+  }
+
+  /** A start without a store file, but with one that was set aside, is worth a look. */
+  private static void reportSetAside(Path file) throws IOException {
+    Path directory = file.toAbsolutePath().getParent();
+    if (Files.exists(file) || !Files.isDirectory(directory)) {
+      return;
+    }
+    String prefix = file.getFileName() + ".damaged-";
+    try (Stream<Path> siblings = Files.list(directory)) {
+      List<Path> setAside =
+          siblings
+              .filter(p -> p.getFileName().toString().startsWith(prefix))
+              .filter(p -> !p.getFileName().toString().contains(".wal"))
+              .sorted()
+              .toList();
+      if (!setAside.isEmpty()) {
+        logger.error("There is no outbound store at {}, but it was set aside: {}", file, setAside);
+      }
+    }
   }
 
   /**
@@ -277,6 +318,7 @@ public final class OutboundStore {
     for (int i = 1; Files.exists(backup); i++) {
       backup = file.resolveSibling(stem + "-" + i);
     }
+    logger.warn("Renaming the outbound store {} to {}", file, backup);
     move(file, backup);
     return backup;
   }
