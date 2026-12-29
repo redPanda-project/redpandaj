@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -21,6 +22,11 @@ import org.apache.logging.log4j.Logger;
  * lookup does not directly correlate with the FlaschenpostPut that triggered it. The local store is
  * checked without delay (a local read leaks nothing). Records are fixed-size (padded), so the
  * answer size is uniform as well.
+ *
+ * <p>The key of a record contains the UTC date and hosts announce only about every half hour, so
+ * for {@link #YESTERDAY_LOOKUP_MS} after midnight a search for today's record that gave nothing is
+ * followed by one for yesterday's. That normally takes at most about 13 s in all, within {@link
+ * OhResolveCoalescer#MAX_IN_FLIGHT_MS}.
  */
 public class OhResolveJob extends KademliaSearchJob {
 
@@ -29,7 +35,16 @@ public class OhResolveJob extends KademliaSearchJob {
   /** Upper bound for the randomized delay before the DHT search is issued. */
   static final long LOOKUP_DELAY_JITTER_MS = Duration.ofMillis(1500).toMillis();
 
+  /**
+   * How long after midnight UTC yesterday's record is searched as well: longer than the longest
+   * period of {@link OhAnnounceJob} plus its stagger.
+   */
+  static final long YESTERDAY_LOOKUP_MS = Duration.ofHours(1).toMillis();
+
+  private static final long DAY_MS = Duration.ofDays(1).toMillis();
+
   private final OhId ohId;
+  private final LongSupplier clock;
   private final Consumer<OhNodeRecord> onResolved;
   private final Runnable onFailed;
   private boolean callbackFired = false;
@@ -39,28 +54,40 @@ public class OhResolveJob extends KademliaSearchJob {
       OhId ohId,
       Consumer<OhNodeRecord> onResolved,
       Runnable onFailed) {
-    this(
-        serverContext,
-        ohId,
-        onResolved,
-        onFailed,
-        announcement(serverContext, ohId, System.currentTimeMillis()));
+    this(serverContext, ohId, System::currentTimeMillis, onResolved, onFailed);
   }
 
   private OhResolveJob(
       ServerContext serverContext,
       OhId ohId,
+      LongSupplier clock,
+      Consumer<OhNodeRecord> onResolved,
+      Runnable onFailed) {
+    this(
+        serverContext,
+        ohId,
+        clock,
+        onResolved,
+        onFailed,
+        announcement(serverContext, ohId, clock.getAsLong()));
+  }
+
+  private OhResolveJob(
+      ServerContext serverContext,
+      OhId ohId,
+      LongSupplier clock,
       Consumer<OhNodeRecord> onResolved,
       Runnable onFailed,
       StoredRecord.Key announcement) {
     super(serverContext, announcement.location(), announcement.signer());
     this.ohId = ohId;
+    this.clock = clock;
     this.onResolved = onResolved;
     this.onFailed = onFailed;
   }
 
   /**
-   * What the announcement of {@code ohId} is stored and searched by now.
+   * What the announcement of {@code ohId} is stored and searched by at {@code now}.
    *
    * @throws IllegalStateException on protocol 24 without a crypto registry
    */
@@ -74,9 +101,12 @@ public class OhResolveJob extends KademliaSearchJob {
     return OhDht.announceKey(serverContext.getSuiteRegistry(), ohId, now);
   }
 
-  /** The announcement of {@code ohId} this node holds itself, or {@code null}. */
-  private static OhNodeRecord held(ServerContext serverContext, OhId ohId, long now) {
-    StoredRecord.Key key = announcement(serverContext, ohId, now);
+  /**
+   * The announcement of {@code ohId} of the day of {@code day} this node holds itself, or {@code
+   * null}.
+   */
+  private static OhNodeRecord held(ServerContext serverContext, OhId ohId, long day, long now) {
+    StoredRecord.Key key = announcement(serverContext, ohId, day);
     if (key.signerId() == null) {
       KadContent local = serverContext.getKadStoreManager().get(key.location());
       return local == null ? null : OhDht.extractValidRecord(List.of(local), ohId, now);
@@ -96,12 +126,24 @@ public class OhResolveJob extends KademliaSearchJob {
       OhId ohId,
       Consumer<OhNodeRecord> onResolved,
       Runnable onFailed) {
-    long now = System.currentTimeMillis();
+    resolve(serverContext, ohId, System::currentTimeMillis, onResolved, onFailed);
+  }
+
+  /**
+   * Like {@link #resolve(ServerContext, OhId, Consumer, Runnable)} by the time of {@code clock}.
+   */
+  static void resolve(
+      ServerContext serverContext,
+      OhId ohId,
+      LongSupplier clock,
+      Consumer<OhNodeRecord> onResolved,
+      Runnable onFailed) {
+    long now = clock.getAsLong();
     if (serverContext.isProtocol24() && serverContext.getSuiteRegistry() == null) {
       onFailed.run();
       return;
     }
-    OhNodeRecord local = held(serverContext, ohId, now);
+    OhNodeRecord local = held(serverContext, ohId, now, now);
     if (local != null) {
       onResolved.accept(local);
       return;
@@ -123,21 +165,48 @@ public class OhResolveJob extends KademliaSearchJob {
       new DelayedSearchJob(
               serverContext,
               ohId,
-              record -> coalescer.complete(ohId, lookup, record, System.currentTimeMillis()),
-              () -> coalescer.complete(ohId, lookup, null, System.currentTimeMillis()))
+              clock,
+              record -> coalescer.complete(ohId, lookup, record, clock.getAsLong()),
+              () -> coalescer.complete(ohId, lookup, null, clock.getAsLong()))
           .start();
     } catch (RuntimeException e) {
       // scheduling failed (e.g. executor shutting down): fail every attached caller now instead of
       // leaving them to the in-flight timeout
       logger.debug("could not schedule OH lookup for {}: {}", ohId, e.getMessage());
-      coalescer.complete(ohId, lookup, null, System.currentTimeMillis());
+      coalescer.complete(ohId, lookup, null, clock.getAsLong());
+    }
+  }
+
+  /**
+   * After the search for today's record gave nothing: yesterday's, held here or searched. Today's
+   * comes first, as it is the newer one.
+   */
+  private static void resolveYesterday(
+      ServerContext serverContext,
+      OhId ohId,
+      long yesterday,
+      LongSupplier clock,
+      Consumer<OhNodeRecord> onResolved,
+      Runnable onFailed) {
+    try {
+      OhNodeRecord local = held(serverContext, ohId, yesterday, clock.getAsLong());
+      if (local != null) {
+        onResolved.accept(local);
+        return;
+      }
+      // the date of the key is yesterday's, the age of an answer is checked by the clock
+      StoredRecord.Key key = announcement(serverContext, ohId, yesterday);
+      new OhResolveJob(serverContext, ohId, clock, onResolved, onFailed, key).start();
+    } catch (RuntimeException e) {
+      logger.debug("could not look up yesterday's record of {}: {}", ohId, e.getMessage());
+      onFailed.run();
     }
   }
 
   @Override
   protected ArrayList<KadContent> success() {
     ArrayList<KadContent> contents = super.success();
-    long now = System.currentTimeMillis();
+    long now = clock.getAsLong();
     OhNodeRecord record =
         serverContext.isProtocol24()
             ? found().map(answer -> OhDht.readRecord(answer, ohId, now)).orElse(null)
@@ -206,17 +275,20 @@ public class OhResolveJob extends KademliaSearchJob {
   static class DelayedSearchJob extends Job {
 
     private final OhId ohId;
+    private final LongSupplier clock;
     private final Consumer<OhNodeRecord> onResolved;
     private final Runnable onFailed;
 
     DelayedSearchJob(
         ServerContext serverContext,
         OhId ohId,
+        LongSupplier clock,
         Consumer<OhNodeRecord> onResolved,
         Runnable onFailed) {
       // delay sampled uniformly from [0, LOOKUP_DELAY_JITTER_MS]
       super(serverContext, SecureRandoms.nextLong(LOOKUP_DELAY_JITTER_MS + 1), false, true);
       this.ohId = ohId;
+      this.clock = clock;
       this.onResolved = onResolved;
       this.onFailed = onFailed;
     }
@@ -229,7 +301,13 @@ public class OhResolveJob extends KademliaSearchJob {
     @Override
     public void work() {
       try {
-        new OhResolveJob(serverContext, ohId, onResolved, onFailed).start();
+        long now = clock.getAsLong();
+        Runnable nothingToday =
+            Math.floorMod(now, DAY_MS) < YESTERDAY_LOOKUP_MS
+                ? () ->
+                    resolveYesterday(serverContext, ohId, now - DAY_MS, clock, onResolved, onFailed)
+                : onFailed;
+        new OhResolveJob(serverContext, ohId, clock, onResolved, nothingToday).start();
         logger.debug("started delayed OH resolve search");
       } catch (RuntimeException e) {
         // the search could not be started: report it instead of leaving the callers waiting (K2)
