@@ -107,6 +107,34 @@ public final class DirectIdentity {
     return of(registry, publicKeys);
   }
 
+  /**
+   * The identity of an encoded key set, see {@link #tlv()}, with the rules of {@link #of}.
+   *
+   * @throws InvalidKeyException if the bytes are not the key set of a direct identity
+   */
+  public static DirectIdentity fromTlv(SuiteRegistry registry, byte[] tlv)
+      throws InvalidKeyException {
+    ByteBuffer in = ByteBuffer.wrap(tlv);
+    List<PublicKey> publicKeys = new ArrayList<>();
+    for (SignatureSet.Member member : signatureSetOf(registry).members()) {
+      if (in.remaining() < KeyTlv.ENTRY_HEADER_LENGTH
+          || !member.algId().equals(AlgId.readFrom(in))) {
+        throw new InvalidKeyException("not the key set of a direct identity");
+      }
+      int length = in.getShort() & 0xFFFF;
+      if (length != member.verifier().publicKeyLength() || length > in.remaining()) {
+        throw new InvalidKeyException("wrong length of a key of " + member.algId());
+      }
+      byte[] key = new byte[length];
+      in.get(key);
+      publicKeys.add(member.verifier().publicKey(key));
+    }
+    if (in.hasRemaining()) {
+      throw new InvalidKeyException("bytes after the key set of a direct identity");
+    }
+    return of(registry, publicKeys);
+  }
+
   private static void requireCount(int actual, int expected) throws InvalidKeyException {
     if (actual != expected) {
       throw new InvalidKeyException("a direct identity has " + expected + " key(s), got " + actual);

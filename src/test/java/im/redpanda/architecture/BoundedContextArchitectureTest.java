@@ -4617,6 +4617,7 @@ class BoundedContextArchitectureTest {
               members(
                   DirectIdentity.class,
                   "fromProto(SuiteRegistry, List)",
+                  "fromTlv(SuiteRegistry, byte[])",
                   "signerId()",
                   "tlv()",
                   "toProto()",

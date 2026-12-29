@@ -117,10 +117,10 @@ class OutboundStoreTest {
     OutboundStore store = OutboundStore.fileBacked(path);
     try {
       store.handles().put(OH_A, handle(now, 60_000));
-      assertThat(store.handles().listActiveOhIds(now - 10_000)).containsExactly(OH_A);
+      assertThat(store.handles().listActiveOhIds(now - 10_000, false)).containsExactly(OH_A);
 
       assertThat(store.cleanupExpiredHandles(now)).isEqualTo(1);
-      assertThat(store.handles().listActiveOhIds(now)).containsExactly(OH_A);
+      assertThat(store.handles().listActiveOhIds(now, false)).containsExactly(OH_A);
     } finally {
       store.close();
     }

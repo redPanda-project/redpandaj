@@ -90,7 +90,7 @@ public final class TestNodeLauncher {
     // Outbound Service V1 Init
     OutboundStore outboundStore = OutboundStore.forContext(serverContext);
     serverContext.setOutboundStore(outboundStore);
-    serverContext.setOutboundService(new OutboundService(outboundStore));
+    serverContext.setOutboundService(new OutboundService(outboundStore, serverContext));
 
     Runtime.getRuntime()
         .addShutdownHook(new Thread(() -> shutdown(serverContext, connectionHandler)));

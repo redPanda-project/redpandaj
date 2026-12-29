@@ -2,11 +2,13 @@ package im.redpanda.transport;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
-import im.redpanda.core.Command;
+import im.redpanda.crypto.identity.DirectSigner;
+import im.redpanda.crypto.proto.CryptoProtoCodec;
+import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.mailbox.OhId;
-import im.redpanda.mailbox.OutboundAuth;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.AckFetchResponse;
 import im.redpanda.outbound.v1.FetchRequest;
@@ -21,6 +23,7 @@ import im.redpanda.transport.v24.CommandV24;
 import im.redpanda.transport.v24.EstablishedV24;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,6 +38,11 @@ final class LightClientV24 implements AutoCloseable {
   final LinkTestNodes.RawClient raw;
   private final EstablishedV24 session;
 
+  /** The keys of the mailbox of protocol 24, the same for the same {@link #mailbox}. */
+  private final DirectSigner owner;
+
+  private final byte[] host;
+
   LightClientV24(LinkTestNodes nodes, LinkTestNodes.Node node, NodeId mailbox)
       throws IOException, GeneralSecurityException {
     this(nodes, node, mailbox, 1);
@@ -44,12 +52,16 @@ final class LightClientV24 implements AutoCloseable {
   LightClientV24(LinkTestNodes nodes, LinkTestNodes.Node node, NodeId mailbox, long epoch)
       throws IOException, GeneralSecurityException {
     this.mailbox = mailbox;
+    owner =
+        DirectSigner.fromSeed(
+            Protocol24Suites.registry(), Sha256Hash.create(mailbox.getVerifyKeyBytes()).getBytes());
+    host = node.speaker.fingerprint().bytes();
     raw = new LinkTestNodes.RawClient(node.port);
     session = nodes.lightClient(raw, List.of(CommandV24.PING.type()), false, epoch);
   }
 
   OhId ohId() {
-    return OhId.fromBytes(mailbox.getKademliaId().getBytes());
+    return OhId.derivedFrom(owner.identity().tlv());
   }
 
   void send(CommandV24 command, byte[] body) throws IOException, GeneralSecurityException {
@@ -107,20 +119,15 @@ final class LightClientV24 implements AutoCloseable {
     long now = System.currentTimeMillis();
     long expires = now + 3_600_000;
     byte[] nonce = SecureRandoms.randomBytes(16);
-    byte[] signature =
-        sign(
-            Command.OUTBOUND_REGISTER_OH_REQ,
-            out -> out.putLong(expires).putLong(now).put(nonce),
-            8 + 8 + nonce.length);
     send(
         CommandV24.OUTBOUND_REGISTER_OH_REQ,
         RegisterOhRequest.newBuilder()
             .setOhId(ohId().toByteString())
-            .setOhAuthPublicKey(ByteString.copyFrom(mailbox.getVerifyKeyBytes()))
+            .addAllAuthKeys(owner.identity().toProto())
             .setRequestedExpiresAt(expires)
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
-            .setSignature(ByteString.copyFrom(signature))
+            .setAuthSignature(sign("mailbox register", now, nonce, 8, out -> out.putLong(expires)))
             .build()
             .toByteArray());
     return RegisterOhResponse.parseFrom(next(CommandV24.OUTBOUND_REGISTER_OH_RES)).getStatus();
@@ -129,15 +136,13 @@ final class LightClientV24 implements AutoCloseable {
   Status subscribe() throws IOException, GeneralSecurityException {
     long now = System.currentTimeMillis();
     byte[] nonce = SecureRandoms.randomBytes(16);
-    byte[] signature =
-        sign(Command.OUTBOUND_SUBSCRIBE_REQ, out -> out.putLong(now).put(nonce), 8 + nonce.length);
     send(
         CommandV24.OUTBOUND_SUBSCRIBE_REQ,
         SubscribeRequest.newBuilder()
             .setOhId(ohId().toByteString())
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
-            .setSignature(ByteString.copyFrom(signature))
+            .setAuthSignature(sign("mailbox subscribe", now, nonce, 0, out -> {}))
             .build()
             .toByteArray());
     return SubscribeResponse.parseFrom(next(CommandV24.OUTBOUND_SUBSCRIBE_RES)).getStatus();
@@ -151,11 +156,6 @@ final class LightClientV24 implements AutoCloseable {
   byte[] fetchBytes(int limit, long cursor) throws IOException, GeneralSecurityException {
     long now = System.currentTimeMillis();
     byte[] nonce = SecureRandoms.randomBytes(16);
-    byte[] signature =
-        sign(
-            Command.OUTBOUND_FETCH_REQ,
-            out -> out.putLong(now).put(nonce).putInt(limit).putLong(cursor),
-            8 + nonce.length + 4 + 8);
     send(
         CommandV24.OUTBOUND_FETCH_REQ,
         FetchRequest.newBuilder()
@@ -164,7 +164,8 @@ final class LightClientV24 implements AutoCloseable {
             .setNonce(ByteString.copyFrom(nonce))
             .setLimit(limit)
             .setCursor(cursor)
-            .setSignature(ByteString.copyFrom(signature))
+            .setAuthSignature(
+                sign("mailbox fetch", now, nonce, 12, out -> out.putInt(limit).putLong(cursor)))
             .build()
             .toByteArray());
     return next(CommandV24.OUTBOUND_FETCH_RES);
@@ -178,11 +179,6 @@ final class LightClientV24 implements AutoCloseable {
   Status ack(long sequence) throws IOException, GeneralSecurityException {
     long now = System.currentTimeMillis();
     byte[] nonce = SecureRandoms.randomBytes(16);
-    byte[] signature =
-        sign(
-            Command.OUTBOUND_ACK_FETCH_REQ,
-            out -> out.putLong(sequence).putLong(now).put(nonce),
-            8 + 8 + nonce.length);
     send(
         CommandV24.OUTBOUND_ACK_FETCH_REQ,
         AckFetchRequest.newBuilder()
@@ -190,18 +186,23 @@ final class LightClientV24 implements AutoCloseable {
             .setAckedSequenceId(sequence)
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
-            .setSignature(ByteString.copyFrom(signature))
+            .setAuthSignature(sign("mailbox ack", now, nonce, 8, out -> out.putLong(sequence)))
             .build()
             .toByteArray());
     return AckFetchResponse.parseFrom(next(CommandV24.OUTBOUND_ACK_FETCH_RES)).getStatus();
   }
 
-  private byte[] sign(byte command, Consumer<ByteBuffer> fields, int length) {
-    ByteBuffer buffer = ByteBuffer.allocate(2 + ohId().length() + length);
-    buffer.put(OutboundAuth.SIGNING_VERSION_ED25519).put(command);
+  private im.redpanda.crypto.proto.SignatureBlock sign(
+      String context, long now, byte[] nonce, int length, Consumer<ByteBuffer> fields) {
+    byte[] tlv = owner.identity().tlv();
+    ByteBuffer buffer =
+        ByteBuffer.allocate(2 + tlv.length + 32 + ohId().length() + 8 + 1 + nonce.length + length);
+    buffer.putShort((short) tlv.length).put(tlv).put(host);
     ohId().writeTo(buffer);
+    buffer.putLong(now).put((byte) nonce.length).put(nonce);
     fields.accept(buffer);
-    return mailbox.sign(buffer.array());
+    return CryptoProtoCodec.toProto(
+        owner.sign(context.getBytes(StandardCharsets.US_ASCII), buffer.array()));
   }
 
   @Override

@@ -134,7 +134,7 @@ class OutboundStoreDamagedValueTest {
 
   private void assertNotThere() {
     assertThat(store.handles().get(OH_A)).isNull();
-    assertThat(store.handles().listActiveOhIds(5)).containsExactly(OH_B);
+    assertThat(store.handles().listActiveOhIds(5, false)).containsExactly(OH_B);
     assertThat(store.handles().count()).isEqualTo(1);
     assertThat(store.handles().unreadableCount()).isEqualTo(1);
     assertThat(store.handles().get(OH_B)).isNotNull();

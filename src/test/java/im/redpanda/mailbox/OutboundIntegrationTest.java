@@ -190,7 +190,7 @@ class OutboundIntegrationTest {
     assertEquals(
         im.redpanda.outbound.v1.Status.BAD_REQUEST,
         im.redpanda.outbound.v1.RegisterOhResponse.parseFrom(payload).getStatus());
-    assertEquals(0, handleStore.listActiveOhIds(now).size());
+    assertEquals(0, handleStore.listActiveOhIds(now, false).size());
   }
 
   // --- Helpers ---

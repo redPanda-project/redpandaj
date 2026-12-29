@@ -70,7 +70,7 @@ class LinksV24CommandsTest {
 
   private Node node(Settings24 settings) {
     Node node = nodes.node(settings);
-    node.context.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    node.context.setOutboundService(new OutboundService(OutboundStore.inMemory(), node.context));
     return node;
   }
 
@@ -804,7 +804,7 @@ class LinksV24CommandsTest {
     OutboundStore store = HeldUpStore.failing(dir.resolve("o.mapdb"), fail, release);
     try {
       Node a = nodes.node(new Settings24());
-      a.context.setOutboundService(new OutboundService(store));
+      a.context.setOutboundService(new OutboundService(store, a.context));
       try (LightClientV24 client = new LightClientV24(nodes, a, NodeId.generateWithSimpleKey())) {
         assertThat(client.register()).isEqualTo(Status.OK);
         fail.set(true);

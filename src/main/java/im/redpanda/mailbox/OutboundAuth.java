@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -147,7 +148,16 @@ public final class OutboundAuth {
       long timestampMs,
       OhId ohId,
       byte[] nonce) {
+    return verify(
+        () -> verifySignature(ohAuthPublicKey, signingBytes, signature), timestampMs, ohId, nonce);
+  }
 
+  /**
+   * The checks around a signature, the same on both protocols.
+   *
+   * @param signed whether the request carries a valid signature; asked only for a fresh one
+   */
+  AuthResult verify(BooleanSupplier signed, long timestampMs, OhId ohId, byte[] nonce) {
     // 1. Check Timestamp
     long now = System.currentTimeMillis();
     if (Math.abs(now - timestampMs) > TIME_WINDOW_MS) {
@@ -164,10 +174,8 @@ public final class OutboundAuth {
       return AuthResult.REPLAY;
     }
 
-    // 3. Verify Signature: 32-byte key -> Ed25519 over [0x02 | signingBytes] (v2). The v1
-    //    brainpool ECDSA fallback (65-byte key, pre-MS03 light clients) was removed with
-    //    protocol-v22 support; any other key length is rejected.
-    if (!verifySignature(ohAuthPublicKey, signingBytes, signature)) {
+    // 3. Verify Signature
+    if (!signed.getAsBoolean()) {
       return AuthResult.INVALID_SIGNATURE;
     }
 
@@ -224,7 +232,7 @@ public final class OutboundAuth {
    * pre-MS03 brainpool ECDSA fallback (65-byte key, unversioned v1 bytes) was removed together with
    * protocol-v22 support (sdd02 phase 2).
    */
-  private boolean verifySignature(byte[] ohAuthPublicKey, byte[] signingBytes, byte[] signature) {
+  boolean verifySignature(byte[] ohAuthPublicKey, byte[] signingBytes, byte[] signature) {
     try {
       if (ohAuthPublicKey.length == verifier.publicKeyLength()) {
         // Ed25519: clients send only the 32-byte verify key as oh_auth_public_key. Decoded before
