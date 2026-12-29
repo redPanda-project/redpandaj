@@ -95,6 +95,27 @@ final class AnswerOrder {
     }
   }
 
+  interface Request<E extends Exception> {
+    void handle() throws E;
+  }
+
+  /**
+   * Handles a request that expects an answer. If that throws, the connection it came on is closed:
+   * without this answer the next one would be taken for it.
+   */
+  static <E extends Exception> void closingIfItThrows(Peer peer, Request<E> request) throws E {
+    SocketChannel connection = peer.getSocketChannel();
+    boolean done = false;
+    try {
+      request.handle();
+      done = true;
+    } finally {
+      if (!done) {
+        peer.disconnectConnection(connection, "command failed");
+      }
+    }
+  }
+
   /** Takes the next place for an answer of {@code command} to the connection of {@code peer}. */
   Answer open(Peer peer, byte command) {
     Key key = new Key(peer, peer.getSocketChannel(), command);

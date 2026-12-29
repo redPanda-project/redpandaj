@@ -250,7 +250,7 @@ class OutboundAnswersSlowDiskTest {
   }
 
   @Test
-  void aForwardThatThrowsHoldsUpNoLaterAnswer() throws Exception {
+  void aForwardThatThrowsClosesTheConnection() {
     Peer broken =
         new Peer("127.0.0.1", 9501) {
           @Override
@@ -264,13 +264,104 @@ class OutboundAnswersSlowDiskTest {
     peer = broken;
 
     assertThatThrownBy(() -> put(NodeId.generateWithSimpleKey())).hasMessage("forwarding fails");
-    MailboxDepositPolicy.handlePut(
-        context,
-        service,
-        putMessage(clientA).setOhId(ByteString.copyFrom(new byte[3])).build(),
-        peer);
 
-    assertThat(putStatus(answers(1).get(0))).isEqualTo(Status.BAD_REQUEST);
+    assertThat(broken.isConnected()).isFalse();
+    assertThat(service.openAnswerLanes()).isZero();
+  }
+
+  @Test
+  void aRequestThatThrowsInItsHandlerClosesItsConnection() throws Exception {
+    store.beforeRollback =
+        () -> {
+          throw new IllegalStateException("rollback failed");
+        };
+    gate.close();
+    put(clientA);
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    gate.fail.set(true);
+    gate.open();
+    await(() -> failedCommands.get() == 1);
+
+    OutboundCommandHandler handler = new OutboundCommandHandler(service);
+    assertClosesItsConnection(
+        connection -> handler.handleRegister(connection, register(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleFetch(connection, fetch(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleRevoke(connection, revoke(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleAckFetch(connection, ack(clientA, clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection -> handler.handleSubscribe(connection, subscribe(clientA).toByteArray()));
+    assertClosesItsConnection(
+        connection ->
+            MailboxDepositPolicy.handlePut(
+                context, service, putMessage(clientA).build(), connection));
+  }
+
+  private interface Command23 {
+    void run(Peer connection) throws Exception;
+  }
+
+  private static void assertClosesItsConnection(Command23 command) {
+    Peer connection = newPeer();
+    assertThatThrownBy(() -> command.run(connection)).hasMessage("rollback failed");
+    assertThat(connection.isConnected()).isFalse();
+  }
+
+  @Test
+  void aFetchStillKnowsItsMailboxAfterItWasLoadedAgain() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      failACommit(() -> store.mailbox().addMessage(oh(clientB), item("lost")));
+      assertThat(store.removeHandle(oh(clientA))).isTrue();
+      store.handles().put(oh(clientA), handle(clientA));
+      store.mailbox().addMessage(oh(clientA), item("new"));
+    } finally {
+      read.countDown();
+    }
+
+    FetchResponse response = FetchResponse.parseFrom(answers(1).get(0).body());
+    assertThat(response.getStatus()).isEqualTo(Status.NOT_FOUND);
+  }
+
+  @Test
+  void aFetchReadsAMailboxWhoseRemovalWasNotWritten() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleFetch(peer, fetch(clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      failACommit(() -> store.removeHandle(oh(clientA)));
+    } finally {
+      read.countDown();
+    }
+
+    FetchResponse response = FetchResponse.parseFrom(answers(1).get(0).body());
+    assertThat(response.getStatus()).isEqualTo(Status.OK);
+    assertThat(response.getItemsCount()).isEqualTo(1);
+  }
+
+  private void failACommit(Runnable operation) {
+    gate.fail.set(true);
+    assertThatThrownBy(operation::run).hasMessage("disk full");
   }
 
   @Test

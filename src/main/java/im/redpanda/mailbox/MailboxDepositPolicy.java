@@ -56,6 +56,19 @@ public final class MailboxDepositPolicy {
       OutboundService outboundService,
       FlaschenpostPut putMsg,
       Peer peer) {
+    if (peer != null && putMsg.getWantResponse() && peer.isLightClient()) {
+      AnswerOrder.closingIfItThrows(
+          peer, () -> apply(serverContext, outboundService, putMsg, peer));
+    } else {
+      apply(serverContext, outboundService, putMsg, peer);
+    }
+  }
+
+  private static void apply(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer) {
     ByteString contentBytes = putMsg.getContent();
 
     // MS01: Direct OH routing via explicit oh_id field.
@@ -159,6 +172,7 @@ public final class MailboxDepositPolicy {
     SocketChannel connection = peer == null ? null : peer.getSocketChannel();
     // whether the answer is left to the deposit itself, which may still wait for the disk
     boolean later = false;
+    boolean returned = false;
     try {
       later =
           outboundService.depositLater(
@@ -179,6 +193,7 @@ public final class MailboxDepositPolicy {
                     if (result != OutboundService.DepositResult.DEPOSITED) {
                       log.debug("FlaschenpostPut deposit not stored: {}", result);
                     }
+                    boolean sent = false;
                     try {
                       if (returnPath != null) {
                         // MS06: this node made the final deposit decision — send the R-ACK
@@ -188,9 +203,10 @@ public final class MailboxDepositPolicy {
                         outboundService.sendFlaschenpostPutResponse(
                             answer, OutboundService.depositResultToStatus(result));
                       }
+                      sent = true;
                     } finally {
                       if (answer != null) {
-                        answer.skip();
+                        end(answer, sent);
                       }
                     }
                   })
@@ -207,11 +223,21 @@ public final class MailboxDepositPolicy {
             returnPath,
             answer);
       }
+      returned = true;
     } finally {
       // whatever threw, the answers behind this one must not wait for it
-      if (!later && answer != null) {
-        answer.skip();
+      if (answer != null && !(later && returned)) {
+        end(answer, returned);
       }
+    }
+  }
+
+  /** Frees the place of an answer; after something was thrown, the connection is closed. */
+  private static void end(AnswerOrder.Answer answer, boolean handled) {
+    if (handled) {
+      answer.skip();
+    } else {
+      answer.fail();
     }
   }
 

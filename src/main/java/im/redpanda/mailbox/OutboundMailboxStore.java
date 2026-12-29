@@ -82,6 +82,12 @@ public class OutboundMailboxStore {
     /** The mailbox was removed with its handle; another one may have its place. */
     boolean dropped;
 
+    /** For the one that took the place of a removed mailbox, while that is not committed. */
+    Box removed;
+
+    /** The same mailbox as loaded again from the file, after a failed commit. */
+    Box rebuilt;
+
     /** Changes not yet committed. While there are any, the file is behind. */
     int unwritten;
 
@@ -219,10 +225,36 @@ public class OutboundMailboxStore {
       box.lastSeq = Math.max(box.lastSeq, lastSeq);
     }
     loaded.values().forEach(box -> box.durableSeq = box.lastSeq);
+    boxes.forEach((key, box) -> replace(box, loaded.get(key)));
     boxes.clear();
     boxes.putAll(loaded);
     cached.clear();
     cachedBytes = 0;
+  }
+
+  /**
+   * Those who wait hold the box of their request: tells them which one it is now. A removal that
+   * was not committed is taken back, so it is the removed one that the file holds again.
+   */
+  private static void replace(Box box, Box loaded) {
+    Box stored = box;
+    while (stored.removed != null) {
+      stored = stored.removed;
+    }
+    stored.dropped = loaded == null;
+    stored.rebuilt = loaded;
+    if (stored != box) {
+      box.dropped = true;
+    }
+  }
+
+  /** Whether the mailbox that was there is gone, also if it was loaded again since. */
+  private static boolean removed(Box meant) {
+    Box box = meant;
+    while (box.rebuilt != null) {
+      box = box.rebuilt;
+    }
+    return box.dropped;
   }
 
   /** Reports the sequence ids that cannot be read, once after opening. */
@@ -694,7 +726,7 @@ public class OutboundMailboxStore {
             return ABANDONED;
           }
           // a mailbox registered anew meanwhile is not the one the cursor belongs to
-          return meant != null && meant.dropped ? REMOVED : fetch.get();
+          return meant != null && removed(meant) ? REMOVED : fetch.get();
         };
     CompletableFuture<List<MailItem>> later = withItemsLater(ohKey, afterWait, new ArrayList<>());
     Function<List<MailItem>, List<MailItem>> removing =
@@ -875,7 +907,7 @@ public class OutboundMailboxStore {
             return false;
           }
           Box box = boxes.get(ohKey);
-          if (box != null && (meant == null || !meant.dropped)) {
+          if (box != null && (meant == null || !removed(meant))) {
             for (Long seqId : new ArrayList<>(box.items.headMap(sequenceId, true).keySet())) {
               remove(ohKey, box, seqId);
             }
@@ -914,6 +946,7 @@ public class OutboundMailboxStore {
           // a new one, so that nothing still under way for the old one touches it
           Box empty = new Box();
           empty.unwritten = 1;
+          empty.removed = box;
           boolean wasCached = cached.remove(box) != null;
           cachedBytes -= box.held;
           boxes.put(ohIdHex, empty);
@@ -935,6 +968,7 @@ public class OutboundMailboxStore {
                 writeCounter(ohIdHex, null);
               },
               () -> {
+                empty.removed = null;
                 written(ohIdHex, empty);
               },
               0);

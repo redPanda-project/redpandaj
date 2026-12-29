@@ -881,11 +881,17 @@ public class OutboundService {
             answer.fail();
             return;
           }
+          boolean sent = false;
           try {
             send.accept(answer, value);
+            sent = true;
           } finally {
             // nothing may stay open: the answers behind it would never go out
-            answer.skip();
+            if (sent) {
+              answer.skip();
+            } else {
+              answer.fail();
+            }
           }
         });
   }
