@@ -55,6 +55,18 @@ class DirectIdentityTest {
   }
 
   @Test
+  void anIdentitySurvivesItsTlv() throws Exception {
+    byte[] tlv = SIGNER.identity().tlv();
+    assertThat(DirectIdentity.fromTlv(REGISTRY, tlv)).isEqualTo(SIGNER.identity());
+    for (byte[] bad :
+        List.of(
+            new byte[0], Arrays.copyOf(tlv, tlv.length - 1), Arrays.copyOf(tlv, tlv.length + 1))) {
+      assertThatThrownBy(() -> DirectIdentity.fromTlv(REGISTRY, bad))
+          .isInstanceOf(InvalidKeyException.class);
+    }
+  }
+
+  @Test
   void theKeysAreThoseOfTheDirectIdentitySetOfTheRegistry() {
     assertThat(SIGNER.identity().toProto())
         .extracting(TypedKey::getAlgId)

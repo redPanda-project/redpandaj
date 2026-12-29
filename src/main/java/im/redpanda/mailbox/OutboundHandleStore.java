@@ -111,18 +111,42 @@ public class OutboundHandleStore {
    * version lives — the records themselves carry no header.
    */
   public static class HandleRecord {
+    /** The raw key of protocol 23; {@code null} in a record of protocol 24. */
     private final byte[] ohAuthPublicKey;
+
+    /** The tlv of the typed key set of protocol 24; {@code null} in a record of protocol 23. */
+    private final byte[] authKeys;
+
     private final long createdAtMs;
     private final long expiresAtMs;
 
     public HandleRecord(byte[] ohAuthPublicKey, long createdAtMs, long expiresAtMs) {
+      this(ohAuthPublicKey, null, createdAtMs, expiresAtMs);
+    }
+
+    private HandleRecord(
+        byte[] ohAuthPublicKey, byte[] authKeys, long createdAtMs, long expiresAtMs) {
       this.ohAuthPublicKey = ohAuthPublicKey;
+      this.authKeys = authKeys;
       this.createdAtMs = createdAtMs;
       this.expiresAtMs = expiresAtMs;
     }
 
+    /** A record of protocol 24, see {@code DirectIdentity#tlv}. */
+    public static HandleRecord ofKeySet(byte[] tlv, long createdAtMs, long expiresAtMs) {
+      return new HandleRecord(null, tlv, createdAtMs, expiresAtMs);
+    }
+
     public byte[] getOhAuthPublicKey() {
       return ohAuthPublicKey;
+    }
+
+    byte[] getAuthKeys() {
+      return authKeys;
+    }
+
+    boolean isOfProtocol24() {
+      return authKeys != null;
     }
 
     public long getCreatedAtMs() {
@@ -135,7 +159,11 @@ public class OutboundHandleStore {
 
     byte[] toJsonBytes() {
       JsonObject json = new JsonObject();
-      json.addProperty("ohAuthPublicKey", StateFormat.base64(ohAuthPublicKey));
+      if (authKeys != null) {
+        json.addProperty("authKeys", StateFormat.base64(authKeys));
+      } else {
+        json.addProperty("ohAuthPublicKey", StateFormat.base64(ohAuthPublicKey));
+      }
       json.addProperty("createdAtMs", createdAtMs);
       json.addProperty("expiresAtMs", expiresAtMs);
       return new Gson().toJson(json).getBytes(StandardCharsets.UTF_8);
@@ -152,14 +180,20 @@ public class OutboundHandleStore {
       // looks valid: a null auth key NPEs in OutboundAuth.verifySignature, and a defaulted
       // expiresAtMs silently shortens or extends the lease.
       byte[] authKey = StateFormat.optBase64(json, "ohAuthPublicKey");
-      if (authKey == null) {
-        throw new IOException("handle record without an ohAuthPublicKey");
+      // one string; Gson would also take a list of one for it
+      if (json.has("authKeys") && !json.get("authKeys").isJsonPrimitive()) {
+        throw new IOException("handle record with authKeys of another form");
+      }
+      byte[] keySet = StateFormat.optBase64(json, "authKeys");
+      if ((authKey == null) == (keySet == null)) {
+        throw new IOException("handle record without exactly one of ohAuthPublicKey and authKeys");
       }
       if (!json.has("createdAtMs") || !json.has("expiresAtMs")) {
         throw new IOException("handle record without its timestamps");
       }
       return new HandleRecord(
           authKey,
+          keySet,
           StateFormat.optLong(json, "createdAtMs", 0L),
           StateFormat.optLong(json, "expiresAtMs", 0L));
     }
@@ -379,20 +413,23 @@ public class OutboundHandleStore {
   }
 
   /**
-   * Returns the oh_ids of all non-expired handles (MS02b: used by the periodic DHT announce job).
+   * Returns the oh_ids of all non-expired handles registered on the running protocol (MS02b: used
+   * by the periodic DHT announce job).
    *
    * <p>T129: a persisted key that is not a valid {@link OhId} any more (a pre-T129 handle whose
    * oh_id was not 20 bytes) is left out with one WARN per call instead of aborting the announce for
    * every handle. Such a handle is still removed on expiry, see {@link #expiredKeysBefore(long)}.
    */
-  public List<OhId> listActiveOhIds(long now) {
+  public List<OhId> listActiveOhIds(long now, boolean protocol24) {
     List<String> activeKeys =
         owner.read(
             () -> {
               List<String> result = new ArrayList<>();
               for (Map.Entry<String, HandleRecord> entry : handles.entrySet()) {
                 HandleRecord record = entry.getValue();
-                if (record != null && record.getExpiresAtMs() >= now) {
+                if (record != null
+                    && record.isOfProtocol24() == protocol24
+                    && record.getExpiresAtMs() >= now) {
                   result.add(entry.getKey());
                 }
               }

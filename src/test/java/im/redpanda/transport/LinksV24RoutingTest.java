@@ -74,7 +74,7 @@ class LinksV24RoutingTest {
   private Node node(TestSpeakers.Node identity, Settings24 settings) {
     settings.own = identity;
     Node node = nodes.node(settings);
-    OutboundService mailboxes = new OutboundService(OutboundStore.inMemory());
+    OutboundService mailboxes = new OutboundService(OutboundStore.inMemory(), node.context);
     mailboxes.setOhRegisteredListener(
         ohId -> OhAnnounceJob.announceNewRegistration(node.context, ohId));
     node.context.setOutboundService(mailboxes);

@@ -187,7 +187,7 @@ public class App {
     // Outbound Service V1 Init
     OutboundStore outboundStore = OutboundStore.forContext(serverContext);
     serverContext.setOutboundStore(outboundStore);
-    serverContext.setOutboundService(new OutboundService(outboundStore));
+    serverContext.setOutboundService(new OutboundService(outboundStore, serverContext));
 
     // with protocol 24 the node has its id only with its key bundle, when it serves its socket
     if (serverContext.isProtocol24()) {

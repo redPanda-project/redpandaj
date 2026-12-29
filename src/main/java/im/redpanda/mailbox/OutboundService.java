@@ -3,6 +3,7 @@ package im.redpanda.mailbox;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import im.redpanda.core.Command;
+import im.redpanda.core.ServerContext;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundAuth.AuthResult;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
@@ -26,7 +27,6 @@ import im.redpanda.transport.Peer;
 import java.lang.ref.WeakReference;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -74,6 +74,13 @@ public class OutboundService {
   private final OutboundHandleStore handleStore;
   private final OutboundMailboxStore mailboxStore;
   private final OutboundAuth auth;
+
+  /** What of a signed request differs between the protocols. */
+  private final MailboxRequests requests;
+
+  /** Only mailboxes registered on the running protocol count as registered. */
+  private final boolean protocol24;
+
   private final AnswerOrder answers = new AnswerOrder();
 
   /**
@@ -154,16 +161,35 @@ public class OutboundService {
     this(store, System::nanoTime, OutboundService::sourceAddressOf);
   }
 
+  /** The service of a node, for the protocol that node runs. */
+  public OutboundService(OutboundStore store, ServerContext serverContext) {
+    this(store, System::nanoTime, OutboundService::sourceAddressOf, serverContext);
+  }
+
   /**
    * @param nanoClock monotonic clock of the rate limiters and of the limit log throttle
    * @param sourceAddress the remote address a request of a connection is counted against
    */
   OutboundService(
       OutboundStore store, LongSupplier nanoClock, Function<Peer, InetAddress> sourceAddress) {
+    this(store, nanoClock, sourceAddress, null);
+  }
+
+  /**
+   * @param serverContext of the node, or {@code null} for protocol 23
+   */
+  OutboundService(
+      OutboundStore store,
+      LongSupplier nanoClock,
+      Function<Peer, InetAddress> sourceAddress,
+      ServerContext serverContext) {
     this.store = store;
     this.handleStore = store.handles();
     this.mailboxStore = store.mailbox();
     this.auth = new OutboundAuth();
+    this.protocol24 = serverContext != null && serverContext.isProtocol24();
+    this.requests =
+        protocol24 ? new MailboxRequestsV24(serverContext) : new MailboxRequestsV23(auth);
     this.sourceAddress = sourceAddress;
     this.nanoClock = nanoClock;
     this.registerBySource =
@@ -252,32 +278,16 @@ public class OutboundService {
       }
     }
 
-    // Reconstruct signing bytes (unversioned body — OutboundAuth applies the MS03 version byte)
-    ByteBuffer signBuf = ByteBuffer.allocate(1 + ohId.length() + 8 + 8 + nonce.length);
-    signBuf.put(Command.OUTBOUND_REGISTER_OH_REQ);
-    ohId.writeTo(signBuf);
-    signBuf.putLong(requestedExpires);
-    signBuf.putLong(timestamp);
-    signBuf.put(nonce);
-
-    AuthResult result =
-        auth.verify(
-            req.getOhAuthPublicKey().toByteArray(),
-            signBuf.array(),
-            req.getSignature().toByteArray(),
-            timestamp,
-            ohId,
-            nonce);
-
-    if (result != AuthResult.OK) {
-      sendRegisterResponse(peer, mapAuthToStatus(result), 0);
+    long validExpiresAt = clampExpiresAt(now, requestedExpires);
+    MailboxRequests.Registration registration = requests.register(ohId, req, now, validExpiresAt);
+    Status status = check(registration.check(), timestamp, ohId, nonce);
+    if (status != Status.OK) {
+      sendRegisterResponse(peer, status, 0);
       return;
     }
 
     // 2. Logic
-    long validExpiresAt = clampExpiresAt(now, requestedExpires);
-    HandleRecord handleRecord =
-        new HandleRecord(req.getOhAuthPublicKey().toByteArray(), now, validExpiresAt);
+    HandleRecord handleRecord = registration.record();
 
     // T211: a new mailbox only while the node hosts fewer than MAX_MAILBOXES and fewer than
     // MAX_MAILBOXES_PER_SOURCE are attributed to this source; a renewal always (and attributes an
@@ -351,7 +361,7 @@ public class OutboundService {
       return;
     }
 
-    HandleRecord handle = handleStore.get(ohId);
+    HandleRecord handle = registered(ohId);
     if (handle == null) {
       sendFetchResponse(peer, Status.NOT_FOUND, 0, List.of(), false);
       return;
@@ -363,27 +373,9 @@ public class OutboundService {
       return;
     }
 
-    // 2. Client signs: commandId + ohId + timestamp + nonce + limit + cursor
-    ByteBuffer signBuf = ByteBuffer.allocate(1 + ohId.length() + 8 + nonce.length + 4 + 8);
-    signBuf.put(Command.OUTBOUND_FETCH_REQ);
-    ohId.writeTo(signBuf);
-    signBuf.putLong(timestamp);
-    signBuf.put(nonce);
-    // limit is int32, cursor is int64 (used as afterSequence)
-    signBuf.putInt(req.getLimit());
-    signBuf.putLong(req.getCursor());
-
-    AuthResult result =
-        auth.verify(
-            handle.getOhAuthPublicKey(), // Verify against the stored public key for this OH
-            signBuf.array(),
-            req.getSignature().toByteArray(),
-            timestamp,
-            ohId,
-            nonce);
-
-    if (result != AuthResult.OK) {
-      sendFetchResponse(peer, mapAuthToStatus(result), 0, List.of(), false);
+    Status status = check(requests.fetch(ohId, handle, req), timestamp, ohId, nonce);
+    if (status != Status.OK) {
+      sendFetchResponse(peer, status, 0, List.of(), false);
       return;
     }
 
@@ -466,29 +458,15 @@ public class OutboundService {
       return;
     }
 
-    HandleRecord handle = handleStore.get(ohId);
+    HandleRecord handle = registered(ohId);
     if (handle == null) {
       sendRevokeResponse(peer, Status.NOT_FOUND);
       return;
     }
 
-    ByteBuffer signBuf = ByteBuffer.allocate(1 + ohId.length() + 8 + nonce.length);
-    signBuf.put(Command.OUTBOUND_REVOKE_OH_REQ);
-    ohId.writeTo(signBuf);
-    signBuf.putLong(timestamp);
-    signBuf.put(nonce);
-
-    AuthResult result =
-        auth.verify(
-            handle.getOhAuthPublicKey(),
-            signBuf.array(),
-            req.getSignature().toByteArray(),
-            timestamp,
-            ohId,
-            nonce);
-
-    if (result != AuthResult.OK) {
-      sendRevokeResponse(peer, mapAuthToStatus(result));
+    Status status = check(requests.revoke(ohId, handle, req), timestamp, ohId, nonce);
+    if (status != Status.OK) {
+      sendRevokeResponse(peer, status);
       return;
     }
 
@@ -504,13 +482,10 @@ public class OutboundService {
 
   /**
    * Connection-Notify (T38): handles a Subscribe request. Verifies OH ownership exactly like {@link
-   * #handleFetch} (Ed25519 signature against the stored OH key, same timestamp/replay handling),
-   * then binds {@code oh_id → this peer connection} so future deposits into that mailbox trigger a
-   * one-way {@link Notify}. The binding is in-memory only and ends when the peer disconnects; a
-   * repeated subscribe is idempotent.
-   *
-   * <p>Signing bytes: {@code [CMD_BYTE | oh_id | timestamp(8) | nonce]} — prefixed with the MS03
-   * version byte by {@link OutboundAuth} for Ed25519 verification (same layout as Revoke).
+   * #handleFetch} (signature against the stored OH key, same timestamp/replay handling), then binds
+   * {@code oh_id → this peer connection} so future deposits into that mailbox trigger a one-way
+   * {@link Notify}. The binding is in-memory only and ends when the peer disconnects; a repeated
+   * subscribe is idempotent.
    */
   public void handleSubscribe(Peer peer, SubscribeRequest req) {
     long now = System.currentTimeMillis();
@@ -531,29 +506,15 @@ public class OutboundService {
       return;
     }
 
-    HandleRecord handle = handleStore.get(ohId);
+    HandleRecord handle = registered(ohId);
     if (handle == null || handle.getExpiresAtMs() < now) {
       sendSubscribeResponse(peer, Status.NOT_FOUND);
       return;
     }
 
-    ByteBuffer signBuf = ByteBuffer.allocate(1 + ohId.length() + 8 + nonce.length);
-    signBuf.put(Command.OUTBOUND_SUBSCRIBE_REQ);
-    ohId.writeTo(signBuf);
-    signBuf.putLong(timestamp);
-    signBuf.put(nonce);
-
-    AuthResult result =
-        auth.verify(
-            handle.getOhAuthPublicKey(),
-            signBuf.array(),
-            req.getSignature().toByteArray(),
-            timestamp,
-            ohId,
-            nonce);
-
-    if (result != AuthResult.OK) {
-      sendSubscribeResponse(peer, mapAuthToStatus(result));
+    Status status = check(requests.subscribe(ohId, handle, req), timestamp, ohId, nonce);
+    if (status != Status.OK) {
+      sendSubscribeResponse(peer, status);
       return;
     }
 
@@ -593,9 +554,6 @@ public class OutboundService {
   /**
    * Handles an AckFetch request: verifies the signature, deletes all mailbox items with sequence_id
    * &lt;= acked_sequence_id, and responds with OK.
-   *
-   * <p>Signing bytes: {@code [CMD_BYTE | oh_id | acked_sequence_id(8) | timestamp(8) | nonce]} —
-   * prefixed with the MS03 version byte by {@link OutboundAuth} for Ed25519 verification
    */
   public void handleAckFetch(Peer peer, AckFetchRequest req) {
     long now = System.currentTimeMillis();
@@ -616,7 +574,7 @@ public class OutboundService {
       return;
     }
 
-    HandleRecord handle = handleStore.get(ohId);
+    HandleRecord handle = registered(ohId);
     if (handle == null) {
       sendAckFetchResponse(peer, Status.NOT_FOUND);
       return;
@@ -627,26 +585,10 @@ public class OutboundService {
       return;
     }
 
-    // Signing bytes: CMD_BYTE | oh_id | acked_sequence_id(8) | timestamp(8) | nonce
     long ackedSeqId = req.getAckedSequenceId();
-    ByteBuffer signBuf = ByteBuffer.allocate(1 + ohId.length() + 8 + 8 + nonce.length);
-    signBuf.put(Command.OUTBOUND_ACK_FETCH_REQ);
-    ohId.writeTo(signBuf);
-    signBuf.putLong(ackedSeqId);
-    signBuf.putLong(timestamp);
-    signBuf.put(nonce);
-
-    AuthResult result =
-        auth.verify(
-            handle.getOhAuthPublicKey(),
-            signBuf.array(),
-            req.getSignature().toByteArray(),
-            timestamp,
-            ohId,
-            nonce);
-
-    if (result != AuthResult.OK) {
-      sendAckFetchResponse(peer, mapAuthToStatus(result));
+    Status status = check(requests.ack(ohId, handle, req), timestamp, ohId, nonce);
+    if (status != Status.OK) {
+      sendAckFetchResponse(peer, status);
       return;
     }
 
@@ -734,7 +676,7 @@ public class OutboundService {
     OutboundStore.Committed<DepositResult> deposit =
         store.txLater(
             () -> {
-              HandleRecord handle = handleStore.get(ohId);
+              HandleRecord handle = registered(ohId);
               if (handle == null || handle.getExpiresAtMs() < now) {
                 return DepositResult.NOT_FOUND;
               }
@@ -915,6 +857,20 @@ public class OutboundService {
   }
 
   // --- Helpers ---
+
+  /** The handle of this oh_id registered on the running protocol, or {@code null}. */
+  private HandleRecord registered(OhId ohId) {
+    HandleRecord handle = handleStore.get(ohId);
+    return handle != null && handle.isOfProtocol24() == protocol24 ? handle : null;
+  }
+
+  /** Time window, replay cache and signature of a request, in this order. */
+  private Status check(MailboxRequests.Check check, long timestampMs, OhId ohId, byte[] nonce) {
+    if (check.refusal() != null) {
+      return check.refusal();
+    }
+    return mapAuthToStatus(auth.verify(check.signed(), timestampMs, ohId, nonce));
+  }
 
   /**
    * Generates a raw RFC-4122 UUIDv4 (random bytes with version nibble 4 and IETF variant bits) so
