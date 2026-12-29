@@ -1,10 +1,12 @@
 package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.AckFetchRequest;
@@ -14,6 +16,8 @@ import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.FlaschenpostPutResponse;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.outbound.v1.RegisterOhRequest;
+import im.redpanda.outbound.v1.RevokeOhRequest;
+import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.proto.FlaschenpostPut;
@@ -54,6 +58,10 @@ class OutboundAnswersSlowDiskTest {
   private final NodeId clientB = NodeId.generateWithSimpleKey();
   private final Gate gate = new Gate();
   private final AtomicInteger failedCommands = new AtomicInteger();
+
+  /** The frames that were out when a failed command ended the link. */
+  private volatile int writtenAtFailure = -1;
+
   private OutboundStore store;
   private OutboundService service;
   private ServerContext context;
@@ -109,6 +117,7 @@ class OutboundAnswersSlowDiskTest {
         new Peer("127.0.0.1", 9500) {
           @Override
           public void closeAfterFailedCommand() {
+            writtenAtFailure = written().size();
             failedCommands.incrementAndGet();
           }
         };
@@ -217,6 +226,74 @@ class OutboundAnswersSlowDiskTest {
     List<Frame> frames = answers(1);
     assertThat(putStatus(frames.get(0))).isEqualTo(Status.BAD_REQUEST);
     await(() -> failedCommands.get() == 1 && service.openAnswerLanes() == 0);
+    // where the link ends with the failure, what waited behind it must not be out before
+    assertThat(writtenAtFailure).isZero();
+  }
+
+  @Test
+  void aRevokeIsAnsweredOnlyOnceItIsDurable() throws Exception {
+    gate.close();
+
+    service.handleRevoke(peer, revoke(clientA));
+    assertThat(gate.held.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+    service.handleRevoke(peer, revoke(clientA)); // gone in memory, waits for the first
+    assertThat(written()).isEmpty();
+    gate.open();
+
+    List<Frame> frames = answers(2);
+    assertThat(RevokeOhResponse.parseFrom(frames.get(0).body()).getStatus()).isEqualTo(Status.OK);
+    assertThat(RevokeOhResponse.parseFrom(frames.get(1).body()).getStatus())
+        .isEqualTo(Status.NOT_FOUND);
+  }
+
+  @Test
+  void aForwardThatThrowsHoldsUpNoLaterAnswer() throws Exception {
+    Peer broken =
+        new Peer("127.0.0.1", 9501) {
+          @Override
+          public KademliaId getKademliaId() {
+            throw new IllegalStateException("forwarding fails");
+          }
+        };
+    broken.setConnected(true);
+    broken.setLightClient(true);
+    PeerTestSupport.initWriteBuffer(broken, 65536);
+    peer = broken;
+
+    assertThatThrownBy(() -> put(NodeId.generateWithSimpleKey())).hasMessage("forwarding fails");
+    MailboxDepositPolicy.handlePut(
+        context,
+        service,
+        putMessage(clientA).setOhId(ByteString.copyFrom(new byte[3])).build(),
+        peer);
+
+    assertThat(putStatus(answers(1).get(0))).isEqualTo(Status.BAD_REQUEST);
+  }
+
+  @Test
+  void anAckDoesNothingToAMailboxThatWasRegisteredAnewDuringItsRead() throws Exception {
+    store.close();
+    open();
+    CountDownLatch read = new CountDownLatch(1);
+    CountDownLatch reading = new CountDownLatch(1);
+    store.mailbox().beforeRead =
+        key -> {
+          reading.countDown();
+          awaitLatch(read);
+        };
+    try {
+      service.handleAckFetch(peer, ack(clientA, clientA));
+      assertThat(reading.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      assertThat(store.removeHandle(oh(clientA))).isTrue();
+      store.handles().put(oh(clientA), handle(clientA));
+      store.mailbox().addMessage(oh(clientA), item("new"));
+    } finally {
+      read.countDown();
+    }
+
+    assertThat(AckFetchResponse.parseFrom(answers(1).get(0).body()).getStatus())
+        .isEqualTo(Status.OK);
+    assertThat(store.mailbox().fetchMessages(oh(clientA), 10)).hasSize(1);
   }
 
   @Test
@@ -446,6 +523,23 @@ class OutboundAnswersSlowDiskTest {
             sign(
                 mailbox,
                 Command.OUTBOUND_SUBSCRIBE_REQ,
+                mailbox,
+                8 + nonce.length,
+                b -> b.putLong(now).put(nonce)))
+        .build();
+  }
+
+  private static RevokeOhRequest revoke(NodeId mailbox) {
+    long now = System.currentTimeMillis();
+    byte[] nonce = nonce();
+    return RevokeOhRequest.newBuilder()
+        .setOhId(oh(mailbox).toByteString())
+        .setTimestampMs(now)
+        .setNonce(ByteString.copyFrom(nonce))
+        .setSignature(
+            sign(
+                mailbox,
+                Command.OUTBOUND_REVOKE_OH_REQ,
                 mailbox,
                 8 + nonce.length,
                 b -> b.putLong(now).put(nonce)))

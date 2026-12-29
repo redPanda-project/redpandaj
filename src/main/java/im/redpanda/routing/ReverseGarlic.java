@@ -129,7 +129,7 @@ public final class ReverseGarlic {
             ackSessionTag,
             (result, failure) -> {
               if (failure != null) {
-                log.warn("deposit of a reverse-garlic payload failed", failure);
+                log.debug("deposit of a reverse-garlic payload failed", failure);
               } else if (result != OutboundService.DepositResult.DEPOSITED) {
                 log.debug("reverse-garlic payload not stored locally: {}", result);
               }

@@ -263,7 +263,7 @@ public final class OhForwarder {
             deposit.sessionTag(),
             (result, failure) -> {
               if (failure != null) {
-                log.warn("deposit of a forwarded packet failed", failure);
+                log.debug("deposit of a forwarded packet failed", failure);
               } else if (deposit.ackPath() != null) {
                 RoutingAckSender.sendFor(serverContext, deposit.ackPath(), result);
               }

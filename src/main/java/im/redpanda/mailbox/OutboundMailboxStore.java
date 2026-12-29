@@ -77,6 +77,9 @@ public class OutboundMailboxStore {
     /** Bytes of {@code items}. */
     long held;
 
+    /** The mailbox was removed with its handle; another one may have its place. */
+    boolean dropped;
+
     /** Changes not yet committed. While there are any, the file is behind. */
     int unwritten;
 
@@ -516,6 +519,8 @@ public class OutboundMailboxStore {
       } catch (Throwable e) {
         // also a rollback after a failed commit can cut into the read
         failure = e;
+        // once for everybody who waits for it
+        logger.warn("Could not read a mailbox", e);
       }
       finishRead(ohKey, box, stored, failure);
     } finally {
@@ -744,7 +749,8 @@ public class OutboundMailboxStore {
                 .whenComplete(
                     (done, failure) -> {
                       if (failure != null) {
-                        logger.error("Could not remove unreadable MailItems", failure);
+                        // a failed commit is logged once by the store
+                        logger.debug("Could not remove unreadable MailItems", failure);
                       }
                     });
           }
@@ -793,8 +799,9 @@ public class OutboundMailboxStore {
   public boolean deleteUpTo(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
     // The items have to be in memory first; the disk is waited for once the lock is free again.
+    Box meant = current(ohKey);
     OutboundStore.Committed<Boolean> deleted =
-        withItems(ohKey, () -> delete(ohKey, sequenceId), notDeleted());
+        withItems(ohKey, () -> delete(ohKey, meant, sequenceId), notDeleted());
     OutboundStore.join(deleted.durable());
     return deleted.value();
   }
@@ -805,7 +812,8 @@ public class OutboundMailboxStore {
    */
   CompletableFuture<Boolean> deleteUpToLater(OhId ohId, long sequenceId) {
     String ohKey = ohId.toHex();
-    return withItemsLater(ohKey, () -> delete(ohKey, sequenceId), notDeleted())
+    Box meant = current(ohKey);
+    return withItemsLater(ohKey, () -> delete(ohKey, meant, sequenceId), notDeleted())
         .thenCompose(deleted -> deleted.durable().thenApply(done -> deleted.value()));
   }
 
@@ -813,14 +821,22 @@ public class OutboundMailboxStore {
     return new OutboundStore.Committed<>(false, CompletableFuture.completedFuture(null));
   }
 
-  private OutboundStore.Committed<Boolean> delete(String ohKey, long sequenceId) {
+  private Box current(String ohKey) {
+    return owner.read(() -> boxes.get(ohKey));
+  }
+
+  /**
+   * @param meant the mailbox at the time of the request; if it was removed while its items were
+   *     being read, the request is not for the one that is there now
+   */
+  private OutboundStore.Committed<Boolean> delete(String ohKey, Box meant, long sequenceId) {
     return owner.txLater(
         () -> {
           if (owner.closed()) {
             return false;
           }
           Box box = boxes.get(ohKey);
-          if (box != null) {
+          if (box != null && (meant == null || !meant.dropped)) {
             for (Long seqId : new ArrayList<>(box.items.headMap(sequenceId, true).keySet())) {
               remove(ohKey, box, seqId);
             }
@@ -862,10 +878,12 @@ public class OutboundMailboxStore {
           boolean wasCached = cached.remove(box) != null;
           cachedBytes -= box.held;
           boxes.put(ohIdHex, empty);
+          box.dropped = true;
           AtomicBoolean counterRemoved = new AtomicBoolean();
           owner.change(
               () -> {
                 boxes.put(ohIdHex, box);
+                box.dropped = false;
                 cachedBytes += box.held;
                 if (wasCached) {
                   cached.put(box, Boolean.TRUE);

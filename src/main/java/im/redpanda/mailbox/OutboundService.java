@@ -813,7 +813,8 @@ public class OutboundService {
         future,
         (value, failure) -> {
           if (failure != null) {
-            logger.warn("mailbox request failed", failure);
+            // a failed commit or read is logged once by the store
+            logger.debug("mailbox request failed", failure);
             answer.fail();
             return;
           }

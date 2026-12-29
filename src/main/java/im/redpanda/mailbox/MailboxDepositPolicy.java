@@ -155,50 +155,74 @@ public final class MailboxDepositPolicy {
       AckPath returnPath) {
     boolean wanted = putMsg.getWantResponse() && peer.isLightClient();
     AnswerOrder.Answer answer = wanted ? outboundService.openPutResponse(peer) : null;
-    OutboundService.DepositResult decided = null;
+    // whether the answer is left to the deposit itself, which may still wait for the disk
+    boolean later = false;
     try {
-      decided =
+      later =
           outboundService.depositLater(
-              ohId,
-              content,
-              sessionTag,
-              (result, failure) -> {
-                if (failure != null) {
-                  log.warn("FlaschenpostPut deposit failed", failure);
-                  if (answer != null) {
-                    answer.fail();
-                  } else {
-                    peer.closeAfterFailedCommand();
-                  }
-                  return;
-                }
-                if (result != OutboundService.DepositResult.DEPOSITED) {
-                  log.debug("FlaschenpostPut deposit not stored: {}", result);
-                }
-                try {
-                  if (returnPath != null) {
-                    // MS06: this node made the final deposit decision — send the R-ACK
-                    RoutingAckSender.sendFor(serverContext, returnPath, result);
-                  }
-                  if (answer != null) {
-                    outboundService.sendFlaschenpostPutResponse(
-                        answer, OutboundService.depositResultToStatus(result));
-                  }
-                } finally {
-                  if (answer != null) {
-                    answer.skip();
-                  }
-                }
-              });
+                  ohId,
+                  content,
+                  sessionTag,
+                  (result, failure) -> {
+                    if (failure != null) {
+                      // a failed commit is logged once by the store
+                      log.debug("FlaschenpostPut deposit failed", failure);
+                      if (answer != null) {
+                        answer.fail();
+                      } else {
+                        peer.closeAfterFailedCommand();
+                      }
+                      return;
+                    }
+                    if (result != OutboundService.DepositResult.DEPOSITED) {
+                      log.debug("FlaschenpostPut deposit not stored: {}", result);
+                    }
+                    try {
+                      if (returnPath != null) {
+                        // MS06: this node made the final deposit decision — send the R-ACK
+                        RoutingAckSender.sendFor(serverContext, returnPath, result);
+                      }
+                      if (answer != null) {
+                        outboundService.sendFlaschenpostPutResponse(
+                            answer, OutboundService.depositResultToStatus(result));
+                      }
+                    } finally {
+                      if (answer != null) {
+                        answer.skip();
+                      }
+                    }
+                  })
+              != OutboundService.DepositResult.NOT_FOUND;
+      if (!later) {
+        forwardDeposit(
+            serverContext,
+            outboundService,
+            putMsg,
+            peer,
+            ohId,
+            content,
+            sessionTag,
+            returnPath,
+            answer);
+      }
     } finally {
-      // the handler throws: this request gets no answer
-      if (decided == null && answer != null) {
+      // whatever threw, the answers behind this one must not wait for it
+      if (!later && answer != null) {
         answer.skip();
       }
     }
-    if (decided != OutboundService.DepositResult.NOT_FOUND) {
-      return;
-    }
+  }
+
+  private static void forwardDeposit(
+      ServerContext serverContext,
+      OutboundService outboundService,
+      FlaschenpostPut putMsg,
+      Peer peer,
+      OhId ohId,
+      byte[] content,
+      byte[] sessionTag,
+      AckPath returnPath,
+      AnswerOrder.Answer answer) {
     // MS02b: not our OH — forward toward the host node (resolved via the DHT announce),
     // preserving the oh_id (and MS05 session tag / MS06 return path) on every hop.
     // Best-effort: OK means "accepted for forwarding".

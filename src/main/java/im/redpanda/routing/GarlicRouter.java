@@ -352,7 +352,7 @@ public final class GarlicRouter {
             sessionTag,
             (result, failure) -> {
               if (failure != null) {
-                log.warn("flaschenpost v2 deliver failed", failure);
+                log.debug("flaschenpost v2 deliver failed", failure);
               } else if (result != OutboundService.DepositResult.DEPOSITED) {
                 log.debug("flaschenpost v2 deliver not stored: {}", result);
               }
@@ -420,7 +420,7 @@ public final class GarlicRouter {
             sessionTag,
             (result, failure) -> {
               if (failure != null) {
-                log.warn("flaschenpost v2 acked deliver failed", failure);
+                log.debug("flaschenpost v2 acked deliver failed", failure);
               } else {
                 RoutingAckSender.sendFor(serverContext, returnPath, result);
               }

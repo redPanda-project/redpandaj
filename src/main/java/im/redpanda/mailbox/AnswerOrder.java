@@ -62,8 +62,12 @@ final class AnswerOrder {
 
     /** The request could not be carried out: no answer, and what its protocol does then. */
     void fail() {
-      skip();
-      key.peer().closeAfterFailedCommand();
+      // the link ends first, so that none of the answers waiting behind this one follows on it
+      try {
+        key.peer().closeAfterFailedCommand();
+      } finally {
+        skip();
+      }
     }
   }
 
