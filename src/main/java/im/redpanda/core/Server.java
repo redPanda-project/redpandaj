@@ -9,7 +9,6 @@ import im.redpanda.transport.ConnectionReaderThread;
 import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
-import im.redpanda.updater.HTTPServer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -85,8 +84,6 @@ public class Server {
 
   public static void startUpRoutines(ServerContext serverContext) {
     Settings.init(serverContext);
-
-    new HTTPServer(serverContext, Settings.HTTP_PORT).start();
 
     outboundHandler.start();
 

@@ -85,8 +85,7 @@ public final class TransportCodeByNameFixture {
     return TransportCodeByNameFixture.class.newInstance();
   }
 
-  /** Allowed: the updater's HTTP server is in com.sun, but reflects nothing. */
-  public static Class<?> allowedHttpServer() {
+  public static Class<?> httpServer() {
     return HttpServer.class;
   }
 }

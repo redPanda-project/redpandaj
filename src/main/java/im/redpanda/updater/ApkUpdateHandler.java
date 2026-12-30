@@ -288,9 +288,8 @@ public class ApkUpdateHandler {
    * JarUpdateHandler#installJarUpdate} has always done it. Writing straight to {@code android.apk}
    * truncated the apk the moment the stream opened, so a crash, a full disk or a short write left a
    * truncated file behind that {@link #handleRequestContent} then happily served to peers (its
-   * signature check fails, so the peer gets nothing at all) and that {@code HTTPServer} handed to
-   * app downloads. The move is atomic within a filesystem, so the destination only ever holds a
-   * complete apk.
+   * signature check fails, so the peer gets nothing at all). The move is atomic within a
+   * filesystem, so the destination only ever holds a complete apk.
    */
   void installApkUpdate(long othersTimestamp, byte[] signature, byte[] data) {
     UpdateTransfer.installThreadHookForTests.accept(Thread.currentThread());

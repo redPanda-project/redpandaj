@@ -137,14 +137,4 @@ class SettingsKnownNodesTest {
     assertArrayEquals(
         new String[] {"[::1]"}, Settings.parseKnownNodes("[2001:db8::1]:4000,[::1]", false));
   }
-
-  @Test
-  void httpPortFallsBackToTheDefaultForAnythingUnusable() {
-    assertEquals(8081, Settings.parseHttpPort(null));
-    assertEquals(8081, Settings.parseHttpPort("  "));
-    assertEquals(8081, Settings.parseHttpPort("http"));
-    assertEquals(8081, Settings.parseHttpPort("0"));
-    assertEquals(8081, Settings.parseHttpPort("65536"));
-    assertEquals(8090, Settings.parseHttpPort(" 8090 "));
-  }
 }
