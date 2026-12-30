@@ -58,6 +58,46 @@ public class InboundCommandProcessor {
    */
   private final Set<Byte> framedCommands = new HashSet<>();
 
+  /** The largest payload each framed command may announce; {@link #framed} sets both. */
+  private final Map<Byte, Integer> maxPayloads = new HashMap<>();
+
+  // Largest payload per command, far above what a peer sends.
+
+  /** A request or an acknowledgement: a few ids and a signature, at most a few hundred bytes. */
+  private static final int MAX_SMALL_PAYLOAD = 16 * 1024;
+
+  /** A peer list: up to 200 entries of about 200 bytes. */
+  private static final int MAX_PEERLIST_PAYLOAD = 320 * 1024;
+
+  /**
+   * A DHT value. Records are stored up to {@code KadStoreManager.MAX_RECORD_CONTENT_BYTES}; a
+   * larger frame is read and its record dropped.
+   */
+  private static final int MAX_DHT_PAYLOAD = 320 * 1024;
+
+  /**
+   * A mailbox deposit or a forwarded garlic message. Items are at most 64 KiB; see {@code
+   * MailboxDepositPolicy} for what is done with a larger one.
+   */
+  private static final int MAX_DEPOSIT_PAYLOAD = 320 * 1024;
+
+  /** A garlic packet: exactly one onion cell of 2048 bytes today. */
+  private static final int MAX_GARLIC_PAYLOAD = 64 * 1024;
+
+  /**
+   * Commands whose payload a node passes on for others: one above the limit is skipped and the
+   * connection stays, up to {@link #MAX_SKIPPED_PAYLOAD}. Not from a light client: it may wait for
+   * an answer, and answers are matched by their order.
+   */
+  private static final Set<Byte> PASSED_ON =
+      Set.of(
+          Command.FLASCHENPOST_PUT,
+          Command.KADEMLIA_STORE,
+          Command.KADEMLIA_GET_ANSWER,
+          Command.SEND_PEERLIST);
+
+  static final int MAX_SKIPPED_PAYLOAD = 40 * 1024 * 1024;
+
   private final PeerExchangeHandler peerExchangeHandler;
   private final JarUpdateHandler jarUpdateHandler;
   private final ApkUpdateHandler apkUpdateHandler;
@@ -117,10 +157,12 @@ public class InboundCommandProcessor {
    * Registers a length-prefixed command: {@code [cmd][len:4][payload]}. The payload is read by
    * {@link #parseCommand(byte, ByteBuffer, Peer)} before the handler runs, and the handler's
    * declared consumption is the payload only — the {@code 1 + 4} framing bytes are added here,
-   * once, instead of in every registration.
+   * once, instead of in every registration. A frame that announces more than {@code maxPayload}
+   * bytes (or a negative length) ends the connection before any payload is buffered.
    */
-  private void framed(byte command, FramedHandler handler) {
+  private void framed(byte command, int maxPayload, FramedHandler handler) {
     framedCommands.add(command);
+    maxPayloads.put(command, maxPayload);
     commandHandlers.put(
         command,
         (peer, buf, payload) -> {
@@ -141,7 +183,7 @@ public class InboundCommandProcessor {
     bare(
         Command.REQUEST_PEERLIST,
         (peer, buf, payload) -> peerExchangeHandler.handleRequestPeerList(peer));
-    framed(Command.SEND_PEERLIST, peerExchangeHandler::handleSendPeerList);
+    framed(Command.SEND_PEERLIST, MAX_PEERLIST_PAYLOAD, peerExchangeHandler::handleSendPeerList);
 
     // N-UPDATER: software distribution is its own bounded context (im.redpanda.updater).
     bare(
@@ -170,22 +212,25 @@ public class InboundCommandProcessor {
         (peer, buf, payload) -> apkUpdateHandler.handleAnswerContent(buf, peer));
 
     // DHT (im.redpanda.dht)
-    framed(Command.JOB_ACK, kademliaHandler::handleJobAck);
-    framed(Command.KADEMLIA_GET, kademliaHandler::handleKademliaGet);
-    framed(Command.KADEMLIA_STORE, kademliaHandler::handleKademliaStore);
-    framed(Command.KADEMLIA_GET_ANSWER, kademliaHandler::handleKademliaGetAnswer);
+    framed(Command.JOB_ACK, MAX_SMALL_PAYLOAD, kademliaHandler::handleJobAck);
+    framed(Command.KADEMLIA_GET, MAX_SMALL_PAYLOAD, kademliaHandler::handleKademliaGet);
+    framed(Command.KADEMLIA_STORE, MAX_DHT_PAYLOAD, kademliaHandler::handleKademliaStore);
+    framed(Command.KADEMLIA_GET_ANSWER, MAX_DHT_PAYLOAD, kademliaHandler::handleKademliaGetAnswer);
 
     // Mailbox deposit / garlic routing (im.redpanda.mailbox, im.redpanda.routing)
-    framed(Command.FLASCHENPOST_PUT, flaschenpostHandler::handlePut);
-    framed(Command.FLASCHENPOST_V2, (peer, payload) -> flaschenpostHandler.handleV2(payload));
+    framed(Command.FLASCHENPOST_PUT, MAX_DEPOSIT_PAYLOAD, flaschenpostHandler::handlePut);
+    framed(
+        Command.FLASCHENPOST_V2,
+        MAX_GARLIC_PAYLOAD,
+        (peer, payload) -> flaschenpostHandler.handleV2(payload));
 
     // Outbound V1 (im.redpanda.mailbox). The *_RES commands and OUTBOUND_NOTIFY are only ever
     // written back to the client, never parsed here.
-    framed(Command.OUTBOUND_REGISTER_OH_REQ, outboundHandler::handleRegister);
-    framed(Command.OUTBOUND_FETCH_REQ, outboundHandler::handleFetch);
-    framed(Command.OUTBOUND_REVOKE_OH_REQ, outboundHandler::handleRevoke);
-    framed(Command.OUTBOUND_ACK_FETCH_REQ, outboundHandler::handleAckFetch);
-    framed(Command.OUTBOUND_SUBSCRIBE_REQ, outboundHandler::handleSubscribe);
+    framed(Command.OUTBOUND_REGISTER_OH_REQ, MAX_SMALL_PAYLOAD, outboundHandler::handleRegister);
+    framed(Command.OUTBOUND_FETCH_REQ, MAX_SMALL_PAYLOAD, outboundHandler::handleFetch);
+    framed(Command.OUTBOUND_REVOKE_OH_REQ, MAX_SMALL_PAYLOAD, outboundHandler::handleRevoke);
+    framed(Command.OUTBOUND_ACK_FETCH_REQ, MAX_SMALL_PAYLOAD, outboundHandler::handleAckFetch);
+    framed(Command.OUTBOUND_SUBSCRIBE_REQ, MAX_SMALL_PAYLOAD, outboundHandler::handleSubscribe);
   }
 
   public void loopCommands(Peer peer, ByteBuffer readBuffer) {
@@ -217,6 +262,7 @@ public class InboundCommandProcessor {
   void loopCommands(
       Peer peer, ByteBuffer readBuffer, boolean callerOwnsBuffer, SocketChannel readFrom) {
     readBuffer.flip();
+    peer.skipRestOfFrame(readBuffer, readFrom);
 
     int parsedBytesLocally = -1;
 
@@ -234,6 +280,11 @@ public class InboundCommandProcessor {
         }
         peer.lastCommand = b;
         newPosition += parsedBytesLocally;
+        int missing = newPosition - readBuffer.limit();
+        if (missing > 0) {
+          peer.skipNext(missing, readFrom);
+          newPosition = readBuffer.limit();
+        }
         readBuffer.position(newPosition);
       }
     } finally {
@@ -248,7 +299,8 @@ public class InboundCommandProcessor {
    *
    * @return the number of bytes consumed, or {@code 0} when the frame is not complete yet (the
    *     caller leaves the buffer untouched and retries after the next read) or the peer was
-   *     disconnected
+   *     disconnected. More than there is in the buffer for a frame to be skipped: what is missing
+   *     is dropped as it arrives.
    */
   public int parseCommand(byte command, ByteBuffer readBuffer, Peer peer) {
     return parseCommand(command, readBuffer, peer, null);
@@ -261,7 +313,15 @@ public class InboundCommandProcessor {
     // buffer (the four update-timestamp answers read their 8 bytes themselves).
     byte[] payload = null;
     if (isPayloadCommand(command)) {
-      payload = readMessage(readBuffer);
+      int length = readBuffer.remaining() < 4 ? 0 : readBuffer.getInt(readBuffer.position());
+      if (length > maxPayloads.get(command)
+          && length <= MAX_SKIPPED_PAYLOAD
+          && PASSED_ON.contains(command)
+          && !peer.isLightClient()) {
+        peer.logLimit("skipping a frame of", "payload length " + length + " of command " + command);
+        return 1 + 4 + length;
+      }
+      payload = readMessage(command, readBuffer, peer, readFrom);
       if (payload == null) {
         return 0; // Not enough data yet
       }
@@ -311,16 +371,26 @@ public class InboundCommandProcessor {
     return framedCommands.contains(command);
   }
 
-  private byte[] readMessage(ByteBuffer readBuffer) {
+  /** The largest payload the framed {@code command} may announce, or -1 if it is not framed. */
+  int maxPayload(byte command) {
+    return maxPayloads.getOrDefault(command, -1);
+  }
+
+  private byte[] readMessage(
+      byte command, ByteBuffer readBuffer, Peer peer, SocketChannel readFrom) {
     if (readBuffer.remaining() < 4) {
       return null;
     }
-    readBuffer.mark();
-    int length = readBuffer.getInt();
-    if (readBuffer.remaining() < length) {
-      readBuffer.reset();
+    // the length is checked as soon as it is there, before any payload is waited for
+    int length = readBuffer.getInt(readBuffer.position());
+    if (length < 0 || length > maxPayloads.get(command)) {
+      peer.disconnectForLimit(readFrom, "payload length " + length + " of command " + command);
       return null;
     }
+    if (readBuffer.remaining() - 4 < length) {
+      return null;
+    }
+    readBuffer.getInt();
     byte[] bytes = new byte[length];
     readBuffer.get(bytes);
     return bytes;

@@ -66,7 +66,7 @@ class NodeStoreNullIpConnectionPointTest {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     Node node = new Node(serverContext, new NodeId());
 
-    node.seen(null, 0);
+    node.seen(null, 0, true);
 
     assertThat(node.getConnectionPoints()).isEmpty();
     // Being talked to is still worth recording, it is only the address that is unusable.
@@ -129,7 +129,7 @@ class NodeStoreNullIpConnectionPointTest {
 
     NodeId nodeId = new NodeId();
     Node node = new Node(serverContext, nodeId);
-    node.seen(null, 0);
+    node.seen(null, 0, true);
 
     serverContext.getNodeStore().saveToDisk();
 

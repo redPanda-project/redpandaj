@@ -26,7 +26,14 @@ public class NodeConnectionPointsSeenJob extends Job {
       // guards the list structure, not the peers in it.
       Node node = peer.getNode();
       if (peer.isConnected() && node != null) {
-        node.seen(peer.getIp(), peer.getPort());
+        // Not peer.getIp()/getPort(): of an incoming connection those may be an earlier address.
+        Peer.ConnectionAddress address = peer.getConnectionAddress();
+        if (address == null) {
+          node.seen();
+        } else {
+          // only a sighting: the connection may be an incoming one with a merely announced port
+          node.seen(address.ip(), address.port(), false);
+        }
       }
     }
   }

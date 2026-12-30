@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 class NodeAdditionalTest {
 
   @Test
-  void connectionPoints_addSeenAndOrderByEarliest() throws Exception {
+  void connectionPoints_addSeenAndLatestConfirmedWins() throws Exception {
     ServerContext ctx = ServerContext.buildDefaultServerContext();
     ctx.setNode(new Node(ctx, ctx.getNodeId()));
 
@@ -19,14 +19,13 @@ class NodeAdditionalTest {
     assertTrue(n.addConnectionPoint("127.0.0.1", 1234));
     assertFalse(n.addConnectionPoint("127.0.0.1", 1234), "duplicate add should return false");
 
-    n.seen("10.0.0.1", 1111);
+    n.seen("10.0.0.1", 1111, true);
     Thread.sleep(2);
-    n.seen("10.0.0.2", 2222);
+    n.seen("10.0.0.2", 2222, true);
 
     assertNotNull(n.latestSeenConnectionPoint());
-    // Implementation sorts ascending by lastSeen and returns first (earliest)
-    assertEquals(1234, n.latestSeenConnectionPoint().getPort());
-    assertEquals("127.0.0.1", n.latestSeenConnectionPoint().getIp());
+    assertEquals(2222, n.latestSeenConnectionPoint().getPort());
+    assertEquals("10.0.0.2", n.latestSeenConnectionPoint().getIp());
 
     int retries = n.incrRetry("10.0.0.2", 2222);
     assertEquals(1, retries);

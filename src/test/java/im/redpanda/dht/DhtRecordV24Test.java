@@ -214,6 +214,29 @@ class DhtRecordV24Test {
         .build();
   }
 
+  @Test
+  void theLimitsOfTheStoreOnProtocol23DoNotApply() throws Exception {
+    KademliaId own = new KademliaId();
+    ServerContext context =
+        new ServerContext() {
+          @Override
+          public KademliaId getOwnNodeId() {
+            return own;
+          }
+        };
+    context.setProtocol24(true);
+    KadStoreManager store = new KadStoreManager(context, 1000, 10);
+    List<KademliaId> locations = new java.util.ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      locations.add(new KademliaId());
+      assertThat(store.put(unsigned(locations.get(i), i, System.currentTimeMillis(), 16))).isTrue();
+    }
+    for (int i = 0; i < 20; i++) {
+      byte[] signerId = java.nio.ByteBuffer.allocate(32).putInt(i).array();
+      assertThat(store.get(locations.get(i), signerId)).as("record %s", i).isNotNull();
+    }
+  }
+
   /** A record that is not signed, for the store alone. */
   private static StoredRecord unsigned(
       KademliaId location, int signer, long timestamp, int length) {

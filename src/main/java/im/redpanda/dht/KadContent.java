@@ -129,6 +129,11 @@ public class KadContent implements StoredRecord {
     return timestamp;
   }
 
+  /** For tests: an old record. */
+  void setTimestamp(long timestamp) {
+    this.timestamp = timestamp;
+  }
+
   @Override
   public byte[] getContent() {
     return content;
@@ -136,6 +141,13 @@ public class KadContent implements StoredRecord {
 
   public void setContent(byte[] content) {
     this.content = content;
+  }
+
+  /** Bytes of content, public key and signature. */
+  int storedLength() {
+    return content.length
+        + (pubkey == null ? 0 : pubkey.length)
+        + (signature == null ? 0 : signature.length);
   }
 
   public byte[] getSignature() {

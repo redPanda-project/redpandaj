@@ -180,6 +180,12 @@ public class Utils {
   }
 
   /**
+   * Longest address that is taken for a node. The longest real one, IPv6 with an embedded IPv4
+   * address and a zone, is shorter.
+   */
+  public static final int MAX_ADDRESS_LENGTH = 64;
+
+  /**
    * Whether an {@code ip:port} that a peer advertises to us — or that we are about to advertise to
    * a peer — is plausible for the other side of that exchange, which we reached (or which reached
    * us) at {@code peerIp}.
@@ -204,6 +210,9 @@ public class Utils {
    */
   public static boolean isPlausibleAdvertisedAddress(
       String advertisedIp, int advertisedPort, String peerIp) {
+    if (advertisedIp != null && advertisedIp.length() > MAX_ADDRESS_LENGTH) {
+      return false;
+    }
     if (advertisedIp == null || advertisedIp.isBlank()) {
       return false;
     }

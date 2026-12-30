@@ -16,6 +16,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Date;
@@ -137,7 +138,13 @@ public class ApkUpdateHandler {
           "no official signature for our android.apk, not uploading it to {}", peer.getNodeId());
       return 1;
     }
-    Runnable runnable =
+    SocketChannel connection = peer.getSocketChannel();
+    UpdateTransfer.upload(
+        serverContext,
+        Artifact.APK,
+        peer,
+        connection,
+        "android-update-answer-content-upload",
         () -> {
           UpdateTransfer.updateUploadLock.acquireUninterruptibly();
           try {
@@ -145,77 +152,89 @@ public class ApkUpdateHandler {
               Thread.sleep(200);
             } catch (InterruptedException ignored) {
             }
-            Path path = updateApkPath();
-            try {
-              NodeId publicUpdaterKey = Updater.getPublicUpdaterKey();
-              if (publicUpdaterKey == null) {
-                logger.warn(
-                    "no public updater key available, cannot verify our own android.apk before"
-                        + " uploading it to {}",
-                    peer.getNodeId());
-                return;
-              }
-              byte[] data = Files.readAllBytes(path);
-              ByteBuffer bytesToHash = ByteBuffer.allocate(8 + data.length);
-              bytesToHash.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
-              bytesToHash.put(data);
-              boolean verify =
-                  publicUpdaterKey.verify(
-                      bytesToHash.array(),
-                      serverContext.getLocalSettings().getUpdateAndroidSignature());
-              if (!verify) {
-                // warn: our stored apk does not match our stored signature, so this node cannot
-                // serve the apk at all until an operator looks at it.
-                logger.warn(
-                    "our stored android.apk ({}) does not verify against its stored signature, not"
-                        + " uploading it",
-                    serverContext.getLocalSettings().getUpdateAndroidTimestamp());
-                return;
-              }
-              byte[] androidSignature =
-                  serverContext.getLocalSettings().getUpdateAndroidSignature();
-              ByteBuffer a = ByteBuffer.allocate(1 + 8 + 4 + androidSignature.length + data.length);
-              a.put(Command.ANDROID_UPDATE_ANSWER_CONTENT);
-              a.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
-              a.putInt(data.length);
-              a.put(androidSignature);
-              a.put(data);
-              a.flip();
-              if (!appendToWriteBuffer(peer, a)) {
-                // appendToWriteBuffer already logs why; do not claim an upload that never left.
-                return;
-              }
-              // info: the uploading half of an apk rollout.
-              logger.info(
-                  "sent our android.apk ({}, {} bytes) to {}",
-                  serverContext.getLocalSettings().getUpdateAndroidTimestamp(),
-                  data.length,
-                  peer.getNodeId());
-              int cnt = 0;
-              while (cnt < 6) {
-                cnt++;
-                try {
-                  Thread.sleep(10000);
-                } catch (InterruptedException ignored) {
-                }
-                // hasQueuedOutboundBytes() re-reads both buffers under writeBufferLock:
-                // disconnect() nulls them while holding it.
-                if (!peer.hasQueuedOutboundBytes()) {
-                  break;
-                }
-                logger.debug("{} is still downloading the android.apk", peer.getNodeId());
-              }
-            } catch (IOException e) {
-              logger.warn("could not read our android.apk at {} to upload it", path, e);
-              Log.sentry(e);
+            if (!queueContent(peer, connection)) {
+              return false;
             }
+            int cnt = 0;
+            while (cnt < 6) {
+              cnt++;
+              try {
+                Thread.sleep(10000);
+              } catch (InterruptedException ignored) {
+              }
+              // hasQueuedOutboundBytes() re-reads both buffers under writeBufferLock:
+              // disconnect() nulls them while holding it.
+              if (!peer.hasQueuedOutboundBytes()) {
+                break;
+              }
+              logger.debug("{} is still downloading the android.apk", peer.getNodeId());
+            }
+            return true;
           } finally {
             UpdateTransfer.updateUploadLock.release();
           }
-        };
-    UpdateTransfer.updateTaskPool.execute(
-        reporting("android-update-answer-content-upload", runnable));
+        });
     return 1;
+  }
+
+  /**
+   * Reads and checks our apk and queues the answer of command 16. A method of its own, so that
+   * neither the file nor the frame is reachable while the upload waits for a slow connection.
+   */
+  private boolean queueContent(Peer peer, SocketChannel connection) {
+    Path path = updateApkPath();
+    try {
+      NodeId publicUpdaterKey = Updater.getPublicUpdaterKey();
+      if (publicUpdaterKey == null) {
+        logger.warn(
+            "no public updater key available, cannot verify our own android.apk before"
+                + " uploading it to {}",
+            peer.getNodeId());
+        return false;
+      }
+      if (!UpdateTransfer.fitsIntoContent(path)) {
+        return false;
+      }
+      byte[] data = Files.readAllBytes(path);
+      ByteBuffer bytesToHash = ByteBuffer.allocate(8 + data.length);
+      bytesToHash.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+      bytesToHash.put(data);
+      boolean verify =
+          publicUpdaterKey.verify(
+              bytesToHash.array(), serverContext.getLocalSettings().getUpdateAndroidSignature());
+      if (!verify) {
+        // warn: our stored apk does not match our stored signature, so this node cannot
+        // serve the apk at all until an operator looks at it.
+        logger.warn(
+            "our stored android.apk ({}) does not verify against its stored signature, not"
+                + " uploading it",
+            serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+        return false;
+      }
+      byte[] androidSignature = serverContext.getLocalSettings().getUpdateAndroidSignature();
+      ByteBuffer a = ByteBuffer.allocate(1 + 8 + 4 + androidSignature.length + data.length);
+      a.put(Command.ANDROID_UPDATE_ANSWER_CONTENT);
+      a.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+      a.putInt(data.length);
+      a.put(androidSignature);
+      a.put(data);
+      a.flip();
+      if (!appendToWriteBuffer(peer, connection, a)) {
+        // appendToWriteBuffer already logs why; do not claim an upload that never left.
+        return false;
+      }
+      // info: the uploading half of an apk rollout.
+      logger.info(
+          "sent our android.apk ({}, {} bytes) to {}",
+          serverContext.getLocalSettings().getUpdateAndroidTimestamp(),
+          data.length,
+          peer.getNodeId());
+      return true;
+    } catch (IOException e) {
+      logger.warn("could not read our android.apk at {} to upload it", path, e);
+      Log.sentry(e);
+      return false;
+    }
   }
 
   /** Command 16: a peer sent us a signed apk; verify it and write it off the reader thread. */
@@ -228,20 +247,19 @@ public class ApkUpdateHandler {
     byte[] signature = new byte[SIGNATURE_LEN];
     readBuffer.get(signature);
     int signatureLen = signature.length;
-    if (toReadBytes < 0) {
-      // Network-controlled length: a negative value is a protocol violation and would
-      // throw NegativeArraySizeException below (reader thread DoS).
-      logger.warn(
-          "negative android update content length from peer, disconnecting: {}", toReadBytes);
-      peer.disconnect("negative android update content length");
-      return 0;
+    int consumedBytes = 1 + 8 + 4 + signatureLen + toReadBytes;
+    int refused =
+        UpdateTransfer.refuseContent(
+            peer, Command.ANDROID_UPDATE_ANSWER_CONTENT, toReadBytes, consumedBytes);
+    if (refused >= 0) {
+      return refused;
     }
     if (toReadBytes > readBuffer.remaining()) {
       return 0;
     }
     byte[] data = new byte[toReadBytes];
     readBuffer.get(data);
-    int consumedBytes = 1 + 8 + 4 + signatureLen + data.length;
+    peer.stopAwaitingUpdateContent(Command.ANDROID_UPDATE_ANSWER_CONTENT);
     if (serverContext.getUpdateVerifier() != null) {
       return consumedBytes;
     }

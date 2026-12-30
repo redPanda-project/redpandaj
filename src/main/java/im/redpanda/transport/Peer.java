@@ -20,10 +20,13 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import lombok.Getter;
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -57,6 +60,15 @@ public class Peer implements Comparable<Peer> {
   /** At most one warning about dropped frames per peer in this time. */
   private static final long DROP_WARNING_NANOS = TimeUnit.MINUTES.toNanos(1);
 
+  /** Spare room of a grown write buffer, so every grown one is larger than this. */
+  private static final int GROWTH_HEADROOM_BYTES = 1024 * 1024 * 10;
+
+  /** Minimum time between two warnings about an exceeded size limit, over all peers. */
+  private static final long LIMIT_WARNING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+
+  static final AtomicLong lastLimitWarning =
+      new AtomicLong(System.nanoTime() - LIMIT_WARNING_INTERVAL_NANOS);
+
   private Node node;
   String ip;
   int port;
@@ -84,6 +96,15 @@ public class Peer implements Comparable<Peer> {
   // rather than on the memory model.
   private volatile boolean connected = false;
   boolean isConnecting;
+
+  /**
+   * The address of a connection as this node knows it: the ip of the socket, with the port we
+   * dialled or, of an incoming connection, the port the other side announced.
+   */
+  public record ConnectionAddress(String ip, int port) {}
+
+  // of the current connection, null without one; ip and port above may belong to an earlier one
+  private volatile ConnectionAddress connectionAddress;
 
   /**
    * The protocol-24 link this peer was dialled with, from the dial until it closes; written under
@@ -149,6 +170,22 @@ public class Peer implements Comparable<Peer> {
   final ReentrantLock writeBufferLock = new ReentrantLock();
   ArrayList<Integer> removedSendMessages = new ArrayList<>();
   byte lastCommand;
+
+  /**
+   * The open requests for update content of one kind: how many are unanswered, and the time ({@link
+   * System#nanoTime()}) until which this node waits for them. It outlives the connection: a sender
+   * may queue its answer into the next one.
+   */
+  private record ContentWait(long deadline, int open) {
+    long leftNanos() {
+      // a difference, so that an overflow of the clock does not matter
+      return Math.max(0, deadline - System.nanoTime());
+    }
+  }
+
+  // jar and apk; written under writeBufferLock, {@code null} while nothing is open
+  private volatile ContentWait jarContentWait;
+  private volatile ContentWait apkContentWait;
 
   long sendBytes = 0;
   long receivedBytes = 0;
@@ -306,6 +343,11 @@ public class Peer implements Comparable<Peer> {
     return connected;
   }
 
+  /** {@code null} without an established connection. */
+  public ConnectionAddress getConnectionAddress() {
+    return connectionAddress;
+  }
+
   public void setConnected(boolean connected) {
     this.connected = connected;
   }
@@ -447,6 +489,7 @@ public class Peer implements Comparable<Peer> {
       Log.put("DISCONNECT: " + reason, 100);
 
       setConnected(false);
+      connectionAddress = null;
 
       LinkV24 link = linkV24;
       if (link != null) {
@@ -482,9 +525,141 @@ public class Peer implements Comparable<Peer> {
 
       writeBuffer = null;
       writeBufferCrypted = null;
+      skippedFrame = null;
     } finally {
       writeBufferLock.unlock();
     }
+  }
+
+  /** Disconnects a peer because of a size limit, see {@link #logLimit}. */
+  public void disconnectForLimit(String reason) {
+    disconnectForLimit(null, reason);
+  }
+
+  /**
+   * @param readFrom the connection the limit was exceeded on; only that one is closed. {@code null}
+   *     for the current one.
+   */
+  void disconnectForLimit(SocketChannel readFrom, String reason) {
+    logLimit("disconnecting", reason);
+    if (readFrom == null) {
+      disconnect(reason);
+    } else {
+      disconnectIfCurrent(readFrom, reason);
+    }
+  }
+
+  /** What is left of a frame that is skipped, on the connection it arrives on. */
+  private record SkippedFrame(SocketChannel connection, int bytes) {}
+
+  private volatile SkippedFrame skippedFrame;
+
+  /** Drops the next bytes that arrive on the connection, as they are the rest of a frame. */
+  void skipNext(int bytes, SocketChannel readFrom) {
+    writeBufferLock.lock();
+    try {
+      if (readFrom == null || readFrom == getSocketChannel()) {
+        skippedFrame = new SkippedFrame(readFrom, bytes);
+      }
+    } finally {
+      writeBufferLock.unlock();
+    }
+  }
+
+  /** Moves the buffer behind what {@link #skipNext} has left to drop of it. */
+  void skipRestOfFrame(ByteBuffer readBuffer, SocketChannel readFrom) {
+    if (skippedFrame == null) {
+      return;
+    }
+    writeBufferLock.lock();
+    try {
+      SkippedFrame skipped = skippedFrame;
+      if (skipped == null || skipped.connection() != readFrom) {
+        return;
+      }
+      int here = Math.min(skipped.bytes(), readBuffer.remaining());
+      readBuffer.position(readBuffer.position() + here);
+      skippedFrame =
+          here == skipped.bytes() ? null : new SkippedFrame(readFrom, skipped.bytes() - here);
+    } finally {
+      writeBufferLock.unlock();
+    }
+  }
+
+  /** Logs that a size limit was exceeded: one warning every ten seconds, otherwise at debug. */
+  public void logLimit(String action, String reason) {
+    long now = System.nanoTime();
+    long last = lastLimitWarning.get();
+    Level level =
+        now - last >= LIMIT_WARNING_INTERVAL_NANOS && lastLimitWarning.compareAndSet(last, now)
+            ? Level.WARN
+            : Level.DEBUG;
+    logger.log(level, "{} {}: {}", action, this, reason);
+  }
+
+  /**
+   * Queues the request for update content and, in the same step under the write buffer lock, starts
+   * the wait for the answer. A peer that disconnected meanwhile gets neither.
+   *
+   * @param answerCommand {@link Command#UPDATE_ANSWER_CONTENT} or {@link
+   *     Command#ANDROID_UPDATE_ANSWER_CONTENT}
+   * @return {@code true} if the request was queued, {@code false} if the peer is gone or its write
+   *     buffer is full
+   */
+  public boolean enqueueUpdateContentRequest(
+      byte requestCommand, byte answerCommand, long waitNanos) {
+    // without room for the request the writer does not run and no wait starts
+    return writeBufferLocked(
+        1,
+        buffer -> {
+          buffer.put(requestCommand);
+          ContentWait old = contentWait(answerCommand);
+          int open = old == null || old.leftNanos() == 0 ? 1 : old.open() + 1;
+          setContentWait(answerCommand, new ContentWait(System.nanoTime() + waitNanos, open));
+        });
+  }
+
+  /**
+   * One content of {@code answerCommand} has arrived. The wait ends with the last open request: a
+   * node may ask twice, and an older node answers both.
+   */
+  public void stopAwaitingUpdateContent(byte answerCommand) {
+    writeBufferLock.lock();
+    try {
+      ContentWait old = contentWait(answerCommand);
+      if (old != null) {
+        setContentWait(
+            answerCommand, old.open() > 1 ? new ContentWait(old.deadline(), old.open() - 1) : null);
+      }
+    } finally {
+      writeBufferLock.unlock();
+    }
+  }
+
+  private ContentWait contentWait(byte answerCommand) {
+    return answerCommand == Command.UPDATE_ANSWER_CONTENT ? jarContentWait : apkContentWait;
+  }
+
+  private void setContentWait(byte answerCommand, ContentWait wait) {
+    if (answerCommand == Command.UPDATE_ANSWER_CONTENT) {
+      jarContentWait = wait;
+    } else {
+      apkContentWait = wait;
+    }
+  }
+
+  /**
+   * How long this node still waits for the update content of {@code answerCommand}, in nanoseconds;
+   * 0 if it does not wait.
+   */
+  public long updateContentWaitLeftNanos(byte answerCommand) {
+    ContentWait wait = contentWait(answerCommand);
+    return wait == null ? 0 : wait.leftNanos();
+  }
+
+  /** Whether this node asked this peer for the update content of {@code answerCommand}. */
+  public boolean isAwaitingUpdateContent(byte answerCommand) {
+    return updateContentWaitLeftNanos(answerCommand) > 0;
   }
 
   public void sendPing() {
@@ -952,15 +1127,27 @@ public class Peer implements Comparable<Peer> {
    * @return {@code true} if the frame was queued, {@code false} if the peer is gone
    */
   public boolean enqueueGrowingFrame(ByteBuffer frame) {
+    return enqueueGrowingFrame(frame, current -> true);
+  }
+
+  /**
+   * {@link #enqueueGrowingFrame(ByteBuffer)}, but only if this peer is still on the given
+   * connection, so that a frame made for an earlier connection never gets into a newer one.
+   */
+  public boolean enqueueGrowingFrame(ByteBuffer frame, SocketChannel connection) {
+    return enqueueGrowingFrame(frame, current -> current == connection);
+  }
+
+  private boolean enqueueGrowingFrame(ByteBuffer frame, Predicate<SocketChannel> wanted) {
     writeBufferLock.lock();
     try {
       ByteBuffer buffer = writeBuffer;
-      if (buffer == null) {
+      if (buffer == null || !wanted.test(socketChannel)) {
         return false;
       }
       if (buffer.remaining() < frame.remaining()) {
         ByteBuffer grown =
-            ByteBuffer.allocate(buffer.capacity() + frame.remaining() + 1024 * 1024 * 10);
+            ByteBuffer.allocate(buffer.capacity() + frame.remaining() + GROWTH_HEADROOM_BYTES);
         buffer.flip();
         grown.put(buffer);
         writeBuffer = grown;
@@ -975,6 +1162,26 @@ public class Peer implements Comparable<Peer> {
     }
     setWriteBufferFilled();
     return true;
+  }
+
+  /**
+   * Gives back the room a large frame took: replaces a grown write buffer by one of the normal
+   * size, if this peer is still on the given connection and nothing is left in the buffer. Nobody
+   * holds on to the buffer outside of {@link #writeBufferLock}.
+   */
+  public void shrinkWriteBuffer(SocketChannel connection) {
+    writeBufferLock.lock();
+    try {
+      ByteBuffer buffer = writeBuffer;
+      if (buffer != null
+          && socketChannel == connection
+          && buffer.position() == 0
+          && buffer.capacity() > GROWTH_HEADROOM_BYTES) {
+        writeBuffer = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
+      }
+    } finally {
+      writeBufferLock.unlock();
+    }
   }
 
   /**
@@ -1109,6 +1316,12 @@ public class Peer implements Comparable<Peer> {
 
       setSocketChannel(peerInHandshake.getSocketChannel());
       setSelectionKey(peerInHandshake.getKey());
+      connectionAddress =
+          new ConnectionAddress(
+              peerInHandshake.ip,
+              peerInHandshake.isInitiatedByUs()
+                  ? peerInHandshake.getDialledPort()
+                  : peerInHandshake.getPort());
 
       setPeerChiperStreams(peerInHandshake.getPeerChiperStreams());
     } finally {

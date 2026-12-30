@@ -19,6 +19,7 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.apache.logging.log4j.LogManager;
@@ -153,65 +154,85 @@ public class JarUpdateHandler {
       logger.debug("no official signature for our jar, not uploading it to {}", peer.getNodeId());
       return 1;
     }
-    Runnable runnable =
+    SocketChannel connection = peer.getSocketChannel();
+    UpdateTransfer.upload(
+        serverContext,
+        Artifact.NODE_JAR,
+        peer,
+        connection,
+        "update-answer-content-upload",
         () -> {
+          // one at a time; released as soon as the frame is queued, a slow peer holds up no other
           UpdateTransfer.updateUploadLock.acquireUninterruptibly();
           try {
             try {
               Thread.sleep(200);
             } catch (InterruptedException ignored) {
             }
-            Path path = updateJarPath();
-            try {
-              byte[] data = Files.readAllBytes(path);
-              if (serverContext.getUpdateVerifier() != null
-                  && !UpdateTransfer.verifiesOldSignature(
-                      serverContext.getLocalSettings().getUpdateTimestamp(),
-                      data,
-                      serverContext.getLocalSettings().getUpdateSignature())) {
-                logger.debug("the signature of command 12 is not of the jar at {}", path);
-                return;
-              }
-              ByteBuffer a =
-                  ByteBuffer.allocate(
-                      1
-                          + 8
-                          + 4
-                          + serverContext.getLocalSettings().getUpdateSignature().length
-                          + data.length);
-              a.put(Command.UPDATE_ANSWER_CONTENT);
-              a.putLong(serverContext.getLocalSettings().getUpdateTimestamp());
-              a.putInt(data.length);
-              a.put(serverContext.getLocalSettings().getUpdateSignature());
-              a.put(data);
-              a.flip();
-              if (!appendToWriteBuffer(peer, a)) {
-                // appendToWriteBuffer already logs why; do not claim an upload that never left.
-                return;
-              }
-              // info: the uploading half of a deploy; the pair of this line and the receiver's
-              // "installed" line is what a deploy watch follows.
-              logger.info(
-                  "sent our jar ({}, {} bytes) to {}",
-                  serverContext.getLocalSettings().getUpdateTimestamp(),
-                  data.length,
-                  peer.getNodeId());
-            } catch (FileNotFoundException e) {
-              logger.warn("the jar we are supposed to upload is not at {}", path, e);
-              Log.sentry(e);
-            } catch (IOException e) {
-              // Copilot on #332: the moved code reported the same exception to Sentry twice
-              // (a copy-paste in the original). Report once, with the stack trace on the log
-              // record rather than on stderr (T121d).
-              logger.warn("could not read our jar at {} to upload it", path, e);
-              Log.sentry(e);
-            }
+            return queueContent(peer, connection);
           } finally {
             UpdateTransfer.updateUploadLock.release();
           }
-        };
-    UpdateTransfer.updateTaskPool.execute(reporting("update-answer-content-upload", runnable));
+        });
     return 1;
+  }
+
+  /**
+   * Reads our jar and queues the answer of command 12. A method of its own, so that neither the
+   * file nor the frame is reachable while the upload waits for a slow connection.
+   */
+  private boolean queueContent(Peer peer, SocketChannel connection) {
+    Path path = updateJarPath();
+    try {
+      if (!UpdateTransfer.fitsIntoContent(path)) {
+        return false;
+      }
+      byte[] data = Files.readAllBytes(path);
+      if (serverContext.getUpdateVerifier() != null
+          && !UpdateTransfer.verifiesOldSignature(
+              serverContext.getLocalSettings().getUpdateTimestamp(),
+              data,
+              serverContext.getLocalSettings().getUpdateSignature())) {
+        logger.debug("the signature of command 12 is not of the jar at {}", path);
+        return false;
+      }
+      ByteBuffer a =
+          ByteBuffer.allocate(
+              1
+                  + 8
+                  + 4
+                  + serverContext.getLocalSettings().getUpdateSignature().length
+                  + data.length);
+      a.put(Command.UPDATE_ANSWER_CONTENT);
+      a.putLong(serverContext.getLocalSettings().getUpdateTimestamp());
+      a.putInt(data.length);
+      a.put(serverContext.getLocalSettings().getUpdateSignature());
+      a.put(data);
+      a.flip();
+      if (!appendToWriteBuffer(peer, connection, a)) {
+        // appendToWriteBuffer already logs why; do not claim an upload that never left.
+        return false;
+      }
+      // info: the uploading half of a deploy; the pair of this line and the receiver's
+      // "installed" line is what a deploy watch follows.
+      logger.info(
+          "sent our jar ({}, {} bytes) to {}",
+          serverContext.getLocalSettings().getUpdateTimestamp(),
+          data.length,
+          peer.getNodeId());
+      return true;
+    } catch (FileNotFoundException e) {
+      logger.warn("the jar we are supposed to upload is not at {}", path, e);
+      Log.sentry(e);
+      return false;
+    } catch (IOException e) {
+      // Copilot on #332: the moved code reported the same exception to Sentry twice
+      // (a copy-paste in the original). Report once, with the stack trace on the log
+      // record rather than on stderr (T121d).
+      logger.warn("could not read our jar at {} to upload it", path, e);
+      Log.sentry(e);
+      return false;
+    }
   }
 
   /** Command 12: a peer sent us a signed jar; verify it and install it off the reader thread. */
@@ -224,19 +245,19 @@ public class JarUpdateHandler {
     byte[] signatureBytes = new byte[SIGNATURE_LEN];
     readBuffer.get(signatureBytes);
     int lenOfSignature = signatureBytes.length;
-    if (toReadBytes < 0) {
-      // Network-controlled length: a negative value is a protocol violation and would
-      // throw NegativeArraySizeException below (reader thread DoS).
-      logger.warn("negative update content length from peer, disconnecting: {}", toReadBytes);
-      peer.disconnect("negative update content length");
-      return 0;
+    int consumedBytes = 1 + 8 + 4 + lenOfSignature + toReadBytes;
+    int refused =
+        UpdateTransfer.refuseContent(
+            peer, Command.UPDATE_ANSWER_CONTENT, toReadBytes, consumedBytes);
+    if (refused >= 0) {
+      return refused;
     }
     if (toReadBytes > readBuffer.remaining()) {
       return 0;
     }
     byte[] data = new byte[toReadBytes];
     readBuffer.get(data);
-    int consumedBytes = 1 + 8 + 4 + lenOfSignature + data.length;
+    peer.stopAwaitingUpdateContent(Command.UPDATE_ANSWER_CONTENT);
     if (serverContext.getUpdateVerifier() != null) {
       return consumedBytes;
     }

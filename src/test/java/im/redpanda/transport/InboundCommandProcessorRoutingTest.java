@@ -160,7 +160,7 @@ class InboundCommandProcessorRoutingTest {
 
   // --- recorders -------------------------------------------------------------------------------
 
-  private static class RecordingPeerExchange extends PeerExchangeHandler {
+  static class RecordingPeerExchange extends PeerExchangeHandler {
     private final List<String> calls;
 
     RecordingPeerExchange(List<String> calls) {
@@ -192,7 +192,7 @@ class InboundCommandProcessorRoutingTest {
     }
   }
 
-  private static class RecordingJarUpdate extends JarUpdateHandler {
+  static class RecordingJarUpdate extends JarUpdateHandler {
     private final List<String> calls;
 
     RecordingJarUpdate(List<String> calls) {
@@ -225,7 +225,7 @@ class InboundCommandProcessorRoutingTest {
     }
   }
 
-  private static class RecordingApkUpdate extends ApkUpdateHandler {
+  static class RecordingApkUpdate extends ApkUpdateHandler {
     private final List<String> calls;
 
     RecordingApkUpdate(List<String> calls) {
@@ -258,7 +258,7 @@ class InboundCommandProcessorRoutingTest {
     }
   }
 
-  private static class RecordingKademlia extends KademliaCommandHandler {
+  static class RecordingKademlia extends KademliaCommandHandler {
     private final List<String> calls;
 
     RecordingKademlia(List<String> calls) {
@@ -287,7 +287,7 @@ class InboundCommandProcessorRoutingTest {
     }
   }
 
-  private static class RecordingFlaschenpost extends FlaschenpostCommandHandler {
+  static class RecordingFlaschenpost extends FlaschenpostCommandHandler {
     private final List<String> calls;
 
     RecordingFlaschenpost(List<String> calls) {
@@ -306,7 +306,7 @@ class InboundCommandProcessorRoutingTest {
     }
   }
 
-  private static class RecordingOutbound extends OutboundCommandHandler {
+  static class RecordingOutbound extends OutboundCommandHandler {
     private final List<String> calls;
 
     RecordingOutbound(List<String> calls) {

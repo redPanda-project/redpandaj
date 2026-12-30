@@ -156,7 +156,8 @@ class PeerTest {
     setUpTestCipherStreams(peer);
 
     peer.readBuffer = ByteBufferPool.borrowObject(16);
-    assertThat(peer.readBuffer.remaining()).isEqualTo(16);
+    int filled = peer.readBuffer.capacity() - 16; // only 16 bytes of room left
+    peer.readBuffer.position(filled);
 
     long longToTest = new Random().nextLong();
 
@@ -171,6 +172,7 @@ class PeerTest {
 
     int decryptedBytes = peer.decryptInputData(bufferOut);
     peer.readBuffer.flip();
+    peer.readBuffer.position(filled);
     assertThat(decryptedBytes).isEqualTo(cipherBytes);
     assertThat(peer.readBuffer.remaining()).isEqualTo(24);
     assertThat(peer.readBuffer.getLong()).isEqualTo(longToTest);
@@ -197,7 +199,8 @@ class PeerTest {
     peer.readBuffer = ByteBufferPool.borrowObject(16);
     // Mimic ConnectionReaderThread.readConnection capturing the reference before decrypting.
     ByteBuffer staleReferenceBeforeDecrypt = peer.readBuffer;
-    assertThat(staleReferenceBeforeDecrypt.remaining()).isEqualTo(16);
+    // only 16 bytes of room left
+    staleReferenceBeforeDecrypt.position(staleReferenceBeforeDecrypt.capacity() - 16);
 
     long longToTest = new Random().nextLong();
     ByteBuffer bufferIn = ByteBuffer.allocate(60);

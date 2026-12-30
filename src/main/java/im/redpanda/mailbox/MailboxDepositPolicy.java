@@ -40,6 +40,9 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class MailboxDepositPolicy {
 
+  /** Largest content without oh_id that is taken and forwarded. */
+  private static final int MAX_GARLIC_CONTENT_BYTES = 256 * 1024;
+
   private MailboxDepositPolicy() {}
 
   /**
@@ -133,6 +136,12 @@ public final class MailboxDepositPolicy {
     // node KademliaId, never a mailbox. T144/TD094 removed the fallback that looked that node id up
     // as an oh_id (shared namespace — a registered OH could shadow a node id and swallow garlic
     // addressed to it). Mailbox deposits always carry an explicit oh_id.
+    // dropped, the connection stays
+    if (contentBytes.size() > MAX_GARLIC_CONTENT_BYTES) {
+      log.debug("dropping a garlic message of {} bytes, too large to forward", contentBytes.size());
+      respondToDeposit(outboundService, peer, putMsg, Status.BAD_REQUEST);
+      return;
+    }
     byte[] content = contentBytes.toByteArray();
 
     // REDPANDAJ-2DR hardening: an empty oh_id falls into legacy garlic parsing, which was

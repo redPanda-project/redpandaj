@@ -1,5 +1,9 @@
 package im.redpanda.updater;
 
+import im.redpanda.core.Command;
+import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.policy.UpdateStatement;
+import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
@@ -7,6 +11,7 @@ import im.redpanda.transport.ConnectionReaderThread;
 import im.redpanda.transport.Peer;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +19,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -261,9 +267,141 @@ public final class UpdateTransfer {
    *     buffer is full
    */
   public static boolean requestUpdateContent(Peer peer, byte command) {
-    if (!peer.enqueueCommand(command)) {
+    byte answer =
+        command == Command.ANDROID_UPDATE_REQUEST_CONTENT
+            ? Command.ANDROID_UPDATE_ANSWER_CONTENT
+            : Command.UPDATE_ANSWER_CONTENT;
+    // the wait starts in the same step as the request, see Peer#enqueueUpdateContentRequest
+    if (!peer.enqueueUpdateContentRequest(command, answer, CONTENT_WAIT_NANOS)) {
       logger.info(
           "could not request the update: peer disconnected or its write buffer is full, aborting");
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Largest update content (jar or apk, format of commands 12 and 16) that is accepted: the same as
+   * in format v2. It fits into the read buffer together with what arrives behind it.
+   */
+  static final int MAX_CONTENT_BYTES = UpdateStatement.MAX_FILE_BYTES;
+
+  /**
+   * Largest update content that is accepted from a peer we did not ask for it; larger is skipped.
+   */
+  static final int MAX_UNREQUESTED_CONTENT_BYTES = 64 * 1024;
+
+  /**
+   * How long a request for update content stays open. Long, since a sender serves one upload at a
+   * time and may answer only after those of many slow peers.
+   */
+  static final long CONTENT_WAIT_NANOS = java.util.concurrent.TimeUnit.HOURS.toNanos(2);
+
+  /**
+   * Checks the length announced in the head of command 12 or 16. A negative length and one above
+   * {@link #MAX_CONTENT_BYTES} disconnect the peer. A large content this node did not ask for is
+   * skipped: a sender may answer late, and this node may have restarted meanwhile.
+   *
+   * @param frameLength the length of the whole frame
+   * @return -1 to read the content; otherwise what the handler returns: 0 if the peer is
+   *     disconnected, the frame length if the content is skipped
+   */
+  static int refuseContent(Peer peer, byte answerCommand, int length, int frameLength) {
+    if (length < 0 || length > MAX_CONTENT_BYTES) {
+      peer.disconnectForLimit("update content length " + length);
+      return 0;
+    }
+    if (length > MAX_UNREQUESTED_CONTENT_BYTES && !peer.isAwaitingUpdateContent(answerCommand)) {
+      peer.logLimit("skipping a frame of", "unrequested update content of " + length + " bytes");
+      return frameLength;
+    }
+    return -1;
+  }
+
+  /**
+   * Whether the file of command 12 or 16 is small enough for a receiver to take it. Asked before
+   * the file is read.
+   */
+  static boolean fitsIntoContent(Path path) throws IOException {
+    long size = Files.size(path);
+    if (size <= MAX_CONTENT_BYTES) {
+      return true;
+    }
+    logger.warn(
+        "not uploading {}: {} bytes are above the limit of {}", path, size, MAX_CONTENT_BYTES);
+    return false;
+  }
+
+  /**
+   * Runs an upload of command 11 or 15, at most one per connection and artifact: until the frame
+   * has left the write buffer, further requests are dropped. Every connection of a peer has its own
+   * slot (the one of format v2), so a new connection is served at once.
+   *
+   * @param connection the connection the request came from; {@code null} only for a peer without a
+   *     socket, which cannot send a request outside of tests
+   * @param queueFrame reads and queues the file, and says whether it did; nothing of the file may
+   *     be reachable once it has returned
+   */
+  static void upload(
+      ServerContext serverContext,
+      Artifact artifact,
+      Peer peer,
+      SocketChannel connection,
+      String taskName,
+      BooleanSupplier queueFrame) {
+    UpdateV2State.Slot slot =
+        connection == null ? null : serverContext.getUpdateV2State().slot(connection, artifact);
+    if (slot != null && !slot.beginUpload()) {
+      return;
+    }
+    updateTaskPool.execute(
+        reporting(
+            taskName,
+            () -> {
+              try {
+                if (queueFrame.getAsBoolean() && connection != null) {
+                  awaitUploaded(peer, connection);
+                }
+              } finally {
+                if (slot != null) {
+                  slot.endUpload();
+                }
+              }
+            }));
+  }
+
+  /** Waits until a queued upload has left the write buffer, then gives back the room it took. */
+  static void awaitUploaded(Peer peer, SocketChannel connection) {
+    awaitSent(peer, connection, Long.MAX_VALUE);
+    peer.shrinkWriteBuffer(connection);
+  }
+
+  /** Waits until nothing is queued any more, the connection ends or the time is up. */
+  static void awaitSent(Peer peer, SocketChannel connection, long maxNanos) {
+    long start = System.nanoTime();
+    while (sameConnection(peer, connection)
+        && peer.hasQueuedOutboundBytes()
+        && System.nanoTime() - start < maxNanos) {
+      try {
+        Thread.sleep(1000);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  static boolean sameConnection(Peer peer, SocketChannel connection) {
+    return peer.isConnected() && peer.getSocketChannel() == connection;
+  }
+
+  /**
+   * {@link #appendToWriteBuffer(Peer, ByteBuffer)}, but only into the connection the frame was made
+   * for.
+   */
+  static boolean appendToWriteBuffer(Peer peer, SocketChannel connection, ByteBuffer frame) {
+    if (!peer.enqueueGrowingFrame(frame, connection)) {
+      logger.info("peer disconnected before the update could be uploaded, aborting");
       return false;
     }
     return true;

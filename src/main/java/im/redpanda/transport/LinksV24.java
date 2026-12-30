@@ -810,14 +810,14 @@ final class LinksV24 {
     return nodeLinks.size();
   }
 
-  /** The address answered: forget the failed attempts counted for it. */
+  /** The address answered: it is confirmed, and the failed attempts counted for it are gone. */
   void dialSucceeded(Peer peer, String ip, int port) {
     if (serverContext.getNodeStore() == null || peer.getKademliaId() == null) {
       return;
     }
     Node node = Node.getByKademliaId(serverContext, peer.getKademliaId());
     if (node != null) {
-      node.resetRetry(ip, port);
+      node.seen(ip, port, true);
     }
   }
 

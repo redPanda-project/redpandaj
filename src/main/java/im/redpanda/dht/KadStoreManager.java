@@ -8,6 +8,8 @@ import im.redpanda.ops.JobScheduler;
 import im.redpanda.ops.Log;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -48,6 +50,24 @@ public class KadStoreManager {
   private static final long MAINTAIN_SPACING_MS = 2;
 
   /**
+   * Largest content of a record that is stored and passed on. The records of today are 1 KiB at
+   * most (channel records) or a few KiB (node info); a larger one is dropped without any other
+   * reaction.
+   */
+  public static final int MAX_RECORD_CONTENT_BYTES = 64 * 1024;
+
+  /**
+   * Hard limits of the store. Above one of them the expired entries go, then those farthest from
+   * our id, until 90% of the limit is left, so that not every put has to walk the whole store.
+   */
+  private static final long MAX_STORE_BYTES = 64L * 1024 * 1024;
+
+  private static final int MAX_ENTRIES = 50_000;
+
+  /** Counted per entry on top of its arrays: objects and map node. */
+  static final int ENTRY_OVERHEAD_BYTES = 256;
+
+  /**
    * The DHT store of <b>this</b> node. Instance state since T118: {@code entries}, its {@code
    * lock}, the sweep timestamp and the byte counter used to be {@code static}, so two {@link
    * ServerContext}s in one JVM shared one custodian store — a scope leak, given that {@code
@@ -61,10 +81,19 @@ public class KadStoreManager {
   private final ReentrantLock lock = new ReentrantLock();
   private long lastCleanup = 0;
   private int size = 0;
+  private long storedBytes = 0;
+  private final long maxStoreBytes;
+  private final int maxEntries;
   private final ServerContext serverContext;
 
   public KadStoreManager(ServerContext serverContext) {
+    this(serverContext, MAX_STORE_BYTES, MAX_ENTRIES);
+  }
+
+  KadStoreManager(ServerContext serverContext, long maxStoreBytes, int maxEntries) {
     this.serverContext = serverContext;
+    this.maxStoreBytes = maxStoreBytes;
+    this.maxEntries = maxEntries;
   }
 
   /**
@@ -75,11 +104,18 @@ public class KadStoreManager {
    * new pair that is above a store limit.
    *
    * @param content
+   * @return whether the record was accepted. A full store may drop it again right away if it is
+   *     among the farthest from our id; the caller still passes it on.
    */
   public boolean put(StoredRecord content) {
 
     if (serverContext.isProtocol24() != (content.signerId() != null)) {
       Log.put("DHT record of the other protocol ignored", 50);
+      return false;
+    }
+    // protocol 24 has its own limits, see DhtRecordLimits and hasRoomFor
+    if (!serverContext.isProtocol24() && content.getContent().length > MAX_RECORD_CONTENT_BYTES) {
+      Log.put("Content for DHT entry is too large!", 50);
       return false;
     }
     StoredRecord.Key key = content.key();
@@ -106,15 +142,16 @@ public class KadStoreManager {
               && content.getTimestamp() > foundContent.getTimestamp()) {
         entries.put(key, content);
         size += content.storedSize();
+        storedBytes += cost(content);
         if (foundContent != null) {
           size -= foundContent.storedSize();
+          storedBytes -= cost(foundContent);
         } else if (content.signerId() != null) {
           signersAt.merge(content.getId(), 1, Integer::sum);
         }
         saved = true;
       }
 
-      // todo max size!
       // The sweep runs regardless of store size (throttled to ~10 s) so entries older than
       // MAX_KEEP_TIME are evicted on every node, matching the put() age gate above (T67). The
       // shorter distance-based keepTime only kicks in under space pressure (> MIN_SIZE),
@@ -149,6 +186,10 @@ public class KadStoreManager {
             }
           }
         }
+      }
+
+      if (saved && !serverContext.isProtocol24()) {
+        enforceLimits(currTime);
       }
 
     } finally {
@@ -215,6 +256,7 @@ public class KadStoreManager {
   /** The accounting for a removed entry. Callers must hold {@link #lock}. */
   private void forget(StoredRecord content) {
     size -= content.storedSize();
+    storedBytes -= cost(content);
     if (content.signerId() != null) {
       signersAt.computeIfPresent(content.getId(), (id, count) -> count > 1 ? count - 1 : null);
     }
@@ -266,8 +308,47 @@ public class KadStoreManager {
     }
   }
 
+  /** Callers must hold {@link #lock}. */
+  private void enforceLimits(long currTime) {
+    boolean tooManyBytes = storedBytes > maxStoreBytes;
+    boolean tooManyEntries = entries.size() > maxEntries;
+    if (!tooManyBytes && !tooManyEntries) {
+      return;
+    }
+    expireEntriesOlderThan(currTime - MAX_KEEP_TIME);
+
+    long bytesLeft = tooManyBytes ? maxStoreBytes / 10 * 9 : maxStoreBytes;
+    int entriesLeft = tooManyEntries ? maxEntries / 10 * 9 : maxEntries;
+    if (storedBytes <= bytesLeft && entries.size() <= entriesLeft) {
+      return;
+    }
+
+    KademliaId ownId = serverContext.getOwnNodeId();
+    if (ownId == null) {
+      return;
+    }
+    record Stored(StoredRecord.Key key, byte[] distance) {}
+    ArrayList<Stored> farthestFirst = new ArrayList<>(entries.size());
+    for (StoredRecord.Key key : entries.keySet()) {
+      farthestFirst.add(new Stored(key, ownId.xor(key.location()).getBytes()));
+    }
+    farthestFirst.sort((a, b) -> Arrays.compareUnsigned(b.distance(), a.distance()));
+    for (Stored stored : farthestFirst) {
+      if (storedBytes <= bytesLeft && entries.size() <= entriesLeft) {
+        break;
+      }
+      forget(entries.remove(stored.key()));
+    }
+  }
+
+  private static long cost(StoredRecord content) {
+    int length =
+        content instanceof KadContent kadContent ? kadContent.storedLength() : content.storedSize();
+    return length + (long) ENTRY_OVERHEAD_BYTES;
+  }
+
   /**
-   * Removes all entries with a timestamp older than the given cutoff and updates {@link #size}.
+   * Removes all entries with a timestamp older than the given cutoff and updates the counters.
    * Callers must hold {@link #lock}.
    */
   private void expireEntriesOlderThan(long cutoff) {

@@ -1328,8 +1328,8 @@ public class ConnectionHandler extends Thread {
             // a v23 GCM frame for a single byte needs 33 bytes, so borrow a bit more
             ByteBuffer byteBuffer = ByteBufferPool.borrowObject(64);
             if (byteBuffer == null) {
-              // TD186: a failed borrow (the pool blocks when it is merely exhausted, so null
-              // means a factory failure or a failed replacement of an invalid buffer) used to NPE
+              // TD186: a failed borrow (the pool stayed exhausted, the factory failed or an
+              // invalid buffer could not be replaced) used to NPE
               // inside encrypt() and surface as the generic "Handshake failed with throwable"
               // Sentry error. Without the PING the peer never completes the handshake anyway, so
               // drop the half-open connection cleanly.
@@ -1829,7 +1829,11 @@ public class ConnectionHandler extends Thread {
                   + " last seen: "
                   + Utils.formatDuration(System.currentTimeMillis() - byKademliaId.getLastSeen()));
         }
-        byKademliaId.seen(peerInHandshake.ip, peerInHandshake.getPort());
+        byKademliaId.seen(peerInHandshake.ip, peerInHandshake.getPort(), false);
+        if (peerInHandshake.isInitiatedByUs()) {
+          // the announced port is only a claim, what we reached is the address we dialled
+          byKademliaId.seen(peerInHandshake.ip, peerInHandshake.getDialledPort(), true);
+        }
         target.setNode(byKademliaId);
       }
 

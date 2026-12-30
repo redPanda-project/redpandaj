@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import im.redpanda.core.NodeIdCodec;
 import im.redpanda.core.StateFormat;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.Utils;
 import java.io.IOException;
 import java.util.ArrayList;
 import org.apache.logging.log4j.LogManager;
@@ -29,6 +30,8 @@ public final class NodeCodec {
   private static final Logger logger = LogManager.getLogger();
 
   private static final String MEMBER_LAST_SEEN = "lastSeen";
+
+  private static final String MEMBER_CONFIRMED = "confirmed";
 
   private NodeCodec() {}
 
@@ -61,6 +64,7 @@ public final class NodeCodec {
       pointJson.addProperty("port", point.getPort());
       pointJson.addProperty(MEMBER_LAST_SEEN, point.getLastSeen());
       pointJson.addProperty("retries", point.getRetries());
+      pointJson.addProperty(MEMBER_CONFIRMED, point.confirmed);
       points.add(pointJson);
     }
     json.add("connectionPoints", points);
@@ -91,12 +95,20 @@ public final class NodeCodec {
               pointJson);
           continue;
         }
-        points.add(
+        if (ip.getAsString().length() > Utils.MAX_ADDRESS_LENGTH) {
+          logger.warn(
+              "dropping a persisted connection point with an overlong ip, node {}",
+              nodeId.getKademliaId());
+          continue;
+        }
+        Node.ConnectionPoint point =
             new Node.ConnectionPoint(
                 ip.getAsString(),
                 StateFormat.optInt(pointJson, "port", 0),
                 StateFormat.optLong(pointJson, MEMBER_LAST_SEEN, 0L),
-                StateFormat.optInt(pointJson, "retries", 0)));
+                StateFormat.optInt(pointJson, "retries", 0));
+        point.confirmed = isTrue(pointJson.get(MEMBER_CONFIRMED));
+        points.add(point);
       }
     }
 
@@ -107,5 +119,13 @@ public final class NodeCodec {
         StateFormat.optInt(json, "gmTestsSuccessful", 0),
         StateFormat.optInt(json, "gmTestsFailed", 0),
         StateFormat.optLong(json, "blacklistedSince", 0L));
+  }
+
+  /** Optional hint, absent in older files: anything but the boolean {@code true} is false. */
+  private static boolean isTrue(JsonElement element) {
+    return element != null
+        && element.isJsonPrimitive()
+        && element.getAsJsonPrimitive().isBoolean()
+        && element.getAsBoolean();
   }
 }
