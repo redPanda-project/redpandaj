@@ -14,6 +14,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,11 @@ class SaverTest {
     }
   }
 
+  private static Map<KademliaId, Peer> loadById() {
+    return Saver.loadPeers().stream()
+        .collect(Collectors.toMap(Peer::getKademliaId, Function.identity()));
+  }
+
   private Path peersFile() {
     return saveDir.resolve("peers.json");
   }
@@ -76,7 +83,7 @@ class SaverTest {
     assertTrue(Files.exists(peersFile()));
 
     // Load peers
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     // Verify loaded peers
     assertNotNull(loadedPeers);
@@ -110,7 +117,7 @@ class SaverTest {
 
     Saver.savePeers(peers);
 
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     assertEquals(1, loadedPeers.size());
     assertNotNull(loadedPeers.get(dialable.getKademliaId()));
@@ -132,7 +139,7 @@ class SaverTest {
 
     Saver.savePeers(peers);
 
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
     assertEquals(1, loadedPeers.size());
     assertNotNull(loadedPeers.get(byIp.getKademliaId()));
   }
@@ -156,7 +163,7 @@ class SaverTest {
 
     assertTrue(Files.exists(peersFile()));
 
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     assertNotNull(loadedPeers);
     assertEquals(1, loadedPeers.size());
@@ -188,7 +195,7 @@ class SaverTest {
     ConcurrencyTestSupport.assertBlockedWhileHeld(
         peerList.getReadWriteLock().writeLock(), () -> Saver.savePeers(peerList));
 
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
     assertEquals(1, loadedPeers.size());
     assertNotNull(loadedPeers.get(peer.getKademliaId()));
     assertFalse(Files.exists(tmpPeersFile()));
@@ -197,7 +204,7 @@ class SaverTest {
   @Test
   void loadMissingFile() {
     // Load peers
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     // Verify empty result (no exception)
     assertNotNull(loadedPeers);
@@ -210,7 +217,7 @@ class SaverTest {
     Files.writeString(peersFile(), "This is not a state document");
 
     // Load peers
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     // Verify fallback to empty map
     assertNotNull(loadedPeers);
@@ -225,7 +232,7 @@ class SaverTest {
   void legacyPeersDatIsNotReadAndNotDeleted() throws Exception {
     Files.write(legacyFile(), new byte[] {(byte) 0xac, (byte) 0xed, 0, 5});
 
-    Map<KademliaId, Peer> loadedPeers = Saver.loadPeers();
+    Map<KademliaId, Peer> loadedPeers = loadById();
 
     assertTrue(loadedPeers.isEmpty());
     assertTrue(Files.exists(legacyFile()), "the legacy file must be kept, not deleted");
@@ -241,7 +248,7 @@ class SaverTest {
     Saver.savePeers(peers);
 
     String json = Files.readString(peersFile());
-    Files.writeString(peersFile(), json.replace("\"version\":1", "\"version\":42"));
+    Files.writeString(peersFile(), json.replace("\"version\":2", "\"version\":42"));
 
     assertTrue(Saver.loadPeers().isEmpty());
   }
@@ -257,7 +264,7 @@ class SaverTest {
     Saver.savePeers(peers);
 
     String written = Files.readString(peersFile());
-    assertTrue(written.startsWith("{\"format\":\"redpanda-peers\",\"version\":1"), written);
+    assertTrue(written.startsWith("{\"format\":\"redpanda-peers\",\"version\":2"), written);
     assertFalse(written.contains("im.redpanda"), "no fully qualified class name may be pinned");
   }
 
@@ -272,7 +279,7 @@ class SaverTest {
 
     Saver.savePeers(peers);
 
-    Peer loaded = Saver.loadPeers().get(peer.getKademliaId());
+    Peer loaded = loadById().get(peer.getKademliaId());
     assertNotNull(loaded);
     assertEquals(3, loaded.retries);
   }

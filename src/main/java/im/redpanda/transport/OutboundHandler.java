@@ -624,8 +624,11 @@ public class OutboundHandler extends Thread {
       }
 
       // over protocol 24 an outage closes the links within seconds and every dial in it fails
-      boolean keptForItsLink = links != null && peer.wasLinkedV24Recently(links.nanoTime());
-      if (hasUsedUpRetries(peer) && !keptForItsLink) {
+      boolean kept =
+          links != null
+              && (peer.wasLinkedV24Recently(links.nanoTime())
+                  || peer.wasRestoredV24Recently(links.nanoTime()));
+      if (hasUsedUpRetries(peer) && !kept) {
         peersToRemove.add(peer);
 
         if (peer.retries < 200) {

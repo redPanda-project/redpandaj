@@ -27,9 +27,9 @@ import java.util.function.Predicate;
  * <ul>
  *   <li>An address is brought into the form of {@link InetAddress} once and checked, compared and
  *       stored in that form. Only IP literals are read, so nothing is looked up.
- *   <li>An address comes from the configuration, from a node that has connected ({@code inbound})
- *       or from a peer list ({@code named}). Only addresses this node has reached itself and those
- *       of inbound nodes are passed on.
+ *   <li>An address comes from the configuration, from a node that has connected ({@code inbound}),
+ *       from a peer list ({@code named}) or from the peers file ({@code restored}). Only addresses
+ *       this node has reached itself and those of inbound nodes are passed on.
  *   <li>A source is an IPv4 address or an IPv6 /64.
  *   <li>A merely named address is one that was read from a list and never reached. There are at
  *       most {@link #NAMED_PER_SENDER} of them per sender and {@link #NAMED_PER_SOURCE} per source.
@@ -176,6 +176,31 @@ final class AddressBookV24 {
   }
 
   /**
+   * An address of the peers file, to be dialled; {@code node} is what the file says was there,
+   * which the next handshake has to show.
+   *
+   * @return false if it is not one to dial or there is no room
+   */
+  synchronized boolean restored(String ip, int port, Fingerprint node) {
+    Optional<InetAddress> address = ip.indexOf('%') >= 0 ? Optional.empty() : parse(ip);
+    if (address.isEmpty() || !isDialable(address.get(), port, ip)) {
+      return false;
+    }
+    String normalized = address.get().getHostAddress();
+    PeerList peerList = serverContext.getPeerList();
+    Peer known = peerList.getByAddress(normalized, port);
+    if (known != null) {
+      if (known.fingerprintV24 == null) {
+        known.restoredV24(node, nanoClock.getAsLong());
+      }
+      return true;
+    }
+    Peer peer = new Peer(normalized, port);
+    peer.restoredV24(node, nanoClock.getAsLong());
+    return add(peerList, peer, 0, false).isPresent();
+  }
+
+  /**
    * A node has connected: the ip it came from and the port it says it listens on. One claimed
    * address that was never reached is kept per node.
    */
@@ -318,7 +343,9 @@ final class AddressBookV24 {
   private static boolean dropCrowded(PeerList peerList) {
     Map<InetAddress, List<Peer>> reached = new HashMap<>();
     for (Peer peer : peerList.snapshot()) {
-      if (peer.fingerprintV24 != null && !(peer instanceof ServicePeerV24)) {
+      // for the size of the list one restored from the peers file counts as reached, as before
+      if ((peer.fingerprintV24 != null || peer.savedFingerprintV24 != null)
+          && !(peer instanceof ServicePeerV24)) {
         parse(peer.ip)
             .ifPresent(
                 address ->
