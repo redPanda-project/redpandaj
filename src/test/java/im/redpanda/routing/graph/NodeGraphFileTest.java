@@ -77,7 +77,7 @@ class NodeGraphFileTest {
     DefaultDirectedWeightedGraph<Node, NodeEdge> graph =
         new DefaultDirectedWeightedGraph<>(NodeEdge.class);
     Node a = new Node(serverContext, new NodeId());
-    a.seen("10.0.0.1", 59558);
+    a.seen("10.0.0.1", 59558, true);
     a.setGmTestsSuccessful(7);
     Node b = new Node(serverContext, new NodeId());
     graph.addVertex(a);

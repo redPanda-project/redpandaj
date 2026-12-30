@@ -20,6 +20,15 @@ import org.apache.logging.log4j.Logger;
 
 public class ByteBufferPool {
 
+  /**
+   * Per size class, when memory is low. Incoming (200) and dialled (50) connections add up, and
+   * each may hold the buffer of a half received command; the rest is reserve.
+   */
+  static final int MIN_BUFFERS_PER_CLASS = 300;
+
+  /** How long a borrow waits for a buffer of an exhausted size class. */
+  private static final Duration MAX_WAIT = Duration.ofSeconds(2);
+
   private static final Logger logger = LogManager.getLogger();
 
   private static final org.slf4j.Logger log =
@@ -82,7 +91,7 @@ public class ByteBufferPool {
             ByteBuffer allocate = ByteBuffer.allocate(size);
 
             if (Runtime.getRuntime().freeMemory() < 1024 * 1024 * 200) {
-              pool.setMaxTotalPerKey(200);
+              pool.setMaxTotalPerKey(MIN_BUFFERS_PER_CLASS);
             } else {
               pool.setMaxTotalPerKey(400);
             }
@@ -153,6 +162,7 @@ public class ByteBufferPool {
         };
 
     pool = new GenericKeyedObjectPool<>(pooledObjectFactory);
+    pool.setMaxWait(MAX_WAIT);
     pool.setMinIdlePerKey(0);
     pool.setMinEvictableIdle(Duration.ofSeconds(30));
     pool.setTimeBetweenEvictionRuns(Duration.ofSeconds(5)); // will only test 3 items
@@ -163,6 +173,11 @@ public class ByteBufferPool {
     return pool;
   }
 
+  /**
+   * A buffer of at least {@code key} bytes (up to 40 MiB), or {@code null} if none can be had: its
+   * size class stayed exhausted for {@link #MAX_WAIT}, or the buffer could not be created. Callers
+   * may hold locks while they wait here.
+   */
   public static ByteBuffer borrowObject(Integer key) {
     key = keyToKey(key);
 
@@ -239,10 +254,8 @@ public class ByteBufferPool {
   }
 
   public static int keyToKey(int key) {
-    if (key <= 16) {
-      key = 16;
-    } else if (key <= 1024) {
-      key = 1024;
+    if (key <= 64 * 1024) {
+      key = 64 * 1024;
     } else if (key <= 1024 * 1024) {
       key = 1024 * 1024;
     } else if (key <= 10 * 1024 * 1024) {

@@ -50,7 +50,7 @@ class NodeStoreSerializersTest {
   void nodeRoundtripKeepsIdentityScoreAndConnectionPoints() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     Node node = new Node(serverContext, new NodeId());
-    node.seen("203.0.113.7", 59558);
+    node.seen("203.0.113.7", 59558, true);
     node.setGmTestsSuccessful(4);
     node.setGmTestsFailed(2);
 

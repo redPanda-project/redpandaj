@@ -30,6 +30,8 @@ public class PeerInHandshake implements HalfOpenConnection {
 
   String ip;
   int port = 0;
+  // port above is replaced by the one the other side announces
+  private final int dialledPort;
   int status = 0;
   KademliaId identity;
   NodeId nodeId;
@@ -91,6 +93,7 @@ public class PeerInHandshake implements HalfOpenConnection {
     this.peer = peer;
     this.socketChannel = socketChannel;
     this.initiatedByUs = initiatedByUs;
+    this.dialledPort = initiatedByUs && peer != null ? peer.getPort() : 0;
     this.linkSuite = suite;
     createdAt = System.currentTimeMillis();
   }
@@ -211,6 +214,11 @@ public class PeerInHandshake implements HalfOpenConnection {
 
   public int getPort() {
     return port;
+  }
+
+  /** The port we connected to; 0 for an incoming connection. */
+  int getDialledPort() {
+    return dialledPort;
   }
 
   public void setPort(int port) {

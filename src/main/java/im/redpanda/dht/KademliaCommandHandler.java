@@ -93,6 +93,10 @@ public class KademliaCommandHandler {
       storeRecord(peer, storeMsg.getRecord(), jobId);
       return;
     }
+    if (storeMsg.getContent().size() > KadStoreManager.MAX_RECORD_CONTENT_BYTES) {
+      logger.debug("not storing a record of {} bytes", storeMsg.getContent().size());
+      return;
+    }
     var kadContent =
         new KadContent(
             storeMsg.getTimestamp(),
@@ -156,6 +160,10 @@ public class KademliaCommandHandler {
           job.answeredWith(found, peer);
         }
       }
+      return;
+    }
+    if (answerMsg.getContent().size() > KadStoreManager.MAX_RECORD_CONTENT_BYTES) {
+      logger.debug("ignoring an answer with a record of {} bytes", answerMsg.getContent().size());
       return;
     }
     var kadContent =

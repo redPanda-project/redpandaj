@@ -5,8 +5,6 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Utils;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -20,13 +18,30 @@ public class Node {
 
   static final int MAX_SCORE_VALUE = 50;
 
+  /**
+   * Most connection points kept per node; a node has a few addresses (IPv4, IPv6, a changed one).
+   */
+  static final int MAX_CONNECTION_POINTS = 16;
+
   /** A connection point not seen for two weeks is dropped from the persisted node. */
   static final long CONNECTION_POINT_MAX_AGE_MS = 1000L * 60L * 60L * 24L * 14L;
+
+  /** After this many failed attempts a confirmed point is no longer the preferred address. */
+  private static final int FAILING_RETRIES = 3;
+
+  /*
+   * How much a connection point is trusted: announced by another peer, sighted on a connection with
+   * this node, or confirmed by dialling it.
+   */
+  private static final int ANNOUNCED = 0;
+  private static final int SIGHTED = 1;
+  private static final int CONFIRMED = 2;
 
   private static final Logger logger = LogManager.getLogger();
 
   private final NodeId nodeId;
   private long lastSeen;
+  // Guarded by "this": the outbound thread, the readers and the seen job all use it.
   private ArrayList<ConnectionPoint> connectionPoints;
   private int gmTestsSuccessful = 0;
   private int gmTestsFailed = 0;
@@ -90,17 +105,39 @@ public class Node {
     this.lastSeen = System.currentTimeMillis();
   }
 
-  /** The connection points currently known for this node (live list, not a copy). */
-  List<ConnectionPoint> getConnectionPoints() {
-    return connectionPoints;
+  /** The connection points currently known for this node, a copy of the list at this moment. */
+  synchronized List<ConnectionPoint> getConnectionPoints() {
+    List<ConnectionPoint> copy = new ArrayList<>(connectionPoints.size());
+    for (ConnectionPoint point : connectionPoints) {
+      copy.add(point);
+    }
+    return copy;
   }
 
-  public ConnectionPoint latestSeenConnectionPoint() {
-    if (connectionPoints.isEmpty()) {
-      return null;
+  /**
+   * The address to hand out for this node: a confirmed one, else one sighted on a connection, else
+   * an announced one, among those the latest seen. A confirmed point that keeps failing stands
+   * behind the sighted ones. {@code null} without any point.
+   */
+  public synchronized ConnectionPoint latestSeenConnectionPoint() {
+    ConnectionPoint best = null;
+    for (ConnectionPoint point : connectionPoints) {
+      if (best == null
+          || (handOutRank(point) == handOutRank(best)
+              ? point.lastSeen > best.lastSeen
+              : handOutRank(point) > handOutRank(best))) {
+        best = point;
+      }
     }
-    Collections.sort(connectionPoints, Comparator.comparingLong(ConnectionPoint::getLastSeen));
-    return connectionPoints.getFirst();
+    return best;
+  }
+
+  private static int handOutRank(ConnectionPoint point) {
+    if (point.confirmed && point.retries >= FAILING_RETRIES) {
+      return 1;
+    }
+    // doubled, to leave room for the failing ones between announced and sighted
+    return 2 * point.trust();
   }
 
   /**
@@ -113,21 +150,24 @@ public class Node {
    * every two minutes. The entries are persisted, so a node seen from many addresses over time
    * (mobile/NAT churn, replayed handshakes from many source IPs) accumulated connection points
    * without the intended 14-day bound.
+   *
+   * @param dialled we opened the connection to exactly this address. Only that confirms a point: of
+   *     an incoming connection the ip is real, but the port is only what the other side announced.
+   *     A point that is not dialled is a sighting and never pushes out a confirmed one.
    */
-  public void seen(String ip, int port) {
+  public synchronized void seen(String ip, int port, boolean dialled) {
     seen();
     if (ip == null) {
       // T150: a connection point is an address we can dial again, so an entry without an ip is
       // not a weaker hint, it is no hint at all. It also used to be unpersistable: NodeCodec
       // wrote the ip as a JSON null and threw on reading one back, so a single such point made
       // the whole node cache unreadable and took the NodeStore down 15 minutes later (deploy
-      // #9). The codec tolerates it now, but the point still carries no information. The
-      // callers that can pass null are ConnectionHandler.setupConnection and above all
-      // NodeConnectionPointsSeenJob, which reads Peer.getIp() -- null for every peer whose
-      // address was taken away by PeerList.addLocked's "another identity claims this address"
-      // branch (T120a/#354) and for every peer that went through clearConnectionDetails.
+      // #9). The codec tolerates it now, but the point still carries no information.
       // Refreshing lastSeen is still right: we ARE talking to that node.
       return;
+    }
+    if (ip.length() > Utils.MAX_ADDRESS_LENGTH) {
+      return; // no real address, see addConnectionPoint
     }
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
 
@@ -139,6 +179,8 @@ public class Node {
       if (!found && point.equals(connectionPoint)) {
         point.setLastSeen(this.lastSeen);
         point.resetRetries();
+        point.confirmed |= dialled;
+        point.sighted |= !dialled;
         found = true;
         // just refreshed, so it can never be stale — and the scan must continue over the rest
         continue;
@@ -152,7 +194,10 @@ public class Node {
 
     connectionPoints.removeAll(toRemove);
 
-    if (!found) {
+    // a dialled address always gets a slot
+    if (!found && makeRoom(dialled ? CONFIRMED : SIGHTED)) {
+      connectionPoint.confirmed = dialled;
+      connectionPoint.sighted = !dialled;
       connectionPoints.add(connectionPoint);
     }
 
@@ -174,10 +219,60 @@ public class Node {
     return serverContext.getNodeStore().get(id);
   }
 
-  public boolean addConnectionPoint(String ip, int port) {
-    if (ip == null) {
-      // Same invariant as in seen(String, int): no connection point without an ip ever enters a
-      // node, so none can ever be written (T150).
+  /**
+   * Removes points until one more fits. A list loaded from disk may be longer than the limit.
+   *
+   * @param trust of the new point; a point trusted more than that is never given up
+   * @return false if there is no room because of that
+   */
+  private boolean makeRoom(int trust) {
+    while (connectionPoints.size() >= MAX_CONNECTION_POINTS) {
+      ConnectionPoint victim = leastValuable(trust);
+      if (victim == null) {
+        return false;
+      }
+      connectionPoints.remove(victim);
+    }
+    return true;
+  }
+
+  /**
+   * The connection point to give up when the list is full: the least trusted first; among confirmed
+   * ones the one with the most failed attempts; then the oldest.
+   *
+   * @param maxTrust return {@code null} if every point is trusted more than that
+   */
+  private ConnectionPoint leastValuable(int maxTrust) {
+    ConnectionPoint worst = null;
+    for (ConnectionPoint point : connectionPoints) {
+      if (point.trust() > maxTrust) {
+        continue;
+      }
+      if (worst == null || isLessValuable(point, worst)) {
+        worst = point;
+      }
+    }
+    return worst;
+  }
+
+  private static boolean isLessValuable(ConnectionPoint a, ConnectionPoint b) {
+    if (a.trust() != b.trust()) {
+      return a.trust() < b.trust();
+    }
+    if (a.confirmed && a.retries != b.retries) {
+      return a.retries > b.retries;
+    }
+    return a.lastSeen < b.lastSeen;
+  }
+
+  /**
+   * Adds an address that another peer told us about. It is only announced. When the list is full it
+   * only replaces another announced address; sighted and confirmed ones are never pushed out by it.
+   */
+  public synchronized boolean addConnectionPoint(String ip, int port) {
+    // Same invariant as in seen(String, int): no connection point without an ip ever enters a node,
+    // so none can ever be written (T150). No real address is longer than the limit.
+    if (ip == null || ip.length() > Utils.MAX_ADDRESS_LENGTH) {
       return false;
     }
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
@@ -190,22 +285,15 @@ public class Node {
     if (connectionPoints.contains(connectionPoint)) {
       return false;
     }
+    if (!makeRoom(ANNOUNCED)) {
+      return false;
+    }
     connectionPoints.add(connectionPoint);
     return true;
   }
 
-  /** Forgets the failed attempts counted for this connection point, after a successful one. */
-  public void resetRetry(String ip, int port) {
-    ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
-    for (ConnectionPoint point : connectionPoints) {
-      if (point.equals(connectionPoint)) {
-        point.resetRetries();
-      }
-    }
-  }
-
   /** Takes one failed attempt back that was counted for this connection point. */
-  public void takeBackRetry(String ip, int port) {
+  public synchronized void takeBackRetry(String ip, int port) {
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
     for (ConnectionPoint point : connectionPoints) {
       if (point.equals(connectionPoint)) {
@@ -214,7 +302,7 @@ public class Node {
     }
   }
 
-  public int incrRetry(String ip, int port) {
+  public synchronized int incrRetry(String ip, int port) {
     ConnectionPoint connectionPoint = new ConnectionPoint(ip, port);
     for (ConnectionPoint point : connectionPoints) {
       if (point.equals(connectionPoint)) {
@@ -240,8 +328,24 @@ public class Node {
   public static class ConnectionPoint {
     String ip;
     int port;
-    long lastSeen;
-    int retries;
+    volatile long lastSeen;
+    volatile int retries;
+
+    /** Whether we reached this node at this address ourselves. */
+    volatile boolean confirmed;
+
+    /**
+     * Whether a connection with this node showed this address. Not persisted: {@code
+     * NodeConnectionPointsSeenJob} sets it again for a connected node.
+     */
+    volatile boolean sighted;
+
+    private int trust() {
+      if (confirmed) {
+        return CONFIRMED;
+      }
+      return sighted ? SIGHTED : ANNOUNCED;
+    }
 
     public ConnectionPoint(String ip, int port) {
       this(ip, port, System.currentTimeMillis(), 0);

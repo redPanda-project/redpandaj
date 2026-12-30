@@ -35,7 +35,7 @@ class NodeSeenEvictionTest {
     backdate(node, "10.0.0.3", Node.CONNECTION_POINT_MAX_AGE_MS + 60_000L);
     backdate(node, "10.0.0.4", Node.CONNECTION_POINT_MAX_AGE_MS - 60_000L);
 
-    node.seen("10.0.0.1", 1000);
+    node.seen("10.0.0.1", 1000, true);
 
     assertThat(ips(node))
         .as("the two-week scan must run past the matched point")
@@ -49,7 +49,7 @@ class NodeSeenEvictionTest {
     node.addConnectionPoint("10.0.0.1", 1000);
     backdate(node, "10.0.0.1", Node.CONNECTION_POINT_MAX_AGE_MS + 60_000L);
 
-    node.seen("10.0.0.1", 1000);
+    node.seen("10.0.0.1", 1000, true);
 
     // the match is refreshed to "now", so it must never be collected by the same pass
     assertThat(ips(node)).containsExactly("10.0.0.1");
@@ -63,7 +63,7 @@ class NodeSeenEvictionTest {
     node.addConnectionPoint("10.0.0.2", 2000);
     backdate(node, "10.0.0.2", Node.CONNECTION_POINT_MAX_AGE_MS + 60_000L);
 
-    node.seen("10.0.0.9", 9000);
+    node.seen("10.0.0.9", 9000, true);
 
     assertThat(ips(node)).containsExactly("10.0.0.9");
   }

@@ -3,6 +3,7 @@ package im.redpanda.updater;
 import static im.redpanda.updater.UpdateTransfer.MAX_FUTURE_SKEW_MS;
 import static im.redpanda.updater.UpdateTransfer.appendToWriteBuffer;
 import static im.redpanda.updater.UpdateTransfer.reporting;
+import static im.redpanda.updater.UpdateTransfer.sameConnection;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.LocalSettings;
@@ -293,12 +294,13 @@ public class UpdateV2Handler {
       if (!sameConnection(peer, channel) || !enqueueUpload(artifact, record, peer, channel)) {
         return;
       }
-      awaitSent(peer, channel, TimeUnit.MILLISECONDS.toNanos(UpdateTransfer.uploadHoldMillis));
+      UpdateTransfer.awaitSent(
+          peer, channel, TimeUnit.MILLISECONDS.toNanos(UpdateTransfer.uploadHoldMillis));
     } finally {
       UpdateTransfer.updateUploadLock.release();
     }
     // the upload of this connection counts until its frame has left the write buffer
-    awaitSent(peer, channel, Long.MAX_VALUE);
+    UpdateTransfer.awaitUploaded(peer, channel);
   }
 
   /**
@@ -343,20 +345,6 @@ public class UpdateV2Handler {
       logger.warn("could not read {} to upload it", file, e);
       Log.sentry(e);
       return false;
-    }
-  }
-
-  private static void awaitSent(Peer peer, SocketChannel channel, long maxNanos) {
-    long start = System.nanoTime();
-    while (sameConnection(peer, channel)
-        && peer.hasQueuedOutboundBytes()
-        && System.nanoTime() - start < maxNanos) {
-      try {
-        Thread.sleep(1000);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return;
-      }
     }
   }
 
@@ -485,10 +473,6 @@ public class UpdateV2Handler {
     return artifact == Artifact.NODE_JAR
         ? UpdateTransfer.updateJarPath()
         : UpdateTransfer.updateApkPath();
-  }
-
-  private static boolean sameConnection(Peer peer, SocketChannel channel) {
-    return peer.isConnected() && peer.getSocketChannel() == channel;
   }
 
   private static void execute(String name, Runnable task) {

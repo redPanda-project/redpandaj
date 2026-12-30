@@ -220,8 +220,13 @@ class DhtProtocol24Test {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     KadStoreManager store = serverContext.getKadStoreManager();
     KadContent last = null;
-    for (int i = 0; i < 11; i++) {
-      last = new KadContent(System.currentTimeMillis(), new byte[] {(byte) i}, new byte[1 << 20]);
+    // more than 10 MiB in records of the largest size that is stored
+    for (int i = 0; i < 11 * 16; i++) {
+      last =
+          new KadContent(
+              System.currentTimeMillis(),
+              new byte[] {(byte) i},
+              new byte[KadStoreManager.MAX_RECORD_CONTENT_BYTES]);
       last.setId(new KademliaId());
       store.put(last);
     }
