@@ -29,8 +29,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -528,21 +530,25 @@ class LinksV24QueueTest {
   }
 
   @Test
-  void anErrorOnTheSelectorThreadStopsTheLinks() {
+  void aSelectorThreadThatDiesStopsTheLinks() {
     Node a = nodes.node();
-    Peer failing =
-        new Peer("127.0.0.1", 1) {
+    BlockingQueue<Peer> original = ConnectionHandler.doneRead;
+    ConnectionHandler.doneRead =
+        new LinkedBlockingQueue<>() {
           @Override
-          public SelectionKey getSelectionKey() {
+          public Peer poll() {
             throw new AssertionError("injected");
           }
         };
+    try {
+      ConnectionHandler.selector.wakeup();
 
-    ConnectionHandler.doneRead.add(failing);
-    ConnectionHandler.selector.wakeup();
-
-    await(a.links::isTerminated);
+      await(a.links::isTerminated);
+    } finally {
+      ConnectionHandler.doneRead = original;
+    }
     assertThat(a.links.ready()).isFalse();
+    assertThat(nodes.takeRestarts()).isOne();
   }
 
   @Test

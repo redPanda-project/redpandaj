@@ -11,12 +11,14 @@ import im.redpanda.crypto.identity.TestSpeakers;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.ops.ProcessRestart;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.transport.v24.EstablishedV24;
 import im.redpanda.transport.v24.FrameReaderV24;
 import im.redpanda.transport.v24.HandshakeV24;
 import im.redpanda.transport.v24.TestEnvironments;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
@@ -150,6 +152,7 @@ final class LinkTestNodes implements AutoCloseable {
               }
             }
           };
+      recordRestarts(handler);
       context.setConnectionHandler(handler);
       if (protocol24 && settings.production != null) {
         settings.production.accept(context);
@@ -275,6 +278,21 @@ final class LinkTestNodes implements AutoCloseable {
     ByteBufferPool.init();
     Server.setShuttingDown(false);
     forgetWhatEarlierTestsLeft();
+  }
+
+  private final AtomicInteger restarts = new AtomicInteger();
+
+  /** The restarts asked for so far, for a test which ends a selector thread itself. */
+  int takeRestarts() {
+    return restarts.getAndSet(0);
+  }
+
+  /** A loop that dies in a test must neither end the JVM nor write a marker. */
+  void recordRestarts(ConnectionHandler handler) {
+    handler.minimumUptimeMillis = 0;
+    handler.processRestart =
+        new ProcessRestart(
+            new File("."), context -> {}, restarts::incrementAndGet, () -> {}, 60_000);
   }
 
   /** The selector and its queues are shared by the JVM; a selector thread must start clean. */
@@ -408,6 +426,7 @@ final class LinkTestNodes implements AutoCloseable {
       ConnectionHandler.peerInHandshakes.clear();
       stopSelectorThread();
       removeOwnReaderThreads();
+      assertThat(restarts).as("restarts asked for by a selector thread").hasValue(0);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
@@ -419,7 +438,10 @@ final class LinkTestNodes implements AutoCloseable {
    * reads, also in a later test.
    */
   private void removeOwnReaderThreads() {
-    Set<ServerContext> own = nodes.stream().map(node -> node.context).collect(Collectors.toSet());
+    removeReaderThreadsOf(nodes.stream().map(node -> node.context).collect(Collectors.toSet()));
+  }
+
+  static void removeReaderThreadsOf(Set<ServerContext> own) {
     ConnectionReaderThread.threadLock.lock();
     try {
       Field list = ConnectionReaderThread.class.getDeclaredField("threads");

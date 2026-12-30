@@ -12,6 +12,7 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Utils;
 import im.redpanda.ops.Log;
+import im.redpanda.ops.ProcessRestart;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
@@ -21,6 +22,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.CancelledKeyException;
+import java.nio.channels.Channel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
@@ -33,6 +35,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -250,6 +253,12 @@ public class ConnectionHandler extends Thread {
 
   private final ServerContext serverContext;
   private final PeerList peerList;
+
+  /** Ends the process if the loop dies; tests replace it. */
+  ProcessRestart processRestart = new ProcessRestart();
+
+  /** A loop that dies earlier than this waits it out before the restart; tests change it. */
+  long minimumUptimeMillis = 60_000;
 
   /** Per-source limit on inbound connections, asked right after {@code accept()} (T211). */
   private final SourceRateLimiter inboundHandshakeLimiter;
@@ -534,37 +543,79 @@ public class ConnectionHandler extends Thread {
 
     setDefaultUncaughtExceptionHandler((thread, throwable) -> Log.putCritical(throwable));
 
-    ConnectionReaderThread.init(serverContext);
-
-    if (serverContext.isProtocol24()) {
-      holdListeningSocket();
-    }
-    linksV24();
-
+    long startedNanos = System.nanoTime();
+    boolean regularEnd = false;
     try {
-      serveSelector();
+      ConnectionReaderThread.init(serverContext);
+
+      if (serverContext.isProtocol24()) {
+        holdListeningSocket();
+      }
+      linksV24();
+
+      regularEnd = serveSelector();
+    } catch (Throwable e) {
+      report(e);
     } finally {
-      LinksV24 links = startedLinksV24();
-      if (links != null) {
-        links.stop();
+      try {
+        if (!regularEnd) {
+          restartAfterLoopEnd(startedNanos);
+        }
+      } finally {
+        LinksV24 links = startedLinksV24();
+        if (links != null) {
+          links.stop();
+        }
       }
     }
 
     Log.putStd("ConnectionHandler thread died...");
   }
 
-  private void serveSelector() {
+  /** Without a network the process would look healthy; no restart during a shutdown. */
+  private void restartAfterLoopEnd(long startedNanos) {
+    try {
+      // a lasting cause must not restart the node in a tight loop
+      while (!Server.isShuttingDown()
+          && System.nanoTime() - startedNanos
+              < TimeUnit.MILLISECONDS.toNanos(minimumUptimeMillis)) {
+        sleep(100);
+      }
+    } catch (InterruptedException e) {
+      currentThread().interrupt();
+    }
+    if (!Server.isShuttingDown()) {
+      processRestart.restart(serverContext);
+    }
+  }
+
+  /** Returns whether the loop ended because of a shutdown. */
+  boolean serveSelector() {
     while (!Server.isShuttingDown()) {
 
       readPeersBackToSelector();
 
-      int readyChannels = 0;
       try {
         selectorLock.lock();
         selectorLock.unlock();
-        readyChannels = selector.select();
-      } catch (Exception e) {
-        e.printStackTrace();
+        int readyChannels = selector.select(untilAcceptingAgain());
+
+        Set<SelectionKey> selectedKeys = selector.selectedKeys();
+
+        if (readyChannels == 0 && selectedKeys.isEmpty()) {
+          continue;
+        }
+
+        Iterator<SelectionKey> keyIterator = selectedKeys.iterator();
+
+        while (keyIterator.hasNext()) {
+          handleSelectionKey(keyIterator);
+        }
+      } catch (Throwable e) {
+        report(e);
+        if (!selector.isOpen()) {
+          return Server.isShuttingDown();
+        }
         try {
           sleep(100);
           System.out.println("exception in selector");
@@ -572,28 +623,30 @@ public class ConnectionHandler extends Thread {
           ex.printStackTrace();
           currentThread().interrupt();
         }
-        continue;
-      }
-
-      Set<SelectionKey> selectedKeys = selector.selectedKeys();
-
-      if (readyChannels == 0 && selectedKeys.isEmpty()) {
-        continue;
-      }
-
-      Iterator<SelectionKey> keyIterator = selectedKeys.iterator();
-
-      while (keyIterator.hasNext()) {
-        handleSelectionKey(keyIterator);
       }
     }
+    return true;
   }
 
   private void readPeersBackToSelector() {
     Peer peer;
 
     while ((peer = doneRead.poll()) != null) {
-      finishedReadingPeer(peer);
+      try {
+        finishedReadingPeer(peer);
+      } catch (Throwable e) {
+        report(e);
+        dropPeer(peer);
+      }
+    }
+  }
+
+  private static void dropPeer(Peer peer) {
+    try {
+      peer.disconnect("error on the selector thread");
+    } catch (Throwable e) {
+      report(e);
+      closeQuietly(peer.getSocketChannel());
     }
   }
 
@@ -632,35 +685,66 @@ public class ConnectionHandler extends Thread {
         handleKeyWriteable(key);
       }
 
-    } catch (IOException e) {
-      key.cancel();
-      closeLinkV24(key);
-      if (key.attachment() instanceof PeerInHandshake) {
-        PeerInHandshake peerInHandshake = (PeerInHandshake) key.attachment();
-        Log.putStd("error! " + peerInHandshake.ip);
-        try {
-          peerInHandshake.getSocketChannel().close();
-        } catch (IOException ex) {
-          ex.printStackTrace();
-        }
-      } else if (key.attachment() instanceof Peer) {
-        Peer peer = (Peer) key.attachment();
-        Log.putStd("error! " + peer.ip);
-        peer.disconnect("IOException");
-      }
-
-      e.printStackTrace();
-    } catch (Exception e) {
-      key.cancel();
-      closeLinkV24(key);
-      e.printStackTrace();
-      Log.sentry(e);
+    } catch (Throwable e) {
+      dropConnection(key, "error on the selector thread");
+      report(e);
     }
   }
 
-  private static void closeLinkV24(SelectionKey key) {
-    if (key.attachment() instanceof LinkV24 link) {
-      link.close("error on the selector thread");
+  /**
+   * Cancels the key and closes the connection behind it. Never throws. An open listening socket
+   * keeps its key, without it the node would never accept again.
+   */
+  private void dropConnection(SelectionKey key, String reason) {
+    if (key.channel() instanceof ServerSocketChannel listening && listening.isOpen()) {
+      return;
+    }
+    try {
+      key.cancel();
+      Object connection = key.attachment();
+      if (connection instanceof LinkV24 link) {
+        link.close(reason);
+      } else if (connection instanceof PeerInHandshake peerInHandshake) {
+        Log.putStd("error! " + peerInHandshake.ip);
+        closeHandshake(key);
+        removePeerInHandshake(peerInHandshake);
+        if (isOwnedByItsPeer(peerInHandshake)) {
+          peerInHandshake.getPeer().disconnect(reason);
+        }
+      } else if (connection instanceof Peer peer) {
+        Log.putStd("error! " + peer.ip);
+        peer.disconnectIfCurrent((SocketChannel) key.channel(), reason);
+      }
+    } catch (Throwable e) {
+      report(e);
+    } finally {
+      closeQuietly(key.channel());
+    }
+  }
+
+  private static void closeQuietly(Channel channel) {
+    try {
+      if (channel != null) {
+        channel.close();
+      }
+    } catch (Throwable e) {
+      report(e);
+    }
+  }
+
+  private static void report(Throwable e) {
+    report(e, true);
+  }
+
+  /** Never throws: it runs where a second error, say out of memory, must not end the loop. */
+  private static void report(Throwable e, boolean toSentry) {
+    try {
+      e.printStackTrace();
+      if (toSentry) {
+        Log.sentry(e);
+      }
+    } catch (Throwable ignored) {
+      // nothing left to tell it with
     }
   }
 
@@ -758,8 +842,16 @@ public class ConnectionHandler extends Thread {
       // it is full. That exception only reached handleSelectionKey's generic catch, which cancels
       // the key but never disconnects the peer — the SocketChannel stayed open and the peer stayed
       // in the peerList, i.e. we leaked a socket exactly when the node was already overloaded.
-      if (!peersToReadAndParse.offer(peer)) {
-        workingRead.remove(peer);
+      boolean queued = false;
+      try {
+        queued = peersToReadAndParse.offer(peer);
+      } finally {
+        // else the peer would count as being read for ever
+        if (!queued) {
+          workingRead.remove(peer);
+        }
+      }
+      if (!queued) {
         Log.putStd(
             "read queue full ("
                 + peersToReadAndParse.size()
@@ -800,10 +892,62 @@ public class ConnectionHandler extends Thread {
     return false;
   }
 
-  private void keyAccept(SelectionKey key) throws IOException {
+  /** How long the listening socket rests after a failed {@code accept()}. */
+  static final long ACCEPT_RETRY_MILLIS = 1_000;
+
+  /** The resting listening key, null if none; selector thread only. */
+  private SelectionKey pausedAcceptKey;
+
+  private long pausedSinceNanos;
+
+  /** Whether the last {@code accept()} failed, so that a series is reported once. */
+  private boolean acceptFailing;
+
+  /** The socket stays ready while accept() fails, so without the rest the loop would spin. */
+  private void pauseAccepting(SelectionKey key, Throwable e) {
+    pausedSinceNanos = System.nanoTime();
+    pausedAcceptKey = key;
+    key.interestOps(0);
+    if (!acceptFailing) {
+      acceptFailing = true;
+      report(e, !(e instanceof IOException));
+    }
+  }
+
+  /** The timeout for select(), 0 for none; accepts again once the rest is over. */
+  private long untilAcceptingAgain() {
+    SelectionKey key = pausedAcceptKey;
+    if (key == null) {
+      return 0;
+    }
+    long left =
+        ACCEPT_RETRY_MILLIS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pausedSinceNanos);
+    if (left > 0) {
+      return left;
+    }
+    pausedAcceptKey = null;
+    if (key.isValid()) {
+      key.interestOps(SelectionKey.OP_ACCEPT);
+    }
+    return 0;
+  }
+
+  /** A seam for tests. */
+  SocketChannel accept(ServerSocketChannel listening) throws IOException {
+    return listening.accept();
+  }
+
+  private void keyAccept(SelectionKey key) {
     // a connection was accepted by a ServerSocketChannel.
     ServerSocketChannel s = (ServerSocketChannel) key.channel();
-    SocketChannel socketChannel = s.accept();
+    SocketChannel socketChannel;
+    try {
+      socketChannel = accept(s);
+    } catch (IOException | RuntimeException | Error e) {
+      pauseAccepting(key, e);
+      return;
+    }
+    acceptFailing = false;
 
     // accept() returns null on a spurious selector wakeup / when another thread grabbed the
     // pending connection first. Dereferencing it (configureBlocking) used to NPE out of this

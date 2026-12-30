@@ -86,6 +86,7 @@ class ListeningSocketV24Test {
     context.setProtocol24(true);
     context.setSuiteRegistry(nodes.speakers.linkRegistry());
     handler = new ConnectionHandler(context, false);
+    nodes.recordRestarts(handler);
     context.setConnectionHandler(handler);
     int port = handler.bind();
     context.setPort(port);
