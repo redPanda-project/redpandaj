@@ -77,7 +77,7 @@ public final class StateFormat {
   }
 
   /** Like {@link #parse} for a file whose members every version keeps: only the format counts. */
-  static JsonObject parseAnyVersion(byte[] json, String format) throws IOException {
+  public static JsonObject parseAnyVersion(byte[] json, String format) throws IOException {
     final JsonElement parsed;
     try {
       parsed = JsonParser.parseString(new String(json, StandardCharsets.UTF_8));

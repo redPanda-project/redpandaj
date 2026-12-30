@@ -566,6 +566,20 @@ public class PeerList {
   }
 
   /**
+   * The protocol 24 addresses of the peers file while the switch is off: not part of this list,
+   * only written back to the file.
+   */
+  private volatile List<Peer> carriedV24 = List.of();
+
+  void carryV24(List<Peer> addresses) {
+    carriedV24 = List.copyOf(addresses);
+  }
+
+  List<Peer> carriedV24() {
+    return carriedV24;
+  }
+
+  /**
    * A copy of the peer list, taken under the read lock.
    *
    * <p>This is the only way out of this class for the whole list, and it replaces {@code

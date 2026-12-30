@@ -1,6 +1,5 @@
 package im.redpanda.core;
 
-import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Settings;
 import im.redpanda.routing.PeerPerformanceTestSchedulerJob;
@@ -8,11 +7,9 @@ import im.redpanda.routing.graph.NodeStoreMaintainJob;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.ConnectionReaderThread;
 import im.redpanda.transport.OutboundHandler;
-import im.redpanda.transport.Peer;
 import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
 import im.redpanda.updater.HTTPServer;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -94,12 +91,9 @@ public class Server {
     outboundHandler.start();
 
     // restore peers
-    Map<KademliaId, Peer> peers = Saver.loadPeers();
-    for (Peer p : peers.values()) {
-      serverContext.getPeerList().add(p);
-    }
+    int restored = Saver.restorePeers(serverContext);
     serverContext.getPeerList().setRestorePending(false);
-    log.info("Restored {} peers from disk", peers.size());
+    log.info("Restored {} peers from disk", restored);
 
     startNetworkJobs(serverContext);
   }

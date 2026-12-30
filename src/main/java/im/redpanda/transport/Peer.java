@@ -105,6 +105,16 @@ public class Peer implements Comparable<Peer> {
   private volatile long fingerprintV24Nanos;
 
   /**
+   * The node the peers file of the last run names at this address, or null once one was
+   * authenticated here. Proves nothing and plays no part in dialling or peer lists: it only keeps
+   * the address in the file until then.
+   */
+  volatile Fingerprint savedFingerprintV24;
+
+  /** When this address was taken from the peers file, on the clock of the links; null if not. */
+  private volatile Long restoredV24Nanos;
+
+  /**
    * The node that has connected to this one and named this address as its own, or null. A claim: it
    * is passed on in peer lists while no node was authenticated here and plays no part in dialling.
    */
@@ -355,6 +365,7 @@ public class Peer implements Comparable<Peer> {
   void authenticatedV24(Fingerprint node, long now) {
     fingerprintV24Nanos = now;
     fingerprintV24 = node;
+    savedFingerprintV24 = null;
   }
 
   /**
@@ -398,6 +409,7 @@ public class Peer implements Comparable<Peer> {
   /** Takes back what {@link #linkedV24} has noted. */
   void forgetLinkedV24() {
     linkedV24Nanos = null;
+    restoredV24Nanos = null;
   }
 
   /**
@@ -407,6 +419,24 @@ public class Peer implements Comparable<Peer> {
   boolean wasLinkedV24Recently(long now) {
     Long last = linkedV24Nanos;
     return last != null && now - last < KEPT_AFTER_LINK_V24_NANOS;
+  }
+
+  /**
+   * Takes over an address of the peers file, which names {@code node} there; null for an entry of
+   * protocol 23.
+   */
+  void restoredV24(Fingerprint node, long now) {
+    restoredV24Nanos = now;
+    savedFingerprintV24 = node;
+  }
+
+  /**
+   * Whether this address was taken from the peers file less than an hour ago: other nodes may be
+   * restarting too, so failed dials do not remove it yet.
+   */
+  boolean wasRestoredV24Recently(long now) {
+    Long since = restoredV24Nanos;
+    return since != null && now - since < KEPT_AFTER_LINK_V24_NANOS;
   }
 
   boolean hasEstablishedLinkV24() {
