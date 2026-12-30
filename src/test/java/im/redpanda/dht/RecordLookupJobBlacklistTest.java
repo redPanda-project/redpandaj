@@ -47,7 +47,7 @@ class RecordLookupJobBlacklistTest {
     OutboundStore store = OutboundStore.inMemory();
     handles = store.handles();
     mailbox = store.mailbox();
-    node.setOutboundService(new OutboundService(store));
+    node.setOutboundService(new OutboundService(store, node.getOwnNodeId()));
   }
 
   private static byte[] randomBytes(int len) {
@@ -270,7 +270,7 @@ class RecordLookupJobBlacklistTest {
     OutboundStore store = OutboundStore.inMemory();
     OhId brokenOh = OhId.fromBytes(randomBytes(KademliaId.ID_LENGTH_BYTES));
     node.setOutboundService(
-        new OutboundService(store) {
+        new OutboundService(store, node.getOwnNodeId()) {
           @Override
           public DepositResult depositMessage(OhId ohId, byte[] payload, byte[] sessionTag) {
             if (ohId.equals(brokenOh)) {

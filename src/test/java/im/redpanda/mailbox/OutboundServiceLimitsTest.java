@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
-import im.redpanda.identity.NodeId;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
 import im.redpanda.ops.SourceRateLimiter;
@@ -21,6 +21,7 @@ import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.net.InetAddress;
@@ -55,6 +56,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class OutboundServiceLimitsTest {
 
+  private static final KademliaId NODE_ID = new KademliaId();
+
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private final AtomicLong nanos = new AtomicLong(1_000_000_000L);
@@ -65,7 +68,7 @@ class OutboundServiceLimitsTest {
   @BeforeEach
   void setUp() {
     store = OutboundStore.inMemory();
-    service = new OutboundService(store, nanos::get, peer -> literal(peer.getIp()));
+    service = new OutboundService(store, NODE_ID, nanos::get, peer -> literal(peer.getIp()));
   }
 
   // --- register per source ---
@@ -930,9 +933,7 @@ class OutboundServiceLimitsTest {
   }
 
   private static OhId newOhId() {
-    byte[] id = new byte[OhId.GARLIC_BYTES];
-    RANDOM.nextBytes(id);
-    return OhId.fromBytes(id);
+    return MailboxOwner.create().ohId();
   }
 
   private static InetAddress literal(String ip) {
@@ -986,9 +987,8 @@ class OutboundServiceLimitsTest {
     }
   }
 
-  /** One light client: its signing key, its mailboxes and its current connection. */
+  /** One light client: its mailboxes and its current connection. */
   private static final class Client {
-    final NodeId key = NodeId.generateWithSimpleKey();
     final List<OhId> mailboxes = new ArrayList<>();
     Peer connection;
 
@@ -1004,11 +1004,13 @@ class OutboundServiceLimitsTest {
       buf.putLong(expires).putLong(now).put(nonce);
       return RegisterOhRequest.newBuilder()
           .setOhId(oh.toByteString())
-          .setOhAuthPublicKey(ByteString.copyFrom(key.getVerifyKeyBytes()))
+          .setOhAuthPublicKey(ByteString.copyFrom(MailboxOwner.of(oh).publicKey()))
           .setRequestedExpiresAt(expires)
+          .setOwnerSignature(
+              ByteString.copyFrom(MailboxOwner.of(oh).ownerSignature(NODE_ID, expires)))
           .setTimestampMs(now)
           .setNonce(ByteString.copyFrom(nonce))
-          .setSignature(ByteString.copyFrom(key.sign(buf.array())))
+          .setSignature(ByteString.copyFrom(MailboxOwner.of(oh).sign(buf.array())))
           .build();
     }
 
@@ -1025,7 +1027,7 @@ class OutboundServiceLimitsTest {
           .setCursor(cursor)
           .setTimestampMs(now)
           .setNonce(ByteString.copyFrom(nonce))
-          .setSignature(ByteString.copyFrom(key.sign(buf.array())))
+          .setSignature(ByteString.copyFrom(MailboxOwner.of(oh).sign(buf.array())))
           .build();
     }
 
@@ -1039,7 +1041,7 @@ class OutboundServiceLimitsTest {
           .setAckedSequenceId(ackedSeqId)
           .setTimestampMs(now)
           .setNonce(ByteString.copyFrom(nonce))
-          .setSignature(ByteString.copyFrom(key.sign(buf.array())))
+          .setSignature(ByteString.copyFrom(MailboxOwner.of(oh).sign(buf.array())))
           .build();
     }
 
@@ -1052,7 +1054,7 @@ class OutboundServiceLimitsTest {
           .setOhId(oh.toByteString())
           .setTimestampMs(now)
           .setNonce(ByteString.copyFrom(nonce))
-          .setSignature(ByteString.copyFrom(key.sign(buf.array())))
+          .setSignature(ByteString.copyFrom(MailboxOwner.of(oh).sign(buf.array())))
           .build();
     }
 
@@ -1065,7 +1067,7 @@ class OutboundServiceLimitsTest {
           .setOhId(oh.toByteString())
           .setTimestampMs(now)
           .setNonce(ByteString.copyFrom(nonce))
-          .setSignature(ByteString.copyFrom(key.sign(buf.array())))
+          .setSignature(ByteString.copyFrom(MailboxOwner.of(oh).sign(buf.array())))
           .build();
     }
 

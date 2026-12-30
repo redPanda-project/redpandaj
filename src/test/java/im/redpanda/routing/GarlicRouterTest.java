@@ -7,7 +7,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundHandleStore;
 import im.redpanda.mailbox.OutboundMailboxStore;
@@ -15,6 +14,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -50,18 +50,18 @@ class GarlicRouterTest {
   @BeforeEach
   void setUp() {
     node1 = ServerContext.buildDefaultServerContext();
-    node1.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    node1.setOutboundService(new OutboundService(OutboundStore.inMemory(), node1.getOwnNodeId()));
     processor1 = new InboundCommandProcessor(node1);
 
     node2 = ServerContext.buildDefaultServerContext();
-    node2.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    node2.setOutboundService(new OutboundService(OutboundStore.inMemory(), node2.getOwnNodeId()));
     processor2 = new InboundCommandProcessor(node2);
 
     node3 = ServerContext.buildDefaultServerContext();
     OutboundStore store3 = OutboundStore.inMemory();
     OutboundHandleStore handleStore3 = store3.handles();
     mailbox3 = store3.mailbox();
-    node3.setOutboundService(new OutboundService(store3));
+    node3.setOutboundService(new OutboundService(store3, node3.getOwnNodeId()));
     processor3 = new InboundCommandProcessor(node3);
 
     byte[] ohIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
@@ -240,14 +240,12 @@ class GarlicRouterTest {
   void deliverForRemoteOh_fallsBackToMs02bForwarding() throws Exception {
     // the final garlic hop (node 1) does not host the OH; it knows the announce record
     // pointing to node 2 and must forward a FlaschenpostPut with the oh_id preserved
-    byte[] remoteOhIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
-    RANDOM.nextBytes(remoteOhIdBytes);
-    OhId remoteOhId = OhId.fromBytes(remoteOhIdBytes);
+    OhId remoteOhId = MailboxOwner.create().ohId();
     node1
         .getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                remoteOhId, node2.getOwnNodeId(), System.currentTimeMillis()));
+            MailboxOwner.of(remoteOhId)
+                .announcement(node2.getOwnNodeId(), System.currentTimeMillis()));
     Peer peer1To2 = connect(node1, node2, 9451);
 
     byte[] payload = "deliver elsewhere".getBytes(StandardCharsets.UTF_8);

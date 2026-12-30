@@ -4,10 +4,12 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import im.redpanda.core.StateFormat;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.ops.SourceRateLimiter.Source;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -119,22 +121,59 @@ public class OutboundHandleStore {
 
     private final long createdAtMs;
     private final long expiresAtMs;
+    private final byte[] ownerSignature;
+    private final long ownerSignatureExpiresAtMs;
+    private final byte[] ownerSignatureNodeId;
 
+    /** A handle without owner signature. */
     public HandleRecord(byte[] ohAuthPublicKey, long createdAtMs, long expiresAtMs) {
-      this(ohAuthPublicKey, null, createdAtMs, expiresAtMs);
+      this(ohAuthPublicKey, createdAtMs, expiresAtMs, null, 0L, null);
+    }
+
+    /**
+     * A record of protocol 23.
+     *
+     * @param ownerSignature the signature of the owner for the hosting node, {@code null} for none
+     * @param ownerSignatureExpiresAtMs the expiry that signature covers
+     * @param ownerSignatureNodeId the node id that signature covers
+     */
+    public HandleRecord(
+        byte[] ohAuthPublicKey,
+        long createdAtMs,
+        long expiresAtMs,
+        byte[] ownerSignature,
+        long ownerSignatureExpiresAtMs,
+        byte[] ownerSignatureNodeId) {
+      this(
+          ohAuthPublicKey,
+          null,
+          createdAtMs,
+          expiresAtMs,
+          ownerSignature,
+          ownerSignatureExpiresAtMs,
+          ownerSignatureNodeId);
     }
 
     private HandleRecord(
-        byte[] ohAuthPublicKey, byte[] authKeys, long createdAtMs, long expiresAtMs) {
+        byte[] ohAuthPublicKey,
+        byte[] authKeys,
+        long createdAtMs,
+        long expiresAtMs,
+        byte[] ownerSignature,
+        long ownerSignatureExpiresAtMs,
+        byte[] ownerSignatureNodeId) {
       this.ohAuthPublicKey = ohAuthPublicKey;
       this.authKeys = authKeys;
       this.createdAtMs = createdAtMs;
       this.expiresAtMs = expiresAtMs;
+      this.ownerSignature = ownerSignature;
+      this.ownerSignatureExpiresAtMs = ownerSignatureExpiresAtMs;
+      this.ownerSignatureNodeId = ownerSignatureNodeId;
     }
 
     /** A record of protocol 24, see {@code DirectIdentity#tlv}. */
     public static HandleRecord ofKeySet(byte[] tlv, long createdAtMs, long expiresAtMs) {
-      return new HandleRecord(null, tlv, createdAtMs, expiresAtMs);
+      return new HandleRecord(null, tlv, createdAtMs, expiresAtMs, null, 0L, null);
     }
 
     public byte[] getOhAuthPublicKey() {
@@ -143,6 +182,11 @@ public class OutboundHandleStore {
 
     byte[] getAuthKeys() {
       return authKeys;
+    }
+
+    /** The keys of the owner, in the form of the protocol of this record. */
+    byte[] ownerKeys() {
+      return authKeys != null ? authKeys : ohAuthPublicKey;
     }
 
     boolean isOfProtocol24() {
@@ -157,6 +201,31 @@ public class OutboundHandleStore {
       return expiresAtMs;
     }
 
+    /** {@code null} if the handle has no owner signature. */
+    public byte[] getOwnerSignature() {
+      return ownerSignature;
+    }
+
+    public long getOwnerSignatureExpiresAtMs() {
+      return ownerSignatureExpiresAtMs;
+    }
+
+    /**
+     * Whether the handle carries an owner signature that names {@code nodeId}. The signature was
+     * verified when it was stored, so only the node id is compared here.
+     */
+    boolean isSignedFor(KademliaId nodeId) {
+      return ownerSignature != null && Arrays.equals(ownerSignatureNodeId, nodeId.getBytes());
+    }
+
+    /**
+     * Whether the node {@code nodeId} may announce this handle: the lease is running and the handle
+     * carries an owner signature for that node that has not expired.
+     */
+    boolean isAnnounceable(long now, KademliaId nodeId) {
+      return expiresAtMs >= now && isSignedFor(nodeId) && ownerSignatureExpiresAtMs >= now;
+    }
+
     byte[] toJsonBytes() {
       JsonObject json = new JsonObject();
       if (authKeys != null) {
@@ -166,6 +235,13 @@ public class OutboundHandleStore {
       }
       json.addProperty("createdAtMs", createdAtMs);
       json.addProperty("expiresAtMs", expiresAtMs);
+      if (ownerSignature != null) {
+        json.addProperty("ownerSignature", StateFormat.base64(ownerSignature));
+        json.addProperty("ownerSignatureExpiresAtMs", ownerSignatureExpiresAtMs);
+        if (ownerSignatureNodeId != null) {
+          json.addProperty("ownerSignatureNodeId", StateFormat.base64(ownerSignatureNodeId));
+        }
+      }
       return new Gson().toJson(json).getBytes(StandardCharsets.UTF_8);
     }
 
@@ -176,9 +252,10 @@ public class OutboundHandleStore {
       } catch (RuntimeException e) {
         throw new IOException("handle record is not a JSON object", e);
       }
-      // Every field is required. Defaulting them would turn a corrupt record into a lease that
-      // looks valid: a null auth key NPEs in OutboundAuth.verifySignature, and a defaulted
-      // expiresAtMs silently shortens or extends the lease.
+      // Every field but those of the owner signature, which are optional, is required.
+      // Defaulting them would turn a corrupt record into a lease that looks valid: a null auth key
+      // NPEs in OutboundAuth.verifySignature, and a defaulted expiresAtMs silently shortens or
+      // extends the lease.
       byte[] authKey = StateFormat.optBase64(json, "ohAuthPublicKey");
       // one string; Gson would also take a list of one for it
       if (json.has("authKeys") && !json.get("authKeys").isJsonPrimitive()) {
@@ -191,11 +268,18 @@ public class OutboundHandleStore {
       if (!json.has("createdAtMs") || !json.has("expiresAtMs")) {
         throw new IOException("handle record without its timestamps");
       }
+      byte[] ownerSignature = StateFormat.optBase64(json, "ownerSignature");
+      if (ownerSignature != null && !json.has("ownerSignatureExpiresAtMs")) {
+        throw new IOException("handle record with an owner signature but without its expiry");
+      }
       return new HandleRecord(
           authKey,
           keySet,
           StateFormat.optLong(json, "createdAtMs", 0L),
-          StateFormat.optLong(json, "expiresAtMs", 0L));
+          StateFormat.optLong(json, "expiresAtMs", 0L),
+          ownerSignature,
+          StateFormat.optLong(json, "ownerSignatureExpiresAtMs", 0L),
+          StateFormat.optBase64(json, "ownerSignatureNodeId"));
     }
   }
 
@@ -414,13 +498,14 @@ public class OutboundHandleStore {
 
   /**
    * Returns the oh_ids of all non-expired handles registered on the running protocol (MS02b: used
-   * by the periodic DHT announce job).
+   * by the periodic DHT announce job); on protocol 23 only those the node may announce, see {@link
+   * HandleRecord#isAnnounceable(long, KademliaId)}.
    *
    * <p>T129: a persisted key that is not a valid {@link OhId} any more (a pre-T129 handle whose
    * oh_id was not 20 bytes) is left out with one WARN per call instead of aborting the announce for
    * every handle. Such a handle is still removed on expiry, see {@link #expiredKeysBefore(long)}.
    */
-  public List<OhId> listActiveOhIds(long now, boolean protocol24) {
+  public List<OhId> listActiveOhIds(long now, boolean protocol24, KademliaId nodeId) {
     List<String> activeKeys =
         owner.read(
             () -> {
@@ -429,7 +514,9 @@ public class OutboundHandleStore {
                 HandleRecord record = entry.getValue();
                 if (record != null
                     && record.isOfProtocol24() == protocol24
-                    && record.getExpiresAtMs() >= now) {
+                    && (protocol24
+                        ? record.getExpiresAtMs() >= now
+                        : record.isAnnounceable(now, nodeId))) {
                   result.add(entry.getKey());
                 }
               }

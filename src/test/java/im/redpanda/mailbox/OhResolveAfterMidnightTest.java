@@ -15,6 +15,7 @@ import im.redpanda.ops.JobScheduler;
 import im.redpanda.outbound.v1.OhNodeRecord;
 import im.redpanda.proto.KademliaGet;
 import im.redpanda.proto.KademliaGetAnswer;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import java.time.Duration;
 import java.util.LinkedHashSet;
@@ -36,7 +37,8 @@ class OhResolveAfterMidnightTest {
   /** The last midnight but one, so that every record of the tests lies in the past. */
   private static final long MIDNIGHT = (System.currentTimeMillis() / DAY - 1) * DAY;
 
-  private final OhId ohId = OhId.fromBytes(new KademliaId().getBytes());
+  private final MailboxOwner owner = MailboxOwner.create();
+  private final OhId ohId = owner.ohId();
   private final KademliaId oldHost = new KademliaId();
   private final KademliaId newHost = new KademliaId();
 
@@ -130,7 +132,7 @@ class OhResolveAfterMidnightTest {
   private StoredRecord announcement(Net net, KademliaId host, long at) {
     return net.node.isProtocol24()
         ? OhDht.buildAnnounceRecord(TestRecords.SUITES, ohId, host, at)
-        : OhDht.buildAnnounceContent(ohId, host, at);
+        : owner.announcement(host, at);
   }
 
   @ParameterizedTest

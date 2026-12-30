@@ -51,7 +51,7 @@ class InboundCommandProcessorFlaschenpostPutTest {
     OutboundStore outboundStore = OutboundStore.inMemory();
     handleStore = outboundStore.handles();
     mailboxStore = outboundStore.mailbox();
-    OutboundService outboundService = new OutboundService(outboundStore);
+    OutboundService outboundService = new OutboundService(outboundStore, new KademliaId());
     ctx.setOutboundService(outboundService);
     proc = new InboundCommandProcessor(ctx);
   }

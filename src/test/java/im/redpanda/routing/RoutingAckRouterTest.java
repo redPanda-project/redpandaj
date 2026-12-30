@@ -7,7 +7,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundHandleStore;
 import im.redpanda.mailbox.OutboundMailboxStore;
@@ -17,6 +16,7 @@ import im.redpanda.mailbox.ReturnPath;
 import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.outbound.v1.RoutingAck;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -70,21 +70,21 @@ class RoutingAckRouterTest {
     OutboundStore bobStore = OutboundStore.inMemory();
     bobHandles = bobStore.handles();
     bobMailbox = bobStore.mailbox();
-    bobHost.setOutboundService(new OutboundService(bobStore));
+    bobHost.setOutboundService(new OutboundService(bobStore, bobHost.getOwnNodeId()));
     bobProcessor = new InboundCommandProcessor(bobHost);
 
     relay = ServerContext.buildDefaultServerContext();
-    relay.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    relay.setOutboundService(new OutboundService(OutboundStore.inMemory(), relay.getOwnNodeId()));
     relayProcessor = new InboundCommandProcessor(relay);
 
     aliceHost = ServerContext.buildDefaultServerContext();
     OutboundStore aliceStore = OutboundStore.inMemory();
     OutboundHandleStore aliceHandles = aliceStore.handles();
     aliceMailbox = aliceStore.mailbox();
-    aliceHost.setOutboundService(new OutboundService(aliceStore));
+    aliceHost.setOutboundService(new OutboundService(aliceStore, aliceHost.getOwnNodeId()));
     aliceProcessor = new InboundCommandProcessor(aliceHost);
 
-    bobOhId = OhId.fromBytes(randomBytes(KademliaId.ID_LENGTH_BYTES));
+    bobOhId = MailboxOwner.create().ohId();
     aliceOhId = OhId.fromBytes(randomBytes(KademliaId.ID_LENGTH_BYTES));
     ackSessionTag = randomBytes(FlaschenpostV2.SESSION_TAG_LEN);
 
@@ -349,8 +349,8 @@ class RoutingAckRouterTest {
     relay
         .getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                bobOhId, bobHost.getOwnNodeId(), System.currentTimeMillis()));
+            MailboxOwner.of(bobOhId)
+                .announcement(bobHost.getOwnNodeId(), System.currentTimeMillis()));
     Peer relayToBob = connect(relay, bobHost, 9661);
     Peer bobToAlice = connect(bobHost, aliceHost, 9662);
 

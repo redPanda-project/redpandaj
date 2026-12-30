@@ -3,8 +3,10 @@ package im.redpanda.mailbox;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.outbound.v1.RegisterOhRequest;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,6 +15,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class OutboundIntegrationTest {
+
+  private static final KademliaId NODE_ID = new KademliaId();
 
   private OutboundService service;
   private OutboundHandleStore handleStore;
@@ -26,7 +30,7 @@ class OutboundIntegrationTest {
     OutboundStore store = OutboundStore.inMemory();
     handleStore = store.handles();
     mailboxStore = store.mailbox();
-    service = new OutboundService(store);
+    service = new OutboundService(store, NODE_ID);
     peer = new Peer("127.0.0.1", 12345);
     PeerTestSupport.initWriteBuffer(peer, 4096);
     PeerTestSupport.writeBuffer(peer).flip();
@@ -64,7 +68,7 @@ class OutboundIntegrationTest {
     PeerTestSupport.writeBuffer(peer).clear(); // Clear register response
 
     // 2. Add some mail manually to store for testing fetch
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     mailboxStore.addMessage(
         ohId,
         im.redpanda.outbound.v1.MailItem.newBuilder()
@@ -116,7 +120,9 @@ class OutboundIntegrationTest {
     assertEquals(im.redpanda.outbound.v1.Status.OK, res.getStatus());
 
     // 4. Verify store is empty
-    assertNull(handleStore.get(OhId.fromBytes(clientNode.getKademliaId().getBytes())));
+    assertNull(
+        handleStore.get(
+            OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes())));
   }
 
   @Test
@@ -174,6 +180,9 @@ class OutboundIntegrationTest {
             .setOhAuthPublicKey(
                 com.google.protobuf.ByteString.copyFrom(clientNode.getVerifyKeyBytes()))
             .setRequestedExpiresAt(expires)
+            .setOwnerSignature(
+                com.google.protobuf.ByteString.copyFrom(
+                    MailboxOwner.of(clientNode).ownerSignature(NODE_ID, expires)))
             .setTimestampMs(now)
             .setNonce(com.google.protobuf.ByteString.copyFrom(nonce))
             .setSignature(
@@ -190,7 +199,7 @@ class OutboundIntegrationTest {
     assertEquals(
         im.redpanda.outbound.v1.Status.BAD_REQUEST,
         im.redpanda.outbound.v1.RegisterOhResponse.parseFrom(payload).getStatus());
-    assertEquals(0, handleStore.listActiveOhIds(now, false).size());
+    assertEquals(0, handleStore.listActiveOhIds(now, false, NODE_ID).size());
   }
 
   // --- Helpers ---
@@ -198,7 +207,7 @@ class OutboundIntegrationTest {
   private RegisterOhRequest createSignedRegisterRequest() {
     long now = System.currentTimeMillis();
     long expires = now + 60000;
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = getRandomNonce();
 
     byte[] signature = signRegister(ohId, expires, now, nonce);
@@ -207,6 +216,9 @@ class OutboundIntegrationTest {
         .setOhId(com.google.protobuf.ByteString.copyFrom(ohId))
         .setOhAuthPublicKey(com.google.protobuf.ByteString.copyFrom(clientNode.getVerifyKeyBytes()))
         .setRequestedExpiresAt(expires)
+        .setOwnerSignature(
+            com.google.protobuf.ByteString.copyFrom(
+                MailboxOwner.of(clientNode).ownerSignature(NODE_ID, expires)))
         .setTimestampMs(now)
         .setNonce(com.google.protobuf.ByteString.copyFrom(nonce))
         .setSignature(com.google.protobuf.ByteString.copyFrom(signature))
@@ -215,7 +227,7 @@ class OutboundIntegrationTest {
 
   private im.redpanda.outbound.v1.FetchRequest createSignedFetchRequest() {
     long now = System.currentTimeMillis();
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = getRandomNonce();
     int limit = 10;
     long cursor = 0;
@@ -234,7 +246,7 @@ class OutboundIntegrationTest {
 
   private im.redpanda.outbound.v1.RevokeOhRequest createSignedRevokeRequest() {
     long now = System.currentTimeMillis();
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = getRandomNonce();
 
     byte[] signature = signRevoke(ohId, now, nonce);

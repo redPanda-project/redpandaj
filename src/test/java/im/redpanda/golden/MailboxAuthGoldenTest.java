@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundAuth;
 import im.redpanda.mailbox.OutboundService;
@@ -21,6 +22,7 @@ import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
 import im.redpanda.transport.Peer;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -40,6 +42,9 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  * subscribe: [1 cmd 159][20 oh_id][8 timestamp_ms][nonce]
  * </pre>
  *
+ * <p>A register also carries the owner signature over {@code [0x02 | "redpanda.oh.owner.v1" | oh_id
+ * | node_id | requested_expires_at]}, and the handlers only register the id derived from the key.
+ *
  * <p>Two levels, because the node only accepts timestamps within five minutes of its clock:
  *
  * <ul>
@@ -52,7 +57,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  *
  * <p>Production API used: {@code new OutboundAuth()}, {@code OutboundAuth.verify(byte[], byte[],
  * byte[], long, OhId, byte[])}, {@code OutboundAuth.AuthResult}, {@code new
- * OutboundService(OutboundStore)}, {@code handleRegister / handleFetch / handleRevoke /
+ * OutboundService(OutboundStore, KademliaId)}, {@code handleRegister / handleFetch / handleRevoke /
  * handleSubscribe / handleAckFetch (Peer, request)}, {@code depositMessage(OhId, byte[])}, {@code
  * OutboundStore.inMemory()}, {@code OhId.fromBytes}, the request/response protobuf messages.
  */
@@ -62,6 +67,13 @@ class MailboxAuthGoldenTest {
 
   private static final String OWNER = "mailbox-owner";
   private static final byte[] OH_ID = Fixtures.counting(0xE0, 20);
+
+  /** The handlers only register the id derived from the key. */
+  private static final byte[] REGISTERED_OH_ID =
+      Arrays.copyOf(
+          Reference.sha256(Fixtures.ascii("redpanda.oh.v1"), Fixtures.verifyKey(OWNER)), 20);
+
+  private static final byte[] NODE_ID = Fixtures.kademliaId("carol");
 
   /** 2026-07-15T12:34:56.789Z, for the checked-in signatures. */
   private static final long FIXED_TIMESTAMP = 1784118896789L;
@@ -78,7 +90,7 @@ class MailboxAuthGoldenTest {
 
   @BeforeEach
   void setUp() {
-    service = new OutboundService(OutboundStore.inMemory());
+    service = new OutboundService(OutboundStore.inMemory(), new KademliaId(NODE_ID));
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -124,6 +136,15 @@ class MailboxAuthGoldenTest {
         .putLong(timestamp)
         .put(nonce)
         .array();
+  }
+
+  /** What the owner signs for the hosting node, without the version byte. */
+  private static byte[] ownerBytes(long expires) {
+    return Reference.concat(
+        Fixtures.ascii("redpanda.oh.owner.v1"),
+        REGISTERED_OH_ID,
+        NODE_ID,
+        ByteBuffer.allocate(8).putLong(expires).array());
   }
 
   /** {@code Ed25519(0x02 || signingBytes)} with the owner's key. */
@@ -219,12 +240,13 @@ class MailboxAuthGoldenTest {
     service.handleRegister(
         client,
         RegisterOhRequest.newBuilder()
-            .setOhId(ByteString.copyFrom(OH_ID))
+            .setOhId(ByteString.copyFrom(REGISTERED_OH_ID))
             .setOhAuthPublicKey(ByteString.copyFrom(Fixtures.verifyKey(OWNER)))
             .setRequestedExpiresAt(expires)
             .setTimestampMs(timestamp)
             .setNonce(ByteString.copyFrom(nonce))
             .setSignature(ByteString.copyFrom(signature))
+            .setOwnerSignature(ByteString.copyFrom(sign(ownerBytes(expires))))
             .build());
     return RegisterOhResponse.parseFrom(
             Fixtures.takeFrame(client, Command.OUTBOUND_REGISTER_OH_RES))
@@ -239,7 +261,7 @@ class MailboxAuthGoldenTest {
                 now + 3_600_000,
                 now,
                 nonce,
-                sign(registerBytes(OH_ID, now + 3_600_000, now, nonce))))
+                sign(registerBytes(REGISTERED_OH_ID, now + 3_600_000, now, nonce))))
         .isEqualTo(Status.OK);
   }
 
@@ -249,10 +271,20 @@ class MailboxAuthGoldenTest {
     long expires = now + 3_600_000;
     byte[] nonce = freshNonce();
 
-    assertThat(register(expires, now, nonce, sign(registerBytes(OH_ID, expires + 1, now, nonce))))
+    assertThat(
+            register(
+                expires,
+                now,
+                nonce,
+                sign(registerBytes(REGISTERED_OH_ID, expires + 1, now, nonce))))
         .as("signed with another requested_expires_at")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(register(expires, now, nonce, sign(registerBytes(OH_ID, expires, now + 1, nonce))))
+    assertThat(
+            register(
+                expires,
+                now,
+                nonce,
+                sign(registerBytes(REGISTERED_OH_ID, expires, now + 1, nonce))))
         .as("signed with another timestamp")
         .isEqualTo(Status.INVALID_SIGNATURE);
     assertThat(
@@ -260,7 +292,7 @@ class MailboxAuthGoldenTest {
                 expires,
                 now,
                 nonce,
-                sign(registerBytes(OH_ID, expires, now, Fixtures.counting(9, 16)))))
+                sign(registerBytes(REGISTERED_OH_ID, expires, now, Fixtures.counting(9, 16)))))
         .as("signed with another nonce")
         .isEqualTo(Status.INVALID_SIGNATURE);
     assertThat(
@@ -277,19 +309,26 @@ class MailboxAuthGoldenTest {
                 now,
                 nonce,
                 Reference.ed25519Sign(
-                    Fixtures.seed(OWNER), registerBytes(OH_ID, expires, now, nonce))))
+                    Fixtures.seed(OWNER), registerBytes(REGISTERED_OH_ID, expires, now, nonce))))
         .as("signed without the version byte")
         .isEqualTo(Status.INVALID_SIGNATURE);
 
-    assertThat(register(expires, now, nonce, sign(registerBytes(OH_ID, expires, now, nonce))))
+    assertThat(
+            register(
+                expires, now, nonce, sign(registerBytes(REGISTERED_OH_ID, expires, now, nonce))))
         .isEqualTo(Status.OK);
-    assertThat(register(expires, now, nonce, sign(registerBytes(OH_ID, expires, now, nonce))))
+    assertThat(
+            register(
+                expires, now, nonce, sign(registerBytes(REGISTERED_OH_ID, expires, now, nonce))))
         .isEqualTo(Status.REPLAY);
     long stale = now - 6 * 60_000;
     byte[] otherNonce = freshNonce();
     assertThat(
             register(
-                expires, stale, otherNonce, sign(registerBytes(OH_ID, expires, stale, otherNonce))))
+                expires,
+                stale,
+                otherNonce,
+                sign(registerBytes(REGISTERED_OH_ID, expires, stale, otherNonce))))
         .isEqualTo(Status.INVALID_TIMESTAMP);
   }
 
@@ -299,7 +338,7 @@ class MailboxAuthGoldenTest {
     service.handleFetch(
         client,
         FetchRequest.newBuilder()
-            .setOhId(ByteString.copyFrom(OH_ID))
+            .setOhId(ByteString.copyFrom(REGISTERED_OH_ID))
             .setLimit(limit)
             .setCursor(cursor)
             .setTimestampMs(timestamp)
@@ -316,18 +355,18 @@ class MailboxAuthGoldenTest {
     long now = System.currentTimeMillis();
     byte[] nonce = freshNonce();
 
-    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(OH_ID, now, nonce, 11, 0))))
+    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(REGISTERED_OH_ID, now, nonce, 11, 0))))
         .as("signed with another limit")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(OH_ID, now, nonce, 10, 1))))
+    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(REGISTERED_OH_ID, now, nonce, 10, 1))))
         .as("signed with another cursor")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(fetch(now, nonce, 10, 0, sign(plainBytes(CMD_FETCH, OH_ID, now, nonce))))
+    assertThat(fetch(now, nonce, 10, 0, sign(plainBytes(CMD_FETCH, REGISTERED_OH_ID, now, nonce))))
         .as("signed without limit and cursor")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(OH_ID, now, nonce, 10, 0))))
+    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(REGISTERED_OH_ID, now, nonce, 10, 0))))
         .isEqualTo(Status.OK);
-    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(OH_ID, now, nonce, 10, 0))))
+    assertThat(fetch(now, nonce, 10, 0, sign(fetchBytes(REGISTERED_OH_ID, now, nonce, 10, 0))))
         .isEqualTo(Status.REPLAY);
   }
 
@@ -336,7 +375,7 @@ class MailboxAuthGoldenTest {
     service.handleSubscribe(
         client,
         SubscribeRequest.newBuilder()
-            .setOhId(ByteString.copyFrom(OH_ID))
+            .setOhId(ByteString.copyFrom(REGISTERED_OH_ID))
             .setTimestampMs(timestamp)
             .setNonce(ByteString.copyFrom(nonce))
             .setSignature(ByteString.copyFrom(signature))
@@ -351,12 +390,14 @@ class MailboxAuthGoldenTest {
     long now = System.currentTimeMillis();
     byte[] nonce = freshNonce();
 
-    assertThat(subscribe(now, nonce, sign(plainBytes(CMD_REVOKE, OH_ID, now, nonce))))
+    assertThat(subscribe(now, nonce, sign(plainBytes(CMD_REVOKE, REGISTERED_OH_ID, now, nonce))))
         .as("a revoke signature is not a subscribe signature (command byte is signed)")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(subscribe(now, nonce, sign(plainBytes(CMD_SUBSCRIBE, OH_ID, now - 1, nonce))))
+    assertThat(
+            subscribe(
+                now, nonce, sign(plainBytes(CMD_SUBSCRIBE, REGISTERED_OH_ID, now - 1, nonce))))
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(subscribe(now, nonce, sign(plainBytes(CMD_SUBSCRIBE, OH_ID, now, nonce))))
+    assertThat(subscribe(now, nonce, sign(plainBytes(CMD_SUBSCRIBE, REGISTERED_OH_ID, now, nonce))))
         .isEqualTo(Status.OK);
   }
 
@@ -366,7 +407,7 @@ class MailboxAuthGoldenTest {
     service.handleAckFetch(
         client,
         AckFetchRequest.newBuilder()
-            .setOhId(ByteString.copyFrom(OH_ID))
+            .setOhId(ByteString.copyFrom(REGISTERED_OH_ID))
             .setAckedSequenceId(acked)
             .setTimestampMs(timestamp)
             .setNonce(ByteString.copyFrom(nonce))
@@ -379,18 +420,19 @@ class MailboxAuthGoldenTest {
   @Test
   void ackFetchAcceptsOnlyASignatureOverItsExactLayout() throws Exception {
     registerOwner();
-    assertThat(service.depositMessage(OhId.fromBytes(OH_ID), Fixtures.ascii("mail")))
+    assertThat(service.depositMessage(OhId.fromBytes(REGISTERED_OH_ID), Fixtures.ascii("mail")))
         .isEqualTo(OutboundService.DepositResult.DEPOSITED);
     long now = System.currentTimeMillis();
     byte[] nonce = freshNonce();
 
-    assertThat(ackFetch(1, now, nonce, sign(ackFetchBytes(OH_ID, 2, now, nonce))))
+    assertThat(ackFetch(1, now, nonce, sign(ackFetchBytes(REGISTERED_OH_ID, 2, now, nonce))))
         .as("signed with another acked_sequence_id")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(ackFetch(1, now, nonce, sign(plainBytes(CMD_ACK_FETCH, OH_ID, now, nonce))))
+    assertThat(
+            ackFetch(1, now, nonce, sign(plainBytes(CMD_ACK_FETCH, REGISTERED_OH_ID, now, nonce))))
         .as("signed without the acked_sequence_id")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(ackFetch(1, now, nonce, sign(ackFetchBytes(OH_ID, 1, now, nonce))))
+    assertThat(ackFetch(1, now, nonce, sign(ackFetchBytes(REGISTERED_OH_ID, 1, now, nonce))))
         .isEqualTo(Status.OK);
   }
 
@@ -399,7 +441,7 @@ class MailboxAuthGoldenTest {
     service.handleRevoke(
         client,
         RevokeOhRequest.newBuilder()
-            .setOhId(ByteString.copyFrom(OH_ID))
+            .setOhId(ByteString.copyFrom(REGISTERED_OH_ID))
             .setTimestampMs(timestamp)
             .setNonce(ByteString.copyFrom(nonce))
             .setSignature(ByteString.copyFrom(signature))
@@ -414,7 +456,7 @@ class MailboxAuthGoldenTest {
     long now = System.currentTimeMillis();
     byte[] nonce = freshNonce();
 
-    assertThat(revoke(now, nonce, sign(plainBytes(CMD_SUBSCRIBE, OH_ID, now, nonce))))
+    assertThat(revoke(now, nonce, sign(plainBytes(CMD_SUBSCRIBE, REGISTERED_OH_ID, now, nonce))))
         .as("a subscribe signature is not a revoke signature (command byte is signed)")
         .isEqualTo(Status.INVALID_SIGNATURE);
     assertThat(
@@ -424,13 +466,15 @@ class MailboxAuthGoldenTest {
                 Reference.ed25519Sign(
                     Fixtures.seed("alice"),
                     Reference.concat(
-                        new byte[] {0x02}, plainBytes(CMD_REVOKE, OH_ID, now, nonce)))))
+                        new byte[] {0x02}, plainBytes(CMD_REVOKE, REGISTERED_OH_ID, now, nonce)))))
         .as("signed by somebody else")
         .isEqualTo(Status.INVALID_SIGNATURE);
-    assertThat(revoke(now, nonce, sign(plainBytes(CMD_REVOKE, OH_ID, now, nonce))))
+    assertThat(revoke(now, nonce, sign(plainBytes(CMD_REVOKE, REGISTERED_OH_ID, now, nonce))))
         .isEqualTo(Status.OK);
     byte[] otherNonce = freshNonce();
-    assertThat(revoke(now, otherNonce, sign(plainBytes(CMD_REVOKE, OH_ID, now, otherNonce))))
+    assertThat(
+            revoke(
+                now, otherNonce, sign(plainBytes(CMD_REVOKE, REGISTERED_OH_ID, now, otherNonce))))
         .as("the handle is gone")
         .isEqualTo(Status.NOT_FOUND);
   }

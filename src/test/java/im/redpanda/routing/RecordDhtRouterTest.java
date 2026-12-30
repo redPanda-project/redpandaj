@@ -57,7 +57,7 @@ class RecordDhtRouterTest {
     OutboundStore outboundStore = OutboundStore.inMemory();
     handles = outboundStore.handles();
     mailbox = outboundStore.mailbox();
-    node.setOutboundService(new OutboundService(outboundStore));
+    node.setOutboundService(new OutboundService(outboundStore, node.getOwnNodeId()));
 
     ackOhId = OhId.fromBytes(randomBytes(KademliaId.ID_LENGTH_BYTES));
     ackSessionTag = randomBytes(FlaschenpostV2.SESSION_TAG_LEN);

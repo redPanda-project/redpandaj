@@ -5,6 +5,7 @@ import im.redpanda.dht.KademliaInsertJob;
 import im.redpanda.dht.StoredRecord;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
+import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.ops.Job;
 import java.time.Duration;
 import java.util.List;
@@ -14,7 +15,8 @@ import org.apache.logging.log4j.Logger;
 /**
  * MS02b: periodically announces {@code H(oh_id) → host node} DHT records for every locally
  * registered, non-expired Outbound Handle, so senders that are not directly connected to this node
- * can resolve the OH host (see {@link OhDht}).
+ * can resolve the OH host (see {@link OhDht}). On protocol 23 a handle is announced only with a
+ * valid owner signature for this node.
  *
  * <p>Re-announcing is required because the Kademlia key rotates with the UTC date and stored
  * content expires. Anti-profiling: every per-OH announce is staggered by a randomized delay so the
@@ -78,7 +80,10 @@ public class OhAnnounceJob extends Job {
     List<OhId> ohIds =
         outboundStore
             .handles()
-            .listActiveOhIds(System.currentTimeMillis(), serverContext.isProtocol24());
+            .listActiveOhIds(
+                System.currentTimeMillis(),
+                serverContext.isProtocol24(),
+                serverContext.getOwnNodeId());
     for (OhId ohId : ohIds) {
       announceSoon(serverContext, ohId);
     }
@@ -156,7 +161,13 @@ public class OhAnnounceJob extends Job {
         long now = System.currentTimeMillis();
         StoredRecord content;
         if (!serverContext.isProtocol24()) {
-          content = OhDht.buildAnnounceContent(ohId, own, now);
+          // the handle is read now, it may have been renewed or removed during the delay
+          OutboundStore outboundStore = serverContext.getOutboundStore();
+          HandleRecord handle = outboundStore == null ? null : outboundStore.handles().get(ohId);
+          if (handle == null || !handle.isAnnounceable(now, own)) {
+            return;
+          }
+          content = OhDht.buildAnnounceContent(ohId, own, handle, now);
         } else if (serverContext.getSuiteRegistry() != null) {
           content = OhDht.buildAnnounceRecord(serverContext.getSuiteRegistry(), ohId, own, now);
         } else {

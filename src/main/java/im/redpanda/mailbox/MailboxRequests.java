@@ -49,4 +49,12 @@ interface MailboxRequests {
   Check revoke(OhId ohId, HandleRecord handle, RevokeOhRequest req);
 
   Check subscribe(OhId ohId, HandleRecord handle, SubscribeRequest req);
+
+  /**
+   * Whether fetch and subscribe answer NOT_FOUND for the handle so that its owner registers it
+   * again, because the stored record lacks what the node needs to announce it.
+   */
+  default boolean lacksOwnerSignature(OhId ohId, HandleRecord handle) {
+    return false;
+  }
 }

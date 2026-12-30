@@ -4,12 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.outbound.v1.Notify;
 import im.redpanda.outbound.v1.RegisterOhRequest;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
@@ -25,14 +27,15 @@ import org.junit.jupiter.api.Test;
  */
 class OutboundSubscribeNotifyTest {
 
+  private static final KademliaId NODE_ID = new KademliaId();
+
   private OutboundService service;
   private Peer peer;
   private NodeId clientNode;
 
   @BeforeEach
   void setUp() {
-    OutboundStore store = OutboundStore.inMemory();
-    service = new OutboundService(store);
+    service = new OutboundService(OutboundStore.inMemory(), NODE_ID);
 
     peer = newConnectedPeer(12345);
     clientNode = NodeId.generateWithSimpleKey();
@@ -146,7 +149,7 @@ class OutboundSubscribeNotifyTest {
     assertThat(readSubscribeResponse().getStatus()).isEqualTo(Status.OK);
 
     NodeId other = NodeId.generateWithSimpleKey();
-    OhId otherOhId = OhId.fromBytes(other.getKademliaId().getBytes());
+    OhId otherOhId = OhId.fromBytes(OhId.derivedFrom(other.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest(other));
     drainBuffer(peer);
     service.handleSubscribe(peer, createSignedSubscribeRequest(other));
@@ -162,7 +165,7 @@ class OutboundSubscribeNotifyTest {
   // --- helpers ---
 
   private OhId ohId() {
-    return OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    return OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
   }
 
   private static void drainBuffer(Peer p) {
@@ -207,7 +210,7 @@ class OutboundSubscribeNotifyTest {
   private RegisterOhRequest createSignedRegisterRequest(NodeId node) {
     long now = System.currentTimeMillis();
     long expires = now + 60_000;
-    byte[] id = node.getKademliaId().getBytes();
+    byte[] id = OhId.derivedFrom(node.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     ByteBuffer buf = ByteBuffer.allocate(2 + id.length + 8 + 8 + nonce.length);
@@ -222,6 +225,9 @@ class OutboundSubscribeNotifyTest {
         .setOhId(ByteString.copyFrom(id))
         .setOhAuthPublicKey(ByteString.copyFrom(node.getVerifyKeyBytes()))
         .setRequestedExpiresAt(expires)
+        .setOwnerSignature(
+            com.google.protobuf.ByteString.copyFrom(
+                MailboxOwner.of(node).ownerSignature(NODE_ID, expires)))
         .setTimestampMs(now)
         .setNonce(ByteString.copyFrom(nonce))
         .setSignature(ByteString.copyFrom(node.sign(buf.array())))
@@ -234,7 +240,7 @@ class OutboundSubscribeNotifyTest {
 
   private SubscribeRequest createSignedSubscribeRequest(NodeId node) {
     long now = System.currentTimeMillis();
-    byte[] id = node.getKademliaId().getBytes();
+    byte[] id = OhId.derivedFrom(node.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     ByteBuffer buf = ByteBuffer.allocate(2 + id.length + 8 + nonce.length);

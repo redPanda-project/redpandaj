@@ -13,6 +13,7 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
+import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.OhNodeRecord;
 import im.redpanda.proto.JobAck;
 import im.redpanda.proto.KademliaStore;
@@ -64,6 +65,15 @@ class DhtRecordGoldenTest {
 
   private static final byte[] CHANNEL_SECRET = Fixtures.counting(0xC0, 32);
   private static final byte[] OH_ID = Fixtures.counting(0xD0, 20);
+
+  /** An announce record needs the id derived from the owner's key. */
+  private static final String OWNER = "mailbox-owner";
+
+  private static final byte[] OWNED_OH_ID =
+      Arrays.copyOf(
+          Reference.sha256(Fixtures.ascii("redpanda.oh.v1"), Fixtures.verifyKey(OWNER)), 20);
+
+  private static final long OWNER_EXPIRES = TIMESTAMP + 7 * 24 * HOUR;
 
   private static Locale localeBefore;
   private static Locale formatLocaleBefore;
@@ -357,10 +367,28 @@ class DhtRecordGoldenTest {
     String randomSeed = "dht/oh-announce";
     KademliaId host = new KademliaId(Fixtures.kademliaId("carol"));
 
+    byte[] ownerSignature =
+        Reference.ed25519Sign(
+            Fixtures.seed(OWNER),
+            Reference.concat(
+                new byte[] {0x02},
+                Fixtures.ascii("redpanda.oh.owner.v1"),
+                OWNED_OH_ID,
+                host.getBytes(),
+                ByteBuffer.allocate(8).putLong(OWNER_EXPIRES).array()));
+    HandleRecord handle =
+        new HandleRecord(
+            Fixtures.verifyKey(OWNER),
+            TIMESTAMP,
+            OWNER_EXPIRES,
+            ownerSignature,
+            OWNER_EXPIRES,
+            host.getBytes());
+
     KadContent record;
     long drawn;
     try (GoldenRandom.Session session = GoldenRandom.activate(randomSeed)) {
-      record = OhDht.buildAnnounceContent(OhId.fromBytes(OH_ID), host, TIMESTAMP);
+      record = OhDht.buildAnnounceContent(OhId.fromBytes(OWNED_OH_ID), host, handle, TIMESTAMP);
       drawn = session.bytesDrawn();
     }
 
@@ -368,17 +396,28 @@ class DhtRecordGoldenTest {
     GOLDEN.bytes("oh.record.signature", record.getSignature());
     GOLDEN.number("oh.record.random-bytes-drawn", drawn);
 
-    byte[] seed = seedFor("redpanda.oh.announce.v1", OH_ID);
+    byte[] seed = seedFor("redpanda.oh.announce.v1", OWNED_OH_ID);
     assertThat(record.getContent()).hasSize(OhDht.RECORD_SIZE_BYTES);
     assertThat(record.getPubkey()).isEqualTo(publicExportOfSeed(seed));
     assertThat(record.getTimestamp()).isEqualTo(TIMESTAMP);
     assertThat(record.getSignature())
         .isEqualTo(Reference.ed25519Sign(seed, signedHash(TIMESTAMP, record.getContent())));
     OhNodeRecord parsed = OhNodeRecord.parseFrom(record.getContent());
-    assertThat(parsed.getOhIdHash().toByteArray()).isEqualTo(Reference.sha256(OH_ID));
+    assertThat(parsed.getOhIdHash().toByteArray()).isEqualTo(Reference.sha256(OWNED_OH_ID));
     assertThat(parsed.getNodeId().toByteArray()).isEqualTo(Fixtures.kademliaId("carol"));
     assertThat(parsed.getAnnouncedAtMs()).isEqualTo(TIMESTAMP);
     assertThat(parsed.getEndpoint()).isEmpty();
+    // the owner proof: the first random bytes drawn are its nonce
+    byte[] nonce = GoldenRandom.streamBytes(randomSeed, 0, 12);
+    byte[] proofKey = Reference.sha256(Fixtures.ascii("redpanda.oh.owner.proof.v1"), OWNED_OH_ID);
+    byte[] plaintext =
+        Reference.concat(
+            Fixtures.verifyKey(OWNER),
+            ByteBuffer.allocate(8).putLong(OWNER_EXPIRES).array(),
+            ownerSignature);
+    assertThat(parsed.getOwnerProof().toByteArray())
+        .isEqualTo(
+            Reference.concat(nonce, Reference.gcmEncrypt(proofKey, nonce, plaintext, new byte[0])));
     // the padding is the tail of the random bytes drawn (earlier draws are discarded attempts)
     byte[] padding = parsed.getPadding().toByteArray();
     assertThat(padding)
@@ -390,8 +429,8 @@ class DhtRecordGoldenTest {
   void aCheckedInOhAnnounceRecordResolvesAndTamperedOnesDoNot() {
     byte[] content = GOLDEN.input("oh.record.content");
     byte[] signature = GOLDEN.input("oh.record.signature");
-    OhId ohId = OhId.fromBytes(OH_ID);
-    byte[] publicExport = publicExportOfSeed(seedFor("redpanda.oh.announce.v1", OH_ID));
+    OhId ohId = OhId.fromBytes(OWNED_OH_ID);
+    byte[] publicExport = publicExportOfSeed(seedFor("redpanda.oh.announce.v1", OWNED_OH_ID));
     KadContent record = new KadContent(TIMESTAMP, publicExport, content, signature);
 
     OhNodeRecord resolved = OhDht.extractValidRecord(List.of(record), ohId, TIMESTAMP + HOUR);

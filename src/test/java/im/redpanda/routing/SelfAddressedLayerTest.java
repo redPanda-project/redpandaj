@@ -61,7 +61,7 @@ class SelfAddressedLayerTest {
     OutboundStore store = OutboundStore.inMemory();
     handles = store.handles();
     mailbox = store.mailbox();
-    node.setOutboundService(new OutboundService(store));
+    node.setOutboundService(new OutboundService(store, new KademliaId()));
     processor = new InboundCommandProcessor(node);
     other = ServerContext.buildDefaultServerContext();
 

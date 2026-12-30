@@ -98,7 +98,7 @@ class FlaschenpostGoldenTest {
         .put(
             OhId.fromBytes(ohId),
             new OutboundHandleStore.HandleRecord(new byte[32], now, now + 3_600_000));
-    context.setOutboundService(new OutboundService(store));
+    context.setOutboundService(new OutboundService(store, context.getOwnNodeId()));
     return new Host(context, store.mailbox());
   }
 

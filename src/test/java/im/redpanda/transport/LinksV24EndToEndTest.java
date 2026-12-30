@@ -217,7 +217,7 @@ class LinksV24EndToEndTest {
     PeerTestSupport.initWriteBuffer(peer, 64 * 1024);
     PeerTestSupport.writeBuffer(peer).clear();
     peer.setConnected(true);
-    new OutboundService(store).handleFetch(peer, owner.fetchRequest(10, 0));
+    new OutboundService(store, new KademliaId()).handleFetch(peer, owner.fetchRequest(10, 0));
     ByteBuffer answer = PeerTestSupport.writeBuffer(peer).flip();
     assertThat(answer.get()).isEqualTo(Command.OUTBOUND_FETCH_RES);
     byte[] body = new byte[answer.getInt()];

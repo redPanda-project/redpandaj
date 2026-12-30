@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.ByteString;
 import im.redpanda.core.Command;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.outbound.v1.AckFetchRequest;
 import im.redpanda.outbound.v1.AckFetchResponse;
@@ -14,6 +15,7 @@ import im.redpanda.outbound.v1.RegisterOhResponse;
 import im.redpanda.outbound.v1.RevokeOhRequest;
 import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
@@ -31,6 +33,8 @@ import org.junit.jupiter.api.Test;
  */
 class OutboundServiceIntegrationTest {
 
+  private static final KademliaId NODE_ID = new KademliaId();
+
   private static final String MSG1 = "msg1";
   private static final String MSG2 = "msg2";
   private static final String MSG3 = "msg3";
@@ -47,7 +51,7 @@ class OutboundServiceIntegrationTest {
     store = OutboundStore.inMemory();
     handleStore = store.handles();
     mailboxStore = store.mailbox();
-    service = new OutboundService(store);
+    service = new OutboundService(store, NODE_ID);
 
     peer = new Peer("127.0.0.1", 12345);
     PeerTestSupport.initWriteBuffer(peer, 8192);
@@ -60,7 +64,7 @@ class OutboundServiceIntegrationTest {
   /** Full MS01 lifecycle: register OH → deposit message → fetch message → revoke OH. */
   @Test
   void fullLifecycleRegisterDepositFetchRevoke() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
 
     // 1. Register OH
     RegisterOhRequest regReq = createSignedRegisterRequest();
@@ -114,7 +118,7 @@ class OutboundServiceIntegrationTest {
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse(); // consume
 
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
 
     // Deposit multiple messages
     service.depositMessage(ohId, MSG1.getBytes(StandardCharsets.UTF_8));
@@ -138,7 +142,7 @@ class OutboundServiceIntegrationTest {
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse(); // consume
 
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     byte[] sessionTag = new byte[OutboundService.SESSION_TAG_BYTES];
     new SecureRandom().nextBytes(sessionTag);
 
@@ -163,7 +167,7 @@ class OutboundServiceIntegrationTest {
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse(); // consume
 
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     OutboundService.DepositResult result =
         service.depositMessage(ohId, MSG1.getBytes(StandardCharsets.UTF_8), new byte[7]);
     assertThat(result).isEqualTo(OutboundService.DepositResult.BAD_REQUEST);
@@ -174,7 +178,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void depositAfterRevokeReturnsFalse() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
 
     // Register
     service.handleRegister(peer, createSignedRegisterRequest());
@@ -192,7 +196,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void revokeAlsoDeletesMailboxItems() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
 
     // Register and deposit messages
     service.handleRegister(peer, createSignedRegisterRequest());
@@ -215,7 +219,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void depositMessageIdsAreSetUniqueAnd16Bytes() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -246,7 +250,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void depositMessageIdIsStableAcrossRefetch() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -281,7 +285,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchNextCursorIsHighestSequenceId() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -327,7 +331,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchStaleCursorAboveLastAssignedHealsAndRedelivers() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -364,7 +368,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchNormalCursorNotHealed() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -388,7 +392,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchNegativeCursorClampsToZero() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -411,7 +415,7 @@ class OutboundServiceIntegrationTest {
     PeerTestSupport.initWriteBuffer(peer, 1024 * 1024);
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     for (int i = 0; i < count; i++) {
       assertThat(service.depositMessage(ohId, ("m" + i).getBytes(StandardCharsets.UTF_8)))
           .isEqualTo(OutboundService.DepositResult.DEPOSITED);
@@ -488,7 +492,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void ackFetchDeletesAcknowledgedItems() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -526,7 +530,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void fetchMailboxOverflowFlagSetAfterEviction() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -556,7 +560,7 @@ class OutboundServiceIntegrationTest {
 
   @Test
   void depositOversizedItemReturnsBadRequest() throws Exception {
-    OhId ohId = OhId.fromBytes(clientNode.getKademliaId().getBytes());
+    OhId ohId = OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes());
     service.handleRegister(peer, createSignedRegisterRequest());
     readRegisterResponse();
 
@@ -580,7 +584,8 @@ class OutboundServiceIntegrationTest {
     assertThat(readRegisterResponse().getStatus()).isEqualTo(Status.OK);
 
     assertThat(announced).hasSize(1);
-    assertThat(announced.get(0)).isEqualTo(OhId.fromBytes(clientNode.getKademliaId().getBytes()));
+    assertThat(announced.get(0))
+        .isEqualTo(OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes()));
 
     // Failed registers (bad signature) must not trigger the announce hook
     RegisterOhRequest valid = createSignedRegisterRequest();
@@ -602,7 +607,10 @@ class OutboundServiceIntegrationTest {
     service.handleRegister(peer, createSignedRegisterRequest());
 
     assertThat(readRegisterResponse().getStatus()).isEqualTo(Status.OK);
-    assertThat(handleStore.get(OhId.fromBytes(clientNode.getKademliaId().getBytes()))).isNotNull();
+    assertThat(
+            handleStore.get(
+                OhId.fromBytes(OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes())))
+        .isNotNull();
   }
 
   // --- MS02b AC: register rate limit per connection ---
@@ -682,7 +690,7 @@ class OutboundServiceIntegrationTest {
   private RegisterOhRequest createSignedRegisterRequest() {
     long now = System.currentTimeMillis();
     long expires = now + 60_000;
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     byte[] signature = signRegister(ohId, expires, now, nonce);
@@ -691,6 +699,9 @@ class OutboundServiceIntegrationTest {
         .setOhId(ByteString.copyFrom(ohId))
         .setOhAuthPublicKey(ByteString.copyFrom(clientNode.getVerifyKeyBytes()))
         .setRequestedExpiresAt(expires)
+        .setOwnerSignature(
+            com.google.protobuf.ByteString.copyFrom(
+                MailboxOwner.of(clientNode).ownerSignature(NODE_ID, expires)))
         .setTimestampMs(now)
         .setNonce(ByteString.copyFrom(nonce))
         .setSignature(ByteString.copyFrom(signature))
@@ -703,7 +714,7 @@ class OutboundServiceIntegrationTest {
 
   private FetchRequest createSignedFetchRequest(long cursor, int limit) {
     long now = System.currentTimeMillis();
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     byte[] signature = signFetch(ohId, limit, cursor, now, nonce);
@@ -720,7 +731,7 @@ class OutboundServiceIntegrationTest {
 
   private RevokeOhRequest createSignedRevokeRequest() {
     long now = System.currentTimeMillis();
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     byte[] signature = signRevoke(ohId, now, nonce);
@@ -735,7 +746,7 @@ class OutboundServiceIntegrationTest {
 
   private AckFetchRequest createSignedAckFetchRequest(long ackedSeqId) {
     long now = System.currentTimeMillis();
-    byte[] ohId = clientNode.getKademliaId().getBytes();
+    byte[] ohId = OhId.derivedFrom(clientNode.getVerifyKeyBytes()).toBytes();
     byte[] nonce = randomNonce();
 
     byte[] signature = signAckFetch(ohId, ackedSeqId, now, nonce);
