@@ -11,11 +11,13 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Sha256Hash;
+import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.OhNodeRecord;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * MS02b OH → host-node discovery primitives.
@@ -27,10 +29,10 @@ import java.util.List;
  * NodeId#fromSeed}). Everyone who knows the oh_id — and only they — can compute the same pubkey,
  * hence the same daily-rotating Kademlia key, and verify the record signature.
  *
- * <p>Trade-off (documented in the milestone): knowing an oh_id is already the capability to deposit
- * into the mailbox; with the derived key it additionally allows publishing/overwriting the announce
- * record (newest timestamp wins). Authenticated announces (e.g. binding the record to the
- * registered oh_auth key) are deferred.
+ * <p>On protocol 23 the owner of a mailbox states which node hosts it. The oh_id is derived from
+ * the OH auth key ({@link OhId#derivedFrom}), and the record carries, encrypted under the oh_id,
+ * that key and its signature over the oh_id, the host node and an expiry (see {@link OwnerProof}).
+ * A resolver accepts a record only with that proof.
  *
  * <p>Anti-profiling: records are padded to a fixed {@link #RECORD_SIZE_BYTES} so stored/answered
  * record sizes do not reveal which OH is being announced or resolved; announce and lookup jobs add
@@ -78,9 +80,21 @@ public final class OhDht {
    * Builds the signed, fixed-size announce KadContent mapping {@code ohId} to {@code hostNodeId}.
    * Only the node id is stored (no endpoint): a sender resolves the host node's connection points
    * via the regular NodeInfo lookup, so a single record reveals as little as possible.
+   *
+   * @param handle the handle of the mailbox, with the owner signature for {@code hostNodeId}
+   * @throws NullPointerException if the handle has no owner signature
    */
-  public static KadContent buildAnnounceContent(OhId ohId, KademliaId hostNodeId, long nowMs) {
-    byte[] padded = padToFixedSize(record(ohId, hostNodeId, nowMs), RECORD_SIZE_BYTES);
+  public static KadContent buildAnnounceContent(
+      OhId ohId, KademliaId hostNodeId, HandleRecord handle, long nowMs) {
+    OwnerProof.Content proof =
+        new OwnerProof.Content(
+            handle.getOhAuthPublicKey(),
+            handle.getOwnerSignatureExpiresAtMs(),
+            Objects.requireNonNull(handle.getOwnerSignature(), "owner signature"));
+    OhNodeRecord.Builder record =
+        record(ohId, hostNodeId, nowMs)
+            .setOwnerProof(ByteString.copyFrom(OutboundAuth.sealOwnerProof(ohId, proof)));
+    byte[] padded = padToFixedSize(record, RECORD_SIZE_BYTES);
 
     NodeId announceNodeId = deriveAnnounceNodeId(ohId);
     KadContent kadContent = new KadContent(nowMs, announceNodeId.exportPublic(), padded);
@@ -161,15 +175,18 @@ public final class OhDht {
   }
 
   /**
-   * Picks the newest valid announce record for {@code ohId} from DHT search results. A result is
-   * valid only if it is signed by the derived announce key (so peers cannot smuggle foreign content
-   * into the answer — the pubkey check also pins the self-certifying Kademlia key, which is derived
-   * from pubkey + record date), has exactly the fixed padded size (uniformity is part of the
-   * anti-profiling contract), carries the matching oh_id_hash, and is not stale. Records up to
-   * {@link #MAX_RECORD_AGE_MS} old are accepted, so a record announced yesterday is still usable
-   * after midnight UTC. The age check does not find it: it lives under yesterday's key, which
-   * {@link OhResolveJob} asks for only during the first hour of the day, after today's gave
-   * nothing.
+   * Picks the valid announce record of protocol 23 for {@code ohId} from DHT search results. A
+   * result is valid only if it is signed by the derived announce key (so peers cannot smuggle
+   * foreign content into the answer — the pubkey check also pins the self-certifying Kademlia key,
+   * which is derived from pubkey + record date), has exactly the fixed padded size (uniformity is
+   * part of the anti-profiling contract), carries the matching oh_id_hash, is not stale, and
+   * carries an owner proof that decrypts, whose key derives this oh_id, whose signature covers this
+   * oh_id and the node id of the record, and which has not expired. Among the acceptable records
+   * the owner's latest signature wins: the latest signed expiry, then the newer record timestamp.
+   * An unacceptable record never hides an acceptable one. Records up to {@link #MAX_RECORD_AGE_MS}
+   * old are accepted, so a record announced yesterday is still usable after midnight UTC. The age
+   * check does not find it: it lives under yesterday's key, which {@link OhResolveJob} asks for
+   * only during the first hour of the day, after today's gave nothing.
    *
    * @return the parsed record, or {@code null} if none qualifies
    */
@@ -180,9 +197,10 @@ public final class OhDht {
     byte[] announcePubkey = deriveAnnounceNodeId(ohId).exportPublic();
 
     OhNodeRecord best = null;
+    long bestExpiry = Long.MIN_VALUE;
     long bestTimestamp = Long.MIN_VALUE;
     for (KadContent content : contents) {
-      if (content == null || content.getTimestamp() <= bestTimestamp) {
+      if (content == null) {
         continue;
       }
       if (nowMs - content.getTimestamp() > MAX_RECORD_AGE_MS) {
@@ -198,9 +216,33 @@ public final class OhDht {
       if (record == null) {
         continue;
       }
+      OwnerProof.Content proof = validOwnerProof(record, ohId, nowMs);
+      if (proof == null
+          || proof.expiresAtMs() < bestExpiry
+          || (proof.expiresAtMs() == bestExpiry && content.getTimestamp() <= bestTimestamp)) {
+        continue;
+      }
       best = record;
+      bestExpiry = proof.expiresAtMs();
       bestTimestamp = content.getTimestamp();
     }
     return best;
+  }
+
+  /** The owner proof of the record if it holds, otherwise {@code null}. */
+  private static OwnerProof.Content validOwnerProof(OhNodeRecord record, OhId ohId, long nowMs) {
+    OwnerProof.Content proof =
+        OutboundAuth.openOwnerProof(ohId, record.getOwnerProof().toByteArray());
+    boolean valid =
+        proof != null
+            && OhId.derivedFrom(proof.publicKey()).equals(ohId)
+            && OutboundAuth.isOwnerSignature(
+                proof.publicKey(),
+                ohId,
+                new KademliaId(record.getNodeId().toByteArray()),
+                proof.expiresAtMs(),
+                proof.signature())
+            && proof.expiresAtMs() >= nowMs;
+    return valid ? proof : null;
   }
 }

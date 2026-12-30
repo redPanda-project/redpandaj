@@ -121,10 +121,11 @@ meaning on every later branch (checked by compiling and running this package on 
   ReturnPath.Hop(KademliaId, byte[])`, `ReturnPath.serialize()`, `OhDht.deriveAnnounceNodeId /
   announceKademliaId / buildAnnounceContent / extractValidRecord / RECORD_SIZE_BYTES`, `new
   OutboundAuth()`, `OutboundAuth.verify(byte[] authKey, byte[], byte[], long, OhId, byte[])`,
-  `OutboundAuth.AuthResult`, `new OutboundService(OutboundStore)`, `handleRegister / handleFetch /
-  handleRevoke / handleSubscribe / handleAckFetch(Peer, request)`, `depositMessage(OhId, byte[])`,
+  `OutboundAuth.AuthResult`, `new OutboundService(OutboundStore, KademliaId)`, `handleRegister /
+  handleFetch / handleRevoke / handleSubscribe / handleAckFetch(Peer, request)`, `depositMessage(OhId, byte[])`,
   `OutboundService.DepositResult`, `OutboundStore.inMemory / handles / mailbox`,
-  `OutboundHandleStore.put`, `new OutboundHandleStore.HandleRecord(byte[], long, long)`,
+  `OutboundHandleStore.put`, `new OutboundHandleStore.HandleRecord(byte[], long, long)` and its
+  six-argument form with the owner signature,
   `OutboundMailboxStore.fetchMessages(OhId, int)`.
 - `updater`: `Updater.MIN_UPDATE_TIMESTAMP_MS`, `Updater.getPublicUpdaterKey()`,
   `Updater.main(String[])` (by class name in a child JVM).

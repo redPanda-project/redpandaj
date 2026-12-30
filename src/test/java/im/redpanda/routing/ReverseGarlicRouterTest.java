@@ -7,7 +7,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.OnionSuite;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.KademliaId;
-import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundHandleStore;
 import im.redpanda.mailbox.OutboundMailboxStore;
@@ -15,6 +14,7 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -59,18 +59,18 @@ class ReverseGarlicRouterTest {
   @BeforeEach
   void setUp() {
     hop1 = ServerContext.buildDefaultServerContext();
-    hop1.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    hop1.setOutboundService(new OutboundService(OutboundStore.inMemory(), hop1.getOwnNodeId()));
     processor1 = new InboundCommandProcessor(hop1);
 
     hop2 = ServerContext.buildDefaultServerContext();
-    hop2.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    hop2.setOutboundService(new OutboundService(OutboundStore.inMemory(), hop2.getOwnNodeId()));
     processor2 = new InboundCommandProcessor(hop2);
 
     hop3 = ServerContext.buildDefaultServerContext();
     OutboundStore store3 = OutboundStore.inMemory();
     OutboundHandleStore handleStore3 = store3.handles();
     aliceMailbox = store3.mailbox();
-    hop3.setOutboundService(new OutboundService(store3));
+    hop3.setOutboundService(new OutboundService(store3, hop3.getOwnNodeId()));
     processor3 = new InboundCommandProcessor(hop3);
 
     byte[] aliceOhIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
@@ -276,13 +276,11 @@ class ReverseGarlicRouterTest {
   void taggedDeliverForRemoteOh_fallsBackToMs02b_preservingSessionTag() throws Exception {
     // the final return-path hop (hop1) does not host Alice's OH; it must forward a
     // FlaschenpostPut that carries oh_id, payload AND the session tag toward the host node
-    byte[] remoteOhIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
-    RANDOM.nextBytes(remoteOhIdBytes);
-    OhId remoteOhId = OhId.fromBytes(remoteOhIdBytes);
+    OhId remoteOhId = MailboxOwner.create().ohId();
     hop1.getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                remoteOhId, hop2.getOwnNodeId(), System.currentTimeMillis()));
+            MailboxOwner.of(remoteOhId)
+                .announcement(hop2.getOwnNodeId(), System.currentTimeMillis()));
     Peer peer1To2 = connect(hop1, hop2, 9551);
 
     byte[] payload = "reply for remote oh".getBytes(StandardCharsets.UTF_8);

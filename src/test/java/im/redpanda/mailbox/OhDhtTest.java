@@ -8,6 +8,7 @@ import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.Sha256Hash;
 import im.redpanda.outbound.v1.OhNodeRecord;
+import im.redpanda.testutil.MailboxOwner;
 import java.security.SecureRandom;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -21,9 +22,7 @@ class OhDhtTest {
   private static final SecureRandom RANDOM = new SecureRandom();
 
   private static OhId randomOhId() {
-    byte[] ohId = new byte[OhId.GARLIC_BYTES];
-    RANDOM.nextBytes(ohId);
-    return OhId.fromBytes(ohId);
+    return MailboxOwner.create().ohId();
   }
 
   private static KademliaId randomNodeKadId() {
@@ -85,7 +84,7 @@ class OhDhtTest {
     int expectedSize = OhDht.RECORD_SIZE_BYTES;
 
     for (int i = 0; i < 20; i++) {
-      KadContent content = OhDht.buildAnnounceContent(randomOhId(), randomNodeKadId(), now);
+      KadContent content = MailboxOwner.of(randomOhId()).announcement(randomNodeKadId(), now);
       assertThat(content.getContent())
           .as("every announce record must be padded to the same size")
           .hasSize(expectedSize);
@@ -98,7 +97,7 @@ class OhDhtTest {
     KademliaId hostNode = randomNodeKadId();
     long now = System.currentTimeMillis();
 
-    KadContent content = OhDht.buildAnnounceContent(ohId, hostNode, now);
+    KadContent content = MailboxOwner.of(ohId).announcement(hostNode, now);
 
     assertThat(content.verify()).isTrue();
     assertThat(content.getId()).isEqualTo(OhDht.announceKademliaId(ohId, now));
@@ -113,7 +112,7 @@ class OhDhtTest {
     KademliaId hostNode = randomNodeKadId();
     long now = System.currentTimeMillis();
 
-    KadContent content = OhDht.buildAnnounceContent(ohId, hostNode, now);
+    KadContent content = MailboxOwner.of(ohId).announcement(hostNode, now);
     OhNodeRecord record = OhDht.extractValidRecord(List.of(content), ohId, now);
 
     assertThat(record).isNotNull();
@@ -129,8 +128,8 @@ class OhDhtTest {
     KademliaId oldNode = randomNodeKadId();
     KademliaId newNode = randomNodeKadId();
 
-    KadContent older = OhDht.buildAnnounceContent(ohId, oldNode, now - 10_000);
-    KadContent newer = OhDht.buildAnnounceContent(ohId, newNode, now);
+    KadContent older = MailboxOwner.of(ohId).announcement(oldNode, now - 10_000);
+    KadContent newer = MailboxOwner.of(ohId).announcement(newNode, now);
 
     OhNodeRecord record = OhDht.extractValidRecord(List.of(older, newer), ohId, now);
 
@@ -147,7 +146,7 @@ class OhDhtTest {
     long now = System.currentTimeMillis();
 
     // Record announced for ANOTHER oh_id (signed by a different derived key)
-    KadContent foreign = OhDht.buildAnnounceContent(otherOhId, randomNodeKadId(), now);
+    KadContent foreign = MailboxOwner.of(otherOhId).announcement(randomNodeKadId(), now);
 
     assertThat(OhDht.extractValidRecord(List.of(foreign), ohId, now)).isNull();
   }
@@ -157,40 +156,38 @@ class OhDhtTest {
     OhId ohId = randomOhId();
     long now = System.currentTimeMillis();
 
-    // Forge a record claiming the right oh_id_hash is something else; even when signed with the
-    // correct derived key, a mismatching hash must be rejected.
-    NodeId announceNodeId = OhDht.deriveAnnounceNodeId(ohId);
-    OhNodeRecord forgedRecord =
-        OhNodeRecord.newBuilder()
-            .setOhIdHash(ByteString.copyFrom(new byte[32]))
-            .setNodeId(ByteString.copyFrom(randomNodeKadId().getBytes()))
-            .setAnnouncedAtMs(now)
-            .build();
-    KadContent forged =
-        new KadContent(now, announceNodeId.exportPublic(), forgedRecord.toByteArray());
-    forged.signWith(announceNodeId);
+    // a valid record whose oh_id_hash is replaced, signed with the correct derived key: a
+    // mismatching hash must be rejected
+    OhNodeRecord record = validRecord(ohId, now);
+    byte[] content =
+        record.toBuilder().setOhIdHash(ByteString.copyFrom(new byte[32])).build().toByteArray();
 
-    assertThat(OhDht.extractValidRecord(List.of(forged), ohId, now)).isNull();
+    assertThat(content).hasSize(OhDht.RECORD_SIZE_BYTES);
+    assertThat(OhDht.extractValidRecord(List.of(signed(ohId, content, now)), ohId, now)).isNull();
   }
 
   @Test
-  void extractValidRecord_rejectsNonPaddedRecord() {
+  void extractValidRecord_rejectsNonPaddedRecord() throws Exception {
     OhId ohId = randomOhId();
     long now = System.currentTimeMillis();
 
-    // Correctly derived key but content without the fixed-size padding — must be rejected
-    // (uniform record size is part of the anti-profiling contract)
-    NodeId announceNodeId = OhDht.deriveAnnounceNodeId(ohId);
-    OhNodeRecord unpadded =
-        OhNodeRecord.newBuilder()
-            .setOhIdHash(ByteString.copyFrom(Sha256Hash.create(ohId.toBytes()).getBytes()))
-            .setNodeId(ByteString.copyFrom(randomNodeKadId().getBytes()))
-            .setAnnouncedAtMs(now)
-            .build();
-    KadContent content = new KadContent(now, announceNodeId.exportPublic(), unpadded.toByteArray());
-    content.signWith(announceNodeId);
+    // a valid record without the fixed-size padding must be rejected (uniform record size is part
+    // of the anti-profiling contract)
+    byte[] content = validRecord(ohId, now).toBuilder().clearPadding().build().toByteArray();
 
-    assertThat(OhDht.extractValidRecord(List.of(content), ohId, now)).isNull();
+    assertThat(OhDht.extractValidRecord(List.of(signed(ohId, content, now)), ohId, now)).isNull();
+  }
+
+  private static OhNodeRecord validRecord(OhId ohId, long now) throws Exception {
+    KadContent content = MailboxOwner.of(ohId).announcement(randomNodeKadId(), now);
+    return OhNodeRecord.parseFrom(content.getContent());
+  }
+
+  private static KadContent signed(OhId ohId, byte[] content, long now) {
+    NodeId announceNodeId = OhDht.deriveAnnounceNodeId(ohId);
+    KadContent kadContent = new KadContent(now, announceNodeId.exportPublic(), content);
+    kadContent.signWith(announceNodeId);
+    return kadContent;
   }
 
   @Test
@@ -199,7 +196,7 @@ class OhDhtTest {
     long now = System.currentTimeMillis();
 
     KadContent stale =
-        OhDht.buildAnnounceContent(ohId, randomNodeKadId(), now - OhDht.MAX_RECORD_AGE_MS - 1);
+        MailboxOwner.of(ohId).announcement(randomNodeKadId(), now - OhDht.MAX_RECORD_AGE_MS - 1);
 
     assertThat(OhDht.extractValidRecord(List.of(stale), ohId, now)).isNull();
   }

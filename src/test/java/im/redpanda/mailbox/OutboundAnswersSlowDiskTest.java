@@ -23,6 +23,7 @@ import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.proto.FlaschenpostPut;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.io.IOException;
@@ -53,6 +54,8 @@ import org.junit.jupiter.api.io.TempDir;
  */
 @Timeout(value = 20, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class OutboundAnswersSlowDiskTest {
+
+  private static final KademliaId NODE_ID = new KademliaId();
 
   private static final long WAIT_SECONDS = 3;
 
@@ -114,7 +117,7 @@ class OutboundAnswersSlowDiskTest {
 
   private void open() {
     store = OutboundStore.fileBacked(dir.resolve("o.mapdb").toString(), gate);
-    service = new OutboundService(store);
+    service = new OutboundService(store, NODE_ID);
     context = ServerContext.buildDefaultServerContext();
     context.setOutboundService(service);
     peer =
@@ -823,11 +826,11 @@ class OutboundAnswersSlowDiskTest {
   }
 
   private static OhId oh(NodeId node) {
-    return OhId.fromBytes(node.getKademliaId().getBytes());
+    return OhId.derivedFrom(node.getVerifyKeyBytes());
   }
 
   private static HandleRecord handle(NodeId node) {
-    return new HandleRecord(node.getVerifyKeyBytes(), 1L, Long.MAX_VALUE);
+    return MailboxOwner.of(node).record(NODE_ID, 1L, Long.MAX_VALUE);
   }
 
   private static MailItem item(String payload) {
@@ -941,6 +944,8 @@ class OutboundAnswersSlowDiskTest {
                 mailbox,
                 8 + 8 + nonce.length,
                 b -> b.putLong(expires).putLong(now).put(nonce)))
+        .setOwnerSignature(
+            ByteString.copyFrom(MailboxOwner.of(mailbox).ownerSignature(NODE_ID, expires)))
         .build();
   }
 }

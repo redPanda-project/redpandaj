@@ -17,6 +17,7 @@ import im.redpanda.routing.GMStoreManager;
 import im.redpanda.routing.GMType;
 import im.redpanda.routing.GarlicMessage;
 import im.redpanda.routing.OhForwarder;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
@@ -56,13 +57,14 @@ class MailboxDepositPolicyTest {
     OutboundStore outboundStore = OutboundStore.inMemory();
     handleStore = outboundStore.handles();
     mailboxStore = outboundStore.mailbox();
-    outboundService = new OutboundService(outboundStore);
+    outboundService = new OutboundService(outboundStore, node.getOwnNodeId());
     node.setOutboundService(outboundService);
 
     hostNode = ServerContext.buildDefaultServerContext();
-    hostNode.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    hostNode.setOutboundService(
+        new OutboundService(OutboundStore.inMemory(), hostNode.getOwnNodeId()));
 
-    ohId = OhId.fromBytes(randomBytes(KademliaId.ID_LENGTH_BYTES));
+    ohId = MailboxOwner.create().ohId();
   }
 
   private static byte[] randomBytes(int len) {
@@ -169,8 +171,8 @@ class MailboxDepositPolicyTest {
   void unknownOh_forwardsTowardResolvedHost_preservingOhIdAndBumpingHopCount() throws Exception {
     node.getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                ohId, hostNode.getNodeId().getKademliaId(), System.currentTimeMillis()));
+            MailboxOwner.of(ohId)
+                .announcement(hostNode.getNodeId().getKademliaId(), System.currentTimeMillis()));
     Peer hostPeer = new Peer("127.0.0.1", 9404, hostNode.getNodeId());
     hostPeer.setConnected(true);
     PeerTestSupport.initWriteBuffer(hostPeer, 65536);
@@ -429,8 +431,8 @@ class MailboxDepositPolicyTest {
   void aForwardedDepositKeepsItsReturnPathAndIsNotAcknowledgedHere() throws Exception {
     node.getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                ohId, hostNode.getNodeId().getKademliaId(), System.currentTimeMillis()));
+            MailboxOwner.of(ohId)
+                .announcement(hostNode.getNodeId().getKademliaId(), System.currentTimeMillis()));
     Peer hostPeer = new Peer("127.0.0.1", 9417, hostNode.getNodeId());
     hostPeer.setConnected(true);
     PeerTestSupport.initWriteBuffer(hostPeer, 65536);

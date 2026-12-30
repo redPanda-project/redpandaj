@@ -25,6 +25,7 @@ import im.redpanda.outbound.v1.RegisterOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.proto.KademliaStore;
 import im.redpanda.routing.FlaschenpostV2;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.testutil.TestNodeProcess;
 import java.io.File;
 import java.io.IOException;
@@ -69,7 +70,7 @@ public class SelfReturnHopE2EIT {
         Thread.sleep(150);
 
         NodeId mailboxKey = NodeId.generateWithSimpleKey();
-        OhId ohId = OhId.fromBytes(mailboxKey.getKademliaId().getBytes());
+        OhId ohId = MailboxOwner.of(mailboxKey).ohId();
         register(client, mailboxKey, ohId);
 
         byte[] secret = random(32);
@@ -162,6 +163,11 @@ public class SelfReturnHopE2EIT {
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
             .setSignature(ByteString.copyFrom(key.sign(signed)))
+            .setOwnerSignature(
+                ByteString.copyFrom(
+                    MailboxOwner.of(key)
+                        .ownerSignature(
+                            NodeId.importPublic(client.nodePublicKey).getKademliaId(), expires)))
             .build());
     RegisterOhResponse response =
         RegisterOhResponse.parseFrom(receive(client, Command.OUTBOUND_REGISTER_OH_RES));

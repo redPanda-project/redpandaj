@@ -2,6 +2,7 @@ package im.redpanda.mailbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.identity.KademliaId;
 import java.util.HashMap;
 import java.util.Map;
 import org.bouncycastle.util.encoders.Hex;
@@ -22,6 +23,8 @@ class OutboundHandleStoreTest {
     ohId = OhId.fromHex("12".repeat(OhId.GARLIC_BYTES));
     authKey = Hex.decode("ABCDEF");
   }
+
+  private static final KademliaId HOST = new KademliaId();
 
   @Test
   void putAndGet() {
@@ -59,11 +62,15 @@ class OutboundHandleStoreTest {
     long now = System.currentTimeMillis();
     Map<String, OutboundHandleStore.HandleRecord> handles = new HashMap<>();
     String legacyKey = "34".repeat(32);
-    handles.put(legacyKey, new OutboundHandleStore.HandleRecord(authKey, now, now + 10000));
-    handles.put(ohId.toHex(), new OutboundHandleStore.HandleRecord(authKey, now, now + 10000));
+    // only handles with an owner signature are listed, so both carry one
+    OutboundHandleStore.HandleRecord signed =
+        new OutboundHandleStore.HandleRecord(
+            authKey, now, now + 10000, new byte[64], now + 10000, HOST.getBytes());
+    handles.put(legacyKey, signed);
+    handles.put(ohId.toHex(), signed);
     OutboundHandleStore legacyStore = new OutboundHandleStore(outboundStore, handles);
 
-    assertThat(legacyStore.listActiveOhIds(now, false)).containsExactly(ohId);
+    assertThat(legacyStore.listActiveOhIds(now, false, HOST)).containsExactly(ohId);
     assertThat(legacyStore.expiredKeysBefore(now + 20000))
         .containsExactlyInAnyOrder(legacyKey, ohId.toHex());
   }

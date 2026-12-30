@@ -49,11 +49,11 @@ class GarlicRouterLayerReplayTest {
     OutboundStore store = OutboundStore.inMemory();
     OutboundHandleStore handleStore = store.handles();
     relayMailbox = store.mailbox();
-    relay.setOutboundService(new OutboundService(store));
+    relay.setOutboundService(new OutboundService(store, relay.getOwnNodeId()));
     relayProcessor = new InboundCommandProcessor(relay);
 
     next = ServerContext.buildDefaultServerContext();
-    next.setOutboundService(new OutboundService(OutboundStore.inMemory()));
+    next.setOutboundService(new OutboundService(OutboundStore.inMemory(), next.getOwnNodeId()));
 
     byte[] ohIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
     RANDOM.nextBytes(ohIdBytes);

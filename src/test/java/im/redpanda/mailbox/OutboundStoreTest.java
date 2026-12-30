@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.outbound.v1.MailItem;
 import java.io.File;
@@ -36,6 +37,8 @@ import org.mapdb.StoreTx;
 class OutboundStoreTest {
 
   @TempDir public File tempFolder;
+
+  private static final KademliaId HOST = new KademliaId();
 
   private static final OhId OH_A = OhId.fromHex("aa".repeat(OhId.GARLIC_BYTES));
   private static final OhId OH_B = OhId.fromHex("bb".repeat(OhId.GARLIC_BYTES));
@@ -116,11 +119,16 @@ class OutboundStoreTest {
 
     OutboundStore store = OutboundStore.fileBacked(path);
     try {
-      store.handles().put(OH_A, handle(now, 60_000));
-      assertThat(store.handles().listActiveOhIds(now - 10_000, false)).containsExactly(OH_A);
+      store
+          .handles()
+          .put(
+              OH_A,
+              new HandleRecord(
+                  AUTH_KEY, now, now + 60_000, new byte[64], now + 60_000, HOST.getBytes()));
+      assertThat(store.handles().listActiveOhIds(now - 10_000, false, HOST)).containsExactly(OH_A);
 
       assertThat(store.cleanupExpiredHandles(now)).isEqualTo(1);
-      assertThat(store.handles().listActiveOhIds(now, false)).containsExactly(OH_A);
+      assertThat(store.handles().listActiveOhIds(now, false, HOST)).containsExactly(OH_A);
     } finally {
       store.close();
     }
@@ -417,7 +425,7 @@ class OutboundStoreTest {
   @Test
   void concurrentDepositAndRevoke_neverLeaveAnItemWithoutItsHandle() throws Exception {
     OutboundStore store = OutboundStore.inMemory();
-    OutboundService service = new OutboundService(store);
+    OutboundService service = new OutboundService(store, new KademliaId());
     ExecutorService pool = Executors.newFixedThreadPool(2);
     try {
       for (int round = 0; round < 200; round++) {

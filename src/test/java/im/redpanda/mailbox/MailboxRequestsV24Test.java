@@ -17,6 +17,7 @@ import im.redpanda.crypto.proto.CryptoProtoCodec;
 import im.redpanda.crypto.proto.SignatureBlock;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.crypto.suite.SuiteRegistry;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
@@ -31,6 +32,7 @@ import im.redpanda.outbound.v1.RevokeOhResponse;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.outbound.v1.SubscribeRequest;
 import im.redpanda.outbound.v1.SubscribeResponse;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.io.IOException;
@@ -50,6 +52,8 @@ import org.mapdb.Serializer;
 
 /** The five signed mailbox requests on protocol 24, signed here as outbound.proto says. */
 class MailboxRequestsV24Test {
+
+  private static final KademliaId NODE_ID = new KademliaId();
 
   private static final SuiteRegistry REGISTRY = Protocol24Suites.registry();
 
@@ -399,11 +403,24 @@ class MailboxRequestsV24Test {
     assertThat(send(old.toBuilder().addAllAuthKeys(owner.identity().toProto()).build()))
         .isEqualTo(Status.INVALID_SIGNATURE);
 
-    service = new OutboundService(store);
+    service = new OutboundService(store, NODE_ID);
     Signed values = registering();
-    assertThat(send(register(values, values.sign()).build())).isEqualTo(Status.INVALID_SIGNATURE);
+    // no auth key of protocol 23, so no id is derived from it
+    assertThat(send(register(values, values.sign()).build())).isEqualTo(Status.OH_ID_MISMATCH);
     assertThat(store.handles().count()).isZero();
-    assertThat(send(old)).isEqualTo(Status.OK);
+    MailboxOwner plain = MailboxOwner.of(key);
+    ByteBuffer own = ByteBuffer.allocate(2 + 20 + 16 + nonce.length);
+    own.put(OutboundAuth.SIGNING_VERSION_ED25519).put(Command.OUTBOUND_REGISTER_OH_REQ);
+    plain.ohId().writeTo(own);
+    own.putLong(expires).putLong(now).put(nonce);
+    assertThat(
+            send(
+                old.toBuilder()
+                    .setOhId(plain.ohId().toByteString())
+                    .setSignature(ByteString.copyFrom(key.sign(own.array())))
+                    .setOwnerSignature(ByteString.copyFrom(plain.ownerSignature(NODE_ID, expires)))
+                    .build()))
+        .isEqualTo(Status.OK);
   }
 
   private String path() {
@@ -413,7 +430,7 @@ class MailboxRequestsV24Test {
   private void reopen(boolean protocol24) {
     store.close();
     store = OutboundStore.fileBacked(path());
-    service = protocol24 ? new OutboundService(store, node) : new OutboundService(store);
+    service = protocol24 ? new OutboundService(store, node) : new OutboundService(store, NODE_ID);
   }
 
   private void assertNotRegistered(OhId id) throws InvalidProtocolBufferException {
@@ -438,14 +455,19 @@ class MailboxRequestsV24Test {
     OhId old = OhId.fromBytes(NodeId.generateWithSimpleKey().getKademliaId().getBytes());
     reopen(true);
     assertThat(registerOwner()).isEqualTo(Status.OK);
-    store.handles().put(old, new HandleRecord(new byte[32], 0, Long.MAX_VALUE));
+    store
+        .handles()
+        .put(
+            old,
+            new HandleRecord(
+                new byte[32], 0, Long.MAX_VALUE, new byte[64], Long.MAX_VALUE, NODE_ID.getBytes()));
     assertNotRegistered(old);
 
     reopen(false);
     assertNotRegistered(ohId);
     long now = System.currentTimeMillis();
-    assertThat(store.handles().listActiveOhIds(now, false)).containsExactly(old);
-    assertThat(store.handles().listActiveOhIds(now, true)).containsExactly(ohId);
+    assertThat(store.handles().listActiveOhIds(now, false, NODE_ID)).containsExactly(old);
+    assertThat(store.handles().listActiveOhIds(now, true, NODE_ID)).containsExactly(ohId);
 
     reopen(true);
     Signed fetch = fetching();

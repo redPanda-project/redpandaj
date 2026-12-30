@@ -7,7 +7,6 @@ import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
-import im.redpanda.mailbox.OhDht;
 import im.redpanda.mailbox.OhId;
 import im.redpanda.mailbox.OutboundHandleStore;
 import im.redpanda.mailbox.OutboundMailboxStore;
@@ -18,6 +17,7 @@ import im.redpanda.mailbox.RoutingAckSender;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.testutil.ConcurrencyTestSupport;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
@@ -59,19 +59,17 @@ class OhForwarderTest {
     OutboundStore storeA = OutboundStore.inMemory();
     handleStoreA = storeA.handles();
     mailboxA = storeA.mailbox();
-    nodeA.setOutboundService(new OutboundService(storeA));
+    nodeA.setOutboundService(new OutboundService(storeA, nodeA.getOwnNodeId()));
     processorA = new InboundCommandProcessor(nodeA);
 
     nodeB = ServerContext.buildDefaultServerContext();
     OutboundStore storeB = OutboundStore.inMemory();
     handleStoreB = storeB.handles();
     mailboxB = storeB.mailbox();
-    nodeB.setOutboundService(new OutboundService(storeB));
+    nodeB.setOutboundService(new OutboundService(storeB, nodeB.getOwnNodeId()));
     processorB = new InboundCommandProcessor(nodeB);
 
-    byte[] ohIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];
-    RANDOM.nextBytes(ohIdBytes);
-    ohId = OhId.fromBytes(ohIdBytes);
+    ohId = MailboxOwner.create().ohId();
 
     // OH registered on node B only
     long now = System.currentTimeMillis();
@@ -102,8 +100,8 @@ class OhForwarderTest {
     nodeA
         .getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                ohId, nodeB.getNodeId().getKademliaId(), System.currentTimeMillis()));
+            MailboxOwner.of(ohId)
+                .announcement(nodeB.getNodeId().getKademliaId(), System.currentTimeMillis()));
 
     Peer peerB = connectPeerForNodeB();
 
@@ -154,8 +152,8 @@ class OhForwarderTest {
     nodeA
         .getKadStoreManager()
         .put(
-            OhDht.buildAnnounceContent(
-                ohId, nodeB.getNodeId().getKademliaId(), System.currentTimeMillis()));
+            MailboxOwner.of(ohId)
+                .announcement(nodeB.getNodeId().getKademliaId(), System.currentTimeMillis()));
     Peer peerB = connectPeerForNodeB();
 
     FlaschenpostPut put =

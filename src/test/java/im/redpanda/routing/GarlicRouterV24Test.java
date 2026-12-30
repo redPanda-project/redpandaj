@@ -87,7 +87,7 @@ class GarlicRouterV24Test {
     OutboundStore store = OutboundStore.inMemory();
     handles = store.handles();
     mailbox = store.mailbox();
-    node.setOutboundService(new OutboundService(store));
+    node.setOutboundService(new OutboundService(store, new KademliaId()));
     NodeId other = NodeId.generateWithSimpleKey();
     toOther = new Peer("127.0.0.1", 9801, other);
     toOther.setConnected(true);

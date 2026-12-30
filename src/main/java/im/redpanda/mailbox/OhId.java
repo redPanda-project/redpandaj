@@ -22,9 +22,11 @@ import java.util.Arrays;
  * <p>Every oh_id is exactly {@link #GARLIC_BYTES} (20) bytes — the width of the fixed Kademlia
  * destination slot the <em>garlic</em> frames reuse for it: {@code FlaschenpostPut.oh_id}, {@code
  * CMD_DELIVER}/{@code CMD_DELIVER_TAGGED}/{@code CMD_DELIVER_ACKED} and {@code
- * ReturnPath.ack_oh_id}. 20 random bytes (160 bit) are what makes the client-chosen secret
- * unguessable. Every {@code OhId} instance has this length — there is no way to construct one that
- * does not.
+ * ReturnPath.ack_oh_id}. Every {@code OhId} instance has this length — there is no way to construct
+ * one that does not.
+ *
+ * <p>The id of a mailbox is derived from the keys of its owner, see {@link #derivedFrom}. The node
+ * only registers derived ids.
  *
  * <p>T129 (TD148): until then the outbound command surface (register / fetch / revoke / subscribe /
  * ack_fetch) accepted 16..64 bytes while every garlic path demanded exactly 20, so a client could
@@ -60,12 +62,15 @@ public final class OhId {
   }
 
   /**
-   * The oh_id of the owner of these keys, as protocol 24 demands it: the first bytes of {@code
-   * SHA-256("redpanda.oh.v1" || tlv)}.
+   * The id of the mailbox owned by these keys: the first {@link #GARLIC_BYTES} bytes of {@code
+   * SHA-256("redpanda.oh.v1" || keys)}. This is the only place the node derives it.
+   *
+   * @param keys on protocol 23 the auth key in the encoding {@code oh_auth_public_key} carries, on
+   *     protocol 24 the tlv of the key set
    */
-  public static OhId derivedFrom(byte[] tlv) {
-    ByteBuffer input = ByteBuffer.allocate(DERIVATION_PREFIX.length + tlv.length);
-    input.put(DERIVATION_PREFIX).put(tlv);
+  public static OhId derivedFrom(byte[] keys) {
+    ByteBuffer input = ByteBuffer.allocate(DERIVATION_PREFIX.length + keys.length);
+    input.put(DERIVATION_PREFIX).put(keys);
     return new OhId(Arrays.copyOf(Sha256Hash.create(input.array()).getBytes(), GARLIC_BYTES));
   }
 

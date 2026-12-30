@@ -5,10 +5,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import im.redpanda.core.Command;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.outbound.v1.FetchRequest;
 import im.redpanda.outbound.v1.FetchResponse;
 import im.redpanda.outbound.v1.RegisterOhRequest;
+import im.redpanda.testutil.MailboxOwner;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
@@ -22,9 +24,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 /** The limit a connection sets on the length of a FetchResponse. */
 class OutboundFetchLengthTest {
 
-  private final OutboundService service = new OutboundService(OutboundStore.inMemory());
+  private static final KademliaId NODE_ID = new KademliaId();
+
+  private final OutboundService service = new OutboundService(OutboundStore.inMemory(), NODE_ID);
   private final NodeId mailbox = NodeId.generateWithSimpleKey();
-  private final OhId ohId = OhId.fromBytes(mailbox.getKademliaId().getBytes());
+  private final OhId ohId = MailboxOwner.of(mailbox).ohId();
   private final List<byte[]> sent = new ArrayList<>();
   private int limit = Integer.MAX_VALUE;
 
@@ -102,7 +106,7 @@ class OutboundFetchLengthTest {
   @Test
   void theStoreReadsNoFurtherThanTheFirstItemAboveTheLength() {
     OutboundStore store = OutboundStore.inMemory();
-    OutboundService deposits = new OutboundService(store);
+    OutboundService deposits = new OutboundService(store, NODE_ID);
     store
         .handles()
         .put(ohId, new OutboundHandleStore.HandleRecord(new byte[32], 0, Long.MAX_VALUE));
@@ -128,6 +132,9 @@ class OutboundFetchLengthTest {
             .setTimestampMs(now)
             .setNonce(ByteString.copyFrom(nonce))
             .setSignature(ByteString.copyFrom(mailbox.sign(signed.array())))
+            .setOwnerSignature(
+                ByteString.copyFrom(
+                    MailboxOwner.of(mailbox).ownerSignature(NODE_ID, now + 3_600_000)))
             .build());
     for (int i = 0; i < items; i++) {
       service.depositMessage(ohId, new byte[length]);

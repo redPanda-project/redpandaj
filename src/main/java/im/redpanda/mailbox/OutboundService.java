@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.mailbox.OutboundAuth.AuthResult;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
@@ -29,6 +30,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -149,28 +151,48 @@ public class OutboundService {
 
   /**
    * Connection-Notify (T38) subscription registry: oh_id → the peer connection that proved
-   * ownership via a signed {@link SubscribeRequest}. The value is a {@link WeakReference} so a
-   * disconnected peer's binding vanishes with the {@code Peer} object (same self-cleaning rationale
-   * as {@link #registerHistory}) — no persisted subscription state, no dead-peer leak. The deposit
-   * side additionally prunes any binding whose peer is gone or no longer connected, so a Notify is
-   * never sent to a disconnected client. Re-subscribe is idempotent (overwrites the same key);
-   * multiple OHs may map to the same peer, and an oh_id is bound to at most one connection
-   * (last-writer-wins — the OH owner controls this via its signing key).
+   * ownership via a signed {@link SubscribeRequest}. A binding holds the owner keys it was proven
+   * with and is only served while the stored handle has those keys. The peer is held by a {@link
+   * WeakReference} so a disconnected peer's binding vanishes with the {@code Peer} object (same
+   * self-cleaning rationale as {@link #registerHistory}) — no persisted subscription state, no
+   * dead-peer leak. The deposit side additionally prunes any binding whose peer is gone or no
+   * longer connected, so a Notify is never sent to a disconnected client. Re-subscribe is
+   * idempotent (overwrites the same key); multiple OHs may map to the same peer, and an oh_id is
+   * bound to at most one connection (last-writer-wins — the OH owner controls this via its signing
+   * key).
    */
-  private final ConcurrentHashMap<OhId, WeakReference<Peer>> subscriptions =
-      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<OhId, Subscription> subscriptions = new ConcurrentHashMap<>();
+
+  /** A connection bound to a mailbox, with the keys its ownership proof was checked against. */
+  private static final class Subscription {
+    private final WeakReference<Peer> peer;
+    private final byte[] ownerKeys;
+
+    private Subscription(Peer peer, byte[] ownerKeys) {
+      this.peer = new WeakReference<>(peer);
+      this.ownerKeys = ownerKeys.clone();
+    }
+  }
 
   /**
+   * The service of protocol 23.
+   *
    * @param store T109: the single transactional owner of the handle registry and the mailboxes.
    *     Both facades come from it, so a revoke removes the handle and its mailbox in one commit.
+   * @param ownNodeId the id of this node, which the owner signature of a register has to name
    */
-  public OutboundService(OutboundStore store) {
-    this(store, System::nanoTime, OutboundService::sourceAddressOf);
+  public OutboundService(OutboundStore store, KademliaId ownNodeId) {
+    this(store, ownNodeId, System::nanoTime, OutboundService::sourceAddressOf);
   }
 
   /** The service of a node, for the protocol that node runs. */
   public OutboundService(OutboundStore store, ServerContext serverContext) {
-    this(store, System::nanoTime, OutboundService::sourceAddressOf, serverContext);
+    this(
+        store,
+        serverContext.isProtocol24() ? null : serverContext.getOwnNodeId(),
+        System::nanoTime,
+        OutboundService::sourceAddressOf,
+        serverContext);
   }
 
   /**
@@ -178,15 +200,20 @@ public class OutboundService {
    * @param sourceAddress the remote address a request of a connection is counted against
    */
   OutboundService(
-      OutboundStore store, LongSupplier nanoClock, Function<Peer, InetAddress> sourceAddress) {
-    this(store, nanoClock, sourceAddress, null);
+      OutboundStore store,
+      KademliaId ownNodeId,
+      LongSupplier nanoClock,
+      Function<Peer, InetAddress> sourceAddress) {
+    this(store, ownNodeId, nanoClock, sourceAddress, null);
   }
 
   /**
+   * @param ownNodeId of this node on protocol 23, unused on protocol 24
    * @param serverContext of the node, or {@code null} for protocol 23
    */
-  OutboundService(
+  private OutboundService(
       OutboundStore store,
+      KademliaId ownNodeId,
       LongSupplier nanoClock,
       Function<Peer, InetAddress> sourceAddress,
       ServerContext serverContext) {
@@ -196,7 +223,9 @@ public class OutboundService {
     this.auth = new OutboundAuth();
     this.protocol24 = serverContext != null && serverContext.isProtocol24();
     this.requests =
-        protocol24 ? new MailboxRequestsV24(serverContext) : new MailboxRequestsV23(auth);
+        protocol24
+            ? new MailboxRequestsV24(serverContext)
+            : new MailboxRequestsV23(auth, ownNodeId);
     this.sourceAddress = sourceAddress;
     this.nanoClock = nanoClock;
     this.registerBySource =
@@ -377,6 +406,11 @@ public class OutboundService {
 
     if (handle.getExpiresAtMs() < now) {
       // Should have been cleaned up, but explicitly reject
+      sendFetchResponse(peer, Status.NOT_FOUND, 0, List.of(), false);
+      return;
+    }
+
+    if (requests.lacksOwnerSignature(ohId, handle)) {
       sendFetchResponse(peer, Status.NOT_FOUND, 0, List.of(), false);
       return;
     }
@@ -566,7 +600,9 @@ public class OutboundService {
     }
 
     HandleRecord handle = registered(ohId);
-    if (handle == null || handle.getExpiresAtMs() < now) {
+    if (handle == null
+        || handle.getExpiresAtMs() < now
+        || requests.lacksOwnerSignature(ohId, handle)) {
       sendSubscribeResponse(peer, Status.NOT_FOUND);
       return;
     }
@@ -578,7 +614,7 @@ public class OutboundService {
     }
 
     // Bind oh_id → this connection (idempotent overwrite; last-writer-wins across connections).
-    subscriptions.put(ohId, new WeakReference<>(peer));
+    subscriptions.put(ohId, new Subscription(peer, handle.ownerKeys()));
     sendSubscribeResponse(peer, Status.OK);
   }
 
@@ -588,19 +624,24 @@ public class OutboundService {
    * through {@link #depositMessage}). Strictly opt-in: only a peer that sent a valid {@link
    * SubscribeRequest} is in the registry, so existing clients never receive command 161. Any send
    * failure is swallowed — a deposit must never be affected by notification delivery. Prunes the
-   * binding if its peer has been garbage-collected or is no longer connected.
+   * binding if its peer has been garbage-collected or is no longer connected, or if the stored
+   * handle no longer has the keys the binding was proven with.
    */
   private void notifySubscriber(OhId ohId) {
     try {
-      WeakReference<Peer> ref = subscriptions.get(ohId);
-      if (ref == null) {
+      Subscription subscription = subscriptions.get(ohId);
+      if (subscription == null) {
         return;
       }
-      Peer peer = ref.get();
-      if (peer == null || !peer.isConnected()) {
+      Peer peer = subscription.peer.get();
+      HandleRecord handle = handleStore.get(ohId);
+      if (peer == null
+          || !peer.isConnected()
+          || handle == null
+          || !Arrays.equals(handle.ownerKeys(), subscription.ownerKeys)) {
         // Conditional remove: only drop the exact stale entry we inspected, so a concurrent
         // re-subscribe that already replaced the binding for this oh_id is not clobbered (ABA).
-        subscriptions.remove(ohId, ref);
+        subscriptions.remove(ohId, subscription);
         return;
       }
       Notify notify = Notify.newBuilder().setOhId(ohId.toByteString()).build();

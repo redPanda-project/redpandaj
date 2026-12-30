@@ -1,10 +1,16 @@
 package im.redpanda.mailbox;
 
+import im.redpanda.crypto.Aead;
 import im.redpanda.crypto.PublicKey;
 import im.redpanda.crypto.Verifier;
 import im.redpanda.crypto.suite.Protocol23Suites;
+import im.redpanda.identity.KademliaId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Utils;
+import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -210,6 +216,63 @@ public final class OutboundAuth {
     }
 
     return AuthResult.OK;
+  }
+
+  /**
+   * Whether {@code signature} is the owner signature of {@code publicKey} (see {@link OwnerProof});
+   * never throws for bad input.
+   */
+  static boolean isOwnerSignature(
+      byte[] publicKey, OhId ohId, KademliaId nodeId, long expiresAtMs, byte[] signature) {
+    Verifier scheme = Protocol23Suites.signature().verifier();
+    if (publicKey.length != scheme.publicKeyLength()) {
+      return false;
+    }
+    try {
+      return scheme.verify(
+          scheme.publicKey(publicKey),
+          OwnerProof.signingBytes(ohId, nodeId, expiresAtMs),
+          signature);
+    } catch (InvalidKeyException e) {
+      return false;
+    }
+  }
+
+  /** The owner proof of one announce record, under a fresh random nonce. */
+  static byte[] sealOwnerProof(OhId ohId, OwnerProof.Content content) {
+    int nonceLength = Protocol23Suites.onion().aead().nonceLength();
+    return sealOwnerProof(ohId, content, SecureRandoms.randomBytes(nonceLength));
+  }
+
+  /** {@code nonce || ciphertext || tag} under a given nonce, for the test vectors. */
+  static byte[] sealOwnerProof(OhId ohId, OwnerProof.Content content, byte[] nonce) {
+    Aead aead = Protocol23Suites.onion().aead();
+    try {
+      byte[] sealed = aead.seal(OwnerProof.key(ohId), nonce, OwnerProof.plaintext(content), null);
+      return ByteBuffer.allocate(nonce.length + sealed.length).put(nonce).put(sealed).array();
+    } catch (GeneralSecurityException e) {
+      throw new IllegalStateException("could not seal the owner proof", e);
+    }
+  }
+
+  /** The content of an owner proof, or {@code null} if it does not decrypt under oh_id. */
+  static OwnerProof.Content openOwnerProof(OhId ohId, byte[] proof) {
+    Aead aead = Protocol23Suites.onion().aead();
+    Verifier scheme = Protocol23Suites.signature().verifier();
+    int plaintextLength = scheme.publicKeyLength() + Long.BYTES + scheme.signatureLength();
+    if (proof.length != aead.nonceLength() + plaintextLength + aead.tagLength()) {
+      return null;
+    }
+    byte[] nonce = Arrays.copyOf(proof, aead.nonceLength());
+    byte[] sealed = Arrays.copyOfRange(proof, nonce.length, proof.length);
+    try {
+      return OwnerProof.parse(
+          aead.open(OwnerProof.key(ohId), nonce, sealed, null),
+          scheme.publicKeyLength(),
+          scheme.signatureLength());
+    } catch (GeneralSecurityException e) {
+      return null;
+    }
   }
 
   /**

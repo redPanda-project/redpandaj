@@ -44,7 +44,7 @@ class ReverseGarlicReflectionLimitTest {
     OutboundStore outboundStore = OutboundStore.inMemory();
     handleStore = outboundStore.handles();
     mailboxStore = outboundStore.mailbox();
-    relay.setOutboundService(new OutboundService(outboundStore));
+    relay.setOutboundService(new OutboundService(outboundStore, relay.getOwnNodeId()));
 
     target = ServerContext.buildDefaultServerContext();
 

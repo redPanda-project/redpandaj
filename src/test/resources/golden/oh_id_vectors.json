@@ -1,0 +1,56 @@
+{
+  "description": "Vectors of the derived mailbox id and the owner proof of announce records, shared by the node and the light client. All byte strings are lowercase hex, integers are decimal.",
+  "layout": {
+    "oh_auth_public_key": "Ed25519 public key (32 bytes) of auth_key_seed",
+    "oh_id": "SHA-256(\"redpanda.oh.v1\" || oh_auth_public_key)[0..20]",
+    "owner_signing_bytes": "0x02 || \"redpanda.oh.owner.v1\" || oh_id(20) || node_id(20) || expires_at_ms(8, big endian)",
+    "owner_signature": "Ed25519 over owner_signing_bytes",
+    "proof_key": "SHA-256(\"redpanda.oh.owner.proof.v1\" || oh_id)",
+    "proof_plaintext": "oh_auth_public_key(32) || expires_at_ms(8, big endian) || owner_signature(64)",
+    "owner_proof": "proof_nonce(12) || AES-256-GCM(proof_key, proof_nonce, proof_plaintext), no associated data, 16-byte tag at the end"
+  },
+  "vectors": [
+    {
+      "name": "counting",
+      "auth_key_seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "oh_auth_public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "oh_id": "24917a1fd8d31a5b0008cb425ceddbd4420bdb83",
+      "node_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3",
+      "expires_at_ms": 1800000000000,
+      "owner_signing_bytes": "0272656470616e64612e6f682e6f776e65722e763124917a1fd8d31a5b0008cb425ceddbd4420bdb83a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3000001a3185c5000",
+      "owner_signature": "0e8ced8082eabba18515dee15242a9116a0f1aa95fedb6f93500dafbb4b797f7b0379142611d246cadbceacc45064be43c291daf9db2fe6c0e61c6a9cf233b03",
+      "proof_key": "97e24b78b5ba5a14fa6818a052ee40aaded1e1b0c25e172f482be50a01f88ea4",
+      "proof_nonce": "101112131415161718191a1b",
+      "proof_plaintext": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8000001a3185c50000e8ced8082eabba18515dee15242a9116a0f1aa95fedb6f93500dafbb4b797f7b0379142611d246cadbceacc45064be43c291daf9db2fe6c0e61c6a9cf233b03",
+      "owner_proof": "101112131415161718191a1babcd72eea26a05715fe06a57def443760e918c370782efd072b20a9ddb88d4848444890cc360c47319ba8256d0d637f270f92a26adb5c39be48fc4c76a1c169acdfca896dd7a304d8c37fbdd2ff69db321810a6f406084144a3dcb05bc6be5d0f980ec65f2968fe9fa3cd4a149e44abe60f203af9f1ff50a"
+    },
+    {
+      "name": "all-ff",
+      "auth_key_seed": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "oh_auth_public_key": "76a1592044a6e4f511265bca73a604d90b0529d1df602be30a19a9257660d1f5",
+      "oh_id": "5d2762d43f16cc3bcd907de4517f34e39e1866fb",
+      "node_id": "0000000000000000000000000000000000000000",
+      "expires_at_ms": 1,
+      "owner_signing_bytes": "0272656470616e64612e6f682e6f776e65722e76315d2762d43f16cc3bcd907de4517f34e39e1866fb00000000000000000000000000000000000000000000000000000001",
+      "owner_signature": "44afd2f310d64d223f5fc0569679d802e8fa1c2d5c0e4984638f1ef8be8744d2469f2b1b675465e7c452f3e690e43b1415cd7bb0623e88cb8f57e0653345a60b",
+      "proof_key": "076aff86648a5fa676c9ab9fb56651d435001d5123aecdb1bc9d1e65797dc7bf",
+      "proof_nonce": "000000000000000000000000",
+      "proof_plaintext": "76a1592044a6e4f511265bca73a604d90b0529d1df602be30a19a9257660d1f5000000000000000144afd2f310d64d223f5fc0569679d802e8fa1c2d5c0e4984638f1ef8be8744d2469f2b1b675465e7c452f3e690e43b1415cd7bb0623e88cb8f57e0653345a60b",
+      "owner_proof": "0000000000000000000000006d0f50200e5085325da33dfe1aa6ac7fc3e7f5fe7b241b3b39c8a785d20e9085c17d549456c91093f68b01eca267f31be4cd376b12045002e159904f21736a2ab7408e50f5f2cf3248538849e483c24d63d6fdc212555f61eb46f80f4e072419ac0939c86f995e13709eaf3172b7c3fa05bcb2f30856358c"
+    },
+    {
+      "name": "counting-down",
+      "auth_key_seed": "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+      "oh_auth_public_key": "bafc71bead3ac5e4b63e9c8216ee71a34aaec65722eedbca728b4e9b3ccce396",
+      "oh_id": "2106f0e8a8fb765b8be3d2a31669a58eae7ae1f0",
+      "node_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "expires_at_ms": 4102444800000,
+      "owner_signing_bytes": "0272656470616e64612e6f682e6f776e65722e76312106f0e8a8fb765b8be3d2a31669a58eae7ae1f05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000003bb2cc3d800",
+      "owner_signature": "3279daa1c9061ebbfa0e7072ff7d2c460c4f1390ada57de14fa7636da662df7526b587bf21bd60c0861381553a2390f5e22dcea5556448852e9c3d06d0f4ab03",
+      "proof_key": "30ad6dd05bac6c78f4a9afc304c62bf26a999f635d45184c6378925693b49a9b",
+      "proof_nonce": "c3c3c3c3c3c3c3c3c3c3c3c3",
+      "proof_plaintext": "bafc71bead3ac5e4b63e9c8216ee71a34aaec65722eedbca728b4e9b3ccce396000003bb2cc3d8003279daa1c9061ebbfa0e7072ff7d2c460c4f1390ada57de14fa7636da662df7526b587bf21bd60c0861381553a2390f5e22dcea5556448852e9c3d06d0f4ab03",
+      "owner_proof": "c3c3c3c3c3c3c3c3c3c3c3c3496f3c20328a350fee34e5ca57f5045abcfe03ef6070eacdb9230aefd2ea951045f568b9de98aca70c1353f09c6e36aceb88573a6b35a0a797f43c40b7311a9d4cec066cebeaefd25ece0ca2587a56a4629b9fcfc7eec5185030e091694a2454a7a6e6e91e8474ecf6f218983dea7aa75bcd067caaed1f17"
+    }
+  ]
+}

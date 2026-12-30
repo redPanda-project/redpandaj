@@ -71,7 +71,7 @@ class ReverseGarlicV24Test {
     OutboundStore outboundStore = OutboundStore.inMemory();
     handleStore = outboundStore.handles();
     mailboxStore = outboundStore.mailbox();
-    relay.setOutboundService(new OutboundService(outboundStore));
+    relay.setOutboundService(new OutboundService(outboundStore, new KademliaId()));
     relay.setSuiteRegistry(TestSuites.registry());
     // O-C2 is forbidden, everything else is in use
     TestPolicies policies = new TestPolicies(TestRoots.TESTNET);

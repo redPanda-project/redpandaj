@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.google.protobuf.ByteString;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
 import im.redpanda.outbound.v1.MailItem;
@@ -42,6 +43,8 @@ import org.mapdb.serializer.SerializerByteArray;
 
 /** Values of the store file that cannot be read. */
 class OutboundStoreDamagedValueTest {
+
+  private static final KademliaId NODE_ID = new KademliaId();
 
   private static final OhId OH_A = OhId.fromHex("aa".repeat(OhId.GARLIC_BYTES));
   private static final OhId OH_B = OhId.fromHex("bb".repeat(OhId.GARLIC_BYTES));
@@ -134,7 +137,7 @@ class OutboundStoreDamagedValueTest {
 
   private void assertNotThere() {
     assertThat(store.handles().get(OH_A)).isNull();
-    assertThat(store.handles().listActiveOhIds(5, false)).containsExactly(OH_B);
+    assertThat(store.handles().listActiveOhIds(5, false, NODE_ID)).containsExactly(OH_B);
     assertThat(store.handles().count()).isEqualTo(1);
     assertThat(store.handles().unreadableCount()).isEqualTo(1);
     assertThat(store.handles().get(OH_B)).isNotNull();
@@ -605,7 +608,7 @@ class OutboundStoreDamagedValueTest {
     assertThat(store.handles().putWithinCap(OH_A, handle(), 10)).isEqualTo(PutOutcome.REFUSED_BUSY);
     assertThat(store.mailbox().addMessage(OH_A, msg("x")))
         .isEqualTo(OutboundMailboxStore.AddResult.REJECTED_BUSY);
-    assertThat(new OutboundService(store).depositMessage(OH_B, new byte[1]))
+    assertThat(new OutboundService(store, NODE_ID).depositMessage(OH_B, new byte[1]))
         .isEqualTo(OutboundService.DepositResult.BUSY);
   }
 
@@ -723,7 +726,8 @@ class OutboundStoreDamagedValueTest {
   }
 
   private static HandleRecord handle() {
-    return new HandleRecord(new byte[32], 1L, Long.MAX_VALUE);
+    return new HandleRecord(
+        new byte[32], 1L, Long.MAX_VALUE, new byte[64], Long.MAX_VALUE, NODE_ID.getBytes());
   }
 
   private String path() {

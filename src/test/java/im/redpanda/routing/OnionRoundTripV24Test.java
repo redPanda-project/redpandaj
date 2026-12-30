@@ -452,7 +452,7 @@ class OnionRoundTripV24Test {
       OutboundStore store = OutboundStore.inMemory();
       handles = store.handles();
       mailbox = store.mailbox();
-      context.setOutboundService(new OutboundService(store));
+      context.setOutboundService(new OutboundService(store, new KademliaId()));
     }
 
     KademliaId id() {
