@@ -568,9 +568,8 @@ class UpdateHardeningTest {
    * TD127. {@code installApkUpdate} wrote the received bytes straight into {@code android.apk},
    * which truncated the apk we serve the moment the stream opened. Anything that stopped the write
    * from finishing — a crash, a full disk, a short write — left a truncated file that {@code
-   * handleRequestContent} and {@code HTTPServer} then handed out, while the old apk was already
-   * gone. Since T121 the bytes go to a sibling staging file first and only an atomic move publishes
-   * them.
+   * handleRequestContent} then handed out, while the old apk was already gone. Since T121 the bytes
+   * go to a sibling staging file first and only an atomic move publishes them.
    *
    * <p>The failure is injected by putting a <em>directory</em> where the staging file belongs, so
    * the {@code FileOutputStream} fails deterministically on open, with no timing involved. Against

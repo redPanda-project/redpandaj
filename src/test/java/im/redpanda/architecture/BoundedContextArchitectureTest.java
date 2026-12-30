@@ -3824,7 +3824,6 @@ class BoundedContextArchitectureTest {
     "org.jgrapht.graph",
     "org.mapdb", // stores
     "org.mapdb.serializer",
-    "com.sun.net.httpserver", // JDK module jdk.httpserver, updater.HTTPServer
     "lombok", // @lombok.Generated (CLASS retention) on the accessors and loggers lombok generates
     "org.jetbrains.annotations", // @Nullable/@NotNull (CLASS retention): PeerList, GraphAdjacent..
   };
@@ -4424,8 +4423,7 @@ class BoundedContextArchitectureTest {
    * The parts of the JDK that call, load or implement code by name: reflection and method handles,
    * {@code java.beans} ({@code Expression}, {@code Statement}, {@code EventHandler}), scripting,
    * instrumentation, JMX, RMI, JNDI, and the JDK's internal and vendor packages ({@code jdk..},
-   * {@code sun..}, {@code com.sun..}) — except {@code com.sun.net.httpserver}, the updater's HTTP
-   * server, which reflects nothing.
+   * {@code sun..}, {@code com.sun..}).
    */
   private static final DescribedPredicate<JavaClass> CODE_BY_NAME =
       resideInAnyPackage(
@@ -4440,11 +4438,10 @@ class BoundedContextArchitectureTest {
               "jdk..",
               "sun..",
               "com.sun..")
-          .and(not(resideInAPackage("com.sun.net.httpserver..")))
           .as(
               "java.beans, java.lang.reflect, java.lang.invoke, javax.script,"
                   + " java.lang.instrument, javax.management, java.rmi, javax.naming, jdk, sun or"
-                  + " com.sun (but com.sun.net.httpserver)");
+                  + " com.sun");
 
   /**
    * What {@code WireRegistry} needs of {@link #CODE_BY_NAME}: it reads the {@code public static
@@ -5710,13 +5707,13 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("javax.naming.InitialContext")
         .hasMessageContaining("jdk.net.ExtendedSocketOptions")
         .hasMessageContaining("com.sun.management.OperatingSystemMXBean")
+        .hasMessageContaining("com.sun.net.httpserver.HttpServer")
         .hasMessageContaining("TransportCodeByNameFixture.prefs")
         .hasMessageContaining("java.util.prefs.Preferences")
         .satisfies(
             e ->
                 assertThat(e.getMessage())
-                    .as("com.sun.net.httpserver is listed, and Peer uses what production uses")
-                    .doesNotContain("allowedHttpServer")
+                    .as("Peer uses what production uses")
                     .doesNotContain("Peer."));
   }
 
@@ -5775,8 +5772,7 @@ class BoundedContextArchitectureTest {
   /**
    * Review round 1 pass 2 (J7r-1): {@code java.beans} reached {@code javax.crypto.Cipher} by name
    * and built an {@code Aead} without a class file, and none of it named {@code java.lang.reflect}.
-   * The whole family is closed, and so are the reflective members of {@code Class}; the updater's
-   * {@code com.sun.net.httpserver} stays open.
+   * The whole family is closed, and so are the reflective members of {@code Class}.
    */
   @Test
   void reflectionRule_rejectsEveryJdkAreaThatCallsCodeByName() {
@@ -5798,6 +5794,7 @@ class BoundedContextArchitectureTest {
         .hasMessageContaining("TransportCodeByNameFixture.jndi")
         .hasMessageContaining("TransportCodeByNameFixture.jdkInternal")
         .hasMessageContaining("TransportCodeByNameFixture.vendor")
+        .hasMessageContaining("TransportCodeByNameFixture.httpServer")
         .hasMessageContaining("TransportCodeByNameFixture.methodByName")
         .hasMessageContaining("java.lang.Class.getMethod")
         .hasMessageContaining("TransportCodeByNameFixture.constructorByName")
@@ -5807,8 +5804,7 @@ class BoundedContextArchitectureTest {
         .satisfies(
             e ->
                 assertThat(e.getMessage())
-                    .as("the updater's HTTP server, the real home and a real context class")
-                    .doesNotContain("allowedHttpServer")
+                    .as("the real home and a real context class")
                     .doesNotContain("<im.redpanda.core.WireRegistry.")
                     .doesNotContain("<im.redpanda.transport.Peer."));
   }

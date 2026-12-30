@@ -12,10 +12,6 @@ import im.redpanda.transport.Peer;
 import im.redpanda.updater.UpdateV2Rig.Node;
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import org.junit.jupiter.api.Test;
@@ -254,36 +250,6 @@ class UpdateV2BehaviourTest {
       // command 15 verifies in both positions, command 11 only if on
       assertThat(apk).isEmpty();
       assertThat(jar.length == 0).isEqualTo(version2);
-    }
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void theHttpEndpointServesIfOnOnlyTheSignedApk(boolean version2) throws Exception {
-    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
-      Node node = holder(rig, version2);
-      node.use();
-      HTTPServer server = new HTTPServer(node.context, 0);
-      server.run();
-      try {
-        assertThat(httpStatus(server)).isEqualTo(200);
-
-        outdateOldSignatures(node);
-
-        assertThat(httpStatus(server)).isEqualTo(version2 ? 404 : 200);
-      } finally {
-        server.stopServer();
-      }
-    }
-  }
-
-  private static int httpStatus(HTTPServer server) throws Exception {
-    HttpRequest request =
-        HttpRequest.newBuilder(
-                URI.create("http://127.0.0.1:" + server.boundPort() + "/android.apk.signed"))
-            .build();
-    try (HttpClient client = HttpClient.newHttpClient()) {
-      return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
   }
 
