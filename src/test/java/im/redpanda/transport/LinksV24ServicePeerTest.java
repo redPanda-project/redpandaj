@@ -252,9 +252,9 @@ class LinksV24ServicePeerTest {
     await(() -> peer.getLastPongReceived() > 1);
   }
 
-  /** Nodes that have dialled this one are connections too: no further one is needed then. */
+  /** However many connections there are, a further address is dialled. */
   @Test
-  void anOutboundRoundCountsTheNodesThatDialledThisOne() {
+  void noMinimumOfConnectionsEndsTheDials() {
     Node a = nodes.node();
     Node b = nodes.node();
     Node other = nodes.node();
@@ -266,8 +266,7 @@ class LinksV24ServicePeerTest {
 
     new OutboundHandler(a.context).runOnce();
 
-    assertThat(address.isConnecting).isFalse();
-    assertThat(address.linkV24).isNull();
+    await(() -> other.accepted.get() == 1);
   }
 
   /** Service peers are no addresses: a list full of them still needs the seeds. */

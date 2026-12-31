@@ -195,6 +195,12 @@ public class Settings {
    */
   public static int MAX_INBOUND_CONNECTIONS = 200;
 
+  /**
+   * As {@link #MAX_INBOUND_CONNECTIONS} with the protocol 24 switch on: a node there is linked to
+   * all neighbours that have chosen it.
+   */
+  public static int MAX_INBOUND_CONNECTIONS_V24 = 400;
+
   public static long pingTimeout = 65L * 1000L; // time in ms
   public static int pingDelay = 1000; // time in ms
   public static int peerListRequestDelay = 60 * 60; // time in sec

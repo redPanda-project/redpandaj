@@ -531,8 +531,8 @@ class LinksV24NodeTest {
 
   @Test
   void aFullBudgetWithoutAnyInboundLinkRefuses() throws Exception {
-    int budget = Settings.MAX_INBOUND_CONNECTIONS;
-    Settings.MAX_INBOUND_CONNECTIONS = 0;
+    int budget = Settings.MAX_INBOUND_CONNECTIONS_V24;
+    Settings.MAX_INBOUND_CONNECTIONS_V24 = 0;
     try {
       Node a = nodes.node();
       try (RawClient client = new RawClient(a.port)) {
@@ -541,7 +541,7 @@ class LinksV24NodeTest {
       }
       assertThat(a.links.links()).isEmpty();
     } finally {
-      Settings.MAX_INBOUND_CONNECTIONS = budget;
+      Settings.MAX_INBOUND_CONNECTIONS_V24 = budget;
     }
   }
 
@@ -551,7 +551,7 @@ class LinksV24NodeTest {
    */
   private void fillTheBudget() throws IOException {
     while (ConnectionHandler.selector.keys().stream().filter(SelectionKey::isValid).count()
-        < Settings.MAX_INBOUND_CONNECTIONS) {
+        < Settings.MAX_INBOUND_CONNECTIONS_V24) {
       SocketChannel idle = SocketChannel.open();
       open.add(idle);
       idle.configureBlocking(false);
@@ -586,7 +586,7 @@ class LinksV24NodeTest {
   }
 
   @Test
-  void theConnectionLimitCountsAndClosesLinks() {
+  void noLinkIsClosedForTheNumberOfConnections() {
     Node a = nodes.node();
     Node b = nodes.node();
     Peer linked = a.dial(b);
@@ -600,8 +600,8 @@ class LinksV24NodeTest {
 
     new OutboundHandler(a.context).runOnce();
 
-    assertThat(linked.linkV24).isNull();
-    await(() -> a.links.links().isEmpty() && b.links.links().isEmpty());
+    assertThat(linked.linkV24).isNotNull();
+    assertThat(a.established()).hasSize(1);
   }
 
   @Test

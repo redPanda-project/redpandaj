@@ -32,11 +32,11 @@ import org.junit.jupiter.api.Test;
 class LinksV24LimitsTest {
 
   private final LinkTestNodes nodes = new LinkTestNodes();
-  private final int maxInbound = Settings.MAX_INBOUND_CONNECTIONS;
+  private final int maxInbound = Settings.MAX_INBOUND_CONNECTIONS_V24;
 
   @AfterEach
   void tearDown() {
-    Settings.MAX_INBOUND_CONNECTIONS = maxInbound;
+    Settings.MAX_INBOUND_CONNECTIONS_V24 = maxInbound;
     nodes.close();
   }
 
@@ -75,7 +75,7 @@ class LinksV24LimitsTest {
       LinkV24 link = a.awaitLink();
       int before = operations.get();
       // full for whoever comes now
-      Settings.MAX_INBOUND_CONNECTIONS = 1;
+      Settings.MAX_INBOUND_CONNECTIONS_V24 = 1;
 
       for (int i = 0; i < 3; i++) {
         try (RawClient refused = new RawClient(a.port, 0, "127.0.0.2")) {

@@ -196,7 +196,7 @@ public class ConnectionHandler extends Thread {
   /**
    * Protocol 24: how many inbound handshakes all sources together may have half-open. Each can make
    * this node hold several hundred kilobytes before it is authenticated; this bounds their sum.
-   * Below {@link Settings#MAX_INBOUND_CONNECTIONS} (200), so that established links keep room.
+   * Below {@link Settings#MAX_INBOUND_CONNECTIONS_V24} (400), so that established links keep room.
    */
   static final int INBOUND_HALF_OPEN_V24_TOTAL = 128;
 
@@ -240,7 +240,7 @@ public class ConnectionHandler extends Thread {
 
   /**
    * Protocol 24: established light-client links of all sources together; the rest of {@link
-   * Settings#MAX_INBOUND_CONNECTIONS} (200) stays for nodes and handshakes.
+   * Settings#MAX_INBOUND_CONNECTIONS_V24} (400) stays for nodes and handshakes.
    */
   static final int INBOUND_LIGHT_CLIENTS_TOTAL = 128;
 
@@ -1018,7 +1018,11 @@ public class ConnectionHandler extends Thread {
       // refused here costs its source no token, and one the per-source limit refuses evicts
       // nothing.
       int registeredSockets = selector.keys().size();
-      boolean budgetFull = registeredSockets >= Settings.MAX_INBOUND_CONNECTIONS;
+      int budget =
+          serverContext.isProtocol24()
+              ? Settings.MAX_INBOUND_CONNECTIONS_V24
+              : Settings.MAX_INBOUND_CONNECTIONS;
+      boolean budgetFull = registeredSockets >= budget;
       if (budgetFull
           && halfOpenHandshakes().openHandles() == 0
           && !(serverContext.isProtocol24() && linksV24().hasEstablishedInbound())) {
@@ -1026,7 +1030,7 @@ public class ConnectionHandler extends Thread {
             "inbound connection rejected: socket budget exhausted ("
                 + registeredSockets
                 + " selector keys >= "
-                + Settings.MAX_INBOUND_CONNECTIONS
+                + budget
                 + ")",
             50);
         return;

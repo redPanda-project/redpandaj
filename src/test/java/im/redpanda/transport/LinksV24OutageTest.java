@@ -54,7 +54,8 @@ class LinksV24OutageTest {
 
     toA.up();
     toB.up();
-    nodes.advance(PAUSE);
+    // an address whose retries are used up is dialled once a minute at most
+    nodes.advance(Duration.ofMinutes(1));
     pass(a, seedOfA);
     pass(b, seedOfB);
 
