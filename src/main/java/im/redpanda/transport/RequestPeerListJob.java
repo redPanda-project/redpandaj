@@ -2,10 +2,13 @@ package im.redpanda.transport;
 
 import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
+import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.identity.OwnIdentity;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Job;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
+import java.util.Comparator;
 import java.util.List;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -13,6 +16,12 @@ import org.apache.logging.log4j.Logger;
 public class RequestPeerListJob extends Job {
 
   private static final Logger logger = LogManager.getLogger();
+
+  /** A near neighbour is one of this many nearest attached nodes. */
+  private static final int NEAR = 5;
+
+  /** Protocol 24: whether the next request goes to a near neighbour. */
+  private boolean askNear;
 
   public RequestPeerListJob(ServerContext serverContext) {
     super(serverContext, Settings.readPeerListRequestIntervalMillis(), true);
@@ -56,6 +65,18 @@ public class RequestPeerListJob extends Job {
   private Peer randomAttachedNode() {
     List<Peer> nodes =
         serverContext.getPeerList().snapshot().stream().filter(Peer::isAttachedNodeV24).toList();
+    askNear = !askNear;
+    OwnIdentity own = serverContext.getOwnIdentity();
+    if (askNear && own != null && own.speaker().isPresent()) {
+      // near neighbours know the nodes near to this one
+      Fingerprint self = own.speaker().get().fingerprint();
+      nodes =
+          nodes.stream()
+              .sorted(
+                  Comparator.comparing(Peer::fingerprintOfNodeV24, AddressBookV24.nearestTo(self)))
+              .limit(NEAR)
+              .toList();
+    }
     return nodes.isEmpty() ? null : nodes.get(SecureRandoms.nextInt(nodes.size()));
   }
 }

@@ -127,8 +127,8 @@ public class Peer implements Comparable<Peer> {
 
   /**
    * The node the peers file of the last run names at this address, or null once one was
-   * authenticated here. Proves nothing and plays no part in dialling or peer lists: it only keeps
-   * the address in the file until then.
+   * authenticated here. Proves nothing and plays no part in peer lists: it keeps the address in the
+   * file until then, and the choice of neighbours takes it for the node found there.
    */
   volatile Fingerprint savedFingerprintV24;
 
@@ -137,7 +137,8 @@ public class Peer implements Comparable<Peer> {
 
   /**
    * The node that has connected to this one and named this address as its own, or null. A claim: it
-   * is passed on in peer lists while no node was authenticated here and plays no part in dialling.
+   * is passed on in peer lists while no node was authenticated here. For the choice of neighbours
+   * it can only add the address to those dialled.
    */
   volatile Fingerprint claimedFingerprintV24;
 
@@ -148,10 +149,13 @@ public class Peer implements Comparable<Peer> {
   volatile Fingerprint namedByV24;
 
   /**
-   * The node a list has named at this merely named address: a hint for the order of dials, never a
-   * proof, not stored and not passed on.
+   * The node a list has named at this merely named address: a hint for which addresses are dialled
+   * and in which order, never a proof, not stored and not passed on.
    */
   volatile Fingerprint hintedFingerprintV24;
+
+  /** When this address was last dialled with its retries used up, on the clock of the links. */
+  volatile Long usedUpDialV24Nanos;
 
   /** This address has answered once: a dial back has connected, or a handshake has reached it. */
   volatile boolean answeredV24;

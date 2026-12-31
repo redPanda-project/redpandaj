@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Log;
 import im.redpanda.ops.Settings;
@@ -15,6 +16,7 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 public class OutboundHandler extends Thread {
@@ -260,6 +262,15 @@ public class OutboundHandler extends Thread {
 
   private static final long RESEED_INTERVAL_MS = 1000L * 60L * 10L;
 
+  /** On protocol 24 the seeds are added again after this long, however long the list is. */
+  private static final long RESEED_ALWAYS_MS = 1000L * 60L * 60L * 6L;
+
+  /** Protocol 24: the time between two dials of an address whose retries are used up. */
+  private static final long USED_UP_DIAL_NANOS = 1_000_000_000L * 60L;
+
+  /** When this handler was made; package-private for tests. */
+  long startedAt = System.currentTimeMillis();
+
   /**
    * How soon a reseed is retried when a seed name did not resolve. Without it a node that boots
    * before its resolver is ready (systemd without network-online, a container whose DNS is not up
@@ -307,7 +318,7 @@ public class OutboundHandler extends Thread {
    *
    * <p>A reseed happens while fewer than five addresses are known. With protocol 24 an address that
    * has used up its retries does not count, so that addresses kept for an earlier link do not hold
-   * the seeds back.
+   * the seeds back, and the seeds are added every six hours besides.
    *
    * <p>Runs on the outbound thread, never the selector, and only once per reseed; the dial itself
    * resolved names on this thread already ({@code new InetSocketAddress(ip, port)}). The answer is
@@ -401,7 +412,10 @@ public class OutboundHandler extends Thread {
   boolean round() {
     boolean sorted = true;
     try {
-      if (addressPeers() < 5) {
+      if (addressPeers() < 5
+          || (serverContext.isProtocol24()
+              && System.currentTimeMillis() - Math.max(startedAt, lastAddedKnownNodes)
+                  >= RESEED_ALWAYS_MS)) {
         reseed();
       }
       sorted = runOnce();
@@ -440,6 +454,10 @@ public class OutboundHandler extends Thread {
    * @return false if the list could not be sorted and the pass was skipped
    */
   boolean runOnce() {
+
+    if (serverContext.isProtocol24()) {
+      return runOnceV24();
+    }
 
     ArrayList<Peer> peersToRemove = new ArrayList<>();
 
@@ -675,6 +693,101 @@ public class OutboundHandler extends Thread {
       peerList.remove(toRemove);
     }
     peersToRemove.clear();
+    return true;
+  }
+
+  /**
+   * The pass on protocol 24: {@link NeighborsV24} says which addresses to dial and which own link
+   * to close. There is no minimum and no maximum of connections.
+   */
+  private boolean runOnceV24() {
+    LinksV24 links = serverContext.getConnectionHandler().linksV24();
+    List<Peer> peers = new ArrayList<>(peerList.snapshot());
+    List<Peer> peersToRemove = new ArrayList<>();
+    for (Peer peer : peers) {
+      // whichever side has dialled that link
+      Fingerprint node = peer.nodeAtAddressV24(links.nanoTime());
+      if (node != null && links.isAliveTo(node)) {
+        peer.linkedV24(links.nanoTime());
+      }
+      if (!peer.isDialable() || peer.isConnected()) {
+        continue;
+      }
+      // an address found to be this node's own, configured again meanwhile
+      if (links.addresses().isOwn(peer.ip, peer.port)) {
+        peersToRemove.add(peer);
+        continue;
+      }
+      closeDeadLink(links, peer);
+    }
+
+    List<Peer> candidates = new ArrayList<>(peers);
+    candidates.removeAll(peersToRemove);
+    Optional<Fingerprint> own = links.speaker().map(IdentitySpeaker::fingerprint);
+    List<Peer> toDial =
+        own.map(
+                self ->
+                    links
+                        .neighbors()
+                        .choose(self, candidates, links.linkedNodes(), links.dialledNodes().size()))
+            .orElse(candidates);
+
+    int newConnections = 0;
+    for (Peer peer : toDial) {
+      if (!peer.isDialable() || peer.isConnected()) {
+        continue;
+      }
+      if (isAddressAlreadyInUse(peers, peer)) {
+        continue;
+      }
+      // the node at this address has a link already, whichever side has dialled it
+      Fingerprint atAddress = peer.nodeAtAddressV24(links.nanoTime());
+      if (atAddress != null && links.isLinkedTo(atAddress)) {
+        continue;
+      }
+      if (peer.getKademliaId() != null
+          && peers.stream()
+              .anyMatch(p -> (p.isConnected() || p.isConnecting) && peer.equalsNodeId(p))) {
+        continue;
+      }
+      if (peer.isConnecting) {
+        continue;
+      }
+      // an outage closes the links within seconds and every dial in it fails
+      boolean kept =
+          peer.wasLinkedV24Recently(links.nanoTime())
+              || peer.wasRestoredV24Recently(links.nanoTime());
+      if (hasUsedUpRetries(peer) && !kept) {
+        peersToRemove.add(peer);
+        Log.put("removed peer from peerList, too many retries: " + peer.ip + ":" + peer.port, 20);
+        continue;
+      }
+      if (newConnections >= 10 || peer.connectAble == -1) {
+        continue;
+      }
+      // kept for an earlier link although its retries are used up: tried now and then only
+      if (hasUsedUpRetries(peer)) {
+        Long last = peer.usedUpDialV24Nanos;
+        if (last != null && links.nanoTime() - last < USED_UP_DIAL_NANOS) {
+          continue;
+        }
+        peer.usedUpDialV24Nanos = links.nanoTime();
+      }
+      peer.ping = 0;
+      boolean success;
+      try {
+        success = connectTo(serverContext, peer);
+      } catch (Throwable e) {
+        // one bad peer must not keep the ones behind it from being dialled
+        failures.failed("dial of " + peer.ip + ":" + peer.port, e);
+        success = false;
+      }
+      // a dial that did not even start slows the pass down
+      newConnections += success ? 1 : 6;
+    }
+
+    links.closeOneUnwanted();
+    peersToRemove.forEach(peerList::remove);
     return true;
   }
 }

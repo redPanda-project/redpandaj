@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -127,6 +128,8 @@ final class LinksV24 {
 
   private final AddressBookV24 addresses;
 
+  private final NeighborsV24 neighbors;
+
   /** Built on the first use, when the context of the node is complete. */
   private volatile CommandDispatcherV24 commands;
 
@@ -193,7 +196,12 @@ final class LinksV24 {
     BundleVerifier bundles =
         serverContext.getNodePolicy() == null ? null : serverContext.getBundleVerifier();
     this.bundleExchange = bundles == null ? null : new BundleExchangeV24(this, bundles);
-    this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo);
+    this.neighbors =
+        new NeighborsV24(
+            nanoClock,
+            () -> TimeUnit.MILLISECONDS.toHours(System.currentTimeMillis()),
+            SecureRandoms.nextLong());
+    this.addresses = new AddressBookV24(serverContext, nanoClock, this::isLinkedTo, neighbors);
     this.peerLists = new PeerListExchangeV24(this, addresses, bundleExchange);
     this.updates = new UpdateExchangeV24(serverContext, this::nanoTime);
     if (config.tickMillis() > 0) {
@@ -373,8 +381,9 @@ final class LinksV24 {
   }
 
   /**
-   * The established inbound link to close for a new connection. First the links of the /48s that
-   * have the most of them count (an IPv4 address is its own group, {@link
+   * The established inbound link to close for a new connection. A node that is wanted as a
+   * neighbour or proven goes last, one that is neither first. Then the links of the /48s that have
+   * the most of them count (an IPv4 address is its own group, {@link
    * SourceRateLimiter#aggregateOf}), among those the links of the sources with the most (address or
    * /64, {@link SourceRateLimiter#sourceOf}), then a light client goes before a node, then the
    * oldest.
@@ -387,13 +396,64 @@ final class LinksV24 {
       perAggregate.merge(link.aggregate(), 1, Integer::sum);
       perSource.merge(link.source(), 1, Integer::sum);
     }
+    // once for each link, not for each comparison
+    Map<LinkV24, Integer> ranks = new HashMap<>();
+    inbound.forEach(link -> ranks.put(link, neighbourRank(link)));
     long now = nanoClock.getAsLong();
     return inbound.stream()
         .max(
-            Comparator.<LinkV24>comparingInt(link -> perAggregate.get(link.aggregate()))
+            Comparator.<LinkV24>comparingInt(ranks::get)
+                .thenComparingInt(link -> perAggregate.get(link.aggregate()))
                 .thenComparingInt(link -> perSource.get(link.source()))
                 .thenComparing(LinkV24::isLightClient)
                 .thenComparingLong(link -> now - link.createdNanos()));
+  }
+
+  /** 0 for a wanted or proven node, 2 for a node that is neither, 1 for all else. */
+  private int neighbourRank(LinkV24 link) {
+    Fingerprint node = link.node();
+    if (link.isLightClient() || node == null) {
+      return 1;
+    }
+    if (neighbors.wanted(node) || neighbors.proven(node)) {
+      return 0;
+    }
+    return neighbors.expendable(node) ? 2 : 1;
+  }
+
+  /** The nodes with a live link, with the ip of that link. */
+  Map<Fingerprint, String> linkedNodes() {
+    Map<Fingerprint, String> linked = new HashMap<>();
+    for (LinkV24 link : links) {
+      Fingerprint node = link.node();
+      if (node != null && link.isEstablished() && !link.isLightClient() && isAliveTo(node)) {
+        linked.put(node, link.ip());
+      }
+    }
+    return linked;
+  }
+
+  /** Closes a dialled link whose node has not been wanted for long, at most one. */
+  void closeOneUnwanted() {
+    neighbors
+        .toClose(dialledNodes())
+        .ifPresent(
+            node ->
+                links.stream()
+                    .filter(link -> link.isDialer() && node.equals(link.node()))
+                    .forEach(link -> link.close("not one of the chosen neighbours")));
+  }
+
+  /** The nodes with an established link that this node has dialled. */
+  Set<Fingerprint> dialledNodes() {
+    return links.stream()
+        .filter(link -> link.isDialer() && link.isEstablished() && link.node() != null)
+        .map(LinkV24::node)
+        .collect(Collectors.toSet());
+  }
+
+  NeighborsV24 neighbors() {
+    return neighbors;
   }
 
   /**
@@ -552,6 +612,11 @@ final class LinksV24 {
       peerLists.tick(now);
     } catch (Throwable e) {
       logger.warn("protocol 24 timer failed for the dial backs", e);
+    }
+    try {
+      neighbors.tick(() -> linkedNodes().keySet());
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the neighbour records", e);
     }
     try {
       updates.tick();

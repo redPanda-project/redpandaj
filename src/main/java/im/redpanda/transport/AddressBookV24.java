@@ -51,10 +51,12 @@ import java.util.stream.Stream;
  *       has no link gives way to a new one.
  *   <li>Service peers do not count towards the size of the list. In a full one gives way, in this
  *       order: an address whose dials have failed; a merely named one of the sender that has the
- *       most of them, if the new one comes from a sender with fewer; the oldest claimed one whose
- *       node has no link; for an inbound node also the oldest claimed one with a link; one reached
- *       of the source that has the most of them, if it has more than {@link
- *       #REACHED_KEPT_PER_SOURCE}.
+ *       most of them, if the new one comes from a sender with fewer, the one of the farthest node
+ *       first ({@link NeighborsV24}); the oldest claimed one whose node has no link; for an inbound
+ *       node also the oldest claimed one with a link; one reached of the source that has the most
+ *       of them, if it has more than {@link #REACHED_KEPT_PER_SOURCE}; last the found one of the
+ *       farthest node that has no link and is neither wanted nor proven, for a merely named new one
+ *       only while less than a quarter of the list is merely named.
  *   <li>An authenticated node at an address counts more than a claim: a claim of another node
  *       removes the fingerprint only once the authentication is no longer current.
  *   <li>Addresses are passed on in random order, those reached or with a link first; to a node half
@@ -103,14 +105,20 @@ final class AddressBookV24 {
   /** The nodes without an address, with the source each was met on; guarded by this. */
   private final Map<Fingerprint, InetAddress> nameless = new LinkedHashMap<>();
 
+  private final NeighborsV24 neighbors;
+
   /** The running number of the last claim; guarded by this. */
   private long claims;
 
   AddressBookV24(
-      ServerContext serverContext, LongSupplier nanoClock, Predicate<Fingerprint> linked) {
+      ServerContext serverContext,
+      LongSupplier nanoClock,
+      Predicate<Fingerprint> linked,
+      NeighborsV24 neighbors) {
     this.serverContext = serverContext;
     this.nanoClock = nanoClock;
     this.linked = linked;
+    this.neighbors = neighbors;
   }
 
   /** The address of an IP literal; empty for anything else, without a name lookup. */
@@ -448,12 +456,42 @@ final class AddressBookV24 {
         named.values().stream()
             .filter(addresses -> addresses.size() > ofNewcomer)
             .max((one, other) -> Integer.compare(one.size(), other.size()))
-            .map(largest -> largest.stream().anyMatch(peer -> drop(peerList, peer)))
+            .map(
+                largest ->
+                    dropFarthest(
+                        peerList,
+                        largest.stream().map(peer -> new Of(peer, peer.hintedFingerprintV24))))
             .orElse(false);
     return ofNamed
         || dropOldest(peerList, withoutLink)
         || (inbound && dropOldest(peerList, withLink))
-        || dropCrowded(peerList);
+        || dropCrowded(peerList)
+        // names get the place of a found address only while they fill less than a quarter
+        || ((inbound
+                || named.values().stream().mapToInt(List::size).sum()
+                    < Settings.MAX_PEERLIST_SIZE / 4)
+            && dropFarthestFound(peerList));
+  }
+
+  /** An address and the node it is found or said to be of. */
+  private record Of(Peer peer, Fingerprint node) {}
+
+  /** One of these, that of the node farthest from this one first. */
+  private boolean dropFarthest(PeerList peerList, Stream<Of> addresses) {
+    return addresses
+        .sorted(Comparator.comparing(Of::node, neighbors.farthestFirst()))
+        .anyMatch(of -> drop(peerList, of.peer()));
+  }
+
+  /** One found address of a node without a link that is neither wanted nor proven. */
+  private boolean dropFarthestFound(PeerList peerList) {
+    return dropFarthest(
+        peerList,
+        peerList.snapshot().stream()
+            .filter(peer -> !(peer instanceof ServicePeerV24))
+            .map(peer -> new Of(peer, NeighborsV24.foundAt(peer)))
+            .filter(of -> of.node() != null && neighbors.expendable(of.node()))
+            .filter(of -> !linked.test(of.node())));
   }
 
   /** One reached address of the source that has the most, if it has more than are kept. */

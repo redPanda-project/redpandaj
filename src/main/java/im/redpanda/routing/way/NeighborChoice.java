@@ -115,6 +115,12 @@ public final class NeighborChoice {
     return wanted;
   }
 
+  /** As above, with the random order drawn from this seed. */
+  public static Map<KademliaId, Place> choose(
+      KademliaId own, Collection<Candidate> known, Set<KademliaId> heldProvenPlace, long seed) {
+    return choose(own, known, heldProvenPlace, new Random(seed));
+  }
+
   private static boolean distrusted(Candidate c) {
     return c.recorded() && !c.reliable();
   }

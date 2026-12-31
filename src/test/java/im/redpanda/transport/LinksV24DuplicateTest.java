@@ -478,27 +478,6 @@ class LinksV24DuplicateTest {
     assertNothingToDial(b, learned);
   }
 
-  @Test
-  void aNodeLinkedByItsOwnDialCountsAsAConnection() {
-    Node a = node(smaller);
-    Node b = node(larger);
-    Node c = nodes.node();
-    Peer toA = b.dial(a);
-    await(() -> settled(toA) && oneLinkEach(a, b));
-    Peer toB = a.dial(b);
-    await(() -> b.accepted.get() == 1 && settled(toB) && toB.linkV24 == null);
-    Peer toC = peerAt(a, c.port);
-    int minimum = Settings.MIN_CONNECTIONS;
-    Settings.MIN_CONNECTIONS = 1;
-    try {
-      new OutboundHandler(a.context).runOnce();
-    } finally {
-      Settings.MIN_CONNECTIONS = minimum;
-    }
-    assertThat(toC.isConnecting).isFalse();
-    assertThat(toC.retries).isZero();
-  }
-
   /**
    * Lets time pass while the established links of a node stay alive. Each step is longer than a
    * link takes to count as dead. The next one is taken only when every link has opened a frame

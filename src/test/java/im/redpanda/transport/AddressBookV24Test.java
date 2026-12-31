@@ -25,7 +25,9 @@ class AddressBookV24Test {
   private final PeerList list = context.getPeerList();
   private final AtomicLong now = new AtomicLong(Duration.ofDays(1).toNanos());
   private final Set<Fingerprint> linked = new HashSet<>();
-  private final AddressBookV24 book = new AddressBookV24(context, now::get, linked::contains);
+  private final AddressBookV24 book =
+      new AddressBookV24(
+          context, now::get, linked::contains, new NeighborsV24(now::get, () -> 0, 0));
 
   private static Fingerprint node(int n) {
     byte[] bytes = new byte[Fingerprint.LENGTH];
