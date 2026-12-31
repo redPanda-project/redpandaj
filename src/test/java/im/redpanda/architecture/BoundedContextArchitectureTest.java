@@ -239,6 +239,7 @@ class BoundedContextArchitectureTest {
     "im.redpanda.transport.v24", // N-TRANSPORT: the protocol of a protocol-24 link, no I/O
     "im.redpanda.routing", // N-ROUTING
     "im.redpanda.routing.graph", // N-ROUTING internal module (node graph, scores)
+    "im.redpanda.routing.way", // N-ROUTING internal module (pure rules of protocol 24)
     "im.redpanda.mailbox", // N-MAILBOX
     "im.redpanda.dht", // N-DHT
     "im.redpanda.dht.nodeinfo", // N-DHT record schema
@@ -4129,7 +4130,8 @@ class BoundedContextArchitectureTest {
       List.of(
           "im.redpanda.ops.JobScheduler",
           "im.redpanda.routing.PeerPerformanceTestSchedulerJob",
-          "im.redpanda.routing.graph.NodeStore");
+          "im.redpanda.routing.graph.NodeStore",
+          "im.redpanda.routing.way.NeighborChoice");
 
   private static final DescribedPredicate<JavaAccess<?>> WEAK_RANDOM_DRAW =
       ONE_ARGUMENT_SHUFFLE
