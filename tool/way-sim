@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The routing simulation: tool/way-sim sizes|base|stress|grown [sizes]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/tool/t" --compile >&2
+exec java -Xmx700m -cp "$root/.t/target/test-classes:$root/.t/target/classes:$(<"$root/.t/cp")" \
+  im.redpanda.routing.way.WaySimRuns "$@"
