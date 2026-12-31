@@ -9,6 +9,7 @@ import im.redpanda.core.Command;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.identity.NodeId;
+import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.ops.Settings;
 import im.redpanda.proto.PeerInfoProto;
 import im.redpanda.proto.SendPeerList;
@@ -19,6 +20,7 @@ import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -122,6 +124,7 @@ class LinksV24PeerListTest {
     node.connect(other);
     Lists lists = new Lists(asker);
     asker.connect(node);
+    node.dialBack(asker);
 
     SendPeerList list = listOf(asker, node, lists);
 
@@ -174,7 +177,8 @@ class LinksV24PeerListTest {
     Side last = nodes.side();
     first.connect(middle);
     last.connect(middle);
-    await(() -> at(middle, first.node.port) != null && at(middle, last.node.port) != null);
+    middle.dialBack(first);
+    middle.dialBack(last);
 
     first.requestPeerList();
     await(() -> at(first, last.node.port) != null);
@@ -227,8 +231,8 @@ class LinksV24PeerListTest {
             // 2^63 and above
             entry("192.0.2.1", 4, known.fingerprint(), Long.MIN_VALUE).build(),
             entry("192.0.2.1", 5, known.fingerprint(), -1).build(),
-            // the entry without ip describes the sender and nobody else
-            self(known.fingerprint(), Long.MAX_VALUE).build()));
+            // without ip: a hint of an identity nothing is known of
+            self(unknown, Long.MAX_VALUE).build()));
 
     assertThat(exchange.openFetches()).isZero();
     // the list has been read: four of the named addresses of one ip are taken
@@ -431,6 +435,279 @@ class LinksV24PeerListTest {
     await(() -> node.node.established().size() == 1);
     node.requestPeerList();
     assertThat(client.commandsUntilPong()).isEmpty();
+  }
+
+  private static Fingerprint random() {
+    return new Fingerprint(SecureRandoms.randomBytes(Fingerprint.LENGTH));
+  }
+
+  private static List<PeerInfoProto> nameless(SendPeerList list) {
+    return list.getPeersList().stream().skip(1).filter(peer -> peer.getIp().isEmpty()).toList();
+  }
+
+  private static ByteString bytesOf(Side side) {
+    return ByteString.copyFrom(side.fingerprint().bytes());
+  }
+
+  @Test
+  void aHiddenNodeIsNamedWithoutAnAddressWhetherLinkedOrNot() throws Exception {
+    Side node = nodes.side();
+    Side other = nodes.side();
+    Side hidden = nodes.side();
+    Side asker = nodes.side();
+    node.connect(other);
+    hidden.node.context.setHidden(true);
+    hidden.connect(node);
+    await(() -> node.node.links.addresses().nameless().contains(hidden.fingerprint()));
+    Lists lists = new Lists(asker);
+    asker.connect(node);
+
+    SendPeerList linked = listOf(asker, node, lists);
+
+    assertThat(nameless(linked))
+        .singleElement()
+        .satisfies(
+            entry -> {
+              assertThat(entry.getFingerprint()).isEqualTo(bytesOf(hidden));
+              assertThat(entry.getBundleSeq()).isEqualTo(hidden.seq());
+              assertThat(entry.getPort()).isZero();
+            });
+    assertThat(linked.getPeersList())
+        .extracting(PeerInfoProto::getPort)
+        .doesNotContain(hidden.node.port);
+
+    LightClientV24 client = node.lightClient();
+    client.send(CommandV24.REQUEST_PEERLIST, new byte[0]);
+    assertThat(nameless(SendPeerList.parseFrom(client.next(CommandV24.SEND_PEERLIST))))
+        .extracting(PeerInfoProto::getFingerprint)
+        .containsExactly(bytesOf(hidden));
+
+    hidden.linkTo(node).close("test");
+    await(() -> node.node.established().size() == 3);
+    assertThat(nameless(listOf(asker, node, lists)))
+        .extracting(PeerInfoProto::getFingerprint)
+        .containsExactly(bytesOf(hidden));
+  }
+
+  @Test
+  void nodesWithoutAnAddressAreAtMostAThirdOfAList() {
+    Side node = nodes.side();
+    Side other = nodes.side();
+    node.connect(other);
+    for (int i = 0; i < 3; i++) {
+      Side hidden = nodes.side();
+      hidden.node.context.setHidden(true);
+      hidden.connect(node);
+    }
+    Side asker = nodes.side();
+    asker.node.context.setHidden(true);
+    Lists lists = new Lists(asker);
+    asker.connect(node);
+    // the three and the asker
+    await(() -> node.node.links.addresses().nameless().size() == 4);
+
+    SendPeerList list = listOf(asker, node, lists);
+
+    // the sender, one address and one without: the asker itself is not named to itself
+    assertThat(list.getPeersCount()).isEqualTo(3);
+    assertThat(nameless(list))
+        .singleElement()
+        .satisfies(entry -> assertThat(entry.getFingerprint()).isNotEqualTo(bytesOf(asker)));
+  }
+
+  @Test
+  void aClaimedAddressThatDoesNotAnswerIsDialledBackAgainAfterAnHour() throws IOException {
+    Side node = nodes.side();
+    Side other = nodes.side();
+    Side silent = nodes.side();
+    Side asker = nodes.side();
+    node.connect(other);
+    int port = closedPort();
+    silent.node.context.setPort(port);
+    silent.connect(node);
+    Lists lists = new Lists(asker);
+    asker.connect(node);
+    await(
+        () -> {
+          node.node.links.tick();
+          return node.node.links.addresses().nameless().contains(silent.fingerprint());
+        });
+
+    SendPeerList before = listOf(asker, node, lists);
+
+    assertThat(nameless(before))
+        .extracting(PeerInfoProto::getFingerprint)
+        .containsExactly(bytesOf(silent));
+    assertThat(before.getPeersList()).extracting(PeerInfoProto::getPort).doesNotContain(port);
+
+    try (ServerSocket socket = new ServerSocket(port)) {
+      socket.setSoTimeout(20_000);
+      long again = node.node.links.nanoTime() + DialBackV24.AGAIN_AFTER.toNanos();
+      // not before the hour is over
+      node.node.links.peerLists().tick(again - TimeUnit.MINUTES.toNanos(1));
+      assertThat(at(node, port).answeredV24).isFalse();
+
+      await(
+          () -> {
+            node.node.links.peerLists().tick(again);
+            return at(node, port).answeredV24;
+          });
+      socket.accept().close();
+    }
+
+    SendPeerList after = listOf(asker, node, lists);
+    assertThat(nameless(after)).isEmpty();
+    assertThat(after.getPeersList()).extracting(PeerInfoProto::getPort).contains(port);
+  }
+
+  @Test
+  void oneDialBackPerSourceIsOpenAtATime() {
+    Side node = nodes.side();
+    AtomicInteger opened = new AtomicInteger();
+    node.node.links.peerLists().dialBack.opener =
+        () -> {
+          opened.incrementAndGet();
+          return new PendingChannel();
+        };
+    Side first = nodes.side();
+    Side second = nodes.side();
+    first.connect(node);
+    second.connect(node);
+    // both are attached once their addresses are listed
+    awaitAddress(node, first);
+    awaitAddress(node, second);
+    long now = node.node.links.nanoTime();
+
+    node.node.links.peerLists().tick(now);
+    node.node.links.peerLists().tick(now);
+
+    assertThat(opened).hasValue(1);
+  }
+
+  @Test
+  void aFreeDialBackSlotGoesToTheOneThatHasWaitedLongest() {
+    Side node = nodes.side();
+    DialBackV24 dialBack = node.node.links.peerLists().dialBack;
+    List<PendingChannel> opened = new ArrayList<>();
+    dialBack.opener =
+        () -> {
+          opened.add(new PendingChannel());
+          return opened.getLast();
+        };
+    List<Integer> ports = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      Side dialer = nodes.side();
+      dialer.connect(node);
+      awaitAddress(node, dialer);
+      ports.add(dialer.node.port);
+    }
+    long start = node.node.links.nanoTime();
+    long second = start + DialBackV24.TIMEOUT.toNanos();
+
+    dialBack.tick(start);
+    dialBack.tick(second);
+    // the first one is due again as the second one gives up
+    dialBack.tick(second + DialBackV24.AGAIN_AFTER.toNanos());
+
+    assertThat(opened)
+        .extracting(PendingChannel::port)
+        .containsExactly(ports.get(0), ports.get(1), ports.get(0));
+  }
+
+  @Test
+  void aConnectThatCannotBeOpenedSaysNothingAboutTheNode() {
+    Side node = nodes.side();
+    DialBackV24 dialBack = node.node.links.peerLists().dialBack;
+    DialBackV24.Opener standard = dialBack.opener;
+    AtomicInteger tried = new AtomicInteger();
+    dialBack.opener =
+        () -> {
+          tried.incrementAndGet();
+          throw new IOException("no channel");
+        };
+    Side other = nodes.side();
+    other.connect(node);
+    await(
+        () -> {
+          node.node.links.tick();
+          return tried.get() > 0;
+        });
+
+    assertThat(node.node.links.addresses().nameless()).isEmpty();
+
+    dialBack.opener = standard;
+    node.dialBack(other);
+  }
+
+  @Test
+  void aNodeGetsTheAddressesNearestToItAmongOthers() {
+    Side node = nodes.side();
+    Side asker = nodes.side();
+    Lists lists = new Lists(asker);
+    asker.connect(node);
+    List<Fingerprint> others = new ArrayList<>();
+    for (int i = 0; i < 3 * Settings.MAX_PEERLIST_SIZE; i++) {
+      Peer reached = new Peer("192.0.2.1", 1000 + i);
+      others.add(random());
+      reached.authenticatedV24(others.getLast(), 0);
+      node.node.context.getPeerList().add(reached);
+    }
+    others.sort(AddressBookV24.nearestTo(asker.fingerprint()));
+
+    SendPeerList list = listOf(asker, node, lists);
+
+    assertThat(list.getPeersList())
+        .extracting(PeerInfoProto::getFingerprint)
+        .containsAll(
+            others.subList(0, 90).stream().map(near -> ByteString.copyFrom(near.bytes())).toList());
+  }
+
+  @Test
+  void theAddressesNearestToTheOwnIdAreTakenFirstAndKeepTheNameAsAHint() {
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    sender.connect(node);
+    List<Fingerprint> named = new ArrayList<>();
+    List<PeerInfoProto> entries = new ArrayList<>();
+    for (int i = 0; i < 3 * AddressBookV24.NAMED_PER_SENDER; i++) {
+      named.add(random());
+      entries.add(entry("198.51.100." + i, 9, named.get(i), 0).build());
+    }
+
+    deliver(sender, node, entries);
+
+    List<Fingerprint> nearest =
+        named.stream().sorted(AddressBookV24.nearestTo(node.fingerprint())).limit(10).toList();
+    for (Fingerprint near : nearest) {
+      Peer peer =
+          node.node.context.getPeerList().getByAddress("198.51.100." + named.indexOf(near), 9);
+      assertThat(peer).isNotNull();
+      assertThat(peer.hintedFingerprintV24).isEqualTo(near);
+      assertThat(peer.fingerprintV24).isNull();
+      assertThat(peer.claimedFingerprintV24).isNull();
+      assertThat(peer.savedFingerprintV24).isNull();
+    }
+  }
+
+  @Test
+  void anEntryWithoutAnAddressIsAHintOfABundleAndNothingToDial() {
+    Side renewing = nodes.side();
+    Side node = nodes.side();
+    Side sender = nodes.side();
+    node.connect(renewing);
+    renewing.linkTo(node).close("test");
+    await(() -> node.node.established().isEmpty() && renewing.node.established().isEmpty());
+    renewing.renew();
+    renewing.connect(sender);
+    sender.connect(node);
+    awaitAddress(node, sender);
+    assertThat(node.heldSeq(renewing)).isLessThan(renewing.seq());
+    int before = node.node.context.getPeerList().size();
+
+    deliver(sender, node, List.of(self(renewing.fingerprint(), renewing.seq()).build()));
+
+    await(() -> node.heldSeq(renewing) == renewing.seq());
+    assertThat(node.node.context.getPeerList().size()).isEqualTo(before);
   }
 
   @Test

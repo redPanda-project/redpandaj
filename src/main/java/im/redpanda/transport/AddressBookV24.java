@@ -2,9 +2,11 @@ package im.redpanda.transport;
 
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.identity.Fingerprint;
+import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.crypt.SecureRandoms;
 import im.redpanda.identity.crypt.Utils;
 import im.redpanda.ops.Settings;
+import im.redpanda.ops.SourceRateLimiter;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -13,12 +15,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 /**
  * The rules for the dialable addresses of a node on protocol 24, which live in its {@link
@@ -29,7 +36,13 @@ import java.util.function.Predicate;
  *       stored in that form. Only IP literals are read, so nothing is looked up.
  *   <li>An address comes from the configuration, from a node that has connected ({@code inbound}),
  *       from a peer list ({@code named}) or from the peers file ({@code restored}). Only addresses
- *       this node has reached itself and those of inbound nodes are passed on.
+ *       that have answered once are passed on: reached by a handshake of this node, or claimed by
+ *       an inbound node and connected to by the {@link DialBackV24}.
+ *   <li>A node met on an inbound link that names port 0, or does not answer where it claims to
+ *       listen, can be passed on without an address ({@code nameless}). There are at most {@link
+ *       #NAMELESS_PER_SOURCE} of them per source of that link and {@link #NAMELESS_MAX} in all.
+ *       When there are too many, one gives way: in all, of the IPv4 address or IPv6 /48 that has
+ *       the most; there, as among those of one source, one without a link first, then the oldest.
  *   <li>A source is an IPv4 address or an IPv6 /64.
  *   <li>A merely named address is one that was read from a list and never reached. There are at
  *       most {@link #NAMED_PER_SENDER} of them per sender and {@link #NAMED_PER_SOURCE} per source.
@@ -44,7 +57,8 @@ import java.util.function.Predicate;
  *       #REACHED_KEPT_PER_SOURCE}.
  *   <li>An authenticated node at an address counts more than a claim: a claim of another node
  *       removes the fingerprint only once the authentication is no longer current.
- *   <li>Addresses are passed on in random order, those reached or with a link first.
+ *   <li>Addresses are passed on in random order, those reached or with a link first; to a node half
+ *       of them are those nearest to it.
  *   <li>An address that has turned out to be the node's own is not taken again for a day.
  * </ul>
  */
@@ -67,6 +81,10 @@ final class AddressBookV24 {
 
   private static final int OWN_REMEMBERED = 64;
 
+  static final int NAMELESS_PER_SOURCE = 4;
+
+  static final int NAMELESS_MAX = 256;
+
   /** An address to pass on, with the node found or claimed there, or null. */
   record Address(String ip, int port, Fingerprint node) {}
 
@@ -81,6 +99,9 @@ final class AddressBookV24 {
    * by this.
    */
   private final Map<String, Long> own = new LinkedHashMap<>();
+
+  /** The nodes without an address, with the source each was met on; guarded by this. */
+  private final Map<Fingerprint, InetAddress> nameless = new LinkedHashMap<>();
 
   /** The running number of the last claim; guarded by this. */
   private long claims;
@@ -203,35 +224,128 @@ final class AddressBookV24 {
   /**
    * A node has connected: the ip it came from and the port it says it listens on. One claimed
    * address that was never reached is kept per node.
+   *
+   * @return the entry of that address if it has yet to answer
    */
-  synchronized void inbound(Fingerprint node, String ip, int port) {
+  synchronized Optional<Peer> inbound(Fingerprint node, String ip, int port) {
     Optional<InetAddress> address = parse(ip);
     if (address.isEmpty() || !isDialable(address.get(), port, ip)) {
-      return;
+      return Optional.empty();
     }
     String normalized = address.get().getHostAddress();
     PeerList peerList = serverContext.getPeerList();
     Peer known = peerList.getByAddress(normalized, port);
     if (known != null) {
-      claimKnown(peerList, known, node, address.get());
-      return;
+      return claimKnown(peerList, known, node, address.get())
+          ? Optional.of(known).filter(peer -> !peer.answeredV24)
+          : Optional.empty();
     }
     for (Peer peer : peerList.snapshot()) {
       if (isClaim(peer) && node.equals(peer.claimedFingerprintV24)) {
-        drop(peerList, peer);
+        release(peerList, peer);
       }
     }
     if (!makeRoomAtSource(peerList, sourceOf(address.get()))) {
-      return;
+      return Optional.empty();
     }
     Peer peer = new Peer(normalized, port);
     peer.claimedFingerprintV24 = node;
     peer.claimOrderV24 = ++claims;
-    add(peerList, peer, 0, true);
+    return add(peerList, peer, 0, true);
   }
 
-  /** A node claims an address that is in the list already. */
-  private void claimKnown(PeerList peerList, Peer known, Fingerprint node, InetAddress address) {
+  /**
+   * The claimant of an address leaves it: one that has answered stays, without a claimant, the
+   * others are dropped.
+   */
+  private static void release(PeerList peerList, Peer peer) {
+    if (peer.answeredV24) {
+      peer.claimedFingerprintV24 = null;
+    } else {
+      drop(peerList, peer);
+    }
+  }
+
+  /** The address an inbound node claims has connected. */
+  synchronized void answered(Fingerprint node, String ip, int port) {
+    inbound(node, ip, port).ifPresent(peer -> peer.answeredV24 = true);
+    nameless.remove(node);
+  }
+
+  /**
+   * A node that says that it listens nowhere: the addresses it was reached at and those it merely
+   * claims are dropped. On the address of another node, and on one that has answered, its claim is
+   * taken back and the entry stays.
+   */
+  synchronized void listensNowhere(Fingerprint node, InetAddress source) {
+    PeerList peerList = serverContext.getPeerList();
+    for (Peer peer : peerList.snapshot()) {
+      if (peer instanceof ServicePeerV24) {
+        continue;
+      }
+      // whose address this is: of the node reached there, else of the one that claims it
+      Fingerprint holder =
+          peer.fingerprintV24 != null ? peer.fingerprintV24 : peer.savedFingerprintV24;
+      if (node.equals(holder)) {
+        drop(peerList, peer);
+      } else if (node.equals(peer.claimedFingerprintV24)) {
+        if (holder == null) {
+          release(peerList, peer);
+        } else {
+          peer.claimedFingerprintV24 = null;
+        }
+      }
+    }
+    unanswered(node, source);
+  }
+
+  /** A node met on a link from {@code source} has no address that answers. */
+  synchronized void unanswered(Fingerprint node, InetAddress source) {
+    InetAddress at = sourceOf(source);
+    // removed first, so that it becomes the youngest
+    nameless.remove(node);
+    List<Fingerprint> there =
+        nameless.entrySet().stream()
+            .filter(entry -> entry.getValue().equals(at))
+            .map(Map.Entry::getKey)
+            .toList();
+    nameless.put(node, at);
+    if (there.size() >= NAMELESS_PER_SOURCE) {
+      Stream.concat(there.stream(), Stream.of(node))
+          .min(Comparator.comparing(linked::test))
+          .ifPresent(nameless::remove);
+    }
+    if (nameless.size() > NAMELESS_MAX) {
+      Map<String, Integer> perAggregate = new HashMap<>();
+      nameless
+          .values()
+          .forEach(one -> perAggregate.merge(SourceRateLimiter.aggregateOf(one), 1, Integer::sum));
+      Comparator<Fingerprint> largestFirst =
+          Comparator.comparingInt(
+              one -> -perAggregate.get(SourceRateLimiter.aggregateOf(nameless.get(one))));
+      nameless.keySet().stream()
+          .min(largestFirst.thenComparing(linked::test))
+          .ifPresent(nameless::remove);
+    }
+  }
+
+  /** The nodes to pass on without an address: those of which no address is known here. */
+  synchronized List<Fingerprint> nameless() {
+    Set<Fingerprint> dialable = new HashSet<>();
+    for (Peer peer : serverContext.getPeerList().snapshot()) {
+      if (peer instanceof ServicePeerV24) {
+        continue;
+      }
+      dialable.add(peer.fingerprintV24);
+      if (peer.answeredV24) {
+        dialable.add(peer.claimedFingerprintV24);
+      }
+    }
+    return nameless.keySet().stream().filter(node -> !dialable.contains(node)).toList();
+  }
+
+  /** A node claims an address that is in the list already; false if that is not taken. */
+  private boolean claimKnown(PeerList peerList, Peer known, Fingerprint node, InetAddress address) {
     boolean claim = known.claimOrderV24 > 0 || known.namedByV24 != null;
     boolean forgets =
         known.nodeAtAddressV24(nanoClock.getAsLong()) == null && !node.equals(known.fingerprintV24);
@@ -240,16 +354,18 @@ final class AddressBookV24 {
         && !isClaim(known)
         && (known.fingerprintV24 == null || forgets)
         && !makeRoomAtSource(peerList, sourceOf(address))) {
-      return;
+      return false;
     }
     if (forgets) {
       known.fingerprintV24 = null;
     }
     known.claimedFingerprintV24 = node;
     known.namedByV24 = null;
+    known.hintedFingerprintV24 = null;
     if (claim) {
       known.claimOrderV24 = ++claims;
     }
+    return true;
   }
 
   /** Whether the source may have one more claim; its oldest one without a link gives way for it. */
@@ -275,6 +391,7 @@ final class AddressBookV24 {
   private boolean isDialable(InetAddress address, int port, String from) {
     return isPlausible(address, port, from)
         && !(port == serverContext.getPort()
+            && !serverContext.isHidden()
             && (address.isLoopbackAddress() || Utils.isOwnHostAddress(address.getHostAddress())))
         && !isOwn(address.getHostAddress(), port);
   }
@@ -402,11 +519,17 @@ final class AddressBookV24 {
    * random order, those this node has reached or has a link to first.
    */
   List<Address> shareable(String recipient, int limit) {
+    return shareable(recipient, limit, null);
+  }
+
+  /** As above, for the node {@code near}: half of the addresses are those nearest to it. */
+  List<Address> shareable(String recipient, int limit, Fingerprint near) {
     List<Address> known = new ArrayList<>();
     List<Address> claimed = new ArrayList<>();
     for (Peer peer : serverContext.getPeerList().snapshot()) {
       Fingerprint reached = peer.fingerprintV24;
-      Fingerprint node = reached != null ? reached : peer.claimedFingerprintV24;
+      Fingerprint claim = peer.answeredV24 ? peer.claimedFingerprintV24 : null;
+      Fingerprint node = reached != null ? reached : claim;
       if (node == null || peer instanceof ServicePeerV24) {
         continue;
       }
@@ -421,6 +544,44 @@ final class AddressBookV24 {
     SecureRandoms.shuffle(known);
     SecureRandoms.shuffle(claimed);
     known.addAll(claimed);
-    return known.subList(0, Math.min(limit, known.size()));
+    return choose(known, limit, near, Address::node);
+  }
+
+  /**
+   * At most {@code limit} of the candidates, in their order; for the node {@code near} half of them
+   * are first those nearest to it.
+   */
+  static <T> List<T> choose(
+      List<T> candidates, int limit, Fingerprint near, Function<T, Fingerprint> node) {
+    if (near == null) {
+      return candidates.subList(0, Math.min(limit, candidates.size()));
+    }
+    Set<T> chosen = new LinkedHashSet<>();
+    candidates.stream()
+        .filter(candidate -> !near.equals(node.apply(candidate)))
+        .sorted(Comparator.comparing(node, nearestTo(near)))
+        .limit(Math.min(limit, candidates.size()) / 2)
+        .forEach(chosen::add);
+    for (T candidate : candidates) {
+      if (chosen.size() >= limit) {
+        break;
+      }
+      chosen.add(candidate);
+    }
+    return List.copyOf(chosen);
+  }
+
+  /** By the XOR distance of the first 20 bytes of the fingerprints, the nearest first. */
+  static Comparator<Fingerprint> nearestTo(Fingerprint target) {
+    byte[] to = target.bytes();
+    return Comparator.comparing(
+        (Fingerprint node) -> {
+          byte[] distance = Arrays.copyOf(node.bytes(), KademliaId.ID_LENGTH_BYTES);
+          for (int i = 0; i < distance.length; i++) {
+            distance[i] ^= to[i];
+          }
+          return distance;
+        },
+        Arrays::compareUnsigned);
   }
 }
