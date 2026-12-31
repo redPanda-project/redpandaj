@@ -172,8 +172,7 @@ public class App {
   private static void startServer(ServerContext serverContext) {
     ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, true);
     serverContext.setConnectionHandler(connectionHandler);
-    int port = connectionHandler.bind();
-    serverContext.setPort(port);
+    connectionHandler.listen(Settings.PROTOCOL_24, Settings.HIDDEN);
     serverContext.setProtocol24(Settings.PROTOCOL_24);
     // before any thread starts, so that an unusable test root stops the node as a whole
     PolicyStartup.start(serverContext);

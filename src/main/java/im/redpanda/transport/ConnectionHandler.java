@@ -480,6 +480,24 @@ public class ConnectionHandler extends Thread {
     return port;
   }
 
+  /**
+   * Opens the listening socket and sets the port of the node. A hidden node, which there is with
+   * protocol 24 only, opens none; the port it would have started from still names its files.
+   */
+  public void listen(boolean protocol24, boolean hidden) {
+    if (hidden && !protocol24) {
+      logger.info("REDPANDA_HIDDEN has no effect without protocol 24");
+    }
+    serverContext.setHidden(protocol24 && hidden);
+    if (serverContext.isHidden()) {
+      String forcedPort = System.getenv("PORT");
+      serverContext.setPort(
+          forcedPort != null ? Integer.parseInt(forcedPort) : Settings.getStartPort());
+    } else {
+      serverContext.setPort(bind());
+    }
+  }
+
   int bindToNextAvailablePort(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("searching port to bind to...");
     boolean bound = false;

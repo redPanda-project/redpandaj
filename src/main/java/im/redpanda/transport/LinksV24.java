@@ -549,6 +549,11 @@ final class LinksV24 {
       }
     }
     try {
+      peerLists.tick(now);
+    } catch (Throwable e) {
+      logger.warn("protocol 24 timer failed for the dial backs", e);
+    }
+    try {
       updates.tick();
     } catch (Throwable e) {
       logger.warn("protocol 24 timer failed for the updates", e);
@@ -569,6 +574,7 @@ final class LinksV24 {
       timer.shutdownNow();
     }
     links.forEach(link -> link.close("node stops"));
+    peerLists.stop();
     // without the timer nothing moves an open search on
     if (bundleExchange != null) {
       bundleExchange.stop();
@@ -903,7 +909,8 @@ final class LinksV24 {
   }
 
   int listenPort() {
-    return Math.max(0, serverContext.getPort());
+    // 0 says that there is nothing to dial
+    return serverContext.isHidden() ? 0 : Math.max(0, serverContext.getPort());
   }
 
   long nanoTime() {
