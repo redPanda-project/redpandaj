@@ -15,7 +15,6 @@ import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.JobScheduler;
 import im.redpanda.ops.Log;
-import im.redpanda.ops.ServerRestartJob;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.UpTimeReporterJob;
 import im.redpanda.ops.driver.SaveJobs;
@@ -193,7 +192,6 @@ public final class TestNodeLauncher {
     }
     new NodeConnectionPointsSeenJob(serverContext).start();
     new UpTimeReporterJob(serverContext).start();
-    new ServerRestartJob(serverContext).start();
     new OutboundCleanupJob(serverContext).start();
     OwnIdentityStartup.start(serverContext);
     if (serverContext.isProtocol24()) {

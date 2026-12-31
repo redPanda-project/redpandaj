@@ -109,7 +109,7 @@ public class Server {
 
   /**
    * Persists the node's state (settings, peers, node graph, node cache) and closes the mailbox
-   * store and the {@code NodeStore}. Every production path calls it twice: {@code ServerRestartJob}
+   * store and the {@code NodeStore}. Every production path calls it twice: {@code ProcessRestart}
    * and the console call it and then {@code System.exit(0)}, which runs the JVM hook of {@code
    * App}.
    *

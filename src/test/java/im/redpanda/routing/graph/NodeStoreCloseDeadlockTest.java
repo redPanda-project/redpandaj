@@ -27,8 +27,8 @@ import org.mapdb.DB;
 import org.mapdb.HTreeMap;
 
 /**
- * T214: {@code NodeStore.close()} hung once in a surefire fork, and the same close runs hourly in
- * {@code ServerRestartJob}.
+ * T214: {@code NodeStore.close()} hung once in a surefire fork, and the same close runs in every
+ * {@code Server.shutdown()}.
  *
  * <p>The mechanism, in MapDB 3.1.0: {@code HTreeMap.close()} takes the write lock of every segment
  * ({@code Utils.lockWriteAll(locks)}) and, still holding them, calls {@code DB.close()}, which
