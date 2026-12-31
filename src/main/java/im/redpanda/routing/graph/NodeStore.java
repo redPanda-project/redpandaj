@@ -854,14 +854,14 @@ public class NodeStore {
    * tasks run {@code expireEvictSegment} under exactly those segment locks. A task the executor had
    * already started when the closer took the locks therefore waited for the closer, and the closer
    * waited for the task: {@code close()} never returned (seen in a surefire fork; the same close
-   * runs hourly in {@code ServerRestartJob}). Stopped here, the executor cancels its queued
+   * runs in every {@code Server.shutdown()}). Stopped here, the executor cancels its queued
    * periodic tasks and lets the running ones finish while nobody here holds a tier lock; the tiers'
    * own {@code DB.close()} then finds it terminated and does not wait at all.
    */
   public void close() {
     synchronized (lifecycleLock) {
       if (closed) {
-        // Server.shutdown() runs twice on a job-triggered restart (ServerRestartJob, then the JVM
+        // Server.shutdown() runs twice when the node ends itself (its caller, then the JVM
         // shutdown hook); the second close must not touch the tiers again.
         return;
       }

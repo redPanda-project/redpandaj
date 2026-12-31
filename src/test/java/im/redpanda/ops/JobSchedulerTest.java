@@ -109,7 +109,7 @@ class JobSchedulerTest {
   }
 
   /**
-   * TD224, the point of the whole change: {@code SaveJobs} (15 min) and {@code ServerRestartJob}
+   * TD224, the point of the whole change: {@code SaveJobs} (15 min) and the timed restart of then
    * (60 min) used to be inserted with {@code initialDelay == period} within the same millisecond,
    * and 60 is a multiple of 15 — so the hourly restart tick was <b>always</b> also a save tick, for
    * the whole life of the process. That is what made the {@code saveToDisk()}/{@code close()} race

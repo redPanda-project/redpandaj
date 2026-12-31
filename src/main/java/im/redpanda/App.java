@@ -14,7 +14,6 @@ import im.redpanda.mailbox.OutboundCleanupJob;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.Log;
-import im.redpanda.ops.ServerRestartJob;
 import im.redpanda.ops.Settings;
 import im.redpanda.ops.UpTimeReporterJob;
 import im.redpanda.ops.driver.ListenConsole;
@@ -199,9 +198,6 @@ public class App {
     // until Server.startUpRoutines has restored them, a shutdown must not write the peers file
     serverContext.getPeerList().setRestorePending(true);
     registerShutdownHook(serverContext);
-
-    // lets restart the server once in a while until we have stable releases...
-    new ServerRestartJob(serverContext).start();
 
     ByteBufferPool.init();
 

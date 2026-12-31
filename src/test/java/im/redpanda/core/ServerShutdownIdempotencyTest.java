@@ -19,14 +19,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * TD223: {@code Server.shutdown()} runs twice on a job-triggered restart. {@code
- * ServerRestartJob.work()} calls it and its following {@code System.exit(0)} runs the JVM shutdown
- * hook of {@code App}, which calls it again — a second {@code savePeers} plus {@code
- * localSettings.save} against an already closed {@code NodeStore}. {@code ListenConsole}'s {@code
- * e} command has the same pairing. It must be idempotent instead — but idempotent in the two ways
- * the adversarial review of this PR insisted on: a shutdown that <b>threw</b> must not count as
- * done, and a caller arriving while one is in flight must wait instead of letting the JVM halt
- * mid-save.
+ * TD223: {@code Server.shutdown()} runs twice when the node ends itself. {@code ProcessRestart}
+ * calls it and its following {@code System.exit(0)} runs the JVM shutdown hook of {@code App},
+ * which calls it again — a second {@code savePeers} plus {@code localSettings.save} against an
+ * already closed {@code NodeStore}. {@code ListenConsole}'s {@code e} command has the same pairing.
+ * It must be idempotent instead — but idempotent in the two ways the adversarial review of this PR
+ * insisted on: a shutdown that <b>threw</b> must not count as done, and a caller arriving while one
+ * is in flight must wait instead of letting the JVM halt mid-save.
  *
  * <p>These tests drive the real {@code Server.shutdown()}, which has two process-global effects
  * this class has to clean up after: it sets the static {@code shuttingDown} flag that every polling
@@ -123,7 +122,7 @@ class ServerShutdownIdempotencyTest {
     assertThat(settings.saves).hasValue(1);
     assertThat(Server.isShuttingDown()).isTrue();
 
-    // this is the JVM hook running after ServerRestartJob's System.exit(0)
+    // this is the JVM hook running after ProcessRestart's System.exit(0)
     Server.shutdown(serverContext);
     assertThat(settings.saves).hasValue(1);
   }
@@ -145,14 +144,14 @@ class ServerShutdownIdempotencyTest {
         .isInstanceOf(IllegalStateException.class);
     assertThat(settings.saves).hasValue(1);
 
-    // the JVM hook after ServerRestartJob's System.exit: it must retry, not skip
+    // the JVM hook after ProcessRestart's System.exit: it must retry, not skip
     Server.shutdown(serverContext);
     assertThat(settings.saves).hasValue(2);
   }
 
   /**
    * A second caller must wait for an in-flight shutdown rather than return at once: if the JVM hook
-   * returned while {@code ServerRestartJob}'s shutdown was still inside {@code savePeers} or {@code
+   * returned while {@code ProcessRestart}'s shutdown was still inside {@code savePeers} or {@code
    * NodeStore.close()}, the JVM would halt as soon as all hooks are done and kill that thread mid
    * write.
    */

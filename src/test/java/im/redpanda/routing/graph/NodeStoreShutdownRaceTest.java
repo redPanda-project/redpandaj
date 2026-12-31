@@ -17,9 +17,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * REDPANDAJ-2EZ (testnet node1, 2026-09-05 01:46 UTC): {@code ServerRestartJob} and {@code
- * SaveJobs} tick from the same start instant (hourly vs. every 15 minutes), so a job-triggered
- * restart always coincides with a save. {@code Server.shutdown()} closed the tiers while {@code
+ * REDPANDAJ-2EZ (testnet node1, 2026-09-05 01:46 UTC): the timed restart of then and {@code
+ * SaveJobs} ticked from the same start instant (hourly vs. every 15 minutes), so such a restart
+ * always coincided with a save. {@code Server.shutdown()} closed the tiers while {@code
  * saveToDisk()} was inside {@code clearWithExpire()}; MapDB threw {@code IllegalAccessError: Store
  * was closed} and the recovery path took that for a corrupt cache: Sentry event, cache file
  * deleted, store rebuilt — all a moment before {@code System.exit}. The node then came back with an

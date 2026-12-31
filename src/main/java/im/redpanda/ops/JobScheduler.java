@@ -66,7 +66,7 @@ public class JobScheduler extends ScheduledThreadPoolExecutor {
    *
    * <p>All permanent jobs used to be inserted with {@code initialDelay == period} within a few
    * milliseconds of each other, and their periods are multiples of one another (5 / 15 / 60 min).
-   * Every hourly {@code ServerRestartJob} tick was therefore also a {@code SaveJobs} and {@code
+   * Every tick of an hourly job was therefore also a {@code SaveJobs} and {@code
    * NodeStoreMaintainJob} tick — permanently, for the whole life of the process. That is what
    * turned the {@code saveToDisk()}/{@code close()} race of TD221 (REDPANDAJ-2EZ) from a rare
    * coincidence into a certainty: all three testnet restarts of the night of 2026-09-05 landed on a
