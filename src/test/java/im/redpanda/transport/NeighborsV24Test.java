@@ -418,6 +418,30 @@ class NeighborsV24Test {
   }
 
   @Test
+  void namesLeaveThreeQuartersOfAFullListToFoundNodes() {
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    PeerList list = context.getPeerList();
+    AddressBookV24 book = new AddressBookV24(context, nanos::get, node -> false, neighbors);
+    for (int n = 1; n <= Settings.MAX_PEERLIST_SIZE; n++) {
+      Peer peer = new Peer(ip(n * 7), 4000);
+      peer.authenticatedV24(node(256 + n), 0);
+      list.add(peer);
+    }
+    choose(own, list.snapshot(), linked(1000, 1024));
+
+    for (int sender = 0; sender < 20; sender++) {
+      for (int i = 0; i < 20; i++) {
+        String address = "203." + sender + "." + i + ".9";
+        book.named(node(5000 + sender), "203.0.113.1", address, 4000);
+      }
+    }
+
+    assertThat(list.snapshot())
+        .filteredOn(peer -> peer.fingerprintV24 != null)
+        .hasSizeGreaterThanOrEqualTo(Settings.MAX_PEERLIST_SIZE * 3 / 4);
+  }
+
+  @Test
   void everySecondRequestForPeersGoesToANearNeighbour() {
     ServerContext context = ServerContext.buildDefaultServerContext();
     context.setProtocol24(true);

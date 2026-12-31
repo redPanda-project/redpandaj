@@ -55,7 +55,8 @@ import java.util.stream.Stream;
  *       first ({@link NeighborsV24}); the oldest claimed one whose node has no link; for an inbound
  *       node also the oldest claimed one with a link; one reached of the source that has the most
  *       of them, if it has more than {@link #REACHED_KEPT_PER_SOURCE}; last the found one of the
- *       farthest node that has no link and is neither wanted nor proven.
+ *       farthest node that has no link and is neither wanted nor proven, for a merely named new one
+ *       only while less than a quarter of the list is merely named.
  *   <li>An authenticated node at an address counts more than a claim: a claim of another node
  *       removes the fingerprint only once the authentication is no longer current.
  *   <li>Addresses are passed on in random order, those reached or with a link first; to a node half
@@ -465,7 +466,11 @@ final class AddressBookV24 {
         || dropOldest(peerList, withoutLink)
         || (inbound && dropOldest(peerList, withLink))
         || dropCrowded(peerList)
-        || dropFarthestFound(peerList);
+        // names get the place of a found address only while they fill less than a quarter
+        || ((inbound
+                || named.values().stream().mapToInt(List::size).sum()
+                    < Settings.MAX_PEERLIST_SIZE / 4)
+            && dropFarthestFound(peerList));
   }
 
   /** An address and the node it is found or said to be of. */

@@ -44,7 +44,7 @@ final class NeighborsV24 {
   /** With fewer own links than this, the addresses where no node was found are all dialled. */
   static final int FEW_OWN_LINKS = 8;
 
-  /** With more links than that, one of those addresses is dialled in this time. */
+  /** The time between two dials of an address that is not one to reach. */
   private static final long FURTHER_NANOS = Duration.ofMinutes(1).toNanos();
 
   /**
