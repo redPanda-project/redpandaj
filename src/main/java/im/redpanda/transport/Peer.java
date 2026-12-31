@@ -147,6 +147,15 @@ public class Peer implements Comparable<Peer> {
   /** The node whose peer list this address was read from, or null. */
   volatile Fingerprint namedByV24;
 
+  /**
+   * The node a list has named at this merely named address: a hint for the order of dials, never a
+   * proof, not stored and not passed on.
+   */
+  volatile Fingerprint hintedFingerprintV24;
+
+  /** This address has answered once: a dial back has connected, or a handshake has reached it. */
+  volatile boolean answeredV24;
+
   /** Set when the address is removed from a full list: it is not dialled any more. */
   volatile boolean droppedV24;
 
@@ -408,6 +417,15 @@ public class Peer implements Comparable<Peer> {
     fingerprintV24Nanos = now;
     fingerprintV24 = node;
     savedFingerprintV24 = null;
+    hintedFingerprintV24 = null;
+    answeredV24 = true;
+  }
+
+  /** A list has named this node here; only a merely named address keeps that. */
+  void hintedV24(Fingerprint node) {
+    if (namedByV24 != null && fingerprintV24 == null && hintedFingerprintV24 == null) {
+      hintedFingerprintV24 = node;
+    }
   }
 
   /**

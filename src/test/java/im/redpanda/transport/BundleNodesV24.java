@@ -129,6 +129,16 @@ final class BundleNodesV24 implements AutoCloseable {
       other.linkTo(this);
     }
 
+    /** Waits until this node has dialled back the node {@code other}, which has connected. */
+    void dialBack(Side other) {
+      await(
+          () -> {
+            node.links.tick();
+            Peer peer = node.context.getPeerList().getByAddress("127.0.0.1", other.node.port);
+            return peer != null && peer.answeredV24;
+          });
+    }
+
     /** One round of the peer list job. */
     void requestPeerList() {
       new RequestPeerListJob(node.context).work();

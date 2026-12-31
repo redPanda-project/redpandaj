@@ -34,6 +34,9 @@ public class ServerContext {
   /** Whether this node runs protocol 24, see {@code Settings.PROTOCOL_24}; off unless set. */
   private boolean protocol24;
 
+  /** With {@link #protocol24}: no listening socket, see {@code Settings.HIDDEN}. */
+  private boolean hidden;
+
   /** This node's identity anchor and key bundle; only set with {@link #protocol24}. */
   private volatile OwnIdentity ownIdentity;
 

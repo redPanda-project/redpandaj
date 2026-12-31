@@ -139,6 +139,36 @@ public class Settings {
   }
 
   /**
+   * Whether this node is to be hidden: it opens no listening socket and names port 0, so that
+   * nobody has an address to dial. Only with {@link #PROTOCOL_24} on; without it the setting has no
+   * effect.
+   *
+   * <p>Set via the system property {@code redpanda.hidden} or the environment variable {@code
+   * REDPANDA_HIDDEN} ({@code 1} or {@code true}), with the same precedence as {@link #knownNodes}.
+   */
+  public static final boolean HIDDEN =
+      parseHidden(System.getProperty("redpanda.hidden", System.getenv("REDPANDA_HIDDEN")));
+
+  /** A blank value counts as "not configured"; an unknown one is reported and off. */
+  static boolean parseHidden(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return false;
+    }
+    String value = configured.trim();
+    if (value.equals("1") || value.equalsIgnoreCase("true")) {
+      return true;
+    }
+    if (!value.equals("0") && !value.equalsIgnoreCase("false")) {
+      System.err.println(
+          "ignoring invalid hidden setting '"
+              + configured
+              + "' (-Dredpanda.hidden / REDPANDA_HIDDEN, expected 1, 0, true or false),"
+              + " leaving it off");
+    }
+    return false;
+  }
+
+  /**
    * Path of a test root file for the crypto policy (T219), or null. Only looked at with {@link
    * #PROTOCOL_24} on and a build without an embedded root.
    *
