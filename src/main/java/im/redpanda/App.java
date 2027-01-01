@@ -139,8 +139,8 @@ public class App {
    * Sentry is enabled, waiting a bounded time for its delivery; the caller then must not start the
    * node. The failure branch throws nothing.
    *
-   * <p>Not through {@code Log.sentry}: its throttle only exists once {@code Log.init} has run at
-   * the end of {@code startServer}, long after this check (review 06, finding 1).
+   * <p>Not through {@code Log.sentry}, which does not wait for delivery: the caller exits right
+   * away.
    */
   static boolean cryptoRegistryUsable(Runnable check) {
     try {
