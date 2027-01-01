@@ -196,7 +196,8 @@ public final class GarlicRouter {
       log.debug("dropping flaschenpost v2 packet of a suite the policy does not accept");
       return;
     }
-    if (GMStoreManager.putV2(onion.getPacketId())) {
+    SeenPackets seen = serverContext.getSeenPackets();
+    if (seen.putPacket(onion.getPacketId())) {
       log.debug("dropping duplicate flaschenpost v2 packet {}", onion.getPacketId());
       return;
     }
@@ -211,7 +212,7 @@ public final class GarlicRouter {
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
       return;
     }
-    if (GMStoreManager.putV2Layer(onion.layerReplayKey())) {
+    if (seen.putLayer(onion.layerReplayKey())) {
       log.debug(
           "dropping already processed flaschenpost v2 layer (packet {})", onion.getPacketId());
       return;
