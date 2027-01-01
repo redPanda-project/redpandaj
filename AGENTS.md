@@ -9,8 +9,8 @@
 
 Only the project owner changes these rules.
 
-1. No node may ever know a mailbox of the sender **and** one of the recipient, not through a return path, a tag or a
-   field that travels along either.
+1. No node may ever know a mailbox of the sender **and** one of the recipient, not even through a return path, a
+   tag or a field that travels along.
 2. No node sees content or names.
 3. No node tells others which phones are connected to it, or the address of a hidden node.
 
@@ -20,40 +20,49 @@ Contacts are trusted. Nodes, their operators and the lines between them are not.
 
 | | May learn | Never |
 |---|---|---|
-| Entry node (the phone connects to it) | the phone's address, when it sends | the recipient's mailbox |
+| Entry node (the phone connects to it) | the phone's address, when it is connected, when and how much it sends and receives | the recipient's mailbox |
 | Relay | the node before, the node after | where the path begins or ends, a mailbox |
-| Last relay, node passing a deposit on | the recipient's mailbox | anything about the sender |
-| Node with the own mailbox | the phone's address, the mailboxes it keeps, when they are fetched | whose messages they are |
-| Node with the contact's mailbox | that mailbox, when something arrives | a mailbox or an address of the sender |
-| Directory (DHT) node | a key that changes daily | who stores or searches, a mailbox |
+| Last relay, node passing a deposit on | the node before, the recipient's mailbox | anything else about the sender's side |
+| Node with the own mailbox | the phone's address, the mailboxes it keeps, when they are fetched, when and how much arrives | whose messages they are |
+| Node with the contact's mailbox | that mailbox, the node before, when and how much arrives | a mailbox or an address of the sender |
+| Directory (DHT) node | a key that changes daily, the node before, when it is asked | who stores or searches, a mailbox |
 | Observer of a line | that the two ends talk, when and how much | the kind of a message, a mailbox |
-| Two nodes together | what each of them knows | a shared value which joins the two sides |
+| Two nodes together | what each of them knows, and what the times suggest | a shared value which joins the two sides |
 
 **Before changing what is sent, passed on, stored or logged:**
 
-- Fill in this table for before and after, prior to writing code. It goes into the PR as a section `Who learns what`.
+- Fill in this table for before and after, prior to writing code. It goes into the PR as a section `Who learns what`;
+  a PR without it is not merged. If it would show a gap which is not published yet, open no PR and tell the owner
+  privately.
 - A fresh reviewer looks at this question only and tries to break the three rules. The normal review does not
   replace that.
 
-**Stop and ask the owner, before building or merging,** if a rule is broken, even slightly or "as it is today"
-already; if anybody learns more than before; or if a departure from a specification costs protection. Put it first,
-in plain words with an example, and bring at least one solution without the drawback. "By design", "accepted" and
-"low" are reasons to ask, not results. Never leave it only in a list of limits.
+**Stop and ask the owner privately, before building or merging,** if a rule is broken, even slightly or "as it is
+today" already; if anybody learns more than before; or if a departure from a specification costs protection, even if
+there seems to be no other way. Put it first, in plain words with an example, and bring at least one solution without
+the drawback. "By design", "accepted", "acceptable" and "low" are reasons to ask, not results. Never leave it only in
+a list of limits. This also holds when the owner asked for the change: say so and offer a better way.
 
 **Known exceptions, to be removed.** They are no precedent:
 
 - The return path of a receipt shows the sender's mailbox to the last relay, to nodes passing the deposit on and to
   the node with the recipient's mailbox (rule 1).
-- A directory search shows the node that answers it the key of the chat and the mailbox of the searcher (rule 1, if
-  both sides ask the same node).
-- All members of a group get the same ciphertext, so a node with two of their mailboxes can connect them (rule 1).
+- Nothing keeps the mailboxes of both sides from lying on the same node (rule 1).
+- The entry node can also be the last relay. It then sees the phone's address and the recipient's mailbox, and with a
+  receipt the sender's mailbox too (rule 1).
+- A directory search shows the node that answers it the directory key of the chat and the mailbox of the searcher. If
+  both sides ask the same node, it can connect them (rule 1). The answer lies readable in the searcher's mailbox, so
+  the mailbox nodes of both sides can compare the key in it.
+- All members of a group get the same ciphertext, so a node with two of their mailboxes can tell that they belong to
+  the same group.
 - With too few relays known, a message takes fewer stops, down to the entry node alone (rule 1).
 - The visible length of a packet shrinks with each layer and shows roughly how far it still has to go.
 - Protocol 23: the handshake does not prove the identity of the node, and the directory key of a chat stays the same.
 
 The list names what is published, mostly in the
-[threat model](https://github.com/redPanda-project/docs/blob/main/docs/threat_model.adoc), and is not complete. Report
-another gap to the owner privately, not in an issue, commit, comment, test name or PR.
+[threat model](https://github.com/redPanda-project/docs/blob/main/docs/threat_model.adoc), and is not complete. Speak
+up about old weaknesses too, documented or not. Report a gap which is not published to the owner privately, not in an
+issue, commit, comment, test name or PR.
 
 ## Commands
 
