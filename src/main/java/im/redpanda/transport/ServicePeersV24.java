@@ -23,9 +23,8 @@ import org.apache.logging.log4j.Logger;
  * while it is not connected. A frame sent then, or between the closing of the carrying link and its
  * detachment, is dropped, also if another link to the node is alive.
  *
- * <p><b>Lock order.</b> {@code Peer.writeBufferLock} before the lock of this object before the
- * locks of {@link PeerList} and {@link NodeLinksV24}. Under the lock of this object nothing else is
- * taken, in particular no {@code writeBufferLock}.
+ * <p><b>Lock order.</b> See {@link PeerList}. Under the lock of this object no {@code
+ * writeBufferLock} is taken and no link is sent on or closed.
  */
 final class ServicePeersV24 {
 

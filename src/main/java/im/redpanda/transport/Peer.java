@@ -970,9 +970,8 @@ public class Peer implements Comparable<Peer> {
    * public entry point, {@link #enqueueTimestamp(byte, long)} (T116: the updater moved to its own
    * package and must not get the escape hatch with it).
    *
-   * <p>{@code writer} must not block and must not acquire another lock: the documented lock order
-   * (see {@link PeerList}) puts {@code writeBufferLock} outermost, so anything taken inside it can
-   * only be a lock that is never held while waiting for this one.
+   * <p>{@code writer} must not block and must not acquire another lock; for the order of the locks
+   * see {@link PeerList}.
    *
    * <p>All or nothing: without room for all {@code length} bytes, {@code writer} does not run. A
    * frame that breaks off after its first bytes desyncs the connection just the same: the other
