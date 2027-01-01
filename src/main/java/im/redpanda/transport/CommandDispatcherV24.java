@@ -22,6 +22,7 @@ import im.redpanda.proto.KademliaStore;
 import im.redpanda.routing.FlaschenpostCommandHandler;
 import im.redpanda.transport.v24.CommandV24;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -135,6 +136,11 @@ final class CommandDispatcherV24 {
    */
   void register(CommandV24 command, Message body, Handler handler) {
     rows.put(command, new Row(body, handler));
+  }
+
+  /** The commands that have a handler. */
+  Set<CommandV24> handled() {
+    return Set.copyOf(rows.keySet());
   }
 
   private static boolean hasNoBody(byte type) {

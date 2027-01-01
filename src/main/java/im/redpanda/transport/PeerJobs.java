@@ -179,10 +179,10 @@ public class PeerJobs extends Thread {
    * that owns those buffers. TD029 (REDPANDAJ-2EJ) was exactly this code running without that lock,
    * so keeping the discipline next to the fields rather than at this call site is the point.
    *
-   * <p>Lock order (documented on {@link PeerList}): {@code writeBufferLock} is the outermost of the
-   * three, and {@link #runOnce()} released the peer list read lock right after taking its snapshot,
-   * so nothing can be inverted here — the same loop already calls {@link Peer#disconnect(String)},
-   * which takes exactly this lock.
+   * <p>{@code writeBufferLock} comes before the peer list lock (see {@link PeerList}), and {@link
+   * #runOnce()} released the latter right after taking its snapshot, so nothing can be inverted
+   * here — the same loop already calls {@link Peer#disconnect(String)}, which takes exactly this
+   * lock.
    */
   private static void releaseWriteBuffers(Peer peer) {
     peer.releaseWriteBuffersIfIdle();

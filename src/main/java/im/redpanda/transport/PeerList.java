@@ -24,19 +24,49 @@ import org.jetbrains.annotations.Nullable;
  * <p><b>Warning</b>: Do not change any of the required data ({@link KademliaId}, Ip, Port) of a
  * {@link Peer} if it is present in the Peerlist without updating the corresponding List/HashMap.
  *
- * <h2>Lock order (T87)</h2>
+ * <h2>Lock order</h2>
  *
- * <p>Three locks are routinely nested on the connection paths. They must always be acquired in this
- * order, outermost first, and never in the reverse one:
+ * <p>The locks of the connection paths that are taken while another one is held, outermost first: a
+ * thread that holds one of them takes only locks further down. Other locks of the mailbox, the DHT
+ * and the jobs are not listed; no lock of a store may be held while an answer is sent.
  *
  * <ol>
- *   <li>{@link Peer#writeBufferLock} — a single peer's write buffer
+ *   <li>{@code AnswerOrder.Lane.lock} (mailbox) — the order of the answers of one connection, held
+ *       while they are queued
+ *   <li>{@code ServicePeerV24.bulkLock} — the backlog check of a bulk frame and its send
+ *   <li>the monitor of {@code DialBackV24} — the open dial backs
+ *   <li>the monitor of {@code AddressBookV24} — the rules for the addresses of protocol 24
+ *   <li>{@link Peer#writeBufferLock} — the connection of one peer: buffers, channel, link; never
+ *       those of two peers at once
  *   <li>{@code NodeStore.readWriteLock} — the node graph
- *   <li>{@code PeerList.readWriteLock} — this lock
+ *   <li>{@code NodeStore.lifecycleLock} — closing, saving and replacing the store
+ *   <li>the monitor of {@code ServicePeersV24} — the peers of the linked nodes
+ *   <li>the monitor of {@code NeighborsV24} — the choice of neighbours and their records
+ *   <li>innermost, nothing of this list is taken under them: {@code PeerList.readWriteLock} (this
+ *       one), the monitors of {@code NodeLinksV24} (links per node), {@code UpdateExchangeV24}
+ *       (offers and the download), {@code Node} and {@code SourceConcurrencyCap}, {@code
+ *       LinkV24.writeLock} (write queue), {@code LinkV24.tasks} and {@code
+ *       ConnectionHandler.selectorLock}
  * </ol>
  *
- * <p>Violating it wedged a public seed node on 2026-07-29: {@code
- * ConnectionHandler.setupConnection()} holds a peer's {@code writeBufferLock} and then calls {@link
+ * <p>Closing a protocol-24 link takes locks from {@code writeBufferLock} down, and sending on a
+ * link closes it on the calling thread if its queue is full. So send or close only while holding no
+ * lock of this list but the first two, or, in {@link Peer#disconnect(String)}, the lock of the peer
+ * whose link it is. In particular the teardown of a link must never reach the address book or the
+ * dial backs.
+ *
+ * <p>Chains apart from these: {@code BundleExchangeV24} before {@code SourceRateLimiter}; the state
+ * of a link in {@code PolicyExchangeV24} before its renewals; {@code BundleCacheKeeper} before
+ * {@code BundleVerifier}; the monitor of {@code ConnectionHandler} (while it builds {@code
+ * LinksV24}) before {@code NodePolicy}, then {@code PolicyService}, then {@code EquivocationWatch}
+ * or {@code PacedPolicyStore} and {@code PolicyFile}; {@code
+ * ConnectionHandler.peerInHandshakesLock} before the cap on half-open handshakes, whose locks are
+ * also taken under {@code writeBufferLock}; the monitor of {@code ConnectionHandler} before that of
+ * {@code ServerContext}. Never nested: {@code Saver.SAVE_LOCK}, the monitors of {@code UploadsV24}
+ * and {@code LinksV24}, and {@code UpdateExchangeV24.Download.io}.
+ *
+ * <p>Violating the order wedged a public seed node on 2026-07-29: {@code
+ * ConnectionHandler.setupConnection()} held a peer's {@code writeBufferLock} and then called {@link
  * #add(Peer)} (the peer list <i>write</i> lock) on the NIO selector thread, while {@code
  * InboundCommandProcessor.handleRequestPeerList()} held the peer list <i>read</i> lock and then
  * took the same peer's {@code writeBufferLock} on a reader thread. Once the selector's write
@@ -44,12 +74,10 @@ import org.jetbrains.annotations.Nullable;
  * blocks new readers), so the whole node froze instead of merely slowing down — including {@code
  * accept()}, which is why the listen backlog filled up and no client could connect any more.
  *
- * <p>Only the last of the three is guarded by this class; the other two are documented at their own
- * acquisition sites. The rule for the peer list specifically: <b>never call anything that can block
- * while holding one of these locks.</b> Snapshot the list under the lock, release it, then do the
- * work — see {@code NodeStore.addServerEdges()}, {@code PeerJobs.runOnce()}, {@code
- * Saver.savePeers()}, {@code OhForwarder.selectNextPeer()}, {@code OutboundHandler.run()} for the
- * established pattern.
+ * <p>The rule for the peer list specifically: <b>never call anything that can block while holding
+ * this lock.</b> Snapshot the list under the lock, release it, then do the work — see {@code
+ * NodeStore.addServerEdges()}, {@code PeerJobs.runOnce()}, {@code Saver.savePeers()}, {@code
+ * OhForwarder.selectNextPeer()}, {@code OutboundHandler.run()} for the established pattern.
  */
 public class PeerList {
 
@@ -589,11 +617,11 @@ public class PeerList {
    *
    * <p>Copy, not a locked iteration: iterating under the lock is what wedged a public seed node on
    * 2026-07-29 (T87). The loops around these snapshots connect sockets, disconnect peers and sleep
-   * per peer, and all of that takes a peer's {@code writeBufferLock} — the outermost lock in the
-   * documented order, which the selector thread holds while it waits for this list's write lock.
-   * The copy keeps the iteration {@code ConcurrentModificationException}-safe exactly as the held
-   * lock did; nothing outside this class ever needed the lock for anything else, since it guards
-   * the list structure and never the {@link Peer} objects in it.
+   * per peer, and all of that takes a peer's {@code writeBufferLock} — a lock that comes before
+   * this one in the order above, and which the selector thread holds while it waits for this list's
+   * write lock. The copy keeps the iteration {@code ConcurrentModificationException}-safe exactly
+   * as the held lock did; nothing outside this class ever needed the lock for anything else, since
+   * it guards the list structure and never the {@link Peer} objects in it.
    *
    * <p>Iteration order is the list's own order, i.e. whatever {@link #sortByPriority()} last
    * produced — unchanged by this method.
