@@ -32,7 +32,7 @@
 1. Add it in `src/main/proto/` with a number never used in that message; `mvn compile` or `tool/t` generates
    the code (`protoc` rejects a number which is in use
    or `reserved`, nothing notices a reused one which was only removed).
-2. A new *message* also changes `wire-registry.md`: regenerate it, see `AGENTS.md`
+2. A new top-level message or enum also changes `wire-registry.md`: regenerate it, see `AGENTS.md`
    (`WireRegistryTest`). A new field does not.
 3. In `crypto.proto` the fields of the key, signature and policy messages are pinned: extend
    `theSchemaIsPinned` (`CryptoProtoCodecTest`).

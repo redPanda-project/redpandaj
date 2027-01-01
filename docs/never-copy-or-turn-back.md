@@ -1,16 +1,16 @@
 # What must never be copied or turned back
 
 A node keeps keys and counters that only move forward. A second copy that runs, or an older file put back,
-is not the same node as before. This is about the operator's own `data/` directory; the names carry the port.
+is not the same node as before. This is about the operator's own `data/` directory; the names in the table carry the port.
 
 | File | Holds | After an older copy is put back |
 |---|---|---|
-| `localSettings<port>.json` | node identity of protocol 23, update signatures | The node serves older update signatures again. |
+| `localSettings<port>.json` | node identity of protocol 23, update signatures | The signatures of newer updates are gone; the node cannot pass those updates on until it has them again. |
 | `identityAnchor<port>.json` (protocol 24) | identity keys, hop keys, bundle sequence number | Hop keys made since are gone. The next bundle is numbered by the clock, so it is still newer unless the clock is behind. |
 | `cryptoPolicy<port>.json` (protocol 24) | newest signed crypto policy | A newer policy which the node had is forgotten until it learns it again. |
-| `outbound_v2_<port>.mapdb` | mailboxes, waiting messages, sequence numbers | Numbers are given out again. A phone which has seen higher ones does not get the messages stored under them. |
+| `outbound_v2_<port>.mapdb` | mailboxes, waiting messages, sequence numbers | Numbers can be given out again. A phone which has seen higher ones does not get the messages stored under them. |
 
-The other files there (peers, node graph, key bundle cache) are caches.
+The other files there (peers, node graph, key bundles) can be lost; the node fills them again.
 
 **Two nodes with a copy of the same identity** are one node to the network, with two different sets of
 mailboxes which drift apart. Never start a copy while the original runs.

@@ -59,7 +59,7 @@ class RepositoryGuardsTest {
     }
     assertThat(problems)
         .as(
-            "Put new code into a class of its own, or raise the number in %s and say why",
+            "Put new code into a class of its own, or raise the number in %s and change the reason",
             LARGE_FILES)
         .isEmpty();
   }
