@@ -461,7 +461,7 @@ public class NodeStore {
       // A failed flush can leave index and entries apart until the store is replaced. The entry is
       // dropped and the store left to that replacement.
       logger.warn("could not write node {} to the node cache, dropping it", kademliaId, e);
-      reportToSentry(e);
+      Log.sentry(e);
     }
   }
 
@@ -508,7 +508,7 @@ public class NodeStore {
     } catch (OutOfMemoryError e) {
       // the heap may be short for a reason of its own: the node is unknown, the cache stays
       logger.warn("out of memory while reading node {} from the node cache", kademliaId, e);
-      reportToSentry(e);
+      Log.sentry(e);
       return null;
     } catch (Exception e) {
       if (live.closed) {
@@ -523,7 +523,7 @@ public class NodeStore {
       }
       logger.warn(
           "could not read node {} from the node cache, dropping the on-disk tier", kademliaId, e);
-      reportToSentry(e);
+      Log.sentry(e);
       if (live.onDisk != null) {
         try {
           live.onDisk.clear();
@@ -677,7 +677,7 @@ public class NodeStore {
             copy.written.size(),
             copy.failed.size(),
             failure);
-        reportToSentry(failure);
+        Log.sentry(failure);
       }
     } catch (OutOfTime e) {
       logger.warn(
@@ -797,7 +797,7 @@ public class NodeStore {
       flush();
     } catch (Throwable e) {
       logger.warn("NodeStore may be broken, closing and reopening the store", e);
-      reportToSentry(e);
+      Log.sentry(e);
       replaceBrokenStore();
     }
   }
@@ -827,18 +827,9 @@ public class NodeStore {
         // a node without a store at all does not.
         logger.error(
             "could not rebuild the on-disk node cache, continuing without one", rebuildFailure);
-        reportToSentry(rebuildFailure);
+        Log.sentry(rebuildFailure);
         serverContext.setNodeStore(buildWithMemoryCacheOnly(serverContext, this));
       }
-    }
-  }
-
-  /** {@code Log.sentry} throws before {@code Log.init} has run, and stores are read before that. */
-  private static void reportToSentry(Throwable failure) {
-    try {
-      Log.sentry(failure);
-    } catch (RuntimeException e) {
-      logger.warn("could not report to Sentry: {}", e.toString());
     }
   }
 

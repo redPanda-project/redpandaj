@@ -272,10 +272,9 @@ class AppCryptoStartCheckTest {
   }
 
   /**
-   * Review 06, finding 1: with Sentry enabled the check runs long before {@code Log.init}, so the
-   * failure branch must not go through {@code Log.sentry} (whose throttle is still unset there). In
-   * a fresh copy of the node's classes, {@code Log} has never been initialised; Sentry itself is
-   * not initialised here, so reporting is a no-op. The branch completes and logs the line once.
+   * With Sentry enabled the check runs long before {@code Log.init}. In a fresh copy of the node's
+   * classes, {@code Log} has never been initialised; Sentry itself is not initialised here, so
+   * reporting is a no-op. The branch completes and logs the line once.
    */
   @Test
   void withSentryEnabledBeforeLogInitTheFailureBranchCompletes() throws Throwable {
