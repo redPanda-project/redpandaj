@@ -56,7 +56,8 @@ a list of limits. This also holds when the owner asked for the change: say so an
 - All members of a group get the same ciphertext, so a node with two of their mailboxes can tell that they belong to
   the same group.
 - With too few relays known, a message takes fewer stops, down to the entry node alone (rule 1).
-- The visible length of a packet shrinks with each layer and shows roughly how far it still has to go.
+- Packets have a fixed size, but the length field of the encrypted layer is readable. It shrinks with each layer and
+  shows roughly how far the packet still has to go.
 - Protocol 23: the handshake does not prove the identity of the node, and the directory key of a chat stays the same.
 
 The list names what is published, mostly in the
