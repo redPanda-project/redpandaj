@@ -76,7 +76,6 @@ final class RepeatedFailureReport {
 
   private static void reportToLogAndSentry(String what, Throwable failure) {
     logger.warn("{} failed, going on", what, failure);
-    // with Sentry allowed, Log.sentry throws until Log.init has run; failed() catches that
     Log.sentry(failure);
   }
 }
