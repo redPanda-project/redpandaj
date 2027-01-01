@@ -1,72 +1,80 @@
 # AGENTS.md
 
-> **Purpose**: Guidelines for AI agents working on `redpandaj` — a Java 21+ full node for the Redpanda decentralized messaging network.
+`redpandaj` is the Java 21 node of the RedPanda messenger.
 
-## Quick Reference
+- [docs/recipes.md](docs/recipes.md): new setting, new file of the node, new `.proto` field.
+- [docs/never-copy-or-turn-back.md](docs/never-copy-or-turn-back.md): read before touching state on disk.
 
-| What           | Command                          |
-|----------------|----------------------------------|
-| Format         | `mvn spotless:apply`             |
-| Build          | `mvn clean package`              |
-| Unit Tests     | `mvn test`                       |
-| Fast tests     | `tool/t SomeTest`, `tool/t --changed` |
-| E2E Tests      | `mvn -Pe2e verify`               |
-| Run            | `java -jar target/redpanda.jar`  |
+## Commands
 
-- **Fast test loop** (T252): `tool/t SomeTest [Other#method]` compiles what changed since the last run and runs only these
-  tests without Maven (seconds; x86_64 and arm64); `tool/t --changed [ref]` picks the test classes of your changes plus the
-  architecture tests; run `tool/t --compile` (from scratch) before a push. Full log: `.t/test.log`; timeout: `T_TIMEOUT` seconds.
-  No formatting check, coverage or `*IT` tests: Maven and CI stay authoritative.
-- **Protobuf**: Run `mvn compile` to generate sources into `target/generated-sources/protobuf`. Never edit generated files.
-- **Lombok**: `@Getter`, `@Setter`, `@Slf4j` are used extensively — be aware of generated methods.
+- `tool/t SomeTest [Other#method]`, `tool/t --changed`: fast tests without Maven, log in `.t/test.log`. Run
+  `tool/t --compile` before a push. No format check, coverage or `*IT` tests.
+- `mvn spotless:apply`, `mvn test`, `mvn -Pe2e verify`, `mvn clean package`. CI decides.
+- Protobuf sources are generated into `target/`; never edit them.
 
-## Workflow Orchestration
+## Packages (`src/main/java/im/redpanda/`)
 
-### 1. Plan Mode Default
-- Enter plan mode for ANY non-trivial task (3+ steps or architectural decisions).
-- If something goes sideways, STOP and re-plan immediately — don't keep pushing.
-- Use plan mode for verification steps, not just building.
-- Write detailed specs upfront to reduce ambiguity.
+- `App`: composition root. `core`: `ServerContext`, `Server`, protocol 23 `Command`, state files.
+- `transport`: connections of both protocols, `Peer`, `PeerList`. `transport.v24`: pure protocol 24 codecs.
+- `routing`: garlic relay and return paths. `.graph`: node graph. `.way`: neighbour choice and forwarding.
+- `mailbox`: mailboxes. `dht`: Kademlia records. `identity`: node and Kademlia ids.
+- `crypto`: ports; `.suite`, `.provider.bc` (the only users of Bouncy Castle and `javax.crypto`), `.proto`,
+  `.identity`, `.policy`.
+- `ops`: settings, jobs, logging. `updater`: signed updates. `crypt.legacy`: frozen, unused.
 
-### 2. Subagent Strategy
-- Use subagents liberally to keep main context window clean.
-- Offload research, exploration, and parallel analysis to subagents.
-- For complex problems, throw more compute at it via subagents.
-- One task per subagent for focused execution.
+What may depend on what: `.github/instructions/enterprise-java-quality.instructions.md` and
+`src/test/java/im/redpanda/architecture/BoundedContextArchitectureTest.java`, which enforces it. A red list there means:
+hand the thing down from the caller first, extend the list only on purpose. The lists are exact, so removing a
+use can turn them red too.
 
-### 3. Self-Improvement Loop
-- After ANY correction from the user: update `tasks/lessons.md` with the pattern.
-- Write rules for yourself that prevent the same mistake.
-- Ruthlessly iterate on these lessons until mistake rate drops.
-- Review lessons at session start for relevant project.
+## Protocol 23 and 24
 
-### 4. Verification Before Done
-- Never mark a task complete without proving it works.
-- Diff behavior between main and your changes when relevant.
-- Ask yourself: "Would a staff engineer approve this?"
-- Run tests, check logs, demonstrate correctness.
+- The switch is `Settings.PROTOCOL_24`, off by default; code reads `ServerContext.isProtocol24()`. A node speaks
+  one of the two, never both. Do not turn it on in operation.
+- 23: `Command` bytes, `InboundCommandProcessor`, `*V23`. 24: `transport.v24`, `CommandV24` with handlers in
+  `CommandDispatcherV24`, `*V24`, `crypto.identity`, `crypto.policy`.
+- Shared: `Peer`, `PeerList`, `ConnectionHandler`, the mailbox store and `OutboundService`, the DHT store,
+  the updater. Despite its name, `Protocol23Suites` also serves code that runs with 24.
+- `CommandHandlersV24Test` goes red for a command of 24 which a node receives and nothing handles.
 
-### 5. Demand Elegance (Balanced)
-- For non-trivial changes: pause and ask "is there a more elegant way?"
-- If a fix feels hacky: "Knowing everything I know now, implement the elegant solution."
-- Skip this for simple, obvious fixes — don't over-engineer.
-- Challenge your own work before presenting it.
+## Words
 
-### 6. Autonomous Bug Fixing
-- When given a bug report: just fix it. Don't ask for hand-holding.
-- Point at logs, errors, failing tests — then resolve them.
-- Zero context switching required from the user.
-- Go fix failing CI tests without being told how.
+- Mailbox: also `Outbound`, `Oh` (`OhId`, 20 bytes), `Handle` (`HandleRecord`, the lease on it). To
+  *deposit* is to put a message in.
+- Light client: the app, as opposed to a node.
+- Flaschenpost ("message in a bottle"): a relayed packet; `FlaschenpostV2` is the fixed-size onion packet of
+  23, `OnionPacketV24` that of 24. Garlic: layered encryption, one layer removed per node.
+- Reverse garlic, `ReturnPath`: a way back prepared by the other side. R-ACK (`RoutingAck`): report on a
+  deposit, sent over it.
+- Link: a protocol 24 connection (`LinkV24`).
 
-## Task Management
-1. **Plan First**: Write plan to `tasks/todo.md` with checkable items.
-2. **Verify Plan**: Check in before starting implementation.
-3. **Track Progress**: Mark items complete as you go.
-4. **Explain Changes**: High-level summary at each step.
-5. **Document Results**: Add review section to `tasks/todo.md`.
-6. **Capture Lessons**: Update `tasks/lessons.md` after corrections.
+## Rules
 
-## Core Principles
-- **Simplicity First**: Make every change as simple as possible. Impact minimal code.
-- **No Laziness**: Find root causes. No temporary fixes. Senior developer standards.
-- **Minimal Impact**: Changes should only touch what's necessary. Avoid introducing bugs.
+- A new test must have been seen red without the change it checks. No mutation testing by hand.
+- Tests wait for a condition, not for a time.
+- Parts under 500 lines of product code.
+- After each feature one small clean-up; the PR says how many lines were added and removed.
+- No task numbers in comments.
+- Comments citing `SPEC-crypto-agility` mean a document which is not published; the code, the crypto
+  registry and the tests are what counts.
+- `src/test/java/im/redpanda/architecture/RepositoryGuardsTest.java` limits large files and checks that paths
+  named in the guides exist (write them in full, in backticks).
+
+## Frozen and generated
+
+- Golden tests and `src/test/resources/golden/`: frozen, see `src/test/java/im/redpanda/golden/README.md`.
+- Vectors in `src/test/resources/crypto-vectors/` are shared with the app: never regenerate one to turn a
+  test green.
+- `src/main/resources/wire-registry.md`: generated,
+  `mvn -q compile && java -cp target/classes im.redpanda.core.WireRegistry`.
+- `src/main/resources/crypto-registry.json` and `crypto-registry.md`: generated,
+  `mvn -q -DskipTests package && java -cp target/redpanda.jar im.redpanda.crypto.suite.CryptoRegistry`.
+  `crypto-registry-published.txt` beside them is append-only, by hand.
+- The app keeps copies of the `.proto` files, `wire-registry.md`,
+  `crypto-registry.json` and the vectors: a change here needs one there.
+
+## Lock order
+
+Written down in the class comment of `PeerList`. Read it before taking a lock while holding another, and
+add a new nesting there. `PeerListLockOrderTest` and `LinkTeardownLockOrderTest` cover two known cases;
+nothing notices a new one.

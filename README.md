@@ -53,8 +53,8 @@ flowchart LR
 ```
 
 - **Pass on.** Messages arrive wrapped in layers of encryption, like an onion ("garlic messages"). A node removes one
-  layer and learns only the next stop, neither the content nor the whole path. All these onion packets have the same
-  size.
+  layer and learns where to pass it on, not the content and not the whole path. All these onion packets have the
+  same size.
 - **Keep.** A phone that is offline has a mailbox on a node. Encrypted messages wait there until it picks them up.
 - **Find.** Nodes and mailboxes find each other through a distributed directory (Kademlia), without a central list.
 - **Confirm.** The network reports when a message is in the mailbox, the recipient's app when it has arrived. Replies
