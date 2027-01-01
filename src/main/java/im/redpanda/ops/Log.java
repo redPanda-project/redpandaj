@@ -31,13 +31,17 @@ public class Log {
    */
   public static volatile boolean sentryAllowed = false;
 
-  private static AtomicInteger rating;
+  /**
+   * Reports that count against the limit of {@link #sentry}. Exists from the start: the node
+   * reports while it starts, before {@link #init}, which only starts the job that counts down.
+   */
+  private static final AtomicInteger rating = new AtomicInteger();
 
   public static void init(ServerContext serverContext) {
-    new Job(serverContext, 20000, true) {
+    new Job(serverContext, 20000, true, true) {
       @Override
       public void init() {
-        rating = new AtomicInteger();
+        // nothing to set up
       }
 
       @Override

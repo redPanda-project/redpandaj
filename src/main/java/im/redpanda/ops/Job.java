@@ -105,8 +105,7 @@ public abstract class Job implements Runnable {
    * work()} has no later tick to recover in and it would otherwise be retried forever.
    *
    * <p>The reporting itself is wrapped, because {@code ScheduledThreadPoolExecutor} cancels a
-   * periodic task whose {@code run()} throws: letting a failure of {@code Log.sentry} (e.g. its
-   * {@code rating} counter not initialised because {@code Log.init} never ran) escape would
+   * periodic task whose {@code run()} throws: letting a failure of {@code Log.sentry} escape would
    * silently stop the very job this method is trying to keep alive.
    */
   private void handleWorkFailure(Throwable e) {
