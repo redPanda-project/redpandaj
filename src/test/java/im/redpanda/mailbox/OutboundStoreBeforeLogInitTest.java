@@ -5,9 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.core.ServerContext;
 import im.redpanda.mailbox.OutboundHandleStore.HandleRecord;
 import im.redpanda.mailbox.OutboundHandleStore.PutOutcome;
+import im.redpanda.ops.JobScheduler;
 import im.redpanda.ops.Log;
 import io.sentry.NoOpTransportFactory;
 import io.sentry.Sentry;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -74,7 +76,7 @@ class OutboundStoreBeforeLogInitTest {
       }
     }
 
-    private static void run() {
+    private static void run() throws Exception {
       List<Object> reported = new CopyOnWriteArrayList<>();
       Sentry.init(
           options -> {
@@ -107,6 +109,21 @@ class OutboundStoreBeforeLogInitTest {
         Log.sentry("report " + i);
       }
       assertThat(reported).hasSize(10);
+
+      // the first slot is freed after a period, not by the start of the job
+      Log.init(serverContext);
+      finishStartedJobs();
+      Log.sentry("one more");
+      assertThat(reported).hasSize(10);
+    }
+
+    /** Waits for what the jobs run at once; their later runs are cancelled. */
+    private static void finishStartedJobs() throws Exception {
+      Field field = JobScheduler.class.getDeclaredField("jobScheduler");
+      field.setAccessible(true);
+      JobScheduler scheduler = (JobScheduler) field.get(null);
+      scheduler.shutdown();
+      assertThat(scheduler.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
     }
   }
 }

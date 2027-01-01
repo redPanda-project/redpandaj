@@ -38,7 +38,7 @@ public class Log {
   private static final AtomicInteger rating = new AtomicInteger();
 
   public static void init(ServerContext serverContext) {
-    new Job(serverContext, 20000, true) {
+    new Job(serverContext, 20000, true, true) {
       @Override
       public void init() {
         // nothing to set up
