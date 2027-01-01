@@ -19,6 +19,7 @@ import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerList;
 import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
+import java.util.function.Consumer;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -86,6 +87,9 @@ public class ServerContext {
 
   /** The onion packets and layers this node has seen on protocol 24. */
   private final SeenPackets seenPackets = new SeenPackets();
+
+  /** Sees the plaintext of every onion layer this node opens; for tests, nothing otherwise. */
+  private volatile Consumer<byte[]> openedLayers = layer -> {};
 
   private PeerList peerList = new PeerList();
   private NodeStore nodeStore;

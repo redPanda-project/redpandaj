@@ -45,6 +45,9 @@ final class LightClientV24 implements AutoCloseable {
 
   private final byte[] host;
 
+  /** The bodies of the commands this client has read, as the node sent them. */
+  final List<byte[]> received = new ArrayList<>();
+
   LightClientV24(LinkTestNodes nodes, LinkTestNodes.Node node, NodeId mailbox)
       throws IOException, GeneralSecurityException {
     this(nodes, node, mailbox, 1);
@@ -60,6 +63,14 @@ final class LightClientV24 implements AutoCloseable {
     host = node.speaker.fingerprint().bytes();
     raw = new LinkTestNodes.RawClient(node.port);
     session = nodes.lightClient(raw, List.of(CommandV24.PING.type()), false, epoch);
+  }
+
+  /** The public keys the mailbox is registered with, together and one by one. */
+  List<byte[]> registrationKeys() {
+    List<byte[]> keys = new ArrayList<>();
+    keys.add(owner.identity().tlv());
+    owner.identity().toProto().forEach(key -> keys.add(key.getKey().toByteArray()));
+    return keys;
   }
 
   OhId ohId() {
@@ -82,6 +93,7 @@ final class LightClientV24 implements AutoCloseable {
         if (received.type() != expected.type()) {
           throw new AssertionError("expected " + expected + ", got " + (received.type() & 0xFF));
         }
+        this.received.add(received.body());
         return received.body();
       }
     }
@@ -93,6 +105,9 @@ final class LightClientV24 implements AutoCloseable {
         session.receive(raw.next(session::accepts, session.minimumLength()));
     for (byte[] reply : received.reply()) {
       raw.send(reply);
+    }
+    if (received.kind() == EstablishedV24.Kind.COMMAND) {
+      this.received.add(received.body());
     }
     return received;
   }

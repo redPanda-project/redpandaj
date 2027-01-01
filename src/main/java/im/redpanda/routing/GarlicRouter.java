@@ -244,6 +244,7 @@ public final class GarlicRouter {
 
   /** Runs the command of an opened layer; {@code forward} is the CMD_FORWARD of its protocol. */
   private static void runCommand(ServerContext serverContext, byte[] plaintext, Runnable forward) {
+    serverContext.getOpenedLayers().accept(plaintext);
     byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
       case FlaschenpostV2.CMD_FORWARD -> forward.run();
