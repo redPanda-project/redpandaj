@@ -26,8 +26,9 @@ import org.jetbrains.annotations.Nullable;
  *
  * <h2>Lock order</h2>
  *
- * <p>This is the one list of the locks of the connection paths that are taken while another one is
- * held. Outermost first: a thread that holds one of them takes only locks further down.
+ * <p>The locks of the connection paths that are taken while another one is held, outermost first: a
+ * thread that holds one of them takes only locks further down. Other locks of the mailbox, the DHT
+ * and the jobs are not listed; no lock of a store may be held while an answer is sent.
  *
  * <ol>
  *   <li>{@code AnswerOrder.Lane.lock} (mailbox) — the order of the answers of one connection, held
@@ -38,6 +39,7 @@ import org.jetbrains.annotations.Nullable;
  *   <li>{@link Peer#writeBufferLock} — the connection of one peer: buffers, channel, link; never
  *       those of two peers at once
  *   <li>{@code NodeStore.readWriteLock} — the node graph
+ *   <li>{@code NodeStore.lifecycleLock} — closing, saving and replacing the store
  *   <li>the monitor of {@code ServicePeersV24} — the peers of the linked nodes
  *   <li>the monitor of {@code NeighborsV24} — the choice of neighbours and their records
  *   <li>innermost, nothing of this list is taken under them: {@code PeerList.readWriteLock} (this
@@ -58,12 +60,13 @@ import org.jetbrains.annotations.Nullable;
  * {@code BundleVerifier}; the monitor of {@code ConnectionHandler} (while it builds {@code
  * LinksV24}) before {@code NodePolicy}, then {@code PolicyService}, then {@code EquivocationWatch}
  * or {@code PacedPolicyStore} and {@code PolicyFile}; {@code
- * ConnectionHandler.peerInHandshakesLock} before the cap on half-open handshakes. Never nested:
- * {@code Saver.SAVE_LOCK}, the monitors of {@code UploadsV24} and {@code LinksV24}, and {@code
- * UpdateExchangeV24.Download.io}.
+ * ConnectionHandler.peerInHandshakesLock} before the cap on half-open handshakes, whose locks are
+ * also taken under {@code writeBufferLock}; the monitor of {@code ConnectionHandler} before that of
+ * {@code ServerContext}. Never nested: {@code Saver.SAVE_LOCK}, the monitors of {@code UploadsV24}
+ * and {@code LinksV24}, and {@code UpdateExchangeV24.Download.io}.
  *
  * <p>Violating the order wedged a public seed node on 2026-07-29: {@code
- * ConnectionHandler.setupConnection()} holds a peer's {@code writeBufferLock} and then calls {@link
+ * ConnectionHandler.setupConnection()} held a peer's {@code writeBufferLock} and then called {@link
  * #add(Peer)} (the peer list <i>write</i> lock) on the NIO selector thread, while {@code
  * InboundCommandProcessor.handleRequestPeerList()} held the peer list <i>read</i> lock and then
  * took the same peer's {@code writeBufferLock} on a reader thread. Once the selector's write
