@@ -57,4 +57,9 @@ public final class NodeGroup {
   public boolean claimRestart() {
     return restarting.compareAndSet(false, true);
   }
+
+  /** Gives the claim back: the restart did not happen. */
+  public void releaseRestart() {
+    restarting.set(false);
+  }
 }

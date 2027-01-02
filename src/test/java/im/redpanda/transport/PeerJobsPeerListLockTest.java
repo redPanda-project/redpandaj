@@ -7,6 +7,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression test for TD026: {@code PeerJobs.runOnce()} used to hold the {@link PeerList} read lock
@@ -25,6 +26,8 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsPeerListLockTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   /**
    * Generous upper bound for acquiring the write lock while {@code runOnce()} is mid-loop. With the
    * defect the lock is held for the entire loop, so this always times out; without it the lock is
@@ -35,7 +38,7 @@ class PeerJobsPeerListLockTest {
   @Test
   void runOnce_doesNotHoldThePeerListReadLockWhileIteratingPeers() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
 
     CountDownLatch insideLoop = new CountDownLatch(1);
     CountDownLatch writerDone = new CountDownLatch(1);

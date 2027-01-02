@@ -9,6 +9,7 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for the two {@code oldPeer != null} outcomes of {@code peerList.add(peerOrigin)}
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerDuplicateConnectionTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
@@ -52,7 +55,7 @@ class ConnectionHandlerDuplicateConnectionTest {
   void parallelHandshakeLoserIsNotRegisteredAndItsConnectionGoesToTheWinner() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     NodeId identity = NodeId.generateWithSimpleKey();
 
@@ -113,7 +116,7 @@ class ConnectionHandlerDuplicateConnectionTest {
   void reconnectOfSameRegisteredPeerHitsDiagnosticBranchAndStaysConnected() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     NodeId identity = NodeId.generateWithSimpleKey();
 
@@ -157,7 +160,7 @@ class ConnectionHandlerDuplicateConnectionTest {
   void reconnectAfterEvictionIsRegisteredInsteadOfDroppedAsDuplicate() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
     PeerList peerList = serverContext.getPeerList();
 
     NodeId identity = NodeId.generateWithSimpleKey();

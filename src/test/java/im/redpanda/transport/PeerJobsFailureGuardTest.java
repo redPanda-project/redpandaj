@@ -7,13 +7,16 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** An error in the maintenance of one peer must not stop the maintenance of the others. */
 class PeerJobsFailureGuardTest {
 
-  private static ServerContext context() {
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
+  private ServerContext context() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
     return serverContext;
   }
 

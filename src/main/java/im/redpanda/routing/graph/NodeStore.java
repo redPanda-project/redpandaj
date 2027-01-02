@@ -357,11 +357,13 @@ public class NodeStore {
    * tier — which is what {@code Server.shutdown()} relies on.
    */
   public void saveGraph() {
-    NodeGraphFile.save(
-        serverContext.getPort(),
-        nodeGraph,
-        readWriteLock.readLock(),
-        serverContext.getLocalSettings());
+    synchronized (serverContext.getGraphFileLock()) {
+      NodeGraphFile.save(
+          serverContext.getPort(),
+          nodeGraph,
+          readWriteLock.readLock(),
+          serverContext.getLocalSettings());
+    }
   }
 
   /**

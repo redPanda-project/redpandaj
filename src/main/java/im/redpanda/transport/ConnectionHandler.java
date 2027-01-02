@@ -362,6 +362,36 @@ public class ConnectionHandler extends Thread {
     }
   }
 
+  private volatile boolean closed;
+
+  /**
+   * Closes the selector and ends the readers which wait for work. The loop calls it when it has
+   * ended; the owner of a handler which was never started calls it itself.
+   */
+  public void close() {
+    synchronized (serverKeyLock) {
+      selectorLock.lock();
+      try {
+        closed = true;
+        selector.close();
+      } catch (IOException e) {
+        logger.debug("could not close the selector", e);
+      } finally {
+        selectorLock.unlock();
+      }
+    }
+    readerThreadLock.lock();
+    try {
+      readerThreads.forEach(ConnectionReaderThread::interruptIfWaiting);
+    } finally {
+      readerThreadLock.unlock();
+    }
+  }
+
+  boolean isClosed() {
+    return closed;
+  }
+
   /** The cap on half-open inbound handshakes, for tests. */
   SourceConcurrencyCap<HalfOpenConnection> getHalfOpenHandshakeCap() {
     return halfOpenHandshakes();
@@ -412,7 +442,7 @@ public class ConnectionHandler extends Thread {
 
   void serveListeningSocket() {
     synchronized (serverKeyLock) {
-      if (serverKey != null) {
+      if (serverKey != null && serverKey.isValid()) {
         serverKey.interestOps(SelectionKey.OP_ACCEPT);
         selector.wakeup();
       }
@@ -591,9 +621,13 @@ public class ConnectionHandler extends Thread {
           restartAfterLoopEnd(startedNanos);
         }
       } finally {
-        LinksV24 links = startedLinksV24();
-        if (links != null) {
-          links.stop();
+        try {
+          LinksV24 links = startedLinksV24();
+          if (links != null) {
+            links.stop();
+          }
+        } finally {
+          close();
         }
       }
     }
@@ -620,7 +654,7 @@ public class ConnectionHandler extends Thread {
 
   /** Returns whether the loop ended because of a shutdown. */
   boolean serveSelector() {
-    while (!Server.isShuttingDown()) {
+    while (!closed && !Server.isShuttingDown()) {
 
       readPeersBackToSelector();
 
@@ -641,6 +675,9 @@ public class ConnectionHandler extends Thread {
           handleSelectionKey(keyIterator);
         }
       } catch (Throwable e) {
+        if (closed) {
+          return true;
+        }
         report(e);
         if (!selector.isOpen()) {
           return Server.isShuttingDown();

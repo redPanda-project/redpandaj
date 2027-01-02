@@ -62,8 +62,8 @@ import org.jetbrains.annotations.Nullable;
  * or {@code PacedPolicyStore} and {@code PolicyFile}; {@code
  * ConnectionHandler.peerInHandshakesLock} before the cap on half-open handshakes, whose locks are
  * also taken under {@code writeBufferLock}; the monitor of {@code ConnectionHandler} before that of
- * {@code ServerContext}. Never nested: {@code Saver.SAVE_LOCK}, the monitors of {@code UploadsV24}
- * and {@code LinksV24}, and {@code UpdateExchangeV24.Download.io}.
+ * {@code ServerContext}. Never nested: {@code ServerContext.peersFileLock}, the monitors of {@code
+ * UploadsV24} and {@code LinksV24}, and {@code UpdateExchangeV24.Download.io}.
  *
  * <p>Violating the order wedged a public seed node on 2026-07-29: {@code
  * ConnectionHandler.setupConnection()} held a peer's {@code writeBufferLock} and then called {@link

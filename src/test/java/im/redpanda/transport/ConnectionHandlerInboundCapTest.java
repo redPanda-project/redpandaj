@@ -11,16 +11,18 @@ import java.nio.channels.SocketChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for the inbound accept budget (T66): {@code setupAcceptedChannel} must close a
  * freshly accepted channel once the selector's socket budget ({@link
  * Settings#MAX_INBOUND_CONNECTIONS}) is exhausted, and must keep accepting below it. The budget is
  * measured against {@code handler.selector.keys().size()}, so the tests derive their thresholds
- * from the current key count instead of assuming an empty selector — other test classes share the
- * static selector.
+ * from the current key count instead of assuming an empty selector.
  */
 class ConnectionHandlerInboundCapTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private ConnectionHandler handler;
   private int originalMaxInbound;
@@ -28,7 +30,7 @@ class ConnectionHandlerInboundCapTest {
   @BeforeEach
   void setUp() {
     ByteBufferPool.init();
-    handler = new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+    handler = handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     originalMaxInbound = Settings.MAX_INBOUND_CONNECTIONS;
   }
 

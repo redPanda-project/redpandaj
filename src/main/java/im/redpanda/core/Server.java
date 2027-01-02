@@ -75,6 +75,10 @@ public class Server {
       runs = nodes.stream().map(NodeRun::new).toList();
     }
 
+    boolean covers(List<ServerContext> nodes) {
+      return runs.stream().map(run -> run.node).toList().containsAll(nodes);
+    }
+
     /** The steps of several nodes fail on threads of their own. */
     synchronized void fail(Throwable e) {
       if (failure == null) {
@@ -144,9 +148,10 @@ public class Server {
   /**
    * Persists the state (settings, peers, node graph, node cache) of every started node of the
    * process and closes their mailbox stores and {@code NodeStore}s, several nodes at the same time.
-   * A group none of whose nodes counts as started (tools, tests) has the given one saved. Every
-   * production path calls it twice: {@code ProcessRestart} and the console call it and then {@code
-   * System.exit(0)}, which runs the JVM hook of {@code App}.
+   * A node which starts meanwhile is saved by another run. A group none of whose nodes counts as
+   * started (tools, tests) has the given one saved. Every production path calls it twice: {@code
+   * ProcessRestart} and the console call it and then {@code System.exit(0)}, which runs the JVM
+   * hook of {@code App}.
    *
    * <ul>
    *   <li>The work runs once; a call after it completed returns at once.
@@ -165,7 +170,7 @@ public class Server {
     ShutdownState state = beginShutdown();
     boolean completed;
     synchronized (SHUTDOWN_LOCK) {
-      completed = state.attempt != null && state.attempt.succeeded;
+      completed = completed(state.attempt, serverContext);
     }
     if (completed) {
       log.info("shutdown already completed, skipping this call");
@@ -189,8 +194,10 @@ public class Server {
         boolean mine = false;
         synchronized (SHUTDOWN_LOCK) {
           attempt = state.attempt;
-          boolean failed = attempt != null && attempt.done.getCount() == 0 && !attempt.succeeded;
-          if (attempt == null || (failed && state.nanosLeft() > 0)) {
+          // one which failed, or which was taken before a further node had started
+          boolean again =
+              attempt != null && attempt.done.getCount() == 0 && !completed(attempt, serverContext);
+          if (attempt == null || (again && state.nanosLeft() > 0)) {
             attempt = new Attempt(nodesToSave(serverContext));
             state.attempt = attempt;
             mine = true;
@@ -202,17 +209,17 @@ public class Server {
 
         interrupted |= awaitInFlight(attempt.done, state);
 
-        if (attempt.succeeded) {
+        if (completed(attempt, serverContext)) {
           return;
         }
         if (attempt.done.getCount() > 0 || state.nanosLeft() <= 0) {
           reportExpiry(state);
           return;
         }
-        if (mine) {
+        if (mine && !attempt.succeeded) {
           rethrow(attempt.failure);
         }
-        // the attempt this caller waited for failed: try again
+        // the attempt failed or did not have every node: try again
       }
     } finally {
       if (interrupted) {
@@ -255,6 +262,11 @@ public class Server {
     return state;
   }
 
+  /** Whether {@code attempt} has saved every node which has started by now. */
+  private static boolean completed(Attempt attempt, ServerContext serverContext) {
+    return attempt != null && attempt.succeeded && attempt.covers(nodesToSave(serverContext));
+  }
+
   private static List<ServerContext> nodesToSave(ServerContext serverContext) {
     List<ServerContext> started = serverContext.getGroup().startedNodes();
     return started.isEmpty() ? List.of(serverContext) : started;
@@ -280,11 +292,12 @@ public class Server {
   private static void persist(ShutdownState state, Attempt attempt) {
     try {
       if (attempt.runs.size() == 1) {
-        runSteps(state, attempt, attempt.runs.get(0));
+        runNode(state, attempt, attempt.runs.get(0));
       } else {
         runAtOnce(state, attempt);
       }
-      attempt.succeeded = attempt.failure == null;
+      attempt.succeeded =
+          attempt.failure == null && attempt.runs.stream().allMatch(run -> run.finished);
     } finally {
       attempt.done.countDown();
     }
@@ -298,7 +311,7 @@ public class Server {
           "shutdown-persist-" + run.node.getPort(),
           () -> {
             try {
-              runSteps(state, attempt, run);
+              runNode(state, attempt, run);
             } finally {
               all.countDown();
             }
@@ -314,6 +327,16 @@ public class Server {
     }
     if (interrupted) {
       Thread.currentThread().interrupt();
+    }
+  }
+
+  /** What a node throws outside its steps fails the attempt as well. */
+  private static void runNode(ShutdownState state, Attempt attempt, NodeRun run) {
+    try {
+      runSteps(state, attempt, run);
+    } catch (Throwable e) {
+      attempt.fail(e);
+      log.warn("shutdown step '{}' failed", attempt.label(run, run.step), e);
     }
   }
 

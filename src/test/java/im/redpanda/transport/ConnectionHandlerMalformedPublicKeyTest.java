@@ -15,6 +15,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Arrays;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * REDPANDAJ-2EH regression: the 64 bytes following a plaintext SEND_PUBLIC_KEY are unauthenticated
@@ -27,6 +28,8 @@ import org.junit.jupiter.api.Test;
  * below it.
  */
 class ConnectionHandlerMalformedPublicKeyTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -156,10 +159,10 @@ class ConnectionHandlerMalformedPublicKeyTest {
    * the 30-byte handshake, we asked for its public key (status 1) and are waiting for it — over a
    * real accepted socket so closing is observable.
    */
-  private static void withHandshakeAwaitingPublicKey(HandshakeScenario scenario) throws Exception {
+  private void withHandshakeAwaitingPublicKey(HandshakeScenario scenario) throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (ServerSocketChannel serverSocketChannel = ServerSocketChannel.open()) {
       serverSocketChannel.configureBlocking(false);

@@ -23,6 +23,10 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -115,7 +119,11 @@ class NodeGroupShutdownTest {
 
   /** Node {@code index}, the first one or a further one of the process of the first. */
   private ServerContext node(int index, LocalSettings settings) {
-    ServerContext node = index == 0 ? new ServerContext() : new ServerContext(nodes.get(0));
+    return setUp(
+        index == 0 ? new ServerContext() : new ServerContext(nodes.get(0)), index, settings);
+  }
+
+  private ServerContext setUp(ServerContext node, int index, LocalSettings settings) {
     node.setPort(PORT + index);
     node.setLocalSettings(settings);
     node.setNodeId(settings.getMyIdentity());
@@ -199,6 +207,136 @@ class NodeGroupShutdownTest {
     assertThat(starting.getPeersFileName()).isEqualTo("peers" + (PORT + 2) + ".json");
     assertThat(LocalSettings.settingsFile(PORT + 2)).doesNotExist();
     assertThat(warnings).isEmpty();
+  }
+
+  /** Each node has graph and peers files of its own, and a lock of its own for each. */
+  @Test
+  void aNodeWhoseGraphWriteHangsKeepsNoOtherFromClosing() {
+    ServerContext first = node(0, new LocalSettings());
+    ServerContext second = startedWithMailbox(first);
+    ReentrantReadWriteLock graphLock =
+        (ReentrantReadWriteLock) first.getNodeStore().getReadWriteLock();
+    Lock held = graphLock.writeLock();
+    Server.shutdownBudgetMillis = 3_000;
+    held.lock();
+    try {
+      Thread save = Thread.ofPlatform().start(first.getNodeStore()::saveGraph);
+      await(() -> graphLock.hasQueuedThread(save));
+      Server.shutdown(first);
+
+      assertStoresClosed(second);
+    } finally {
+      held.unlock();
+    }
+  }
+
+  @Test
+  void theFileOfAClearedGraphIsWrittenAfterTheOneBefore() throws Exception {
+    NodeStore store = node(0, new LocalSettings()).getNodeStore();
+    ReentrantReadWriteLock graphLock = (ReentrantReadWriteLock) store.getReadWriteLock();
+    Thread before = Thread.ofPlatform().unstarted(store::saveGraph);
+    Thread after = Thread.ofPlatform().unstarted(store::saveGraph);
+    graphLock.writeLock().lock();
+    try {
+      before.start();
+      await(() -> graphLock.hasQueuedThread(before));
+      store.clearGraph();
+      after.start();
+
+      await(() -> after.getState() == Thread.State.BLOCKED);
+    } finally {
+      graphLock.writeLock().unlock();
+    }
+    before.join();
+    after.join();
+  }
+
+  @Test
+  void aNodeWhosePeersWriteHangsKeepsNoOtherFromClosing() {
+    ServerContext first = node(0, new LocalSettings());
+    ServerContext second = startedWithMailbox(first);
+    Server.shutdownBudgetMillis = 3_000;
+
+    synchronized (first.getPeersFileLock()) {
+      Server.shutdown(first);
+
+      assertStoresClosed(second);
+    }
+  }
+
+  private ServerContext startedWithMailbox(ServerContext first) {
+    ServerContext second = node(1, new LocalSettings());
+    first.getGroup().started(first);
+    second.getGroup().started(second);
+    second.setOutboundStore(OutboundStore.forContext(second));
+    return second;
+  }
+
+  private static void await(BooleanSupplier condition) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (!condition.getAsBoolean()) {
+      assertThat(System.nanoTime()).as("waited for too long").isLessThan(deadline);
+      Thread.onSpinWait();
+    }
+  }
+
+  /** A store that is still open holds the lock of its file. */
+  private static void assertStoresClosed(ServerContext node) {
+    assertThat(isClosed(node.getNodeStore())).isTrue();
+    OutboundStore.forContext(node).close();
+  }
+
+  @Test
+  void aNodeWhichStartsAfterACompletedShutdownIsSavedByTheNextCall() {
+    ServerContext first = node(0, new LocalSettings());
+    ServerContext second = node(1, new LocalSettings());
+    first.getGroup().started(first);
+    Server.shutdown(first);
+    assertThat(LocalSettings.settingsFile(PORT + 1)).doesNotExist();
+
+    second.getGroup().started(second);
+    Server.shutdown(first);
+
+    assertThat(LocalSettings.settingsFile(PORT + 1)).exists();
+  }
+
+  @Test
+  void aThrowBetweenTheStepsFailsTheAttempt() {
+    ServerContext first = node(0, new LocalSettings());
+    AtomicBoolean broken = new AtomicBoolean(true);
+    ServerContext second =
+        setUp(
+            new ServerContext(first) {
+              @Override
+              public BundleCacheKeeper getBundleCache() {
+                if (broken.getAndSet(false)) {
+                  throw new IllegalStateException("broken on purpose");
+                }
+                return null;
+              }
+            },
+            1,
+            new LocalSettings());
+    first.getGroup().started(first);
+    second.getGroup().started(second);
+    NodeStore store = second.getNodeStore();
+
+    assertThatThrownBy(() -> Server.shutdown(first)).isInstanceOf(IllegalStateException.class);
+    assertThat(isClosed(store)).isFalse();
+
+    Server.shutdown(first);
+
+    assertThat(isClosed(store)).isTrue();
+  }
+
+  private static boolean isClosed(NodeStore store) {
+    try {
+      java.lang.reflect.Method method = NodeStore.class.getDeclaredMethod("isClosed");
+      method.setAccessible(true);
+      return (boolean) method.invoke(store);
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
   }
 
   @Test

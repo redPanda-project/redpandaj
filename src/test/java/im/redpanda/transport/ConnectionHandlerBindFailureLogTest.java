@@ -21,9 +21,12 @@ import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** T211: a failed bind of the listening socket logs why it failed, then retries as before. */
 class ConnectionHandlerBindFailureLogTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private static final String LOGGER = ConnectionHandler.class.getName();
 
@@ -34,7 +37,7 @@ class ConnectionHandlerBindFailureLogTest {
 
   @BeforeEach
   void setUp() {
-    handler = new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+    handler = handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     context = (LoggerContext) LogManager.getContext(false);
     appender =
         new AbstractAppender(

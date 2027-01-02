@@ -17,12 +17,15 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * T211: inbound connections are limited per source address right after {@code accept()}. A
  * connection over the limit is closed before any handshake state exists and without a byte sent.
  */
 class ConnectionHandlerSourceLimitTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private final AtomicLong clock = new AtomicLong();
   private final List<PeerInHandshake> created = new ArrayList<>();
@@ -37,10 +40,11 @@ class ConnectionHandlerSourceLimitTest {
     // the per-source limit is what is tested here, not the global socket budget
     Settings.MAX_INBOUND_CONNECTIONS = Integer.MAX_VALUE;
     handler =
-        new ConnectionHandler(
-            ServerContext.buildDefaultServerContext(),
-            false,
-            new SourceRateLimiter(2, 1, 16, clock::get));
+        handlers.add(
+            new ConnectionHandler(
+                ServerContext.buildDefaultServerContext(),
+                false,
+                new SourceRateLimiter(2, 1, 16, clock::get)));
   }
 
   @AfterEach
@@ -174,7 +178,7 @@ class ConnectionHandlerSourceLimitTest {
     // handshakes completes here, so beyond the cap on half-open handshakes the oldest ones are
     // closed again (ConnectionHandlerHalfOpenCapTest), which is not what this test is about
     ConnectionHandler defaults =
-        new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+        handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
       for (int i = 0; i < 40; i++) {

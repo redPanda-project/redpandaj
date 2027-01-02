@@ -10,6 +10,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * TD142 — the node1&lt;-&gt;node2 reconnect loop observed on the testnet on 2026-09-03.
@@ -30,6 +31,8 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerReconnectLoopTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
@@ -43,7 +46,7 @@ class ConnectionHandlerReconnectLoopTest {
   void connectionCompletedOnUnregisteredDuplicateIsKeptAndTheDuplicateIsDropped() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
     PeerList peerList = serverContext.getPeerList();
 
     NodeId identity = NodeId.generateWithSimpleKey();
@@ -107,7 +110,7 @@ class ConnectionHandlerReconnectLoopTest {
   void aDuplicateThatHeldItsOwnConnectionIsTornDownWhenItIsDropped() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
     PeerList peerList = serverContext.getPeerList();
 
     NodeId identity = NodeId.generateWithSimpleKey();
@@ -185,7 +188,7 @@ class ConnectionHandlerReconnectLoopTest {
   void peerListLockContentionDropsOnlyTheHandshakeConnection() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
     PeerList peerList = serverContext.getPeerList();
 
     NodeId identity = NodeId.generateWithSimpleKey();

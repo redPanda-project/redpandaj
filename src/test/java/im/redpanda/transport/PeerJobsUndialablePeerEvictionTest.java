@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Pins the retention fix for T86.
@@ -18,9 +19,11 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsUndialablePeerEvictionTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   private ServerContext context() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
     return serverContext;
   }
 

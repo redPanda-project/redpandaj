@@ -12,9 +12,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** An error while dialling one peer must not stop the dialling of the others. */
 class OutboundHandlerFailureGuardTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private ConnectionHandler dialling;
 
@@ -27,7 +30,7 @@ class OutboundHandlerFailureGuardTest {
 
   private ServerContext context() {
     ServerContext ctx = ServerContext.buildDefaultServerContext();
-    dialling = new ConnectionHandler(ctx, false);
+    dialling = handlers.add(new ConnectionHandler(ctx, false));
     ctx.setConnectionHandler(dialling);
     return ctx;
   }

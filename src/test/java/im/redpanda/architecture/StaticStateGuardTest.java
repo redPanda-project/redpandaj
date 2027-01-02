@@ -246,11 +246,6 @@ class StaticStateGuardTest {
         "im.redpanda.ops.JobScheduler#jobScheduler");
     share(
         shared,
-        "a lock around writing files; the file names differ per node",
-        "im.redpanda.routing.graph.NodeGraphFile#WRITE_LOCK",
-        "im.redpanda.transport.Saver#SAVE_LOCK");
-    share(
-        shared,
         "the machine's own random source and addresses",
         "im.redpanda.crypto.provider.bc.BcSecureRandom#INSTANCE",
         "im.redpanda.identity.crypt.SecureRandoms#RANDOM",
