@@ -670,9 +670,8 @@ public final class UpdateExchangeV24 {
           serverContext.getUpdateVerifier().digest(data), complete.offered.getDigest())) {
         delete(complete.file);
         updates.install(complete.artifact, complete.offered, data);
-        UpdateRecord stored = updates.record(complete.artifact);
         // a newer one may be there already, installed through another node of the process
-        installed = stored != null && stored.getTimestamp() >= complete.offered.getTimestamp();
+        installed = recorded(complete.artifact) >= complete.offered.getTimestamp();
         failed = !installed;
       } else {
         failed = false;
@@ -710,12 +709,17 @@ public final class UpdateExchangeV24 {
    */
   private void forgetRecorded() {
     for (Artifact artifact : Artifact.values()) {
-      UpdateRecord recorded = updates.record(artifact);
-      if (recorded != null
-          && recorded.getTimestamp() <= System.currentTimeMillis() + MAX_FUTURE_SKEW_MS) {
-        forgetOffers(artifact, recorded.getTimestamp());
-      }
+      forgetOffers(artifact, recorded(artifact));
     }
+  }
+
+  /** The timestamp the process has recorded, 0 for none; one from the future counts as none. */
+  private long recorded(Artifact artifact) {
+    UpdateRecord recorded = updates.record(artifact);
+    return recorded == null
+            || recorded.getTimestamp() > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS
+        ? 0
+        : recorded.getTimestamp();
   }
 
   /** The offers that are not newer than what is installed now. */

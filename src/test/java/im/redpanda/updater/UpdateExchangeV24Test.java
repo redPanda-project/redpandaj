@@ -222,6 +222,33 @@ class UpdateExchangeV24Test {
     assertThat(other.requests).isEqualTo(1);
   }
 
+  /** A record from the future is no installation: the offer stays and the node waits. */
+  @Test
+  void aFailedInstallationIsNotHiddenByARecordFromTheFuture() throws IOException {
+    byte[] file = new byte[10];
+    UpdateRecord record = UpdateV24Fixture.record(Artifact.APK, UpdateV24Fixture.TS, file);
+    long future = System.currentTimeMillis() + 2 * UpdateTransfer.MAX_FUTURE_SKEW_MS;
+    context.setLocalSettings(new LocalSettings());
+    context
+        .getUpdateSettings()
+        .setUpdateAndroidV2(UpdateV24Fixture.record(Artifact.APK, future, file));
+    Path blocked = UpdateTransfer.updateApkTmpPath(UpdateTransfer.updateApkPath());
+    Files.createDirectory(blocked);
+    Line line = new Line(1);
+    exchange.attached(line);
+    exchange.offered(line, UpdateV24Fixture.offer(Artifact.APK, record));
+    assertThat(line.requests).isEqualTo(1);
+
+    deliver(line, Artifact.APK, record, file);
+
+    assertThat(fixture.apk).doesNotExist();
+    assertAskedAfter(line, 5);
+
+    Files.delete(blocked);
+    deliver(line, Artifact.APK, record, file);
+    assertThat(fixture.apk).hasBinaryContent(file);
+  }
+
   @Test
   void noPartIsTakenAfterTheLastOne() {
     byte[] file = new byte[10];
