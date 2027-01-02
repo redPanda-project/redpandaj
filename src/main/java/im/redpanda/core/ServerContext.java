@@ -12,12 +12,14 @@ import im.redpanda.mailbox.OhResolveCoalescer;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.JobRegistry;
+import im.redpanda.routing.SeenPackets;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.PeerList;
 import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
+import java.util.function.Consumer;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -82,6 +84,12 @@ public class ServerContext {
 
   /** T162/N5: merges this node's channel-record lookups that wait for the same search. */
   private final RecordLookupCoalescer recordLookupCoalescer = new RecordLookupCoalescer();
+
+  /** The onion packets and layers this node has seen on protocol 24. */
+  private final SeenPackets seenPackets = new SeenPackets();
+
+  /** Sees the plaintext of every onion layer this node opens; for tests, nothing otherwise. */
+  private volatile Consumer<byte[]> openedLayers = layer -> {};
 
   private PeerList peerList = new PeerList();
   private NodeStore nodeStore;
