@@ -25,6 +25,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -212,16 +214,41 @@ class NodeGroupShutdownTest {
   void aNodeWhoseGraphWriteHangsKeepsNoOtherFromClosing() {
     ServerContext first = node(0, new LocalSettings());
     ServerContext second = startedWithMailbox(first);
-    Lock held = first.getNodeStore().getReadWriteLock().writeLock();
+    ReentrantReadWriteLock graphLock =
+        (ReentrantReadWriteLock) first.getNodeStore().getReadWriteLock();
+    Lock held = graphLock.writeLock();
     Server.shutdownBudgetMillis = 3_000;
     held.lock();
     try {
+      Thread save = Thread.ofPlatform().start(first.getNodeStore()::saveGraph);
+      await(() -> graphLock.hasQueuedThread(save));
       Server.shutdown(first);
 
       assertStoresClosed(second);
     } finally {
       held.unlock();
     }
+  }
+
+  @Test
+  void theFileOfAClearedGraphIsWrittenAfterTheOneBefore() throws Exception {
+    NodeStore store = node(0, new LocalSettings()).getNodeStore();
+    ReentrantReadWriteLock graphLock = (ReentrantReadWriteLock) store.getReadWriteLock();
+    Thread before = Thread.ofPlatform().unstarted(store::saveGraph);
+    Thread after = Thread.ofPlatform().unstarted(store::saveGraph);
+    graphLock.writeLock().lock();
+    try {
+      before.start();
+      await(() -> graphLock.hasQueuedThread(before));
+      store.clearGraph();
+      after.start();
+
+      await(() -> after.getState() == Thread.State.BLOCKED);
+    } finally {
+      graphLock.writeLock().unlock();
+    }
+    before.join();
+    after.join();
   }
 
   @Test
@@ -243,6 +270,14 @@ class NodeGroupShutdownTest {
     second.getGroup().started(second);
     second.setOutboundStore(OutboundStore.forContext(second));
     return second;
+  }
+
+  private static void await(BooleanSupplier condition) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (!condition.getAsBoolean()) {
+      assertThat(System.nanoTime()).as("waited for too long").isLessThan(deadline);
+      Thread.onSpinWait();
+    }
   }
 
   /** A store that is still open holds the lock of its file. */
