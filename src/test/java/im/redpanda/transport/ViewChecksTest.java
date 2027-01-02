@@ -70,6 +70,16 @@ class ViewChecksTest {
   }
 
   @Test
+  void byteValuesThatDifferInTheHighBitsCountAsDifferent() {
+    // six values, which are only two in their lower six bits
+    byte[] number = HexFormat.of().parseHex("014181c10242014181c10242");
+    assertThat(ViewChecks.sameBytes(List.of(opened("s1", number), opened("s3", number)), List.of()))
+        .singleElement()
+        .asString()
+        .startsWith("s1 and s3");
+  }
+
+  @Test
   void bytesSentOnByAServerThatOpensAreSeen() {
     byte[] number = SecureRandoms.randomBytes(30);
     List<Seen> passed =
