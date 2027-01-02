@@ -174,7 +174,7 @@ public class Settings {
    * address do not belong into the public network. Otherwise the number is reported and counts as
    * 1.
    */
-  static int nodesToStart(int nodes, boolean hidden, String... knownNodes) {
+  static int nodesToStart(int nodes, boolean hidden, String[] knownNodes) {
     if (nodes == 1) {
       return 1;
     }
@@ -182,7 +182,8 @@ public class Settings {
     if (hidden) {
       reason = "a hidden node runs alone";
     } else if (Arrays.stream(knownNodes).anyMatch(Settings::isDefaultKnownNode)) {
-      reason = "several nodes need REDPANDA_KNOWN_NODES without the public default ones";
+      reason =
+          "several nodes need known nodes of their own, -Dredpanda.knownNodes / REDPANDA_KNOWN_NODES, without the public default ones";
     }
     if (reason == null) {
       return nodes;

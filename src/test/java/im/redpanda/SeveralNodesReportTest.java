@@ -26,11 +26,9 @@ class SeveralNodesReportTest {
         }
       };
   private final Logger logger = (Logger) LogManager.getLogger(App.class);
-  private Level before;
 
   @BeforeEach
   void listen() {
-    before = logger.getLevel();
     logger.setLevel(Level.INFO);
     appender.start();
     logger.addAppender(appender);
@@ -39,7 +37,9 @@ class SeveralNodesReportTest {
   @AfterEach
   void stopListening() {
     logger.removeAppender(appender);
-    logger.setLevel(before);
+    // adding an appender gave the logger an entry of its own, which would hide that of a later test
+    logger.getContext().getConfiguration().removeLogger(logger.getName());
+    logger.getContext().updateLoggers();
   }
 
   @Test

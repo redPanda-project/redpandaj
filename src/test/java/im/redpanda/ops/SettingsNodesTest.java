@@ -18,19 +18,20 @@ class SettingsNodesTest {
 
   @Test
   void aHiddenNodeRunsAlone() {
-    assertThat(Settings.nodesToStart(3, true)).isEqualTo(1);
-    assertThat(Settings.nodesToStart(1, true)).isEqualTo(1);
-    assertThat(Settings.nodesToStart(3, false)).isEqualTo(3);
+    assertThat(Settings.nodesToStart(3, true, new String[0])).isEqualTo(1);
+    assertThat(Settings.nodesToStart(1, true, new String[0])).isEqualTo(1);
+    assertThat(Settings.nodesToStart(3, false, new String[0])).isEqualTo(3);
   }
 
   @Test
   void severalNodesStayOutOfThePublicNetwork() {
     assertThat(Settings.nodesToStart(3, false, Settings.parseKnownNodes(null))).isEqualTo(1);
     assertThat(Settings.nodesToStart(3, false, Settings.parseKnownNodes("wrong"))).isEqualTo(1);
-    assertThat(Settings.nodesToStart(3, false, "127.0.0.1:59558", "5.75.137.166:59600"))
+    assertThat(
+            Settings.nodesToStart(3, false, new String[] {"127.0.0.1:59558", "5.75.137.166:59600"}))
         .isEqualTo(1);
     assertThat(Settings.nodesToStart(3, false, Settings.parseKnownNodes("none"))).isEqualTo(3);
-    assertThat(Settings.nodesToStart(3, false, "127.0.0.1:59558")).isEqualTo(3);
+    assertThat(Settings.nodesToStart(3, false, new String[] {"127.0.0.1:59558"})).isEqualTo(3);
     assertThat(Settings.nodesToStart(1, false, Settings.parseKnownNodes(null))).isEqualTo(1);
   }
 }
