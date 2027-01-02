@@ -107,6 +107,9 @@ public class ServerContext {
   /** The keys this node has searched recently. */
   private final SearchBlacklist searchBlacklist = new SearchBlacklist();
 
+  /** Serializes the writes of this node's peers file. */
+  private final Object peersFileLock = new Object();
+
   private PeerList peerList = new PeerList();
   private NodeStore nodeStore;
   private Node node;

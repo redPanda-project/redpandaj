@@ -1,6 +1,7 @@
 package im.redpanda.updater;
 
 import im.redpanda.core.Command;
+import im.redpanda.core.NodeGroup;
 import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.policy.UpdateStatement;
 import im.redpanda.crypto.policy.UpdateStatement.Artifact;
@@ -128,7 +129,10 @@ public final class UpdateTransfer {
    */
   static java.util.function.Consumer<Thread> installThreadHookForTests = t -> {};
 
-  /** At most one install of format v2 at a time: the floor is read and moved under it. */
+  /**
+   * At most one install at a time in the process, of any protocol and through any of its nodes:
+   * they share the staging files and the record, and the floor is read and moved under it.
+   */
   static final ReentrantLock updateInstallLock = new ReentrantLock();
 
   /**
@@ -140,30 +144,45 @@ public final class UpdateTransfer {
 
   /**
    * Restarts the process in two seconds, time for the caller to return and for its log line. Once
-   * per process, whichever of its nodes asks.
+   * per process, whichever of its nodes asks; if the restart does not come to run, a later call may
+   * ask again.
+   *
+   * @return the thread that waits for the restart, or null if there is none
    */
-  static void restartSoon(ServerContext serverContext) {
-    if (!serverContext.getGroup().claimRestart()) {
-      return;
+  static Thread restartSoon(ServerContext serverContext) {
+    NodeGroup group = serverContext.getGroup();
+    if (!group.claimRestart()) {
+      return null;
     }
     long delay = restartDelayMillis;
     if (delay == 0) {
       restartAction.run();
-      return;
+      return null;
     }
-    Thread.ofVirtual()
-        .start(
-            () -> {
-              try {
-                Thread.sleep(delay);
-              } catch (InterruptedException e) {
-                // Preserve the interrupt status and skip the restart instead of silently
-                // continuing as if the delay had completed normally (e.g. on shutdown).
-                Thread.currentThread().interrupt();
-                return;
-              }
-              restartAction.run();
-            });
+    boolean started = false;
+    try {
+      Thread waiting =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try {
+                      Thread.sleep(delay);
+                    } catch (InterruptedException e) {
+                      // Preserve the interrupt status and skip the restart instead of silently
+                      // continuing as if the delay had completed normally (e.g. on shutdown).
+                      Thread.currentThread().interrupt();
+                      group.releaseRestart();
+                      return;
+                    }
+                    restartAction.run();
+                  });
+      started = true;
+      return waiting;
+    } finally {
+      if (!started) {
+        group.releaseRestart();
+      }
+    }
   }
 
   /** Whether the Ed25519 signature of the commands 12 and 16 is over this timestamp and file. */

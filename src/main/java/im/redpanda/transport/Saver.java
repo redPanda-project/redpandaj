@@ -65,14 +65,6 @@ public class Saver {
   private static final int OLDEST_VERSION = 1;
 
   /**
-   * Guards the write to {@code peers.json}. The recurring {@code SaveJobs} and {@code
-   * Server.shutdown} can both be in {@link #savePeers(ServerContext)} at the same time, and they
-   * would race on the shared temporary file and its rename. Mirrors the {@code synchronized} on
-   * {@code LocalSettings.save(int)}.
-   */
-  private static final Object SAVE_LOCK = new Object();
-
-  /**
    * Snapshots the peer list under its read lock and persists the snapshot.
    *
    * <p>The callers used to hand the live list — {@code PeerList.getPeerArrayList()}, removed in
@@ -93,7 +85,7 @@ public class Saver {
     }
     List<Peer> peers = new ArrayList<>(peerList.snapshot());
     peers.addAll(peerList.carriedV24());
-    savePeers(peers, serverContext.getPeersFileName());
+    savePeers(peers, serverContext.getPeersFileName(), serverContext.getPeersFileLock());
   }
 
   /**
@@ -105,14 +97,15 @@ public class Saver {
    * LocalSettings.save()}: writing in place truncates the file first, so a failure half way through
    * leaves a corrupt file behind. That is less severe here (an unreadable peers file only costs the
    * known peers, {@link #loadPeers()} falls back to an empty list) but the pattern is three lines,
-   * so there is no reason to keep the truncating write. The write is serialized on {@link
-   * #SAVE_LOCK} so that two savers cannot race on the shared temporary file.
+   * so there is no reason to keep the truncating write. The writes of one node are serialized
+   * ({@link ServerContext#getPeersFileLock()}): the recurring {@code SaveJobs} and {@code
+   * Server.shutdown} would race on the temporary file.
    */
   static void savePeers(List<Peer> peers) {
-    savePeers(peers, PEERS_FILE);
+    savePeers(peers, PEERS_FILE, new Object());
   }
 
-  private static void savePeers(List<Peer> peers, String fileName) {
+  private static void savePeers(List<Peer> peers, String fileName, Object fileLock) {
     JsonArray peersJson = new JsonArray();
 
     for (Peer peer : peers) {
@@ -146,7 +139,7 @@ public class Saver {
     File mkdirs = new File(saveDir);
     mkdirs.mkdir();
 
-    synchronized (SAVE_LOCK) {
+    synchronized (fileLock) {
       try {
         StateFormat.writeAtomically(
             new File(saveDir + "/" + fileName),

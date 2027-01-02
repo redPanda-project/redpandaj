@@ -12,8 +12,12 @@ import im.redpanda.updater.UpdateV2Rig.Node;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 /** The nodes of one process share its jar and apk, and one record of them. */
@@ -52,6 +56,75 @@ class NodeGroupUpdateTest {
               Artifact.NODE_JAR, UpdateV2Rig.record(Artifact.NODE_JAR, TS + 1, NEW_JAR), NEW_JAR);
       assertThat(first.install).exists();
       assertThat(restarts).hasValue(1);
+    }
+  }
+
+  /** The older install is held inside; the newer one, through the other node, has to wait. */
+  @Test
+  @Timeout(60)
+  void twoNodesInstallOneAfterTheOther() throws Exception {
+    Consumer<Thread> hookBefore = UpdateTransfer.installThreadHookForTests;
+    CountDownLatch inside = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicBoolean holdFirst = new AtomicBoolean(true);
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      UpdateTransfer.installThreadHookForTests =
+          thread -> {
+            if (holdFirst.getAndSet(false)) {
+              inside.countDown();
+              try {
+                release.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            }
+          };
+      Node first = rig.receiver("first");
+      Node second = rig.sibling(first);
+      second.use();
+      byte[] signature = new byte[UpdateTransfer.SIGNATURE_LEN];
+      Thread older =
+          new Thread(
+              () ->
+                  new JarUpdateHandler(first.context)
+                      .installJarUpdate(TS - 1, signature, UpdateV2Rig.OLD_JAR));
+      Thread newer =
+          new Thread(
+              () -> new JarUpdateHandler(second.context).installJarUpdate(TS, signature, NEW_JAR));
+      older.start();
+      inside.await();
+      newer.start();
+      while (newer.isAlive() && !UpdateTransfer.updateInstallLock.hasQueuedThread(newer)) {
+        Thread.onSpinWait();
+      }
+      release.countDown();
+      older.join();
+      newer.join();
+
+      assertThat(first.install).hasBinaryContent(NEW_JAR);
+      assertThat(first.context.getLocalSettings().getUpdateTimestamp()).isEqualTo(TS);
+    } finally {
+      release.countDown();
+      UpdateTransfer.installThreadHookForTests = hookBefore;
+    }
+  }
+
+  @Test
+  void aRestartWhichDoesNotComeToRunCanBeAskedAgain() throws Exception {
+    try (UpdateV2Rig rig = new UpdateV2Rig(directory)) {
+      Node first = rig.receiver("first");
+      Node second = rig.sibling(first);
+      UpdateTransfer.restartDelayMillis = 60_000;
+
+      Thread waiting = UpdateTransfer.restartSoon(first.context);
+      assertThat(UpdateTransfer.restartSoon(second.context)).isNull();
+      waiting.interrupt();
+      waiting.join();
+
+      Thread again = UpdateTransfer.restartSoon(second.context);
+      assertThat(again).isNotNull();
+      again.interrupt();
+      again.join();
     }
   }
 

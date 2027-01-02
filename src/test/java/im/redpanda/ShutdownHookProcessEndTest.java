@@ -30,6 +30,7 @@ import org.junit.jupiter.api.io.TempDir;
 class ShutdownHookProcessEndTest {
 
   private static final String READY = "child is ready";
+  private static final String SECOND_SAVED = "saved the second node";
 
   @TempDir Path workDir;
 
@@ -56,6 +57,20 @@ class ShutdownHookProcessEndTest {
     assertThat(ended.exitCode).as("%s", ended.output).isZero();
     assertThat(ended.duration).as("%s", ended.output).isLessThan(Duration.ofSeconds(20));
     assertThat(ended.output).anyMatch(line -> line.contains("shutdown hangs, halting the process"));
+  }
+
+  /** Two nodes of one process: one hook, which saves both. */
+  @Test
+  void oneHookSavesEveryStartedNode() throws Exception {
+    Ended ended = terminate("two", 8_000, 60_000);
+
+    assertThat(ended.exitCode).as("%s", ended.output).isEqualTo(128 + 15);
+    assertThat(ended.output.stream().filter(line -> line.contains("started shutdownhook")))
+        .as("%s", ended.output)
+        .hasSize(1);
+    assertThat(ended.output.stream().filter(line -> line.equals(SECOND_SAVED)))
+        .as("%s", ended.output)
+        .hasSize(1);
   }
 
   /** How the child ended; the duration is counted from the signal. */
@@ -134,13 +149,30 @@ class ShutdownHookProcessEndTest {
           };
       serverContext.setLocalSettings(settings);
       serverContext.setNodeStore(NodeStore.buildWithMemoryCacheOnly(serverContext));
-      if (!hangingStep) {
+      if (args[0].equals("log")) {
         hangOnTheFirstLineOfTheHook();
       }
       App.registerShutdownHook(serverContext);
+      if (args[0].equals("two")) {
+        registerSecondNode(serverContext);
+      }
 
       System.out.println(READY);
       hang();
+    }
+
+    private static void registerSecondNode(ServerContext first) {
+      ServerContext second = new ServerContext(first);
+      second.setPort(59730);
+      second.setLocalSettings(
+          new LocalSettings() {
+            @Override
+            public synchronized void save(int port) {
+              System.out.println(SECOND_SAVED);
+            }
+          });
+      second.setNodeStore(NodeStore.buildWithMemoryCacheOnly(second));
+      App.registerShutdownHook(second);
     }
 
     private static void hangOnTheFirstLineOfTheHook() {
