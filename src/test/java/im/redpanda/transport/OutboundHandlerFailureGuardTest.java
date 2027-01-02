@@ -12,27 +12,31 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** An error while dialling one peer must not stop the dialling of the others. */
 class OutboundHandlerFailureGuardTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
+  private ConnectionHandler dialling;
+
   @AfterEach
   void closeTheDialledChannels() throws IOException {
-    for (PeerInHandshake handshake : new ArrayList<>(ConnectionHandler.peerInHandshakes)) {
+    for (PeerInHandshake handshake : new ArrayList<>(dialling.peerInHandshakes)) {
       handshake.getSocketChannel().close();
     }
-    ConnectionHandler.peerInHandshakes.clear();
   }
 
-  private static ServerContext context() {
+  private ServerContext context() {
     ServerContext ctx = ServerContext.buildDefaultServerContext();
-    ctx.setConnectionHandler(new ConnectionHandler(ctx, false));
-    ConnectionHandler.peerInHandshakes.clear();
+    dialling = handlers.add(new ConnectionHandler(ctx, false));
+    ctx.setConnectionHandler(dialling);
     return ctx;
   }
 
-  private static boolean wasDialled(Peer peer) {
-    List<PeerInHandshake> handshakes = new ArrayList<>(ConnectionHandler.peerInHandshakes);
+  private boolean wasDialled(Peer peer) {
+    List<PeerInHandshake> handshakes = new ArrayList<>(dialling.peerInHandshakes);
     return handshakes.stream().anyMatch(handshake -> handshake.getPeer() == peer);
   }
 

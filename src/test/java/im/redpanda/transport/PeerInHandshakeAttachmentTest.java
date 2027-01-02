@@ -2,6 +2,7 @@ package im.redpanda.transport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import im.redpanda.core.ServerContext;
 import java.io.IOException;
 import java.nio.channels.SelectableChannel;
 import java.nio.channels.SelectionKey;
@@ -13,27 +14,33 @@ import java.nio.channels.spi.SelectorProvider;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** The selector thread must never see a key of a handshake without its attachment. */
 class PeerInHandshakeAttachmentTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
+  private final ConnectionHandler handler =
+      handlers.add(new ConnectionHandler(new ServerContext(), false));
+
   @Test
   void addConnection_registersTheChannelWithTheHandshakeAsAttachment() throws Exception {
-    Selector original = ConnectionHandler.selector;
+    Selector original = handler.selector;
     RecordingSelector recording = new RecordingSelector();
     SocketChannel channel = SocketChannel.open();
     PeerInHandshake handshake =
         new PeerInHandshake("127.0.0.1", new Peer("127.0.0.1", 1234), channel);
-    ConnectionHandler.selector = recording;
+    handler.selector = recording;
     try {
-      assertThat(handshake.addConnection(false)).isTrue();
+      assertThat(handshake.addConnection(handler, false)).isTrue();
 
       assertThat(recording.attachmentAtRegister.get())
           .as("attachment at the moment of registration")
           .isSameAs(handshake);
       assertThat(handshake.getKey()).isNotNull();
     } finally {
-      ConnectionHandler.selector = original;
+      handler.selector = original;
       channel.close();
     }
   }

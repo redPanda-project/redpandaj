@@ -32,10 +32,8 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -43,7 +41,6 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -66,7 +63,6 @@ final class LinkTestNodes implements AutoCloseable {
   private final AtomicLong offset = new AtomicLong();
   private volatile Long frozenAt;
   private final List<Node> nodes = new ArrayList<>();
-  private Thread selectorThread;
 
   /** What a node is built from; the defaults are those of a ready node without a timer. */
   static final class Settings24 {
@@ -226,11 +222,11 @@ final class LinkTestNodes implements AutoCloseable {
                     accepted.incrementAndGet();
                     // as if accepted on the selector thread: it must not see the key before its
                     // attachment
-                    ConnectionHandler.selectorLock.lock();
+                    handler.selectorLock.lock();
                     try {
                       handler.setupAcceptedChannel(channel);
                     } finally {
-                      ConnectionHandler.selectorLock.unlock();
+                      handler.selectorLock.unlock();
                     }
                   } catch (IOException e) {
                     return;
@@ -277,7 +273,6 @@ final class LinkTestNodes implements AutoCloseable {
   LinkTestNodes() {
     ByteBufferPool.init();
     Server.setShuttingDown(false);
-    forgetWhatEarlierTestsLeft();
   }
 
   private final AtomicInteger restarts = new AtomicInteger();
@@ -293,22 +288,6 @@ final class LinkTestNodes implements AutoCloseable {
     handler.processRestart =
         new ProcessRestart(
             new File("."), context -> {}, restarts::incrementAndGet, () -> {}, 60_000);
-  }
-
-  /** The selector and its queues are shared by the JVM; a selector thread must start clean. */
-  private static void forgetWhatEarlierTestsLeft() {
-    ConnectionHandler.doneRead.clear();
-    ConnectionHandler.peersToReadAndParse.clear();
-    ConnectionHandler.workingRead.clear();
-    try {
-      for (SelectionKey key : ConnectionHandler.selector.keys()) {
-        key.cancel();
-        key.channel().close();
-      }
-      ConnectionHandler.selector.selectNow();
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    }
   }
 
   Node node() {
@@ -328,18 +307,11 @@ final class LinkTestNodes implements AutoCloseable {
     try {
       Node node = new Node(protocol24, settings);
       nodes.add(node);
-      if (selectorThread == null) {
-        selectorThread = node.handler;
-        node.handler.start();
-      }
+      node.handler.start();
       return node;
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
-  }
-
-  Thread selectorThread() {
-    return selectorThread;
   }
 
   private long nanoTime() {
@@ -390,19 +362,18 @@ final class LinkTestNodes implements AutoCloseable {
     }
   }
 
-  /** Stops the selector thread, as a node shutdown does, and waits for it. */
-  void stopSelectorThread() {
-    if (selectorThread == null) {
-      return;
-    }
+  /** Stops the selector threads, as a node shutdown does, and waits for them. */
+  void stopSelectorThreads() {
     Server.setShuttingDown(true);
-    ConnectionHandler.selector.wakeup();
-    try {
-      selectorThread.join(10_000);
-    } catch (InterruptedException e) {
-      throw new IllegalStateException(e);
+    for (Node node : nodes) {
+      node.handler.selector.wakeup();
+      try {
+        node.handler.join(10_000);
+      } catch (InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+      assertThat(node.handler.isAlive()).isFalse();
     }
-    assertThat(selectorThread.isAlive()).isFalse();
     Server.setShuttingDown(false);
   }
 
@@ -415,48 +386,22 @@ final class LinkTestNodes implements AutoCloseable {
           node.links.stop();
         }
       }
-      ConnectionHandler.peerInHandshakes.forEach(
-          handshake -> {
-            try {
-              handshake.getSocketChannel().close();
-            } catch (IOException e) {
-              throw new UncheckedIOException(e);
-            }
-          });
-      ConnectionHandler.peerInHandshakes.clear();
-      stopSelectorThread();
-      removeOwnReaderThreads();
+      for (Node node : nodes) {
+        node.handler.peerInHandshakes.forEach(
+            handshake -> {
+              try {
+                handshake.getSocketChannel().close();
+              } catch (IOException e) {
+                throw new UncheckedIOException(e);
+              }
+            });
+        node.handler.peerInHandshakes.clear();
+      }
+      stopSelectorThreads();
+      nodes.forEach(node -> node.handler.close());
       assertThat(restarts).as("restarts asked for by a selector thread").hasValue(0);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
-    }
-  }
-
-  /**
-   * Takes the reader threads of these nodes out of the list shared by the JVM, to which every
-   * started handler adds one. Its length is limited, and a reader over the limit stops before it
-   * reads, also in a later test.
-   */
-  private void removeOwnReaderThreads() {
-    removeReaderThreadsOf(nodes.stream().map(node -> node.context).collect(Collectors.toSet()));
-  }
-
-  static void removeReaderThreadsOf(Set<ServerContext> own) {
-    ConnectionReaderThread.threadLock.lock();
-    try {
-      Field list = ConnectionReaderThread.class.getDeclaredField("threads");
-      list.setAccessible(true);
-      Field context = ConnectionReaderThread.class.getDeclaredField("serverContext");
-      context.setAccessible(true);
-      for (Iterator<?> readers = ((List<?>) list.get(null)).iterator(); readers.hasNext(); ) {
-        if (own.contains((ServerContext) context.get(readers.next()))) {
-          readers.remove();
-        }
-      }
-    } catch (ReflectiveOperationException e) {
-      throw new IllegalStateException(e);
-    } finally {
-      ConnectionReaderThread.threadLock.unlock();
     }
   }
 
@@ -485,10 +430,11 @@ final class LinkTestNodes implements AutoCloseable {
 
   /** The selector key of a link. */
   static SelectionKey keyOf(LinkV24 link) {
-    return ConnectionHandler.selector.keys().stream()
-        .filter(key -> key.attachment() == link)
-        .findFirst()
-        .orElseThrow();
+    return ((LinksV24) field(link, "links"))
+        .connectionHandler().selector.keys().stream()
+            .filter(key -> key.attachment() == link)
+            .findFirst()
+            .orElseThrow();
   }
 
   /** Whether the current thread is inside this method of {@link LinkV24}. */

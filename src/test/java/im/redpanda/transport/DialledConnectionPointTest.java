@@ -17,16 +17,20 @@ import java.nio.channels.SocketChannel;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** Only an address this node dialled itself counts as reached; an announced port does not. */
 class DialledConnectionPointTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
 
   private final ServerContext serverContext = ServerContext.buildDefaultServerContext();
-  private final ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+  private final ConnectionHandler connectionHandler =
+      handlers.add(new ConnectionHandler(serverContext, false));
   private final NodeId identity = NodeId.generateWithSimpleKey();
 
   /** "ip:port" to the stored confirmed mark, for every point of the peer's node. */

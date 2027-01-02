@@ -16,7 +16,6 @@ import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.List;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -36,7 +35,6 @@ class ReverseGarlicReflectionLimitTest {
   private OutboundHandleStore handleStore;
   private OutboundMailboxStore mailboxStore;
   private Peer relayToTarget;
-  private RecordStoreRateLimiter previousLimiter;
 
   @BeforeEach
   void setUp() {
@@ -54,18 +52,12 @@ class ReverseGarlicReflectionLimitTest {
     relay.getPeerList().add(relayToTarget);
   }
 
-  @AfterEach
-  void tearDown() {
-    if (previousLimiter != null) {
-      ReverseGarlic.swapReflectionRateLimiterForTest(previousLimiter);
-    }
-  }
-
   @Test
   void hopCarryingEmissionIsRateLimited() {
     // one token, refilled once a minute → the second emission is deterministically over budget
-    previousLimiter =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
+    relay
+        .getRoutingState()
+        .setReflectionRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
 
     ReturnPath attackerChosenPath = pathVia(target);
@@ -86,8 +78,9 @@ class ReverseGarlicReflectionLimitTest {
    */
   @Test
   void zeroHopDeliveryIsNotRateLimited() {
-    previousLimiter =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
+    relay
+        .getRoutingState()
+        .setReflectionRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
 
     byte[] ohIdBytes = new byte[KademliaId.ID_LENGTH_BYTES];

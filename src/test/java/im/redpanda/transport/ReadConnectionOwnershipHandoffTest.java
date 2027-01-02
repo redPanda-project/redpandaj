@@ -9,20 +9,16 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.crypto.suite.Protocol23Suites;
 import im.redpanda.identity.NodeId;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for the T50 / REDPANDAJ-2EF readBuffer ownership handoff in {@link
@@ -45,6 +41,8 @@ import org.junit.jupiter.api.Test;
  * disconnect-while-claimed, stale-connection drop) deterministically.
  */
 class ReadConnectionOwnershipHandoffTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     ByteBufferPool.init();
@@ -415,47 +413,23 @@ class ReadConnectionOwnershipHandoffTest {
    * Runs {@link ConnectionReaderThread#run()} on this thread for one queued peer. With a timeout of
    * zero the loop ends as soon as the queue is empty.
    *
-   * <p>The loop also depends on state that other tests leave behind in this JVM: it does not read
-   * once the shutdown signal is set or too many readers are registered. Both are reset for the run.
+   * <p>The loop also depends on the shutdown signal that other tests leave behind in this JVM: it
+   * does not read once it is set.
    */
-  private void runReaderLoopOnce(Peer peer) throws ReflectiveOperationException {
-    BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
+  private void runReaderLoopOnce(Peer peer) {
     String threadName = Thread.currentThread().getName();
-    // a queue of its own, so that no other reader thread can take the peer
-    ConnectionHandler.peersToReadAndParse = new LinkedBlockingQueue<>(List.of(peer));
+    ServerContext context = new ServerContext();
+    ConnectionHandler handler = handlers.add(new ConnectionHandler(context, false));
+    context.setConnectionHandler(handler);
+    handler.peersToReadAndParse.add(peer);
     boolean wasShuttingDown = Server.isShuttingDown();
-    List<ConnectionReaderThread> registered = registeredReaders();
-    List<ConnectionReaderThread> saved;
-    ConnectionReaderThread.threadLock.lock();
-    try {
-      saved = new ArrayList<>(registered);
-      registered.clear();
-    } finally {
-      ConnectionReaderThread.threadLock.unlock();
-    }
     try {
       Server.setShuttingDown(false);
-      ConnectionReaderThread.newUnstartedForTest(new ServerContext(), 0).run();
+      ConnectionReaderThread.newUnstartedForTest(context, 0).run();
     } finally {
       Server.setShuttingDown(wasShuttingDown);
-      ConnectionReaderThread.threadLock.lock();
-      try {
-        registered.addAll(saved);
-      } finally {
-        ConnectionReaderThread.threadLock.unlock();
-      }
-      ConnectionHandler.peersToReadAndParse = originalQueue;
-      ConnectionHandler.doneRead.remove(peer);
       Thread.currentThread().setName(threadName);
     }
-  }
-
-  @SuppressWarnings("unchecked")
-  private static List<ConnectionReaderThread> registeredReaders()
-      throws ReflectiveOperationException {
-    Field field = ConnectionReaderThread.class.getDeclaredField("threads");
-    field.setAccessible(true);
-    return (List<ConnectionReaderThread>) field.get(null);
   }
 
   /** Runs {@link #onRelease} once, as soon as the current holder has let go of the lock. */

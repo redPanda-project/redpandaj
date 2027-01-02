@@ -34,7 +34,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Stream;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -54,7 +53,6 @@ class ReverseGarlicV24Test {
   private Peer relayToFirstHop;
   private OutboundHandleStore handleStore;
   private OutboundMailboxStore mailboxStore;
-  private RecordStoreRateLimiter previousLimiter;
 
   static Stream<OnionSuite> suites() {
     return TestSuites.registry().shipped(Layer.ONION).stream()
@@ -101,14 +99,10 @@ class ReverseGarlicV24Test {
       hopIds.add(new KademliaId());
     }
 
-    previousLimiter =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
+    relay
+        .getRoutingState()
+        .setReflectionRateLimiter(
             new RecordStoreRateLimiter(1_000, 60_000L, System.currentTimeMillis()));
-  }
-
-  @AfterEach
-  void tearDown() {
-    ReverseGarlic.swapReflectionRateLimiterForTest(previousLimiter);
   }
 
   @ParameterizedTest
@@ -257,9 +251,11 @@ class ReverseGarlicV24Test {
     assertThat(frames()).isEmpty();
   }
 
-  private static void oneToken() {
-    ReverseGarlic.swapReflectionRateLimiterForTest(
-        new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
+  private void oneToken() {
+    relay
+        .getRoutingState()
+        .setReflectionRateLimiter(
+            new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
   }
 
   private static im.redpanda.core.NodePolicy acceptingOnly(SuiteId onion) {

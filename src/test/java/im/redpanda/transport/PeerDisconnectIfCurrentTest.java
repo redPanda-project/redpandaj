@@ -10,6 +10,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -17,6 +18,8 @@ import org.junit.jupiter.api.Test;
  * stream of the old one.
  */
 class PeerDisconnectIfCurrentTest {
+
+  private final ReentrantLock selectorLock = new ReentrantLock();
 
   static {
     ByteBufferPool.init();
@@ -37,7 +40,7 @@ class PeerDisconnectIfCurrentTest {
       Peer peer = new Peer("127.0.0.1", 0, new NodeId());
       peer.setConnected(true);
       peer.setSocketChannel(old);
-      peer.setSelectionKey(oldKey);
+      peer.setSelectionKey(oldKey, selectorLock);
       remote.close(); // the reader will read -1 on the old channel
       // the end of the stream may arrive later; the reader would read nothing and not take the lock
       assertThat(selector.select(10_000)).as("the old channel is readable").isEqualTo(1);

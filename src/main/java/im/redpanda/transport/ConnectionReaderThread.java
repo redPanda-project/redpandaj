@@ -19,12 +19,10 @@ import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
-import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -36,8 +34,6 @@ public class ConnectionReaderThread implements Runnable {
   private static final Logger logger = LogManager.getLogger();
 
   public static final int STD_TIMEOUT = 10;
-  private static final ArrayList<ConnectionReaderThread> threads = new ArrayList<>();
-  public static final ReentrantLock threadLock = new ReentrantLock(false);
   public static final ExecutorService threadPool = Executors.newVirtualThreadPerTaskExecutor();
 
   /**
@@ -61,9 +57,17 @@ public class ConnectionReaderThread implements Runnable {
   // not a java.lang.ThreadLocal.
   final ByteBuffer myReaderBuffer = ByteBuffer.allocate(1024 * 50);
   private final ServerContext serverContext;
+
+  /** The handler of this node, whose queues this thread reads. */
+  private final ConnectionHandler connectionHandler;
+
   private final InboundCommandProcessor inboundProcessor;
 
   private boolean run = true;
+
+  /** This thread while it waits for work; guarded by the handler's reader thread lock. */
+  private Thread waiting;
+
   private final int timeout;
   private int maxThreads = 30;
 
@@ -94,14 +98,21 @@ public class ConnectionReaderThread implements Runnable {
   /**
    * Timeout in seconds for polling for new work to do.
    *
+   * @param connectionHandler
    * @param serverContext
    * @param timeout
    */
-  public ConnectionReaderThread(ServerContext serverContext, int timeout) {
-    this(serverContext, timeout, true);
+  ConnectionReaderThread(
+      ConnectionHandler connectionHandler, ServerContext serverContext, int timeout) {
+    this(connectionHandler, serverContext, timeout, true);
   }
 
-  private ConnectionReaderThread(ServerContext serverContext, int timeout, boolean startThread) {
+  private ConnectionReaderThread(
+      ConnectionHandler connectionHandler,
+      ServerContext serverContext,
+      int timeout,
+      boolean startThread) {
+    this.connectionHandler = connectionHandler;
     this.serverContext = serverContext;
     this.timeout = timeout;
     this.inboundProcessor = new InboundCommandProcessor(serverContext);
@@ -113,19 +124,21 @@ public class ConnectionReaderThread implements Runnable {
 
   /**
    * Test seam: a reader that is NOT started, for tests that drive {@link #readConnection(Peer)}
-   * directly. The public constructor starts a virtual thread that polls the <b>static</b> {@code
-   * ConnectionHandler.peersToReadAndParse} and uses this instance's {@link #myReaderBuffer}, so a
-   * test asserting on that buffer would race its own reader thread — and with surefire's {@code
+   * directly. The public constructor starts a virtual thread that polls the {@code
+   * peersToReadAndParse} of its handler and uses this instance's {@link #myReaderBuffer}, so a test
+   * asserting on that buffer would race its own reader thread — and with surefire's {@code
    * reuseForks} such a thread can outlive the test that created it (T149 review finding).
    */
   static ConnectionReaderThread newUnstartedForTest(ServerContext serverContext, int timeout) {
-    return new ConnectionReaderThread(serverContext, timeout, false);
+    return new ConnectionReaderThread(
+        serverContext.getConnectionHandler(), serverContext, timeout, false);
   }
 
-  public static void init(ServerContext serverContext) {
-    threadLock.lock();
-    threads.add(new ConnectionReaderThread(serverContext, -1));
-    threadLock.unlock();
+  static void init(ConnectionHandler connectionHandler, ServerContext serverContext) {
+    connectionHandler.readerThreadLock.lock();
+    connectionHandler.readerThreads.add(
+        new ConnectionReaderThread(connectionHandler, serverContext, -1));
+    connectionHandler.readerThreadLock.unlock();
     Log.putStd("wwoooo");
 
     Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> Log.putCritical(throwable));
@@ -419,7 +432,7 @@ public class ConnectionReaderThread implements Runnable {
     }
 
     if (read > 0) {
-      Server.addInBytes(read);
+      serverContext.addInBytes(read);
       peer.receivedBytes += read;
     }
     if (read == 0) {
@@ -701,21 +714,14 @@ public class ConnectionReaderThread implements Runnable {
       Peer peer = null;
       try {
 
-        if (timeout == -1) {
-          peer =
-              ConnectionHandler.peersToReadAndParse
-                  .take(); // will never return null element, needed for
-          // main thread. Dann ist immer einer am Leben.
-        } else {
-          peer = ConnectionHandler.peersToReadAndParse.poll(timeout, TimeUnit.SECONDS);
-        }
+        peer = nextPeer();
 
-        int size = ConnectionHandler.peersToReadAndParse.size();
+        int size = connectionHandler.peersToReadAndParse.size();
         if (size > 20) {
           logger.info("too many peers waiting for read: {}", size);
         }
 
-        if (ConnectionHandler.peersToReadAndParse.peek() != null) {
+        if (connectionHandler.peersToReadAndParse.peek() != null) {
 
           if (peekedAndFound < 0) {
             peekedAndFound = 0;
@@ -725,14 +731,14 @@ public class ConnectionReaderThread implements Runnable {
 
           if (peekedAndFound > 5) {
 
-            threadLock.lock();
-            if (threads.size() < maxThreads) {
+            connectionHandler.readerThreadLock.lock();
+            if (connectionHandler.readerThreads.size() < maxThreads) {
 
               try {
                 ConnectionReaderThread connectionReaderThread =
-                    new ConnectionReaderThread(serverContext, STD_TIMEOUT);
-                threads.add(connectionReaderThread);
-                Log.put("threads now: " + threads.size(), -10);
+                    new ConnectionReaderThread(connectionHandler, serverContext, STD_TIMEOUT);
+                connectionHandler.readerThreads.add(connectionReaderThread);
+                Log.put("threads now: " + connectionHandler.readerThreads.size(), -10);
               } catch (Throwable e) {
                 maxThreads = maxThreads - 1;
                 logger.warn(
@@ -741,7 +747,7 @@ public class ConnectionReaderThread implements Runnable {
                     e);
               }
             }
-            threadLock.unlock();
+            connectionHandler.readerThreadLock.unlock();
 
             if (peekedAndFound > 0) {
               peekedAndFound = 0;
@@ -757,16 +763,21 @@ public class ConnectionReaderThread implements Runnable {
           }
 
           if (timeout != -1 && peekedAndFound < -5) {
-            threadLock.lock();
+            connectionHandler.readerThreadLock.lock();
             run = false;
-            threads.remove(this);
-            threadLock.unlock();
-            Log.put("last time this thead will run, threads afterwards: " + threads.size(), -10);
+            connectionHandler.readerThreads.remove(this);
+            connectionHandler.readerThreadLock.unlock();
+            Log.put(
+                "last time this thead will run, threads afterwards: "
+                    + connectionHandler.readerThreads.size(),
+                -10);
           }
         }
 
       } catch (InterruptedException ex) {
-        Log.putStd("interrupted, finish thread...");
+        if (!connectionHandler.isClosed()) {
+          Log.putStd("interrupted, finish thread...");
+        }
         run = false;
         continue;
       } catch (Throwable e) {
@@ -776,10 +787,10 @@ public class ConnectionReaderThread implements Runnable {
       if (peer == null) {
         // this thread can be destroyed, a new one will be started if needed
         run = false;
-        threadLock.lock();
-        threads.remove(this);
-        Log.put("threads now: " + threads.size(), -10);
-        threadLock.unlock();
+        connectionHandler.readerThreadLock.lock();
+        connectionHandler.readerThreads.remove(this);
+        Log.put("threads now: " + connectionHandler.readerThreads.size(), -10);
+        connectionHandler.readerThreadLock.unlock();
         continue;
       }
 
@@ -833,9 +844,62 @@ public class ConnectionReaderThread implements Runnable {
                 String.valueOf(peer)));
       }
 
-      ConnectionHandler.doneRead.add(peer);
+      connectionHandler.doneRead.add(peer);
 
-      ConnectionHandler.selector.wakeup();
+      connectionHandler.selector.wakeup();
+    }
+    if (connectionHandler.isClosed() || Server.isShuttingDown()) {
+      leave();
+    }
+  }
+
+  /** The next peer to read, null after the timeout; interrupted once the handler is closed. */
+  private Peer nextPeer() throws InterruptedException {
+    connectionHandler.readerThreadLock.lock();
+    try {
+      if (connectionHandler.isClosed()) {
+        throw new InterruptedException();
+      }
+      waiting = Thread.currentThread();
+    } finally {
+      connectionHandler.readerThreadLock.unlock();
+    }
+    try {
+      if (timeout == -1) {
+        // will never return null: one reader always stays
+        return connectionHandler.peersToReadAndParse.take();
+      }
+      return connectionHandler.peersToReadAndParse.poll(timeout, TimeUnit.SECONDS);
+    } finally {
+      connectionHandler.readerThreadLock.lock();
+      try {
+        waiting = null;
+        if (connectionHandler.isClosed()) {
+          // it came too late for the wait and must not close the channel of the next read
+          Thread.interrupted();
+        }
+      } finally {
+        connectionHandler.readerThreadLock.unlock();
+      }
+    }
+  }
+
+  /**
+   * Wakes this reader if it waits for work; one at work is left alone. The caller holds the reader
+   * thread lock.
+   */
+  void interruptIfWaiting() {
+    if (waiting != null) {
+      waiting.interrupt();
+    }
+  }
+
+  private void leave() {
+    connectionHandler.readerThreadLock.lock();
+    try {
+      connectionHandler.readerThreads.remove(this);
+    } finally {
+      connectionHandler.readerThreadLock.unlock();
     }
   }
 
@@ -873,23 +937,23 @@ public class ConnectionReaderThread implements Runnable {
 
   private boolean killThreadIfMaxThreadsReached() {
     int threadSize = 1;
-    threadLock.lock();
+    connectionHandler.readerThreadLock.lock();
     try {
-      threadSize = threads.size();
+      threadSize = connectionHandler.readerThreads.size();
       if (threadSize > maxThreads) {
         run = false;
-        threads.remove(this);
-        Log.put("threads now: " + threads.size(), -10);
+        connectionHandler.readerThreads.remove(this);
+        Log.put("threads now: " + connectionHandler.readerThreads.size(), -10);
         return true;
       }
     } finally {
-      threadLock.unlock();
+      connectionHandler.readerThreadLock.unlock();
     }
 
     if (threadSize != lastThreadSize) {
       peekedAndFound = 0;
     }
-    lastThreadSize = threads.size();
+    lastThreadSize = connectionHandler.readerThreads.size();
     return false;
   }
 

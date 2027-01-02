@@ -226,7 +226,7 @@ class HandshakeQuietDropGoldenTest {
           + " key-valid="
           + key.isValid()
           + " in-handshake="
-          + ConnectionHandler.peerInHandshakes.contains(side)
+          + handler.peerInHandshakes.contains(side)
           + " encryption-active="
           + side.isEncryptionActive()
           + " session-keys="
@@ -245,6 +245,7 @@ class HandshakeQuietDropGoldenTest {
         seam.close();
         handler.removePeerInHandshake(side);
         key.cancel();
+        handler.close();
         far.close();
         channel.close();
         selector.close();

@@ -38,7 +38,7 @@ public final class ReverseGarlicV24 {
           serverContext, returnPath.ackOhId(), returnPath.ackSessionTag(), payload);
       return;
     }
-    if (!ReverseGarlic.tryAcquireReflection()) {
+    if (!ReverseGarlic.tryAcquireReflection(serverContext)) {
       return;
     }
     byte[] packet;

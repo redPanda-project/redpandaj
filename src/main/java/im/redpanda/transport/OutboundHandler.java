@@ -24,7 +24,7 @@ public class OutboundHandler extends Thread {
   long lastAddedKnownNodes;
   private final PeerList peerList;
   private final ServerContext serverContext;
-  private static final RepeatedFailureReport failures = new RepeatedFailureReport();
+  private final RepeatedFailureReport failures = new RepeatedFailureReport();
 
   public OutboundHandler(ServerContext serverContext) {
     this.peerList = serverContext.getPeerList();
@@ -85,7 +85,10 @@ public class OutboundHandler extends Thread {
       }
     } catch (RuntimeException | Error e) {
       // bookkeeping only, as when the attempt was counted
-      failures.failed("node lookup of " + peer.ip + ":" + peer.port, e);
+      serverContext
+          .getOutboundHandler()
+          .failures
+          .failed("node lookup of " + peer.ip + ":" + peer.port, e);
     }
   }
 
@@ -138,7 +141,10 @@ public class OutboundHandler extends Thread {
       }
     } catch (RuntimeException | Error e) {
       // the retry count is only bookkeeping; the dial itself must still happen
-      failures.failed("node lookup of " + peer.ip + ":" + peer.port, e);
+      serverContext
+          .getOutboundHandler()
+          .failures
+          .failed("node lookup of " + peer.ip + ":" + peer.port, e);
     }
 
     if (links != null) {
@@ -170,7 +176,7 @@ public class OutboundHandler extends Thread {
       // addConnection() closes the channel and disconnects the peer when the selector
       // registration fails; reporting success in that case would suppress run()'s
       // `newConnections += 5` backoff, so the attempt is paced like any other failure.
-      return peerInHandshake.addConnection(alreadyConnected);
+      return peerInHandshake.addConnection(serverContext.getConnectionHandler(), alreadyConnected);
     } catch (UnknownHostException ex) {
       System.out.println("outgoing con failed, unknown host...");
     } catch (Exception ex) {

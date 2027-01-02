@@ -11,7 +11,6 @@ import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,21 +70,18 @@ public class Server {
     volatile Throwable failure;
   }
 
-  private static final AtomicInteger outBytes = new AtomicInteger(0);
-  private static final AtomicInteger inBytes = new AtomicInteger(0);
   private ConnectionHandler connectionHandler;
-  private static OutboundHandler outboundHandler;
   private static final Logger log = LoggerFactory.getLogger(Server.class);
 
   public Server(ServerContext serverContext, ConnectionHandler connectionHandler) {
     this.connectionHandler = connectionHandler;
-    outboundHandler = new OutboundHandler(serverContext);
+    serverContext.setOutboundHandler(new OutboundHandler(serverContext));
   }
 
   public static void startUpRoutines(ServerContext serverContext) {
     Settings.init(serverContext);
 
-    outboundHandler.start();
+    serverContext.getOutboundHandler().start();
 
     // restore peers
     int restored = Saver.restorePeers(serverContext);
@@ -347,29 +343,5 @@ public class Server {
         shutdownState = null;
       }
     }
-  }
-
-  public static int getOutBytes() {
-    return outBytes.get();
-  }
-
-  public static void addOutBytes(int bytes) {
-    outBytes.addAndGet(bytes);
-  }
-
-  public static int getInBytes() {
-    return inBytes.get();
-  }
-
-  public static void addInBytes(int bytes) {
-    inBytes.addAndGet(bytes);
-  }
-
-  public static OutboundHandler getOutboundHandler() {
-    return outboundHandler;
-  }
-
-  public static void setOutboundHandler(OutboundHandler outboundHandler) {
-    Server.outboundHandler = outboundHandler;
   }
 }

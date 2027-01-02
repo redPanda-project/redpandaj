@@ -213,6 +213,14 @@ final class LinksV24 {
     }
   }
 
+  ServerContext serverContext() {
+    return serverContext;
+  }
+
+  ConnectionHandler connectionHandler() {
+    return connectionHandler;
+  }
+
   /** The links of a node, with its policy, bundles and identity. */
   static LinksV24 of(ServerContext serverContext, ConnectionHandler connectionHandler) {
     return of(serverContext, connectionHandler, Config.standard(), System::nanoTime);

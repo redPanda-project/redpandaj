@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
@@ -89,6 +90,10 @@ public class Peer implements Comparable<Peer> {
   ByteBuffer readBuffer;
   ByteBuffer writeBuffer;
   volatile SelectionKey selectionKey;
+
+  /** The lock of the selector of {@link #selectionKey}, which belongs to the node. */
+  private volatile ReentrantLock selectorLock;
+
   // volatile for the same reason as socketChannel/selectionKey above: this flag is written by the
   // selector thread inside setupConnectionForPeer()'s swap and read lock-free by the outbound
   // thread's dial guards and by ConnectionHandler.finishedReadingPeer(), whose "is this cancelled
@@ -724,6 +729,9 @@ public class Peer implements Comparable<Peer> {
       setConnected(false);
       return;
     }
+    if (selectorClosed(getSelectionKey())) {
+      return;
+    }
     if (!getSelectionKey().isValid()) {
       System.out.println("selectionkey invalid11!");
       setConnected(false);
@@ -766,8 +774,15 @@ public class Peer implements Comparable<Peer> {
     return selectionKey;
   }
 
-  public void setSelectionKey(SelectionKey selectionKey) {
+  public void setSelectionKey(SelectionKey selectionKey, ReentrantLock selectorLock) {
+    this.selectorLock = selectorLock;
     this.selectionKey = selectionKey;
+  }
+
+  /** Whether the node has ended and closed the selector of {@code key}. */
+  private static boolean selectorClosed(SelectionKey key) {
+    Selector selector = key.selector();
+    return selector != null && !selector.isOpen();
   }
 
   public boolean setWriteBufferFilled() {
@@ -786,17 +801,20 @@ public class Peer implements Comparable<Peer> {
     }
 
     if (key.isValid()) {
-      ConnectionHandler.selectorLock.lock();
+      ReentrantLock selectorLock = this.selectorLock;
+      selectorLock.lock();
       try {
         key.selector().wakeup();
         key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
         return true;
       } catch (CancelledKeyException e) {
-        System.out.println("cancelled key exception");
+        if (!selectorClosed(key)) {
+          System.out.println("cancelled key exception");
+        }
       } finally {
-        ConnectionHandler.selectorLock.unlock();
+        selectorLock.unlock();
       }
-    } else {
+    } else if (!selectorClosed(key)) {
       System.out.println("key is not valid");
       disconnect("key is not valid");
     }
@@ -1366,7 +1384,7 @@ public class Peer implements Comparable<Peer> {
       setLastPongReceived(System.currentTimeMillis());
 
       setSocketChannel(peerInHandshake.getSocketChannel());
-      setSelectionKey(peerInHandshake.getKey());
+      setSelectionKey(peerInHandshake.getKey(), peerInHandshake.getSelectorLock());
       connectionAddress =
           new ConnectionAddress(
               peerInHandshake.ip,

@@ -3,7 +3,6 @@ package im.redpanda.ops.driver;
 import im.redpanda.core.Server;
 import im.redpanda.core.ServerContext;
 import im.redpanda.ops.Log;
-import im.redpanda.ops.Settings;
 import im.redpanda.routing.PeerPerformanceTestGarlicMessageJob;
 import im.redpanda.routing.RoutingDrops;
 import im.redpanda.routing.graph.GraphAdjacentMatrixPrinter;
@@ -118,17 +117,17 @@ public class ListenConsole extends Thread {
               "Connected to "
                   + actCons
                   + " peers. (NAT type: "
-                  + (Settings.NAT_OPEN ? "open" : "closed")
+                  + (serverContext.isNatOpen() ? "open" : "closed")
                   + ")");
           System.out.println(
               "Traffic: "
-                  + Server.getInBytes() / 1024.
+                  + serverContext.getInBytes() / 1024.
                   + " kb / "
-                  + Server.getOutBytes() / 1024.
+                  + serverContext.getOutBytes() / 1024.
                   + " kb.");
 
           if (serverContext.isProtocol24()) {
-            System.out.println("Dropped: " + RoutingDrops.summary());
+            System.out.println("Dropped: " + RoutingDrops.summary(serverContext));
           }
 
           // System.out.println("Services last run: ConnectionHandler: " +
@@ -158,11 +157,11 @@ public class ListenConsole extends Thread {
           GraphAdjacentMatrixPrinter.printGraph(serverContext.getNodeStore().getNodeGraph());
           System.out.println(
               "Test success rate: "
-                  + PeerPerformanceTestGarlicMessageJob.getSuccessRate()
+                  + PeerPerformanceTestGarlicMessageJob.getSuccessRate(serverContext)
                   + " success: "
-                  + PeerPerformanceTestGarlicMessageJob.getCountSuccess()
+                  + PeerPerformanceTestGarlicMessageJob.getCountSuccess(serverContext)
                   + " failed: "
-                  + PeerPerformanceTestGarlicMessageJob.getCountFailed());
+                  + PeerPerformanceTestGarlicMessageJob.getCountFailed(serverContext));
         }
 
       } else if (readLine.equals("ll")) {

@@ -256,12 +256,12 @@ class OhForwarderTest {
   @Test
   void resolveFailure_firstAttempt_parksForRetryInsteadOfDropping() throws Exception {
     ReturnPath ackPath = registerLocalAckPathA();
-    int parkedBefore = OhForwarder.pendingRetries.get();
+    int parkedBefore = nodeA.getRoutingState().getPendingRetries().get();
 
     OhForwarder.onResolveFailed(nodeA, deposit(new byte[8], ackPath), false);
 
     // no drop, no ack yet — the deposit is parked for the delayed retry
-    assertThat(OhForwarder.pendingRetries.get()).isEqualTo(parkedBefore + 1);
+    assertThat(nodeA.getRoutingState().getPendingRetries().get()).isEqualTo(parkedBefore + 1);
     assertThat(mailboxA.fetchMessages(ackPath.ackOhId(), 10, 0))
         .as("a parked deposit must not ack — only the retry outcome does")
         .isEmpty();
@@ -292,15 +292,10 @@ class OhForwarderTest {
   @Test
   void resolveFailure_retryBufferFull_dropsWithHandleExpiredAck() throws Exception {
     ReturnPath ackPath = registerLocalAckPathA();
-    int parkedBefore = OhForwarder.pendingRetries.get();
-    // fill the bounded buffer artificially (way past the cap so concurrent decrements from other
-    // tests' scheduled retries cannot un-fill it)
-    OhForwarder.pendingRetries.set(OhForwarder.MAX_PENDING_RETRIES + 1000);
-    try {
-      OhForwarder.onResolveFailed(nodeA, deposit(new byte[8], ackPath), false);
-    } finally {
-      OhForwarder.pendingRetries.set(parkedBefore);
-    }
+    // fill the bounded buffer artificially, way past the cap
+    nodeA.getRoutingState().getPendingRetries().set(OhForwarder.MAX_PENDING_RETRIES + 1000);
+
+    OhForwarder.onResolveFailed(nodeA, deposit(new byte[8], ackPath), false);
 
     // buffer full → immediate final drop with exactly one HANDLE_EXPIRED ack
     im.redpanda.outbound.v1.RoutingAck rAck = fetchSingleAckA(ackPath);

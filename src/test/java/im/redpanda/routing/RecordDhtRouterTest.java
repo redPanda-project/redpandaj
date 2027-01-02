@@ -40,8 +40,7 @@ class RecordDhtRouterTest {
 
   /**
    * Explicit packet IDs for the rate-limit test (TD001): handed out in increasing blocks starting
-   * far above the small literals other tests use, so they never repeat within a fork — not even on
-   * a rerun of the same test, which the 5-minute static GMStoreManager dedup would otherwise drop.
+   * far above the small literals other tests use, so they never repeat.
    */
   private static final AtomicInteger NEXT_PACKET_ID = new AtomicInteger(0x4000_0000);
 
@@ -183,52 +182,46 @@ class RecordDhtRouterTest {
 
   @Test
   void lookup_rateLimitExhausted_dropsSecondLookup() throws Exception {
-    // Swap in a 1-token bucket with a refill interval far longer than any test run, so the second
+    // Set a 1-token bucket with a refill interval far longer than any test run, so the second
     // call is deterministically over budget.
-    RecordStoreRateLimiter previous =
-        GarlicRouter.swapRecordLookupRateLimiterForTest(
+    node.getRoutingState()
+        .setRecordLookupRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
-    try {
-      // TD147: the key resolves from the local KadStore, so an admitted lookup answers
-      // synchronously inside GarlicRouter.handle (RecordLookupJob.lookup: local hit → respond, no
-      // jittered DHT search). The rate limiter gates before that branch, so the mailbox count right
-      // after each handle() call is final — no polling, no settle sleep. An unknown key would go
-      // through the up-to-1.5 s randomized search job instead and need a fixed settle to rule out a
-      // late 2nd answer, which is what made this test fail under CI load.
-      byte[] secret = randomChannelSecret();
-      long now = System.currentTimeMillis();
-      KadContent record =
-          ChannelDht.buildRecordContent(secret, randomBytes(ChannelDht.RECORD_SIZE_BYTES), now);
-      KademliaId key = ChannelDht.rendezvousKademliaId(secret, now);
-      assertThat(node.getKadStoreManager().put(record)).isTrue();
-      byte[] layer = recordLookupLayer(key, zeroHopReturnPath());
+    // TD147: the key resolves from the local KadStore, so an admitted lookup answers
+    // synchronously inside GarlicRouter.handle (RecordLookupJob.lookup: local hit → respond, no
+    // jittered DHT search). The rate limiter gates before that branch, so the mailbox count right
+    // after each handle() call is final — no polling, no settle sleep. An unknown key would go
+    // through the up-to-1.5 s randomized search job instead and need a fixed settle to rule out a
+    // late 2nd answer, which is what made this test fail under CI load.
+    byte[] secret = randomChannelSecret();
+    long now = System.currentTimeMillis();
+    KadContent record =
+        ChannelDht.buildRecordContent(secret, randomBytes(ChannelDht.RECORD_SIZE_BYTES), now);
+    KademliaId key = ChannelDht.rendezvousKademliaId(secret, now);
+    assertThat(node.getKadStoreManager().put(record)).isTrue();
+    byte[] layer = recordLookupLayer(key, zeroHopReturnPath());
 
-      // TD001: large unique packet IDs instead of small literals — the GMStoreManager packet_id
-      // dedup is static (fork-global) for 5 minutes, so a literal reused by another test in the
-      // fork would drop a packet as a duplicate instead of the rate limit doing it.
-      int packetId = NEXT_PACKET_ID.getAndAdd(3);
-      GarlicRouter.handle(node, singleLayerPacket(layer, packetId));
-      assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
-          .as("the 1st lookup consumes the single token and is answered synchronously")
-          .hasSize(1);
+    int packetId = NEXT_PACKET_ID.getAndAdd(3);
+    GarlicRouter.handle(node, singleLayerPacket(layer, packetId));
+    assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
+        .as("the 1st lookup consumes the single token and is answered synchronously")
+        .hasSize(1);
 
-      GarlicRouter.handle(node, singleLayerPacket(layer, packetId + 1));
-      assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
-          .as("the 2nd lookup finds the bucket empty and must be dropped without an answer")
-          .hasSize(1);
+    GarlicRouter.handle(node, singleLayerPacket(layer, packetId + 1));
+    assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
+        .as("the 2nd lookup finds the bucket empty and must be dropped without an answer")
+        .hasSize(1);
 
-      // Control: the identical lookup is answered again once a token is available, so the drop
-      // above came from the rate limiter and not from anything else on the path (dedup, the
-      // mailbox, the return path).
-      GarlicRouter.swapRecordLookupRateLimiterForTest(
-          new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
-      GarlicRouter.handle(node, singleLayerPacket(layer, packetId + 2));
-      assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
-          .as("with a fresh token the same lookup is answered again")
-          .hasSize(2);
-    } finally {
-      GarlicRouter.swapRecordLookupRateLimiterForTest(previous);
-    }
+    // Control: the identical lookup is answered again once a token is available, so the drop
+    // above came from the rate limiter and not from anything else on the path (dedup, the
+    // mailbox, the return path).
+    node.getRoutingState()
+        .setRecordLookupRateLimiter(
+            new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
+    GarlicRouter.handle(node, singleLayerPacket(layer, packetId + 2));
+    assertThat(mailbox.fetchMessages(ackOhId, 10, 0))
+        .as("with a fresh token the same lookup is answered again")
+        .hasSize(2);
   }
 
   @Test
@@ -251,25 +244,23 @@ class RecordDhtRouterTest {
   @Test
   void sizeMismatchWarn_isThrottledToOnePerInterval() {
     // TD022: the size-mismatch drop is the one validation failure logged at WARN (protocol version
-    // skew), and since anyone can send cheap wrong-size garbage the WARN must be bounded. The
-    // throttle state is a process-global singleton, so probe it with synthetic timestamps far in
-    // the future — no other test reaches this region of the clock.
+    // skew), and since anyone can send cheap wrong-size garbage the WARN must be bounded.
     long base = System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 365;
 
-    assertThat(GarlicRouter.tryAcquireSizeMismatchWarn(base))
+    assertThat(GarlicRouter.tryAcquireSizeMismatchWarn(node, base))
         .as("first size mismatch in the window warns")
         .isTrue();
-    assertThat(GarlicRouter.tryAcquireSizeMismatchWarn(base + 1))
+    assertThat(GarlicRouter.tryAcquireSizeMismatchWarn(node, base + 1))
         .as("immediate repeat is suppressed")
         .isFalse();
     assertThat(
             GarlicRouter.tryAcquireSizeMismatchWarn(
-                base + GarlicRouter.SIZE_MISMATCH_WARN_INTERVAL_MS - 1))
+                node, base + GarlicRouter.SIZE_MISMATCH_WARN_INTERVAL_MS - 1))
         .as("still inside the throttle interval")
         .isFalse();
     assertThat(
             GarlicRouter.tryAcquireSizeMismatchWarn(
-                base + GarlicRouter.SIZE_MISMATCH_WARN_INTERVAL_MS))
+                node, base + GarlicRouter.SIZE_MISMATCH_WARN_INTERVAL_MS))
         .as("interval elapsed, next warn is admitted")
         .isTrue();
   }

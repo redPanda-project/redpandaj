@@ -8,6 +8,7 @@ import java.nio.channels.SelectableChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Second half of TD029 (REDPANDAJ-2EJ): {@code handleKeyWriteable()} dereferenced {@code
@@ -24,11 +25,13 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerWriteBufferGoneTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   @Test
   void writableKeyOfAPeerWithoutBuffersIsTornDownInsteadOfThrowing() {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     Peer peer = new Peer("46.224.156.238", 59558, NodeId.generateWithSimpleKey());
     peer.setConnected(true);
@@ -38,7 +41,7 @@ class ConnectionHandlerWriteBufferGoneTest {
 
     SelectionKey key = new StubSelectionKey();
     key.attach(peer);
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, connectionHandler.selectorLock);
 
     boolean handled = connectionHandler.handleKeyWriteable(key);
 

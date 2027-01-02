@@ -17,26 +17,28 @@ import java.nio.channels.ServerSocketChannel;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** The listening socket of a protocol-24 node whose identity comes late. */
 class ListeningSocketV24Test {
 
-  /** Its constructor clears the selector, which the handlers of a JVM share. */
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   private final LinkTestNodes nodes = new LinkTestNodes();
 
   private ConnectionHandler handler;
 
   @AfterEach
   void tearDown() throws Exception {
-    Server.setShuttingDown(true);
-    ConnectionHandler.selector.wakeup();
-    handler.join(10_000);
-    Server.setShuttingDown(false);
-    for (SelectionKey key : ConnectionHandler.selector.keys()) {
+    for (SelectionKey key : handler.selector.keys()) {
       if (key.channel() instanceof ServerSocketChannel) {
         key.channel().close();
       }
     }
+    Server.setShuttingDown(true);
+    handler.selector.wakeup();
+    handler.join(10_000);
+    Server.setShuttingDown(false);
     nodes.close();
   }
 
@@ -85,7 +87,7 @@ class ListeningSocketV24Test {
   private int start(ServerContext context) throws IOException {
     context.setProtocol24(true);
     context.setSuiteRegistry(nodes.speakers.linkRegistry());
-    handler = new ConnectionHandler(context, false);
+    handler = handlers.add(new ConnectionHandler(context, false));
     nodes.recordRestarts(handler);
     context.setConnectionHandler(handler);
     int port = handler.bind();

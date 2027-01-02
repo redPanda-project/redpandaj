@@ -11,9 +11,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** The caps of protocol 24 with their numbers: each level and who gives way at it. */
 class ConnectionHandlerCapsV24Test {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private final SourceConcurrencyCap<Object> halfOpen =
       ConnectionHandler.newHalfOpenHandshakeCapV24();
@@ -211,7 +214,7 @@ class ConnectionHandlerCapsV24Test {
     ServerContext context = ServerContext.buildDefaultServerContext();
     context.setProtocol24(false);
     SourceConcurrencyCap<HalfOpenConnection> own =
-        new ConnectionHandler(context, false).getHalfOpenHandshakeCap();
+        handlers.add(new ConnectionHandler(context, false)).getHalfOpenHandshakeCap();
 
     // neither a cap per /64 nor one on all together
     for (int i = 0; i < ConnectionHandler.INBOUND_HALF_OPEN_PER_IPV6_48; i++) {

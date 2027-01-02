@@ -17,7 +17,7 @@ public class KademliaSearchJobHousekeeper extends Job {
    */
   static final long RUN_INTERVAL = 1000L * 60L;
 
-  /** This Job maintains the kademliaIdSearchBlacklist from the KademliaSearchJob class. */
+  /** This Job maintains the {@link SearchBlacklist} of its node. */
   public KademliaSearchJobHousekeeper(ServerContext serverContext) {
     super(serverContext, RUN_INTERVAL, true);
   }
@@ -29,18 +29,17 @@ public class KademliaSearchJobHousekeeper extends Job {
   public void work() {
 
     int removed;
-    KademliaSearchJob.getKademliaIdSearchBlacklistLock().lock();
+    SearchBlacklist searchBlacklist = serverContext.getSearchBlacklist();
+    searchBlacklist.getLock().lock();
     try {
       long now = System.currentTimeMillis();
-      int sizeBefore = KademliaSearchJob.getKademliaIdSearchBlacklist().size();
+      int sizeBefore = searchBlacklist.getEntries().size();
       // <= now, matching KademliaSearchJob.init(), which treats an entry as expired once
       // `currentTimeMillis - blacklistedTill >= 0`
-      KademliaSearchJob.getKademliaIdSearchBlacklist()
-          .entrySet()
-          .removeIf(entry -> entry.getValue() <= now);
-      removed = sizeBefore - KademliaSearchJob.getKademliaIdSearchBlacklist().size();
+      searchBlacklist.getEntries().entrySet().removeIf(entry -> entry.getValue() <= now);
+      removed = sizeBefore - searchBlacklist.getEntries().size();
     } finally {
-      KademliaSearchJob.getKademliaIdSearchBlacklistLock().unlock();
+      searchBlacklist.getLock().unlock();
     }
 
     logger.debug("evicted {} expired entries from the KademliaSearchJob blacklist", removed);

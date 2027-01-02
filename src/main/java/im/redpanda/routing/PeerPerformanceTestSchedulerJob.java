@@ -24,8 +24,8 @@ public class PeerPerformanceTestSchedulerJob extends Job {
 
     new PeerPerformanceTestGarlicMessageJob(serverContext).start();
 
-    if (PeerPerformanceTestGarlicMessageJob.getCountSuccess()
-            + PeerPerformanceTestGarlicMessageJob.getCountFailed()
+    if (PeerPerformanceTestGarlicMessageJob.getCountSuccess(serverContext)
+            + PeerPerformanceTestGarlicMessageJob.getCountFailed(serverContext)
         < 5000) {
       setReRunDelay(100L);
     } else {
@@ -33,7 +33,7 @@ public class PeerPerformanceTestSchedulerJob extends Job {
     }
 
     if (ThreadLocalRandom.current().nextDouble() < 0.01) {
-      PeerPerformanceTestGarlicMessageJob.decayRates();
+      PeerPerformanceTestGarlicMessageJob.decayRates(serverContext);
     }
 
     if (ThreadLocalRandom.current().nextDouble() < 0.01) {

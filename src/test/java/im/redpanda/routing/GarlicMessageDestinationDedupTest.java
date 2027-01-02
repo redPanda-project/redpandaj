@@ -17,9 +17,6 @@ import org.junit.jupiter.api.Test;
  * addressed: the 20-byte destination as well as the ephemeral key, nonce and ciphertext. Two layers
  * that differ only in the destination are different packets and are both handled; an identical
  * layer is still recognised as already seen.
- *
- * <p>{@link GMStoreManager} is global state; every message here has a fresh random nonce and
- * ephemeral key, so entries of other tests can never collide with these.
  */
 class GarlicMessageDestinationDedupTest {
 

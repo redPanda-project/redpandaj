@@ -5,8 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import im.redpanda.core.ServerContext;
 import java.lang.reflect.Field;
 import java.nio.channels.SocketChannel;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression test for T68 (b): {@code PeerJobs} skipped the stale-{@link PeerInHandshake} cleanup
@@ -16,16 +16,12 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsHandshakeReapTest {
 
-  @AfterEach
-  void tearDown() {
-    ConnectionHandler.peerInHandshakes.clear();
-  }
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   @Test
   void runOnce_reapsStaleHandshakesWhilePeerListIsEmpty() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
-    ConnectionHandler.peerInHandshakes.clear();
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
 
     assertThat(serverContext.getPeerList().size()).isZero();
 
@@ -40,15 +36,14 @@ class PeerJobsHandshakeReapTest {
       assertThat(channel.isOpen())
           .as("the stale handshake channel must be closed even with an empty peer list")
           .isFalse();
-      assertThat(ConnectionHandler.peerInHandshakes).doesNotContain(stale);
+      assertThat(serverContext.getConnectionHandler().peerInHandshakes).doesNotContain(stale);
     }
   }
 
   @Test
   void runOnce_keepsFreshHandshakes() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
-    ConnectionHandler.peerInHandshakes.clear();
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
 
     try (SocketChannel channel = SocketChannel.open()) {
       PeerInHandshake fresh =
@@ -58,7 +53,7 @@ class PeerJobsHandshakeReapTest {
       new PeerJobs(serverContext).runOnce();
 
       assertThat(channel.isOpen()).isTrue();
-      assertThat(ConnectionHandler.peerInHandshakes).contains(fresh);
+      assertThat(serverContext.getConnectionHandler().peerInHandshakes).contains(fresh);
     }
   }
 

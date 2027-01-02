@@ -46,16 +46,12 @@ import org.junit.jupiter.api.extension.RegisterExtension;
  *       reference decryptor), plus tampered packets.
  * </ul>
  *
- * <p>The relay's dedup of packet ids is a JVM-wide static, so every packet in this class has its
- * own id and is handled exactly once.
+ * <p>The relay remembers the packet ids it has seen, so every packet in this class has its own id
+ * and is handled exactly once.
  *
- * <p><b>JVM-wide state (J0-11).</b> The node keeps two static dedup stores ({@code GMStoreManager}:
- * the garlic messages it has seen and the flaschenpost-v2 packet ids) and a static rate limiter for
- * reverse garlic ({@code ReverseGarlic.reflectionRateLimiter}, 60 emissions, one more per second).
- * So the results of this class depend on what other classes of a reused Surefire fork did before
- * (one that used up the limiter or replayed one of these packets would make it fail), and running
- * the class a second time in the same JVM fails: every packet is a duplicate by then. Run it in a
- * fresh JVM or once per fork, as Surefire does.
+ * <p><b>State of a node (J0-11).</b> The dedup stores and the rate limit of reverse garlic (60
+ * emissions, one more per second) belong to the {@code ServerContext}: a packet handled a second
+ * time by the same node is a duplicate.
  *
  * <p>Production API used: {@code ReverseGarlic.sendTaggedPayload(ServerContext, ReturnPath,
  * byte[])}, {@code GarlicRouter.handle(ServerContext, byte[])}, {@code new ReturnPath(OhId, byte[],

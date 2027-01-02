@@ -13,29 +13,16 @@ import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerList;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 public class KademliaSearchJob extends Job {
 
   private static final Logger logger = LogManager.getLogger();
-
-  /**
-   * Here we use a blacklist to block search request for the same KademliaId in short time
-   * intervals. If a search is initialized from a node and the next nodes also have to start a
-   * search request, it is possible that two nodes request the same search from us. This blacklist
-   * will block any duplicated request for the same search.
-   */
-  private static final HashMap<KademliaId, Long> kademliaIdSearchBlacklist =
-      new HashMap<KademliaId, Long>();
-
-  private static final ReentrantLock kademliaIdSearchBlacklistLock = new ReentrantLock();
 
   /**
    * How long a KademliaId stays blacklisted. Expired entries are evicted by {@link
@@ -91,11 +78,12 @@ public class KademliaSearchJob extends Job {
     long currentTimeMillis = System.currentTimeMillis();
     KademliaId pauseKey = pauseKey();
 
-    kademliaIdSearchBlacklistLock.lock();
+    SearchBlacklist searchBlacklist = serverContext.getSearchBlacklist();
+    searchBlacklist.getLock().lock();
     try {
-      Long blacklistedTill = kademliaIdSearchBlacklist.get(pauseKey);
+      Long blacklistedTill = searchBlacklist.getEntries().get(pauseKey);
       if (blacklistedTill == null || currentTimeMillis - blacklistedTill >= 0) {
-        kademliaIdSearchBlacklist.put(pauseKey, currentTimeMillis + BLACKLIST_KEY_FOR);
+        searchBlacklist.getEntries().put(pauseKey, currentTimeMillis + BLACKLIST_KEY_FOR);
       } else if (!rejectsBlacklistedKey()) {
         // locally originated lookup (see rejectsBlacklistedKey): runs anyway, the entry stays
         // so peer-triggered searches for this key keep being cut off
@@ -108,7 +96,7 @@ public class KademliaSearchJob extends Job {
         return;
       }
     } finally {
-      kademliaIdSearchBlacklistLock.unlock();
+      searchBlacklist.getLock().unlock();
     }
 
     // key is not blacklisted, lets sort the peers by the destination key
@@ -307,13 +295,5 @@ public class KademliaSearchJob extends Job {
       return;
     }
     peers.put(p, SUCCESS);
-  }
-
-  public static HashMap<KademliaId, Long> getKademliaIdSearchBlacklist() {
-    return kademliaIdSearchBlacklist;
-  }
-
-  public static ReentrantLock getKademliaIdSearchBlacklistLock() {
-    return kademliaIdSearchBlacklistLock;
   }
 }
