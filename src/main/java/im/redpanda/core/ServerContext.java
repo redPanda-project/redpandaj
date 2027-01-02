@@ -37,6 +37,10 @@ public class ServerContext {
   /** The nodes of this process, this one among them. */
   private final NodeGroup group;
 
+  /** 0 for the first node of the process, then counted up; further nodes add it to their port. */
+  @Setter(AccessLevel.NONE)
+  private final int number;
+
   private int port;
   private LocalSettings localSettings;
 
@@ -209,11 +213,13 @@ public class ServerContext {
   /** A node alone in its process, or the first one of several. */
   public ServerContext() {
     group = new NodeGroup(this);
+    number = 0;
   }
 
   /** A further node in the process of {@code first}. */
   public ServerContext(ServerContext first) {
     group = first.group;
+    number = group.nextNumber();
   }
 
   /**

@@ -464,7 +464,7 @@ public class ConnectionHandler extends Thread {
       serverSocketChannel.configureBlocking(false);
 
       if (forcedPort != null) {
-        port = Integer.parseInt(forcedPort);
+        port = Integer.parseInt(forcedPort) + serverContext.getNumber();
         bindToSpecificPortWithBlocking(port, serverSocketChannel);
       } else {
         port = bindToNextAvailablePort(Settings.getStartPort(), serverSocketChannel);

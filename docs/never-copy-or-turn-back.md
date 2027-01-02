@@ -10,10 +10,10 @@ is not the same node as before. This is about the operator's own `data/` directo
 | `cryptoPolicy<port>.json` (protocol 24) | newest signed crypto policy | A newer policy which the node had is forgotten until it learns it again. |
 | `outbound_v2_<port>.mapdb` | mailboxes, waiting messages, sequence numbers | Numbers can be given out again. A phone which has seen higher ones does not get the messages stored under them. |
 
-The other files there (peers, node graph, key bundles) can be lost; the node fills them again.
+The other files there (`peers.json` and `peers<port>.json`, node graph, key bundles) can be lost; the node fills them again.
 
 **Two nodes with a copy of the same identity** are one node to the network, with two different sets of
-mailboxes which drift apart. Never start a copy while the original runs.
+mailboxes which drift apart. Never start a copy while the original runs. The same holds for a whole `data/` directory: copy none to start another process.
 
 ## What protects today
 

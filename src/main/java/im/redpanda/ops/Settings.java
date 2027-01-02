@@ -167,6 +167,53 @@ public class Settings {
     return false;
   }
 
+  static final int MAX_NODES = 64;
+
+  /**
+   * How many nodes this process runs, for labs and tests only; see {@code docs/configuration.md}.
+   *
+   * <p>Set via the system property {@code redpanda.nodes} or the environment variable {@code
+   * REDPANDA_NODES}, with the same precedence as {@link #knownNodes}.
+   */
+  public static final int NODES =
+      nodesToStart(
+          parseNodes(System.getProperty("redpanda.nodes", System.getenv("REDPANDA_NODES"))),
+          PROTOCOL_24 && HIDDEN);
+
+  /** A hidden node runs alone in its process; more than one is reported and counts as 1. */
+  static int nodesToStart(int nodes, boolean hidden) {
+    if (hidden && nodes > 1) {
+      System.err.println(
+          "ignoring node count "
+              + nodes
+              + " (-Dredpanda.nodes / REDPANDA_NODES, a hidden node runs alone), using 1");
+      return 1;
+    }
+    return nodes;
+  }
+
+  /** A blank value counts as "not configured"; anything but 1 to 64 is reported and counts as 1. */
+  static int parseNodes(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return 1;
+    }
+    try {
+      int parsed = Integer.parseInt(configured.trim());
+      if (parsed >= 1 && parsed <= MAX_NODES) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with a number out of range
+    }
+    System.err.println(
+        "ignoring invalid node count '"
+            + configured
+            + "' (-Dredpanda.nodes / REDPANDA_NODES, expected 1 to "
+            + MAX_NODES
+            + "), using 1");
+    return 1;
+  }
+
   /**
    * Path of a test root file for the crypto policy (T219), or null. Only looked at with {@link
    * #PROTOCOL_24} on and a build without an embedded root.
@@ -283,6 +330,11 @@ public class Settings {
           System.getProperty("redpanda.knownNodes", System.getenv("REDPANDA_KNOWN_NODES")));
 
   static final String NO_KNOWN_NODES = "none";
+
+  /** Whether the known nodes are the built-in ones, those of the public network. */
+  public static boolean joinsByDefault() {
+    return Arrays.equals(knownNodes, DEFAULT_KNOWN_NODES);
+  }
 
   static String[] parseKnownNodes(String configured) {
     return parseKnownNodes(configured, PROTOCOL_24);

@@ -133,6 +133,9 @@ use can turn them red too.
 - The app keeps copies of the `.proto` files, `wire-registry.md`,
   `crypto-registry.json` and the vectors: a change here needs one there.
 
+- No new mutable `static` state: a process can run several nodes. Put it into `ServerContext`;
+  `src/test/java/im/redpanda/architecture/StaticStateGuardTest.java` lists what all nodes share, and why.
+
 ## Lock order
 
 Written down in the class comment of `PeerList`. Read it before taking a lock while holding another, and

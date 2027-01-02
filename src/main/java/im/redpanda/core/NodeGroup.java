@@ -3,6 +3,7 @@ package im.redpanda.core;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The nodes of one process, which share its jar, its apk and its end. The first node, the one the
@@ -15,10 +16,17 @@ public final class NodeGroup {
   /** The nodes whose state a shutdown has to save, in the order of their start. */
   private final List<ServerContext> started = new CopyOnWriteArrayList<>();
 
+  private final AtomicInteger numbers = new AtomicInteger();
+
   private final AtomicBoolean restarting = new AtomicBoolean();
 
   NodeGroup(ServerContext first) {
     this.first = first;
+  }
+
+  /** The number of the next further node. */
+  int nextNumber() {
+    return numbers.incrementAndGet();
   }
 
   public ServerContext first() {
