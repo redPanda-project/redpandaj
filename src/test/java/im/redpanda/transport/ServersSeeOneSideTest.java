@@ -29,6 +29,7 @@ import im.redpanda.transport.ViewSenderV24.Person;
 import im.redpanda.transport.v24.CommandV24;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -137,6 +138,7 @@ class ServersSeeOneSideTest {
     sender.search(a, way(4, 8), meeting, way(9, 0));
     sender.search(b, way(7, 5), meeting, way(4, 2));
     awaitItems(a, 4, b, 4);
+    assertThat(List.of(a, b)).allMatch(person -> hasRecord(person, meeting), "has the record");
     awaitQuiet();
 
     for (int i = 0; i < servers.size(); i++) {
@@ -377,6 +379,19 @@ class ServersSeeOneSideTest {
       count += mailbox(i, person.mailbox().ohId()).size();
     }
     return count;
+  }
+
+  /** Whether an item in the mailbox holds the record; an answer may also be "no record". */
+  private boolean hasRecord(Person person, DhtRecordV24 record) {
+    String wanted = new String(record.toProto().toByteArray(), StandardCharsets.ISO_8859_1);
+    for (int i = 0; i < servers.size(); i++) {
+      for (MailItem item : mailbox(i, person.mailbox().ohId())) {
+        if (item.getPayload().toString(StandardCharsets.ISO_8859_1).contains(wanted)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private void awaitItems(Person a, int ofA, Person b, int ofB) {

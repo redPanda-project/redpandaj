@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -140,11 +141,11 @@ final class ViewChecks {
   }
 
   private static int different(byte[] bytes, int from) {
-    long values = 0;
+    BitSet values = new BitSet(256);
     for (int i = from; i < from + NUMBER; i++) {
-      values |= 1L << (bytes[i] & 63);
+      values.set(bytes[i] & 0xFF);
     }
-    return Long.bitCount(values);
+    return values.cardinality();
   }
 
   /** The bytes as they are, in hex, and in base64 at each of its three alignments. */
