@@ -64,6 +64,10 @@ public class ConnectionReaderThread implements Runnable {
   private final InboundCommandProcessor inboundProcessor;
 
   private boolean run = true;
+
+  /** This thread while it waits for work; guarded by the handler's reader thread lock. */
+  private Thread waiting;
+
   private final int timeout;
   private int maxThreads = 30;
 
@@ -710,14 +714,7 @@ public class ConnectionReaderThread implements Runnable {
       Peer peer = null;
       try {
 
-        if (timeout == -1) {
-          peer =
-              connectionHandler.peersToReadAndParse
-                  .take(); // will never return null element, needed for
-          // main thread. Dann ist immer einer am Leben.
-        } else {
-          peer = connectionHandler.peersToReadAndParse.poll(timeout, TimeUnit.SECONDS);
-        }
+        peer = nextPeer();
 
         int size = connectionHandler.peersToReadAndParse.size();
         if (size > 20) {
@@ -778,7 +775,9 @@ public class ConnectionReaderThread implements Runnable {
         }
 
       } catch (InterruptedException ex) {
-        Log.putStd("interrupted, finish thread...");
+        if (!connectionHandler.isClosed()) {
+          Log.putStd("interrupted, finish thread...");
+        }
         run = false;
         continue;
       } catch (Throwable e) {
@@ -848,6 +847,59 @@ public class ConnectionReaderThread implements Runnable {
       connectionHandler.doneRead.add(peer);
 
       connectionHandler.selector.wakeup();
+    }
+    if (connectionHandler.isClosed() || Server.isShuttingDown()) {
+      leave();
+    }
+  }
+
+  /** The next peer to read, null after the timeout; interrupted once the handler is closed. */
+  private Peer nextPeer() throws InterruptedException {
+    connectionHandler.readerThreadLock.lock();
+    try {
+      if (connectionHandler.isClosed()) {
+        throw new InterruptedException();
+      }
+      waiting = Thread.currentThread();
+    } finally {
+      connectionHandler.readerThreadLock.unlock();
+    }
+    try {
+      if (timeout == -1) {
+        // will never return null: one reader always stays
+        return connectionHandler.peersToReadAndParse.take();
+      }
+      return connectionHandler.peersToReadAndParse.poll(timeout, TimeUnit.SECONDS);
+    } finally {
+      connectionHandler.readerThreadLock.lock();
+      try {
+        waiting = null;
+        if (connectionHandler.isClosed()) {
+          // it came too late for the wait and must not close the channel of the next read
+          Thread.interrupted();
+        }
+      } finally {
+        connectionHandler.readerThreadLock.unlock();
+      }
+    }
+  }
+
+  /**
+   * Wakes this reader if it waits for work; one at work is left alone. The caller holds the reader
+   * thread lock.
+   */
+  void interruptIfWaiting() {
+    if (waiting != null) {
+      waiting.interrupt();
+    }
+  }
+
+  private void leave() {
+    connectionHandler.readerThreadLock.lock();
+    try {
+      connectionHandler.readerThreads.remove(this);
+    } finally {
+      connectionHandler.readerThreadLock.unlock();
     }
   }
 

@@ -6,6 +6,7 @@ import im.redpanda.core.ServerContext;
 import java.lang.reflect.Field;
 import java.nio.channels.SocketChannel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression test for T68 (b): {@code PeerJobs} skipped the stale-{@link PeerInHandshake} cleanup
@@ -15,10 +16,12 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsHandshakeReapTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   @Test
   void runOnce_reapsStaleHandshakesWhilePeerListIsEmpty() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
 
     assertThat(serverContext.getPeerList().size()).isZero();
 
@@ -40,7 +43,7 @@ class PeerJobsHandshakeReapTest {
   @Test
   void runOnce_keepsFreshHandshakes() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
 
     try (SocketChannel channel = SocketChannel.open()) {
       PeerInHandshake fresh =

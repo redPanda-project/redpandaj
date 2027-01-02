@@ -31,9 +31,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 
 class ConnectionHandlerLoopFailureTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   @TempDir File dir;
 
@@ -53,7 +56,7 @@ class ConnectionHandlerLoopFailureTest {
     Server.setShuttingDown(false);
     server = ServerSocketChannel.open();
     server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-    handler = recording(new ConnectionHandler(context, false));
+    handler = recording(handlers.add(new ConnectionHandler(context, false)));
   }
 
   private ConnectionHandler recording(ConnectionHandler created) {
@@ -177,28 +180,29 @@ class ConnectionHandlerLoopFailureTest {
     CountDownLatch handled = new CountDownLatch(1);
     handler =
         recording(
-            new ConnectionHandler(context, false) {
-              @Override
-              SocketChannel accept(ServerSocketChannel listening) throws IOException {
-                switch (calls.incrementAndGet()) {
-                  case 1 -> {
-                    failed.countDown();
-                    throw new IOException("first");
+            handlers.add(
+                new ConnectionHandler(context, false) {
+                  @Override
+                  SocketChannel accept(ServerSocketChannel listening) throws IOException {
+                    switch (calls.incrementAndGet()) {
+                      case 1 -> {
+                        failed.countDown();
+                        throw new IOException("first");
+                      }
+                      case 2 -> throw new IllegalStateException("second");
+                      case 3 -> throw new AssertionError("third");
+                      default -> {
+                        return listening.accept();
+                      }
+                    }
                   }
-                  case 2 -> throw new IllegalStateException("second");
-                  case 3 -> throw new AssertionError("third");
-                  default -> {
-                    return listening.accept();
-                  }
-                }
-              }
 
-              @Override
-              void setupAcceptedChannel(SocketChannel channel) {
-                channels.add(channel);
-                accepted.countDown();
-              }
-            });
+                  @Override
+                  void setupAcceptedChannel(SocketChannel channel) {
+                    channels.add(channel);
+                    accepted.countDown();
+                  }
+                }));
     server.configureBlocking(false);
     handler.addServerSocketChannel(server);
     channels.add(SocketChannel.open(server.getLocalAddress()));

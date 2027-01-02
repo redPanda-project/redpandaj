@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
@@ -79,7 +80,7 @@ class TwoNodesInOneProcessTest {
       }
       node.context.getPeerList().snapshot().forEach(peer -> peer.disconnect("end of the test"));
       node.server.close();
-      node.handler.selector.close();
+      node.handler.close();
     }
     Server.setShuttingDown(false);
   }
@@ -189,6 +190,50 @@ class TwoNodesInOneProcessTest {
       } finally {
         node.handler.readerThreadLock.unlock();
       }
+    }
+  }
+
+  @Test
+  void aHandlerThatHasEndedKeepsNeitherSelectorNorReader() throws Exception {
+    Node node = startedNode();
+    await(() -> readers(node) == 1);
+
+    Server.setShuttingDown(true);
+    node.handler.selector.wakeup();
+    node.handler.join(10_000);
+
+    assertThat(node.handler.selector.isOpen()).isFalse();
+    await(() -> readers(node) == 0);
+  }
+
+  @Test
+  void aWriteAfterTheEndLeavesThePeerAlone() throws Exception {
+    Node node = node();
+    connect(node, 1);
+    SocketChannel accepted = node.server.accept();
+    clients.add(accepted);
+    accepted.configureBlocking(false);
+    Peer peer = new Peer("127.0.0.1", 1, NodeId.generateWithSimpleKey());
+    peer.setSocketChannel(accepted);
+    peer.setSelectionKey(
+        accepted.register(node.handler.selector, SelectionKey.OP_READ), node.handler.selectorLock);
+    peer.setConnected(true);
+    peer.writeBuffer = ByteBuffer.allocate(16);
+
+    node.handler.close();
+
+    assertThat(peer.setWriteBufferFilled()).isFalse();
+    peer.sendPing();
+    assertThat(peer.isConnected()).isTrue();
+    assertThat(accepted.isOpen()).isTrue();
+  }
+
+  private static int readers(Node node) {
+    node.handler.readerThreadLock.lock();
+    try {
+      return node.handler.readerThreads.size();
+    } finally {
+      node.handler.readerThreadLock.unlock();
     }
   }
 

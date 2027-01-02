@@ -32,6 +32,7 @@ import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * T211: the number of half-open inbound handshakes is capped per IPv4 address and per IPv6 /48. A
@@ -41,6 +42,8 @@ import org.junit.jupiter.api.Test;
  * socket open until the reaper now close it.
  */
 class ConnectionHandlerHalfOpenCapTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -78,11 +81,12 @@ class ConnectionHandlerHalfOpenCapTest {
   }
 
   private ConnectionHandler handler(int perIpv4, int perIpv6Slash48) {
-    return new ConnectionHandler(
-        serverContext,
-        false,
-        new SourceRateLimiter(1000, 1000, 16, clock::get),
-        new SourceConcurrencyCap<>(perIpv4, perIpv6Slash48));
+    return handlers.add(
+        new ConnectionHandler(
+            serverContext,
+            false,
+            new SourceRateLimiter(1000, 1000, 16, clock::get),
+            new SourceConcurrencyCap<>(perIpv4, perIpv6Slash48)));
   }
 
   /** Connects one client, hands the accepted channel to the handler and returns that channel. */
@@ -152,11 +156,12 @@ class ConnectionHandlerHalfOpenCapTest {
   @Test
   void anAcceptRefusedByThePerSourceLimitTakesNoSlot() throws Exception {
     ConnectionHandler handler =
-        new ConnectionHandler(
-            serverContext,
-            false,
-            new SourceRateLimiter(1, 1, 16, clock::get),
-            new SourceConcurrencyCap<>(2, 2));
+        handlers.add(
+            new ConnectionHandler(
+                serverContext,
+                false,
+                new SourceRateLimiter(1, 1, 16, clock::get),
+                new SourceConcurrencyCap<>(2, 2)));
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
       PeerInHandshake first = acceptOne(handler, serverChannel);
@@ -170,7 +175,7 @@ class ConnectionHandlerHalfOpenCapTest {
 
   @Test
   void theEvictionSummaryNamesTheKeyAndItsCap() throws Exception {
-    ConnectionHandler handler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler handler = handlers.add(new ConnectionHandler(serverContext, false));
     assertThat(handler.describeHalfOpenCap(InetAddress.getByName("192.0.2.1")))
         .isEqualTo("the source 192.0.2.1, cap 32 half-open handshakes per IPv4 address");
     assertThat(handler.describeHalfOpenCap(InetAddress.getByName("::ffff:192.0.2.1")))
@@ -490,11 +495,12 @@ class ConnectionHandlerHalfOpenCapTest {
   void aFullBudgetWithoutHalfOpenHandshakesRefusesWithoutChargingTheSource() throws Exception {
     // a burst of one: a charged token would refuse the second attempt below
     ConnectionHandler handler =
-        new ConnectionHandler(
-            serverContext,
-            false,
-            new SourceRateLimiter(1, 1, 16, clock::get),
-            new SourceConcurrencyCap<>(4, 4));
+        handlers.add(
+            new ConnectionHandler(
+                serverContext,
+                false,
+                new SourceRateLimiter(1, 1, 16, clock::get),
+                new SourceConcurrencyCap<>(4, 4)));
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
       SocketChannel refused = connectAndAccept(serverChannel, "127.0.0.2");
@@ -517,11 +523,12 @@ class ConnectionHandlerHalfOpenCapTest {
   @Test
   void aConnectionThePerSourceLimitRefusesEvictsNothingFromAFullBudget() throws Exception {
     ConnectionHandler handler =
-        new ConnectionHandler(
-            serverContext,
-            false,
-            new SourceRateLimiter(1, 1, 16, clock::get),
-            new SourceConcurrencyCap<>(4, 4));
+        handlers.add(
+            new ConnectionHandler(
+                serverContext,
+                false,
+                new SourceRateLimiter(1, 1, 16, clock::get),
+                new SourceConcurrencyCap<>(4, 4)));
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open()) {
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
       PeerInHandshake first = acceptFrom(handler, serverChannel, "127.0.0.2");
@@ -762,11 +769,12 @@ class ConnectionHandlerHalfOpenCapTest {
 
   /** The default numbers, with the test clock for the per-source rate limit. */
   private ConnectionHandler defaultsWithTestClock() {
-    return new ConnectionHandler(
-        serverContext,
-        false,
-        ConnectionHandler.newInboundHandshakeLimiter(clock::get),
-        ConnectionHandler.newHalfOpenHandshakeCap());
+    return handlers.add(
+        new ConnectionHandler(
+            serverContext,
+            false,
+            ConnectionHandler.newInboundHandshakeLimiter(clock::get),
+            ConnectionHandler.newHalfOpenHandshakeCap()));
   }
 
   private interface Scenario {

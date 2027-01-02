@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
@@ -728,6 +729,9 @@ public class Peer implements Comparable<Peer> {
       setConnected(false);
       return;
     }
+    if (selectorClosed(getSelectionKey())) {
+      return;
+    }
     if (!getSelectionKey().isValid()) {
       System.out.println("selectionkey invalid11!");
       setConnected(false);
@@ -775,6 +779,12 @@ public class Peer implements Comparable<Peer> {
     this.selectionKey = selectionKey;
   }
 
+  /** Whether the node has ended and closed the selector of {@code key}. */
+  private static boolean selectorClosed(SelectionKey key) {
+    Selector selector = key.selector();
+    return selector != null && !selector.isOpen();
+  }
+
   public boolean setWriteBufferFilled() {
 
     if (!isConnected()) {
@@ -798,11 +808,13 @@ public class Peer implements Comparable<Peer> {
         key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
         return true;
       } catch (CancelledKeyException e) {
-        System.out.println("cancelled key exception");
+        if (!selectorClosed(key)) {
+          System.out.println("cancelled key exception");
+        }
       } finally {
         selectorLock.unlock();
       }
-    } else {
+    } else if (!selectorClosed(key)) {
       System.out.println("key is not valid");
       disconnect("key is not valid");
     }

@@ -12,10 +12,14 @@ import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.security.Security;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 class PeerInHandshakeTest {
 
-  private final ConnectionHandler handler = new ConnectionHandler(new ServerContext(), false);
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
+  private final ConnectionHandler handler =
+      handlers.add(new ConnectionHandler(new ServerContext(), false));
 
   static {
     Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());

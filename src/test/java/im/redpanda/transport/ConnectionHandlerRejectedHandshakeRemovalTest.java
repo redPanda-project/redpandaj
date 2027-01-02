@@ -12,6 +12,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * T211: a handshake the node rejects (a public key that does not belong to the announced
@@ -19,6 +20,8 @@ import org.junit.jupiter.api.Test;
  * progress in the same selector event that closes its socket, instead of waiting for the reaper.
  */
 class ConnectionHandlerRejectedHandshakeRemovalTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -81,10 +84,10 @@ class ConnectionHandlerRejectedHandshakeRemovalTest {
    * An accepted connection whose 30-byte handshake was parsed (identity known, status 1), with one
    * selector event for the bytes the scenario writes.
    */
-  private static void runScenario(Scenario scenario) throws Exception {
+  private void runScenario(Scenario scenario) throws Exception {
     ByteBufferPool.init();
     ConnectionHandler handler =
-        new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+        handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
 
     try (ServerSocketChannel serverChannel = ServerSocketChannel.open();
         Selector selector = Selector.open()) {

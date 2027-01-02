@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for the accepted/readable socket leaks found in the 2026-07-26 bug hunt (H3 and
@@ -26,11 +27,13 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerSocketLeakTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   private ConnectionHandler handler;
 
   @BeforeEach
   void setUp() {
-    handler = new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+    handler = handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
   }
 
   @AfterEach

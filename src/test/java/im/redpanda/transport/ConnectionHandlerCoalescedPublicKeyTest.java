@@ -15,6 +15,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * REDPANDAJ-2FA regression: {@code ConnectionHandler.handlePeerInHandshake} must not drop the
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerCoalescedPublicKeyTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
@@ -42,7 +45,7 @@ class ConnectionHandlerCoalescedPublicKeyTest {
   void sendPublicKeySplitAcrossTwoReadsIsCarriedOver() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (ServerSocketChannel serverSocketChannel = ServerSocketChannel.open();
         Selector selector = Selector.open()) {
@@ -121,7 +124,7 @@ class ConnectionHandlerCoalescedPublicKeyTest {
   void coalescedRequestAndSendPublicKeyArePromotedInOneEvent() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (ServerSocketChannel serverSocketChannel = ServerSocketChannel.open();
         Selector selector = Selector.open()) {

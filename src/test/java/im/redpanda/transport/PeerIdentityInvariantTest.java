@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * T120 — one {@link Peer} object per node identity (TD162), no public key lost on the way there
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.Test;
  * that the second object is not created in the first place.
  */
 class PeerIdentityInvariantTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -178,7 +181,7 @@ class PeerIdentityInvariantTest {
   void aCancelledSelectionKeyDisconnectsThePeerInsteadOfLeavingItUnread() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (Selector selector = Selector.open();
         SocketChannel channel = SocketChannel.open()) {
@@ -209,7 +212,7 @@ class PeerIdentityInvariantTest {
   void aLiveConnectionIsKeptAndPutBackUnderOpRead() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (Selector selector = Selector.open();
         SocketChannel channel = SocketChannel.open()) {
@@ -235,7 +238,7 @@ class PeerIdentityInvariantTest {
   void aConnectedPeerWithoutASelectionKeyIsDisconnected() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     Peer peer = new Peer("10.0.0.10", 59558, NodeId.generateWithSimpleKey());
     peer.setConnected(true);
