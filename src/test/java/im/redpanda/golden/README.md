@@ -98,8 +98,8 @@ meaning on every later branch (checked by compiling and running this package on 
   `parseHandshake(ServerContext, PeerInHandshake, ByteBuffer)`, `sendPublicKeyToPeer(ServerContext,
   PeerInHandshake)`.
 - `transport.ConnectionHandler`: `new ConnectionHandler(ServerContext, boolean)`,
-  `addPeerInHandshake(PeerInHandshake)`, `removePeerInHandshake(PeerInHandshake)`, the static
-  `peerInHandshakes` list; `transport.ByteBufferPool.init()`.
+  `addPeerInHandshake(PeerInHandshake)`, `removePeerInHandshake(PeerInHandshake)`, the
+  `peerInHandshakes` list of a handler; `transport.ByteBufferPool.init()`.
 - `transport.InboundCommandProcessor`: `new InboundCommandProcessor(ServerContext)`,
   `parseCommand(byte, ByteBuffer, Peer)`.
 - `routing`: `GMParser.parse(ServerContext, byte[])`, `GMContent.getContent()`, `new

@@ -68,12 +68,12 @@ class ConnectionHandlerSourceLimitTest {
 
       try (SocketChannel client = SocketChannel.open(serverChannel.getLocalAddress())) {
         SocketChannel accepted = serverChannel.accept();
-        int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
+        int handshakesBefore = handler.peerInHandshakes.size();
 
         handler.setupAcceptedChannel(accepted);
 
         assertThat(accepted.isOpen()).isFalse();
-        assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore);
+        assertThat(handler.peerInHandshakes).hasSize(handshakesBefore);
         // nothing was written: the client reads end of stream (or a reset) right away
         ByteBuffer anything = ByteBuffer.allocate(64);
         int read;
@@ -182,7 +182,7 @@ class ConnectionHandlerSourceLimitTest {
         SocketChannel accepted = serverChannel.accept();
         defaults.setupAcceptedChannel(accepted);
         assertThat(accepted.isOpen()).as("connection %d", i).isTrue();
-        PeerInHandshake peerInHandshake = ConnectionHandler.peerInHandshakes.getLast();
+        PeerInHandshake peerInHandshake = defaults.peerInHandshakes.getLast();
         assertThat(peerInHandshake.getSocketChannel()).isSameAs(accepted);
         created.add(peerInHandshake);
       }
@@ -211,10 +211,10 @@ class ConnectionHandlerSourceLimitTest {
   private SocketChannel acceptOne(ServerSocketChannel serverChannel) throws Exception {
     clients.add(SocketChannel.open(serverChannel.getLocalAddress()));
     SocketChannel accepted = serverChannel.accept();
-    int before = ConnectionHandler.peerInHandshakes.size();
+    int before = handler.peerInHandshakes.size();
     handler.setupAcceptedChannel(accepted);
-    if (ConnectionHandler.peerInHandshakes.size() > before) {
-      created.add(ConnectionHandler.peerInHandshakes.get(before));
+    if (handler.peerInHandshakes.size() > before) {
+      created.add(handler.peerInHandshakes.get(before));
     }
     return accepted;
   }

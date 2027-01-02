@@ -115,9 +115,9 @@ class ConnectionHandlerRejectedHandshakeRemovalTest {
 
           assertThat(accepted.isOpen()).isEqualTo(stillInProgress);
           if (stillInProgress) {
-            assertThat(ConnectionHandler.peerInHandshakes).contains(peerInHandshake);
+            assertThat(handler.peerInHandshakes).contains(peerInHandshake);
           } else {
-            assertThat(ConnectionHandler.peerInHandshakes).doesNotContain(peerInHandshake);
+            assertThat(handler.peerInHandshakes).doesNotContain(peerInHandshake);
           }
         } finally {
           key.cancel();

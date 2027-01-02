@@ -234,7 +234,7 @@ public class PeerJobs extends Thread {
     try {
       long currentTimeMillis = System.currentTimeMillis();
       ArrayList<PeerInHandshake> toRemove = new ArrayList<>();
-      for (PeerInHandshake peerInHandshake : ConnectionHandler.peerInHandshakes) {
+      for (PeerInHandshake peerInHandshake : connectionHandler.peerInHandshakes) {
         if (currentTimeMillis - peerInHandshake.getCreatedAt() > HANDSHAKE_TIMEOUT_MS) {
           try {
             peerInHandshake.getSocketChannel().close();

@@ -43,7 +43,6 @@ class ConnectionHandlerLoopFailureTest {
 
   private final ServerContext context = ServerContext.buildDefaultServerContext();
 
-  private Selector originalSelector;
   private ServerSocketChannel server;
   private ConnectionHandler handler;
   private Thread loop;
@@ -52,9 +51,6 @@ class ConnectionHandlerLoopFailureTest {
   void setUp() throws IOException {
     ByteBufferPool.init();
     Server.setShuttingDown(false);
-    ConnectionHandler.doneRead.clear();
-    originalSelector = ConnectionHandler.selector;
-    ConnectionHandler.selector = Selector.open();
     server = ServerSocketChannel.open();
     server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
     handler = recording(new ConnectionHandler(context, false));
@@ -75,12 +71,7 @@ class ConnectionHandlerLoopFailureTest {
       channel.close();
     }
     server.close();
-    ConnectionHandler.selector.close();
-    ConnectionHandler.selector = originalSelector;
-    ConnectionHandler.doneRead.clear();
-    ConnectionHandler.peerInHandshakes.clear();
-    ConnectionHandler.workingRead.clear();
-    LinkTestNodes.removeReaderThreadsOf(Set.of(context));
+    handler.selector.close();
     Server.setShuttingDown(false);
   }
 
@@ -131,8 +122,8 @@ class ConnectionHandlerLoopFailureTest {
           }
         };
     register(broken);
-    ConnectionHandler.doneRead.add(broken);
-    ConnectionHandler.doneRead.add(next);
+    handler.doneRead.add(broken);
+    handler.doneRead.add(next);
 
     startLoop();
 
@@ -143,7 +134,7 @@ class ConnectionHandlerLoopFailureTest {
 
   @Test
   void closedSelectorEndsTheLoopAndRestartsOnce() throws Exception {
-    ConnectionHandler.selector.close();
+    handler.selector.close();
 
     handler.start();
     handler.join(10_000);
@@ -157,7 +148,7 @@ class ConnectionHandlerLoopFailureTest {
   @Test
   void regularShutdownDoesNotRestart() throws Exception {
     CountDownLatch running = new CountDownLatch(1);
-    ConnectionHandler.doneRead.add(
+    handler.doneRead.add(
         new TestPeer() {
           @Override
           public boolean setWriteBufferFilled() {
@@ -169,7 +160,7 @@ class ConnectionHandlerLoopFailureTest {
     assertThat(running.await(10, TimeUnit.SECONDS)).isTrue();
 
     Server.setShuttingDown(true);
-    ConnectionHandler.selector.wakeup();
+    handler.selector.wakeup();
     handler.join(10_000);
 
     assertThat(handler.isAlive()).isFalse();
@@ -216,7 +207,7 @@ class ConnectionHandlerLoopFailureTest {
     startLoop();
 
     assertThat(failed.await(10, TimeUnit.SECONDS)).isTrue();
-    ConnectionHandler.doneRead.add(
+    handler.doneRead.add(
         new TestPeer() {
           @Override
           public boolean setWriteBufferFilled() {
@@ -224,7 +215,7 @@ class ConnectionHandlerLoopFailureTest {
             return true;
           }
         });
-    ConnectionHandler.selector.wakeup();
+    handler.selector.wakeup();
     assertThat(handled.await(10, TimeUnit.SECONDS)).isTrue();
     assertThat(accepted.getCount()).isOne();
     assertThat(accepted.await(10, TimeUnit.SECONDS)).isTrue();
@@ -238,9 +229,9 @@ class ConnectionHandlerLoopFailureTest {
   @Test
   void errorBetweenTheConnectionsDoesNotEndTheLoop() throws Exception {
     CountDownLatch handled = new CountDownLatch(1);
-    Selector real = ConnectionHandler.selector;
+    Selector real = handler.selector;
     AtomicInteger rounds = new AtomicInteger();
-    ConnectionHandler.selector =
+    handler.selector =
         new FailingSelector(
             () -> {
               if (rounds.incrementAndGet() == 1) {
@@ -255,18 +246,18 @@ class ConnectionHandlerLoopFailureTest {
       assertThat(loop.isAlive()).isTrue();
     } finally {
       stop();
-      ConnectionHandler.selector = real;
+      handler.selector = real;
     }
   }
 
   @Test
   void errorWhileQueueingForReadingLeavesThePeerReadable() throws Exception {
-    BlockingQueue<Peer> original = ConnectionHandler.peersToReadAndParse;
+    BlockingQueue<Peer> original = handler.peersToReadAndParse;
     Peer peer = new TestPeer();
     register(peer);
     peer.getSelectionKey().interestOps(SelectionKey.OP_READ);
     channels.get(1).write(ByteBuffer.wrap(new byte[] {1}));
-    ConnectionHandler.peersToReadAndParse =
+    handler.peersToReadAndParse =
         new LinkedBlockingQueue<>() {
           @Override
           public boolean offer(Peer offered) {
@@ -278,9 +269,9 @@ class ConnectionHandlerLoopFailureTest {
 
       await(() -> !peer.getSocketChannel().isOpen());
       stop();
-      assertThat(ConnectionHandler.workingRead).doesNotContain(peer);
+      assertThat(handler.workingRead).doesNotContain(peer);
     } finally {
-      ConnectionHandler.peersToReadAndParse = original;
+      handler.peersToReadAndParse = original;
     }
   }
 
@@ -317,26 +308,26 @@ class ConnectionHandlerLoopFailureTest {
           }
         };
     handler.addPeerInHandshake(handshake);
-    client.register(ConnectionHandler.selector, SelectionKey.OP_READ, handshake);
+    client.register(handler.selector, SelectionKey.OP_READ, handshake);
     channels.get(1).write(ByteBuffer.wrap(new byte[] {1}));
 
     startLoop();
 
     await(() -> !client.isOpen());
     stop();
-    assertThat(ConnectionHandler.peerInHandshakes).doesNotContain(handshake);
+    assertThat(handler.peerInHandshakes).doesNotContain(handshake);
   }
 
   @Test
   void errorOfALinkClosesTheLink() throws Exception {
     LinkTestNodes nodes = new LinkTestNodes();
-    Selector real = ConnectionHandler.selector;
+    Selector real = handler.selector;
     try {
       SocketChannel client = connect();
       LinkV24 link = new LinkV24(nodes.node().links, client, InetAddress.getLoopbackAddress(), 1);
       Set<SelectionKey> ready = ConcurrentHashMap.newKeySet();
       ready.add(new FailingKey(client, link));
-      ConnectionHandler.selector = new FailingSelector(() -> {}, ready);
+      handler.selector = new FailingSelector(() -> {}, ready);
 
       startLoop();
 
@@ -345,7 +336,7 @@ class ConnectionHandlerLoopFailureTest {
       assertThat(loop.isAlive()).isTrue();
     } finally {
       stop();
-      ConnectionHandler.selector = real;
+      handler.selector = real;
       nodes.close();
       Server.setShuttingDown(false);
     }
@@ -381,8 +372,8 @@ class ConnectionHandlerLoopFailureTest {
     register(served);
     register(readBack);
     readBack.getSelectionKey().interestOps(0);
-    ConnectionHandler.doneRead.add(readBack);
-    ConnectionHandler.doneRead.add(
+    handler.doneRead.add(readBack);
+    handler.doneRead.add(
         new TestPeer() {
           @Override
           public boolean setWriteBufferFilled() {
@@ -421,7 +412,7 @@ class ConnectionHandlerLoopFailureTest {
   @Test
   void shutdownEndsTheWaitWithoutARestart() throws Exception {
     handler.minimumUptimeMillis = 60_000;
-    ConnectionHandler.selector.close();
+    handler.selector.close();
     handler.start();
     await(() -> handler.getState() == Thread.State.TIMED_WAITING);
 
@@ -435,7 +426,7 @@ class ConnectionHandlerLoopFailureTest {
   @Test
   void interruptEndsTheWait() throws Exception {
     handler.minimumUptimeMillis = 60_000;
-    ConnectionHandler.selector.close();
+    handler.selector.close();
     handler.start();
     await(() -> handler.getState() == Thread.State.TIMED_WAITING);
 
@@ -448,8 +439,8 @@ class ConnectionHandlerLoopFailureTest {
 
   /** Runs the thread with a queue whose first use throws out of the loop. */
   private void dieInTheLoop(Runnable first) throws InterruptedException {
-    BlockingQueue<Peer> original = ConnectionHandler.doneRead;
-    ConnectionHandler.doneRead =
+    BlockingQueue<Peer> original = handler.doneRead;
+    handler.doneRead =
         new LinkedBlockingQueue<>() {
           @Override
           public Peer poll() {
@@ -462,7 +453,7 @@ class ConnectionHandlerLoopFailureTest {
       handler.join(10_000);
       assertThat(handler.isAlive()).isFalse();
     } finally {
-      ConnectionHandler.doneRead = original;
+      handler.doneRead = original;
     }
   }
 
@@ -482,7 +473,8 @@ class ConnectionHandlerLoopFailureTest {
     SocketChannel client = connect();
     peer.setSocketChannel(client);
     peer.writeBufferCrypted = ByteBuffer.allocate(16);
-    peer.setSelectionKey(client.register(ConnectionHandler.selector, SelectionKey.OP_WRITE, peer));
+    peer.setSelectionKey(
+        client.register(handler.selector, SelectionKey.OP_WRITE, peer), handler.selectorLock);
   }
 
   private void startLoop() {
@@ -492,8 +484,8 @@ class ConnectionHandlerLoopFailureTest {
 
   private void stop() throws InterruptedException {
     Server.setShuttingDown(true);
-    if (ConnectionHandler.selector.isOpen()) {
-      ConnectionHandler.selector.wakeup();
+    if (handler.selector.isOpen()) {
+      handler.selector.wakeup();
     }
     if (loop != null) {
       loop.join(10_000);

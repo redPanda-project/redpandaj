@@ -35,9 +35,9 @@ class ConnectionHandlerSocketLeakTest {
 
   @AfterEach
   void tearDown() {
-    ConnectionHandler.peerInHandshakes.clear();
-    ConnectionHandler.peersToReadAndParse.clear();
-    ConnectionHandler.workingRead.clear();
+    handler.peerInHandshakes.clear();
+    handler.peersToReadAndParse.clear();
+    handler.workingRead.clear();
   }
 
   /**
@@ -51,7 +51,7 @@ class ConnectionHandlerSocketLeakTest {
       serverChannel.configureBlocking(false);
       serverChannel.bind(new InetSocketAddress("127.0.0.1", 0));
 
-      SelectionKey key = serverChannel.register(ConnectionHandler.selector, SelectionKey.OP_ACCEPT);
+      SelectionKey key = serverChannel.register(handler.selector, SelectionKey.OP_ACCEPT);
       try {
         Method keyAccept =
             ConnectionHandler.class.getDeclaredMethod("keyAccept", SelectionKey.class);
@@ -73,12 +73,12 @@ class ConnectionHandlerSocketLeakTest {
   void setupAcceptedChannel_closesChannelWhenPeerIsAlreadyGone() throws Exception {
     SocketChannel channel = SocketChannel.open();
     try {
-      int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
+      int handshakesBefore = handler.peerInHandshakes.size();
 
       handler.setupAcceptedChannel(channel);
 
       assertThat(channel.isOpen()).isFalse();
-      assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore);
+      assertThat(handler.peerInHandshakes).hasSize(handshakesBefore);
     } finally {
       channel.close();
     }
@@ -90,7 +90,7 @@ class ConnectionHandlerSocketLeakTest {
    */
   @Test
   void setupAcceptedChannel_closesChannelWhenSetupThrows() throws Exception {
-    Selector originalSelector = ConnectionHandler.selector;
+    Selector originalSelector = handler.selector;
     Selector closedSelector = Selector.open();
     closedSelector.close();
 
@@ -101,15 +101,15 @@ class ConnectionHandlerSocketLeakTest {
 
       SocketChannel accepted = serverChannel.accept();
       try {
-        int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
-        ConnectionHandler.selector = closedSelector;
+        int handshakesBefore = handler.peerInHandshakes.size();
+        handler.selector = closedSelector;
 
         handler.setupAcceptedChannel(accepted);
 
         assertThat(accepted.isOpen()).isFalse();
-        assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore);
+        assertThat(handler.peerInHandshakes).hasSize(handshakesBefore);
       } finally {
-        ConnectionHandler.selector = originalSelector;
+        handler.selector = originalSelector;
         accepted.close();
       }
     }
@@ -124,11 +124,11 @@ class ConnectionHandlerSocketLeakTest {
   void handleKeyReadable_disconnectsPeerWhenReadQueueIsFull() throws Exception {
     SocketChannel channel = SocketChannel.open();
     channel.configureBlocking(false);
-    SelectionKey key = channel.register(ConnectionHandler.selector, SelectionKey.OP_READ);
+    SelectionKey key = channel.register(handler.selector, SelectionKey.OP_READ);
 
     Peer peer = new Peer("127.0.0.1", 1234);
     peer.setSocketChannel(channel);
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, handler.selectorLock);
     peer.setConnected(true);
     key.attach(peer);
 
@@ -137,8 +137,8 @@ class ConnectionHandlerSocketLeakTest {
     // so the queue could have room again by the time handleKeyReadable ran and the peer was never
     // disconnected. A queue that always rejects is the same condition for handleKeyReadable
     // (offer() == false / add() throwing IllegalStateException) but nothing can undo it.
-    BlockingQueue<Peer> originalQueue = ConnectionHandler.peersToReadAndParse;
-    ConnectionHandler.peersToReadAndParse = new AlwaysFullQueue(originalQueue);
+    BlockingQueue<Peer> originalQueue = handler.peersToReadAndParse;
+    handler.peersToReadAndParse = new AlwaysFullQueue(originalQueue);
 
     try {
       Method handleKeyReadable =
@@ -147,10 +147,10 @@ class ConnectionHandlerSocketLeakTest {
 
       handleKeyReadable.invoke(handler, key);
     } finally {
-      ConnectionHandler.peersToReadAndParse = originalQueue;
+      handler.peersToReadAndParse = originalQueue;
     }
 
-    assertThat(ConnectionHandler.workingRead).doesNotContain(peer);
+    assertThat(handler.workingRead).doesNotContain(peer);
     assertThat(peer.isConnected()).isFalse();
     assertThat(channel.isOpen()).isFalse();
   }
@@ -159,10 +159,10 @@ class ConnectionHandlerSocketLeakTest {
    * A queue that rejects every offer, i.e. behaves like a permanently full read queue.
    *
    * <p>Only the producer side is overridden. Every consumer operation delegates to the real queue,
-   * because a {@code ConnectionReaderThread} can read {@code ConnectionHandler.peersToReadAndParse}
-   * while this stub is installed: with a self-contained stub such a thread would block in {@code
-   * take()} on a queue that nobody ever fills and would never see the restored original — the test
-   * would strand the very reader threads whose leftovers made it flaky in the first place.
+   * because a {@code ConnectionReaderThread} can read {@code handler.peersToReadAndParse} while
+   * this stub is installed: with a self-contained stub such a thread would block in {@code take()}
+   * on a queue that nobody ever fills and would never see the restored original — the test would
+   * strand the very reader threads whose leftovers made it flaky in the first place.
    */
   private static final class AlwaysFullQueue extends LinkedBlockingQueue<Peer> {
 

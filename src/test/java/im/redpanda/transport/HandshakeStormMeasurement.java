@@ -1354,11 +1354,11 @@ class HandshakeStormMeasurement {
     int port = ((InetSocketAddress) server.getLocalAddress()).getPort();
     context.setPort(port);
     handler.start();
-    ConnectionHandler.selectorLock.lock();
+    handler.selectorLock.lock();
     try {
       handler.addServerSocketChannel(server);
     } finally {
-      ConnectionHandler.selectorLock.unlock();
+      handler.selectorLock.unlock();
     }
     while (handler.startedLinksV24() == null) {
       Thread.sleep(10);
@@ -1405,7 +1405,7 @@ class HandshakeStormMeasurement {
       while (true) {
         waiting = Math.max(waiting, strangers.getQueue().size());
         halfOpen = Math.max(halfOpen, handler.getHalfOpenHandshakeCap().openHandles());
-        sockets = Math.max(sockets, ConnectionHandler.selector.keys().size() - 1.0);
+        sockets = Math.max(sockets, handler.selector.keys().size() - 1.0);
         heap = Math.max(heap, memory.getHeapMemoryUsage().getUsed() / 1048576.0);
         direct = Math.max(direct, directBytes() / 1048576.0);
         LockSupport.parkNanos(5_000_000);

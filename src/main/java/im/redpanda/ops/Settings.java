@@ -9,7 +9,6 @@ import java.util.regex.Pattern;
 public class Settings {
 
   public static final int DEFAULT_PORT = 59558;
-  public static boolean NAT_OPEN = false;
   public static int STD_PORT = 59558;
 
   /** Default for {@link #MIN_CONNECTIONS} when nothing is configured. */

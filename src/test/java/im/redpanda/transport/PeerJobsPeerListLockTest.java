@@ -36,7 +36,6 @@ class PeerJobsPeerListLockTest {
   void runOnce_doesNotHoldThePeerListReadLockWhileIteratingPeers() throws Exception {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
-    ConnectionHandler.peerInHandshakes.clear();
 
     CountDownLatch insideLoop = new CountDownLatch(1);
     CountDownLatch writerDone = new CountDownLatch(1);

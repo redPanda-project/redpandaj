@@ -200,8 +200,8 @@ class LinksV24Test {
       try (RawClient silent = new RawClient(b.port)) {
         await(() -> b.links.links().size() == 2);
         // the accepting thread holds this lock until the link is registered
-        ConnectionHandler.selectorLock.lock();
-        ConnectionHandler.selectorLock.unlock();
+        b.handler.selectorLock.lock();
+        b.handler.selectorLock.unlock();
         closing.set(b.links.links().stream().filter(link -> link != busy).findFirst().get());
         assertThat(b.links.waitingLinks()).isZero();
 
@@ -273,7 +273,7 @@ class LinksV24Test {
     // key pair, encapsulation, decapsulation and the two operational signatures of each side
     assertThat(operations.get()).isGreaterThanOrEqualTo(7);
     assertThat(threads)
-        .doesNotContain(nodes.selectorThread())
+        .doesNotContain(a.handler, b.handler)
         .allMatch(thread -> thread.getName().matches("link24-(worker|own)-\\d+"));
   }
 
@@ -328,17 +328,17 @@ class LinksV24Test {
 
     // protocol 23 attaches to its key only after registering it, and the selector drops a key
     // without attachment: keep the selector thread out until the dial is done
-    ConnectionHandler.selectorLock.lock();
+    off.handler.selectorLock.lock();
     try {
-      ConnectionHandler.selector.wakeup();
-      await(() -> ConnectionHandler.selectorLock.hasQueuedThread(nodes.selectorThread()));
+      off.handler.selector.wakeup();
+      await(() -> off.handler.selectorLock.hasQueuedThread(off.handler));
       assertThat(OutboundHandler.connectTo(off.context, peer)).isTrue();
     } finally {
-      ConnectionHandler.selectorLock.unlock();
+      off.handler.selectorLock.unlock();
     }
 
     await(() -> on.accepted.get() == 1 && on.links.links().isEmpty());
-    await(() -> ConnectionHandler.peerInHandshakes.isEmpty());
+    await(() -> off.handler.peerInHandshakes.isEmpty());
     assertThat(operations).hasValue(0);
     assertThat(peer.linkV24).isNull();
     assertThat(peer.retries).isOne();
@@ -355,7 +355,7 @@ class LinksV24Test {
       on.redial(peer);
     }
     await(() -> !peer.isConnecting && peer.linkV24 == null);
-    await(() -> ConnectionHandler.peerInHandshakes.isEmpty() && on.links.links().isEmpty());
+    await(() -> off.handler.peerInHandshakes.isEmpty() && on.links.links().isEmpty());
 
     // never reset by a handshake: the outbound thread drops a peer without id at five
     assertThat(peer.retries).isEqualTo(5);
@@ -547,7 +547,7 @@ class LinksV24Test {
     b.dial(a);
     a.awaitLink();
 
-    nodes.stopSelectorThread();
+    nodes.stopSelectorThreads();
 
     await(a.links::isTerminated);
     assertThat(a.links.links()).isEmpty();

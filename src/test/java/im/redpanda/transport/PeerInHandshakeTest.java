@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import java.nio.channels.Selector;
@@ -13,6 +14,8 @@ import java.security.Security;
 import org.junit.jupiter.api.Test;
 
 class PeerInHandshakeTest {
+
+  private final ConnectionHandler handler = new ConnectionHandler(new ServerContext(), false);
 
   static {
     Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
@@ -47,7 +50,7 @@ class PeerInHandshakeTest {
    */
   @Test
   void addConnection_closesItsOwnChannelWhenRegistrationFails() throws Exception {
-    Selector originalSelector = ConnectionHandler.selector;
+    Selector originalSelector = handler.selector;
     Selector closedSelector = Selector.open();
     closedSelector.close();
 
@@ -55,16 +58,16 @@ class PeerInHandshakeTest {
     Peer peer = new Peer("127.0.0.1", 1234);
     PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", peer, channel);
 
-    ConnectionHandler.selector = closedSelector;
+    handler.selector = closedSelector;
     try {
       // registering with a closed selector fails; the exception itself may propagate, but the
       // channel must not survive it
-      Throwable thrown = catchThrowable(() -> peerInHandshake.addConnection(false));
+      Throwable thrown = catchThrowable(() -> peerInHandshake.addConnection(handler, false));
 
       assertThat(thrown).isNotNull();
       assertThat(channel.isOpen()).isFalse();
     } finally {
-      ConnectionHandler.selector = originalSelector;
+      handler.selector = originalSelector;
       channel.close();
     }
   }
@@ -83,7 +86,7 @@ class PeerInHandshakeTest {
     Peer peer = new Peer("127.0.0.1", 1234);
     PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", peer, channel);
 
-    assertFalse(peerInHandshake.addConnection(false));
+    assertFalse(peerInHandshake.addConnection(handler, false));
   }
 
   @Test
@@ -93,7 +96,7 @@ class PeerInHandshakeTest {
     PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", peer, channel);
 
     try {
-      assertTrue(peerInHandshake.addConnection(false));
+      assertTrue(peerInHandshake.addConnection(handler, false));
     } finally {
       if (peerInHandshake.getKey() != null) {
         peerInHandshake.getKey().cancel();

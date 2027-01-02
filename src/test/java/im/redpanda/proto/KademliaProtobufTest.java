@@ -13,9 +13,12 @@ import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
 import im.redpanda.transport.PeerTestSupport;
 import java.nio.ByteBuffer;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 
 class KademliaProtobufTest {
+
+  private final ReentrantLock selectorLock = new ReentrantLock();
 
   @Test
   void kademliaStoreSerialization() throws Exception {
@@ -93,7 +96,7 @@ class KademliaProtobufTest {
     Peer peer = new Peer("1.1.1.1", 1234);
     peer.setConnected(true);
     PeerTestSupport.initWriteBuffer(peer, 1024);
-    peer.setSelectionKey(new TestSelectionKey());
+    peer.setSelectionKey(new TestSelectionKey(), selectorLock);
 
     int read = processor.parseCommand(buffer.get(), buffer, peer);
     assertEquals(1 + 4 + payload.length, read);

@@ -16,9 +16,9 @@ import org.junit.jupiter.api.Test;
  * Regression tests for the inbound accept budget (T66): {@code setupAcceptedChannel} must close a
  * freshly accepted channel once the selector's socket budget ({@link
  * Settings#MAX_INBOUND_CONNECTIONS}) is exhausted, and must keep accepting below it. The budget is
- * measured against {@code ConnectionHandler.selector.keys().size()}, so the tests derive their
- * thresholds from the current key count instead of assuming an empty selector — other test classes
- * share the static selector.
+ * measured against {@code handler.selector.keys().size()}, so the tests derive their thresholds
+ * from the current key count instead of assuming an empty selector — other test classes share the
+ * static selector.
  */
 class ConnectionHandlerInboundCapTest {
 
@@ -35,7 +35,7 @@ class ConnectionHandlerInboundCapTest {
   @AfterEach
   void tearDown() {
     Settings.MAX_INBOUND_CONNECTIONS = originalMaxInbound;
-    ConnectionHandler.peerInHandshakes.clear();
+    handler.peerInHandshakes.clear();
   }
 
   /** At the budget, the accepted channel is closed and no handshake state is created. */
@@ -48,14 +48,14 @@ class ConnectionHandlerInboundCapTest {
 
       SocketChannel accepted = serverChannel.accept();
       try {
-        int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
+        int handshakesBefore = handler.peerInHandshakes.size();
         // the budget is already used up by whatever is registered right now
-        Settings.MAX_INBOUND_CONNECTIONS = ConnectionHandler.selector.keys().size();
+        Settings.MAX_INBOUND_CONNECTIONS = handler.selector.keys().size();
 
         handler.setupAcceptedChannel(accepted);
 
         assertThat(accepted.isOpen()).isFalse();
-        assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore);
+        assertThat(handler.peerInHandshakes).hasSize(handshakesBefore);
       } finally {
         accepted.close();
       }
@@ -73,15 +73,15 @@ class ConnectionHandlerInboundCapTest {
       SocketChannel accepted = serverChannel.accept();
       PeerInHandshake createdHandshake = null;
       try {
-        int handshakesBefore = ConnectionHandler.peerInHandshakes.size();
+        int handshakesBefore = handler.peerInHandshakes.size();
         // exactly one accept still fits into the budget
-        Settings.MAX_INBOUND_CONNECTIONS = ConnectionHandler.selector.keys().size() + 1;
+        Settings.MAX_INBOUND_CONNECTIONS = handler.selector.keys().size() + 1;
 
         handler.setupAcceptedChannel(accepted);
 
         assertThat(accepted.isOpen()).isTrue();
-        assertThat(ConnectionHandler.peerInHandshakes).hasSize(handshakesBefore + 1);
-        createdHandshake = ConnectionHandler.peerInHandshakes.get(handshakesBefore);
+        assertThat(handler.peerInHandshakes).hasSize(handshakesBefore + 1);
+        createdHandshake = handler.peerInHandshakes.get(handshakesBefore);
       } finally {
         if (createdHandshake != null) {
           SelectionKey key = createdHandshake.getKey();

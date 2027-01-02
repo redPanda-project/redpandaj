@@ -6,7 +6,6 @@ import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
 import im.redpanda.testutil.ConcurrencyTestSupport;
 import java.nio.ByteBuffer;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -27,15 +26,9 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsWriteBufferReapTest {
 
-  @AfterEach
-  void tearDown() {
-    ConnectionHandler.peerInHandshakes.clear();
-  }
-
   private ServerContext context() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
-    ConnectionHandler.peerInHandshakes.clear();
     return serverContext;
   }
 

@@ -20,9 +20,12 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Random;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 
 class PeerTest {
+
+  private final ReentrantLock selectorLock = new ReentrantLock();
 
   static {
     ByteBufferPool.init();
@@ -250,7 +253,7 @@ class PeerTest {
         Peer peer = new Peer("127.0.0.1", port, new NodeId());
         peer.setConnected(true);
         peer.setSocketChannel(accepted);
-        peer.setSelectionKey(key);
+        peer.setSelectionKey(key, selectorLock);
         peer.writeBuffer = null;
 
         peer.sendPing();
@@ -280,7 +283,7 @@ class PeerTest {
         Peer peer = new Peer("127.0.0.1", port, new NodeId());
         peer.setConnected(true);
         peer.setSocketChannel(accepted);
-        peer.setSelectionKey(key);
+        peer.setSelectionKey(key, selectorLock);
         peer.writeBuffer = ByteBuffer.allocate(1024);
 
         peer.sendPing();
@@ -317,6 +320,7 @@ class PeerTest {
 
         PeerInHandshake peerInHandshake = new PeerInHandshake("127.0.0.1", accepted);
         peerInHandshake.setKey(key);
+        peerInHandshake.setSelectorLock(selectorLock);
         peerInHandshake.setLightClient(false);
         peerInHandshake.setProtocolVersion(23);
 

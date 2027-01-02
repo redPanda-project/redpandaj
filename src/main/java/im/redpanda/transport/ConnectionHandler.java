@@ -18,6 +18,7 @@ import im.redpanda.ops.SourceConcurrencyCap;
 import im.redpanda.ops.SourceRateLimiter;
 import im.redpanda.routing.graph.Node;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -50,8 +51,10 @@ public class ConnectionHandler extends Thread {
 
   private static final org.apache.logging.log4j.Logger logger = LogManager.getLogger();
 
-  public static Selector selector;
-  public static final ReentrantLock selectorLock = new ReentrantLock();
+  /** The selector of this node; a handler which cannot open one is not built. */
+  public Selector selector;
+
+  public final ReentrantLock selectorLock = new ReentrantLock();
 
   /**
    * Upper bound for {@link #parsePlaintextHandshakeCommands}: the plaintext phase only ever carries
@@ -244,11 +247,16 @@ public class ConnectionHandler extends Thread {
    */
   static final int INBOUND_LIGHT_CLIENTS_TOTAL = 128;
 
-  public static ArrayList<PeerInHandshake> peerInHandshakes = new ArrayList<>();
+  public ArrayList<PeerInHandshake> peerInHandshakes = new ArrayList<>();
   @Getter private ReentrantLock peerInHandshakesLock = new ReentrantLock(false);
-  public static BlockingQueue<Peer> peersToReadAndParse = new LinkedBlockingQueue<>(600);
-  public static ArrayList<Peer> workingRead = new ArrayList<>();
-  public static BlockingQueue<Peer> doneRead = new LinkedBlockingQueue<>(600);
+  public BlockingQueue<Peer> peersToReadAndParse = new LinkedBlockingQueue<>(600);
+  public ArrayList<Peer> workingRead = new ArrayList<>();
+  public BlockingQueue<Peer> doneRead = new LinkedBlockingQueue<>(600);
+
+  /** The reader threads of this node, guarded by {@link #readerThreadLock}. */
+  final ArrayList<ConnectionReaderThread> readerThreads = new ArrayList<>();
+
+  final ReentrantLock readerThreadLock = new ReentrantLock(false);
   boolean startFurther;
 
   private final ServerContext serverContext;
@@ -347,6 +355,11 @@ public class ConnectionHandler extends Thread {
     this.peerList = serverContext.getPeerList();
     this.inboundHandshakeLimiter = inboundHandshakeLimiter;
     this.halfOpenHandshakes = halfOpenHandshakes;
+    try {
+      this.selector = Selector.open();
+    } catch (IOException e) {
+      throw new UncheckedIOException("could not open a selector", e);
+    }
   }
 
   /** The cap on half-open inbound handshakes, for tests. */
@@ -433,14 +446,6 @@ public class ConnectionHandler extends Thread {
   /** With links of its own settings, for tests; before anything else uses them. */
   synchronized void setLinksV24(LinksV24 links) {
     this.linksV24 = links;
-  }
-
-  static {
-    try {
-      selector = Selector.open();
-    } catch (IOException ex) {
-      ex.printStackTrace();
-    }
   }
 
   /**
@@ -564,7 +569,7 @@ public class ConnectionHandler extends Thread {
     long startedNanos = System.nanoTime();
     boolean regularEnd = false;
     try {
-      ConnectionReaderThread.init(serverContext);
+      ConnectionReaderThread.init(this, serverContext);
 
       if (serverContext.isProtocol24()) {
         holdListeningSocket();
@@ -833,7 +838,7 @@ public class ConnectionHandler extends Thread {
         }
       }
 
-      Server.addOutBytes(writtenBytes);
+      serverContext.addOutBytes(writtenBytes);
       peer.sendBytes += writtenBytes;
     } finally {
       peer.writeBufferLock.unlock();
@@ -974,8 +979,8 @@ public class ConnectionHandler extends Thread {
       return;
     }
 
-    if (!Settings.NAT_OPEN) {
-      Settings.NAT_OPEN = true;
+    if (!serverContext.isNatOpen()) {
+      serverContext.setNatOpen(true);
     }
 
     setupAcceptedChannel(socketChannel);
@@ -1958,6 +1963,7 @@ public class ConnectionHandler extends Thread {
 
     try {
 
+      peerInHandshake.setSelectorLock(selectorLock);
       target.setupConnectionForPeer(peerInHandshake);
 
       if (!target.isConnected()) {

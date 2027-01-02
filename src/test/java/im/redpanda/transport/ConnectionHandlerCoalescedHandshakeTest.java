@@ -149,7 +149,7 @@ class ConnectionHandlerCoalescedHandshakeTest {
     // and the peer got promoted out of the handshake list. Before the fix, the leftover bytes
     // were silently dropped and the peer would still be stuck here.
     assertFalse(
-        ConnectionHandler.peerInHandshakes.contains(peerInHandshake),
+        connectionHandler.peerInHandshakes.contains(peerInHandshake),
         "peer must have been promoted out of the handshake list in the same event that processed"
             + " the coalesced ACTIVATE_ENCRYPTION + first frame");
 

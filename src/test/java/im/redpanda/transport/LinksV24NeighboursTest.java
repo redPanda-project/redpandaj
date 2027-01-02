@@ -256,7 +256,7 @@ class LinksV24NeighboursTest {
     RawClient client = lightClient(a);
     crowdOut(a, b);
     pass(a);
-    fillTheBudget();
+    fillTheBudget(a);
 
     lightClient(a);
 
@@ -276,7 +276,7 @@ class LinksV24NeighboursTest {
     // from another address, so that the two nodes are the larger group
     RawClient client = lightClient(a, "127.0.0.2");
     pass(a);
-    fillTheBudget();
+    fillTheBudget(a);
 
     lightClient(a);
 
@@ -298,15 +298,15 @@ class LinksV24NeighboursTest {
     return client;
   }
 
-  private void fillTheBudget() throws IOException {
+  private void fillTheBudget(Node node) throws IOException {
     // a small budget, so that few idle sockets fill it
     Settings.MAX_INBOUND_CONNECTIONS_V24 = 32;
-    while (ConnectionHandler.selector.keys().stream().filter(SelectionKey::isValid).count()
+    while (node.handler.selector.keys().stream().filter(SelectionKey::isValid).count()
         < Settings.MAX_INBOUND_CONNECTIONS_V24) {
       SocketChannel idle = SocketChannel.open();
       open.add(idle);
       idle.configureBlocking(false);
-      idle.register(ConnectionHandler.selector, 0);
+      idle.register(node.handler.selector, 0);
     }
   }
 }
