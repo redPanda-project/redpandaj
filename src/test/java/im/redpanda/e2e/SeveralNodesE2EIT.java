@@ -45,7 +45,9 @@ public class SeveralNodesE2EIT {
     try (Child child = Child.start(dir, port)) {
       first = child.awaitNodes(port);
       child.awaitAllConnected(first);
+      deleteNodeGraphs(dir, port, NODES);
       assertThat(child.terminate()).as(child.output()).isEqualTo(128 + 15);
+      assertNodeGraphs(dir, port, NODES);
       child.assertNoIssues();
     }
     for (int i = 1; i < NODES; i++) {
@@ -60,19 +62,54 @@ public class SeveralNodesE2EIT {
   }
 
   @Test
-  void aFurtherNodeWhichCannotStartEndsTheProcessAndTheOthersAreSaved() throws Exception {
+  void aSecondNodeOnATakenPortEndsTheProcessAndTheFirstIsSaved() throws Exception {
+    startWithATakenPort(1);
+  }
+
+  @Test
+  void aThirdNodeOnATakenPortEndsTheProcessAndBothRunningOnesAreSaved() throws Exception {
+    startWithATakenPort(2);
+  }
+
+  /** The node with number {@code blocked}, counted from 0, finds its port taken. */
+  private void startWithATakenPort(int blocked) throws Exception {
     Path dir = temporaryFolder.toPath();
     int port = freePorts();
-    // a directory where the second node wants its node cache
-    Files.createDirectories(dir.resolve("data/nodecache" + (port + 1) + ".mapdb"));
 
-    try (Child child = Child.start(dir, port)) {
+    try (ServerSocket taken = new ServerSocket(port + blocked);
+        Child child = Child.start(dir, port, "-Dredpanda.furtherPortWaitMillis=5000")) {
+      // while the blocked node waits for its port
+      deleteNodeGraphs(dir, port, blocked);
       assertThat(child.awaitExit()).as(child.output()).isEqualTo(1);
-      assertThat(child.output()).contains("could not start node 2 of " + NODES);
+      assertThat(child.output()).contains("could not start node " + (blocked + 1) + " of " + NODES);
     }
-    assertThat(dir.resolve("data/peers.json").getParent().resolve("localSettings" + port + ".json"))
-        .exists();
-    assertThat(dir.resolve("data/localSettings" + (port + 2) + ".json")).doesNotExist();
+    assertNodeGraphs(dir, port, blocked);
+  }
+
+  private static Path nodeGraph(Path dir, int port) {
+    return dir.resolve("data/nodeGraph" + port + ".json");
+  }
+
+  /**
+   * A node writes its graph as soon as it runs and then only after a quarter of an hour or when it
+   * is saved at the end. Removing the first file shows whether the second one happens.
+   */
+  private static void deleteNodeGraphs(Path dir, int port, int nodes)
+      throws IOException, InterruptedException {
+    long deadline = System.nanoTime() + LIMIT.toNanos();
+    for (int i = 0; i < nodes; i++) {
+      while (!Files.exists(nodeGraph(dir, port + i))) {
+        assertThat(System.nanoTime()).as("no node graph in time").isLessThan(deadline);
+        TimeUnit.MILLISECONDS.sleep(20);
+      }
+      Files.delete(nodeGraph(dir, port + i));
+    }
+  }
+
+  private static void assertNodeGraphs(Path dir, int port, int nodes) {
+    for (int i = 0; i < nodes; i++) {
+      assertThat(nodeGraph(dir, port + i)).exists();
+    }
   }
 
   /** The first of {@link #NODES} free ports in a row. */
@@ -107,18 +144,21 @@ public class SeveralNodesE2EIT {
       reader = Thread.ofPlatform().daemon().start(this::read);
     }
 
-    static Child start(Path dir, int port) throws IOException {
-      ProcessBuilder builder =
-          new ProcessBuilder(
-              Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-              "-Dlog4j.configurationFile="
-                  + Path.of("src/test/resources/log4j2.xml").toAbsolutePath(),
-              "-Dredpanda.nodes=" + NODES,
-              "-Dredpanda.knownNodes=127.0.0.1:" + port,
-              "-Dredpanda.peerListRequestIntervalMillis=500",
-              "-cp",
-              System.getProperty("java.class.path"),
-              "im.redpanda.SeveralNodesLauncher");
+    static Child start(Path dir, int port, String... vmOptions) throws IOException {
+      List<String> command =
+          new ArrayList<>(
+              List.of(
+                  Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                  "-Dlog4j.configurationFile="
+                      + Path.of("src/test/resources/log4j2.xml").toAbsolutePath(),
+                  "-Dredpanda.nodes=" + NODES,
+                  "-Dredpanda.knownNodes=127.0.0.1:" + port,
+                  "-Dredpanda.peerListRequestIntervalMillis=500",
+                  "-cp",
+                  System.getProperty("java.class.path")));
+      command.addAll(List.of(vmOptions));
+      command.add("im.redpanda.SeveralNodesLauncher");
+      ProcessBuilder builder = new ProcessBuilder(command);
       builder.directory(dir.toFile());
       builder.redirectErrorStream(true);
       builder.environment().put("PORT", Integer.toString(port));
@@ -213,9 +253,13 @@ public class SeveralNodesE2EIT {
           .filteredOn(line -> !line.startsWith("WARNING: "))
           .filteredOn(
               line -> line.contains("ERROR") || line.contains("WARN") || line.contains("Exception"))
-          // a new node has no settings file yet
-          .filteredOn(line -> !line.toLowerCase().contains("localsettings"))
-          .isEmpty();
+          .singleElement()
+          .asString()
+          .endsWith(
+              " - "
+                  + NODES
+                  + " nodes in one process: for labs and tests only, keep these nodes out of the"
+                  + " public network");
     }
 
     @Override

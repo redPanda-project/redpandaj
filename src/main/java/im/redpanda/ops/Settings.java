@@ -256,6 +256,10 @@ public class Settings {
   public static final String SAVE_DIR = "data";
 
   public static void init(ServerContext serverContext) {
+    // the process has one jar: its first node decides for all
+    if (serverContext.getGroup().first() != serverContext) {
+      return;
+    }
     File file = new File("redpanda.jar");
     if (!file.exists()) {
       System.out.println("No jar to update found, disable auto update");
@@ -330,11 +334,6 @@ public class Settings {
           System.getProperty("redpanda.knownNodes", System.getenv("REDPANDA_KNOWN_NODES")));
 
   static final String NO_KNOWN_NODES = "none";
-
-  /** Whether the known nodes are the built-in ones, those of the public network. */
-  public static boolean joinsByDefault() {
-    return Arrays.equals(knownNodes, DEFAULT_KNOWN_NODES);
-  }
 
   static String[] parseKnownNodes(String configured) {
     return parseKnownNodes(configured, PROTOCOL_24);

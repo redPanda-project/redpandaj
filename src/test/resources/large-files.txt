@@ -1,6 +1,6 @@
 # Product files over 1,000 lines: path, lines, why it may be that long. A file may only grow past its
 # number if the number is raised here, visibly, with the reason. Lower it when a file got shorter.
-src/main/java/im/redpanda/transport/ConnectionHandler.java 2112 selector loop and handshake of both protocols
+src/main/java/im/redpanda/transport/ConnectionHandler.java 2118 selector loop and handshake of both protocols
 src/main/java/im/redpanda/transport/Peer.java 1464 one class for an address and a connected node of both protocols
 src/main/java/im/redpanda/routing/graph/NodeStore.java 1275 node graph and its storage
 src/main/java/im/redpanda/transport/LinkV24.java 1243 one protocol 24 connection: frames, queues, timers

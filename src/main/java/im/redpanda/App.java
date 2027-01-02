@@ -120,11 +120,11 @@ public class App {
    */
   static ServerContext startNodes(int count) {
     if (count > 1) {
-      reportSeveralNodes(count, Settings.joinsByDefault());
+      reportSeveralNodes(count);
       String configured = System.getenv("PORT");
       int from = configured == null ? Settings.getStartPort() : Integer.parseInt(configured);
-      if (from + count - 1 > 65535) {
-        logger.error("{} nodes from port {} on would pass port 65535, not starting", count, from);
+      if (!portsFit(from, count)) {
+        logger.error("{} nodes do not fit into the ports from {} on, not starting", count, from);
         System.exit(1);
       }
     }
@@ -161,14 +161,16 @@ public class App {
     };
   }
 
-  static void reportSeveralNodes(int count, boolean joinsByDefault) {
-    logger.info("{} nodes in this process; this setting is for labs and tests only", count);
-    if (joinsByDefault) {
-      logger.warn(
-          "no known nodes are configured: the {} nodes of this process would join the public"
-              + " network; the setting is for labs and tests only",
-          count);
-    }
+  /** Whether {@code count} nodes, on {@code from} and the ports after it, all have a real port. */
+  static boolean portsFit(int from, int count) {
+    return from >= 1 && from <= 65536 - count;
+  }
+
+  static void reportSeveralNodes(int count) {
+    logger.warn(
+        "{} nodes in one process: for labs and tests only, keep these nodes out of the public"
+            + " network",
+        count);
   }
 
   /**

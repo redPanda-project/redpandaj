@@ -21,6 +21,16 @@ class SeveralNodesStartTest {
   }
 
   @Test
+  void everyNodeNeedsAPortFromOneTo65535() {
+    assertThat(App.portsFit(1, 3)).isTrue();
+    assertThat(App.portsFit(65533, 3)).isTrue();
+    assertThat(App.portsFit(65534, 3)).isFalse();
+    assertThat(App.portsFit(0, 3)).isFalse();
+    assertThat(App.portsFit(-5, 3)).isFalse();
+    assertThat(App.portsFit(Integer.MAX_VALUE, 3)).isFalse();
+  }
+
+  @Test
   void eachFurtherNodeIsOfTheProcessOfTheFirst() {
     App.startFurther(first, 3, startedNodes::add);
 

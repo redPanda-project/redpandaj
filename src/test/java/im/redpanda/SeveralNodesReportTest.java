@@ -43,16 +43,9 @@ class SeveralNodesReportTest {
   }
 
   @Test
-  void withKnownNodesItSaysWhatTheSettingIsFor() {
-    App.reportSeveralNodes(3, false);
+  void itWarnsOnceWhateverIsConfigured() {
+    App.reportSeveralNodes(3);
 
-    assertThat(levels).containsExactly(Level.INFO);
-  }
-
-  @Test
-  void onTheWayIntoThePublicNetworkItWarns() {
-    App.reportSeveralNodes(3, true);
-
-    assertThat(levels).containsExactly(Level.INFO, Level.WARN);
+    assertThat(levels).containsExactly(Level.WARN);
   }
 }
