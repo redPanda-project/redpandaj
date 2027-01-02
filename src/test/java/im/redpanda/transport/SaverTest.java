@@ -187,13 +187,14 @@ class SaverTest {
   @Test
   @Timeout(value = 60_000, unit = TimeUnit.MILLISECONDS)
   void savePeersBlocksWhileThePeerListWriteLockIsHeld() throws Exception {
-    PeerList peerList = ServerContext.buildDefaultServerContext().getPeerList();
+    ServerContext context = ServerContext.buildDefaultServerContext();
+    PeerList peerList = context.getPeerList();
     Peer peer = new Peer("127.0.0.1", 1234);
     peer.setNodeId(new NodeId());
     peerList.add(peer);
 
     ConcurrencyTestSupport.assertBlockedWhileHeld(
-        peerList.getReadWriteLock().writeLock(), () -> Saver.savePeers(peerList));
+        peerList.getReadWriteLock().writeLock(), () -> Saver.savePeers(context));
 
     Map<KademliaId, Peer> loadedPeers = loadById();
     assertEquals(1, loadedPeers.size());

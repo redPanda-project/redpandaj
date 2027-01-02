@@ -58,7 +58,7 @@ public class ApkUpdateHandler {
       updateV2.answerTimestampRequest(Artifact.APK, peer);
       return 1;
     }
-    long timestamp = serverContext.getLocalSettings().getUpdateAndroidTimestamp();
+    long timestamp = serverContext.getUpdateSettings().getUpdateAndroidTimestamp();
     if (!peer.enqueueTimestamp(Command.ANDROID_UPDATE_ANSWER_TIMESTAMP, timestamp)) {
       // Peer gone between its request and our answer, or its write buffer is full. The drop used
       // to be silent, which is indistinguishable from a node refusing to answer.
@@ -91,15 +91,15 @@ public class ApkUpdateHandler {
           "apk offer from {}: {}, ours is {}",
           peer.getNodeId(),
           new Date(othersTimestamp),
-          new Date(serverContext.getLocalSettings().getUpdateAndroidTimestamp()));
+          new Date(serverContext.getUpdateSettings().getUpdateAndroidTimestamp()));
     }
-    if (othersTimestamp < serverContext.getLocalSettings().getUpdateAndroidTimestamp()) {
+    if (othersTimestamp < serverContext.getUpdateSettings().getUpdateAndroidTimestamp()) {
       // debug: during a rollout this fires for every exchange with every not-yet-updated node.
       logger.debug(
           "peer {} has an outdated android.apk version: {} < ours {}",
           peer.getNodeId(),
           othersTimestamp,
-          serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+          serverContext.getUpdateSettings().getUpdateAndroidTimestamp());
     }
     if (othersTimestamp > floor) {
       UpdateTransfer.updateTaskPool.execute(
@@ -124,7 +124,7 @@ public class ApkUpdateHandler {
   private long androidUpdateFloor() {
     return Math.max(
         Math.max(
-            serverContext.getLocalSettings().getUpdateAndroidTimestamp(),
+            serverContext.getUpdateSettings().getUpdateAndroidTimestamp(),
             updateApkPath().toFile().lastModified()),
         Updater.MIN_UPDATE_TIMESTAMP_MS);
   }
@@ -133,7 +133,7 @@ public class ApkUpdateHandler {
    * Command 15: a peer asks for our signed apk; re-verify it and upload it off the reader thread.
    */
   public int handleRequestContent(Peer peer) {
-    if (serverContext.getLocalSettings().getUpdateAndroidSignature() == null) {
+    if (serverContext.getUpdateSettings().getUpdateAndroidSignature() == null) {
       logger.debug(
           "no official signature for our android.apk, not uploading it to {}", peer.getNodeId());
       return 1;
@@ -197,24 +197,24 @@ public class ApkUpdateHandler {
       }
       byte[] data = Files.readAllBytes(path);
       ByteBuffer bytesToHash = ByteBuffer.allocate(8 + data.length);
-      bytesToHash.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+      bytesToHash.putLong(serverContext.getUpdateSettings().getUpdateAndroidTimestamp());
       bytesToHash.put(data);
       boolean verify =
           publicUpdaterKey.verify(
-              bytesToHash.array(), serverContext.getLocalSettings().getUpdateAndroidSignature());
+              bytesToHash.array(), serverContext.getUpdateSettings().getUpdateAndroidSignature());
       if (!verify) {
         // warn: our stored apk does not match our stored signature, so this node cannot
         // serve the apk at all until an operator looks at it.
         logger.warn(
             "our stored android.apk ({}) does not verify against its stored signature, not"
                 + " uploading it",
-            serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+            serverContext.getUpdateSettings().getUpdateAndroidTimestamp());
         return false;
       }
-      byte[] androidSignature = serverContext.getLocalSettings().getUpdateAndroidSignature();
+      byte[] androidSignature = serverContext.getUpdateSettings().getUpdateAndroidSignature();
       ByteBuffer a = ByteBuffer.allocate(1 + 8 + 4 + androidSignature.length + data.length);
       a.put(Command.ANDROID_UPDATE_ANSWER_CONTENT);
-      a.putLong(serverContext.getLocalSettings().getUpdateAndroidTimestamp());
+      a.putLong(serverContext.getUpdateSettings().getUpdateAndroidTimestamp());
       a.putInt(data.length);
       a.put(androidSignature);
       a.put(data);
@@ -226,7 +226,7 @@ public class ApkUpdateHandler {
       // info: the uploading half of an apk rollout.
       logger.info(
           "sent our android.apk ({}, {} bytes) to {}",
-          serverContext.getLocalSettings().getUpdateAndroidTimestamp(),
+          serverContext.getUpdateSettings().getUpdateAndroidTimestamp(),
           data.length,
           peer.getNodeId());
       return true;
@@ -310,6 +310,20 @@ public class ApkUpdateHandler {
    * filesystem, so the destination only ever holds a complete apk.
    */
   void installApkUpdate(long othersTimestamp, byte[] signature, byte[] data) {
+    // as for the jar: one install at a time in the process, the floor checked again
+    UpdateTransfer.updateInstallLock.lock();
+    try {
+      if (othersTimestamp <= androidUpdateFloor()) {
+        logger.debug("android update {} is no longer newer than us", othersTimestamp);
+        return;
+      }
+      writeApkUpdate(othersTimestamp, signature, data);
+    } finally {
+      UpdateTransfer.updateInstallLock.unlock();
+    }
+  }
+
+  private void writeApkUpdate(long othersTimestamp, byte[] signature, byte[] data) {
     UpdateTransfer.installThreadHookForTests.accept(Thread.currentThread());
     // Resolve the destination once and derive the staging path from it, so the two cannot diverge
     // if the overriding system property changes mid-install (same reasoning as installJarUpdate).
@@ -335,9 +349,9 @@ public class ApkUpdateHandler {
       Log.sentry(e);
       return;
     }
-    serverContext.getLocalSettings().setUpdateAndroidTimestamp(othersTimestamp);
-    serverContext.getLocalSettings().setUpdateAndroidSignature(signature);
-    serverContext.getLocalSettings().save(serverContext.getPort());
+    serverContext.getUpdateSettings().setUpdateAndroidTimestamp(othersTimestamp);
+    serverContext.getUpdateSettings().setUpdateAndroidSignature(signature);
+    serverContext.saveUpdateSettings();
     // info: the apk path has no restart, so this is its only "it landed" line.
     logger.info(
         "android update verified and installed to {}, new timestamp {}", apkPath, othersTimestamp);

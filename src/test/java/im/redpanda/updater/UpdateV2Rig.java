@@ -3,6 +3,7 @@ package im.redpanda.updater;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
+import im.redpanda.core.LocalSettings;
 import im.redpanda.core.ServerContext;
 import im.redpanda.core.UpdateRecord;
 import im.redpanda.core.UpdateStartup;
@@ -14,6 +15,7 @@ import im.redpanda.crypto.policy.UpdateStatement.Artifact;
 import im.redpanda.crypto.suite.Protocol24Suites;
 import im.redpanda.identity.NodeId;
 import im.redpanda.ops.Settings;
+import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.InboundCommandProcessor;
 import im.redpanda.transport.Peer;
@@ -107,7 +109,23 @@ final class UpdateV2Rig implements AutoCloseable {
   }
 
   Node node(String name, boolean version2) throws IOException {
-    Node node = new Node(new File(directory, name), PORT_BASE + nodes.size(), version2);
+    Node node =
+        new Node(
+            new File(directory, name),
+            PORT_BASE + nodes.size(),
+            ServerContext.buildDefaultServerContext(),
+            version2);
+    nodes.add(node);
+    return node;
+  }
+
+  /** A further node in the process of {@code first}, with the same jar and apk. */
+  Node sibling(Node first) throws IOException {
+    ServerContext context = new ServerContext(first.context);
+    context.setLocalSettings(new LocalSettings());
+    context.setNodeId(context.getLocalSettings().getMyIdentity());
+    context.setNodeStore(NodeStore.buildWithMemoryCacheOnly(context));
+    Node node = new Node(first.jar.getParentFile(), PORT_BASE + nodes.size(), context, true);
     nodes.add(node);
     return node;
   }
@@ -173,12 +191,13 @@ final class UpdateV2Rig implements AutoCloseable {
     private final Map<Peer, Link> links = new HashMap<>();
     private final InboundCommandProcessor processor;
 
-    private Node(File directory, int port, boolean version2) throws IOException {
+    private Node(File directory, int port, ServerContext context, boolean version2)
+        throws IOException {
       Files.createDirectories(directory.toPath());
       jar = new File(directory, "redpanda.jar");
       apk = new File(directory, "android.apk");
       install = new File(directory, "update");
-      context = ServerContext.buildDefaultServerContext();
+      this.context = context;
       context.setPort(port);
       if (version2) {
         UpdateStartup.start(context, testRoot());

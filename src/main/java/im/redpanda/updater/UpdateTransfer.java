@@ -132,13 +132,20 @@ public final class UpdateTransfer {
   static final ReentrantLock updateInstallLock = new ReentrantLock();
 
   /**
-   * The delay of {@link #restartSoon()}. Production never writes it; tests set 0, which applies the
-   * update on the calling thread, so that "no restart" can be asserted without waiting.
+   * The delay of {@link #restartSoon(ServerContext)}. Production never writes it; tests set 0,
+   * which applies the update on the calling thread, so that "no restart" can be asserted without
+   * waiting.
    */
   static long restartDelayMillis = 2_000L;
 
-  /** Restarts the node in two seconds, time for the caller to return and for its log line. */
-  static void restartSoon() {
+  /**
+   * Restarts the process in two seconds, time for the caller to return and for its log line. Once
+   * per process, whichever of its nodes asks.
+   */
+  static void restartSoon(ServerContext serverContext) {
+    if (!serverContext.getGroup().claimRestart()) {
+      return;
+    }
     long delay = restartDelayMillis;
     if (delay == 0) {
       restartAction.run();

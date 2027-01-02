@@ -581,7 +581,7 @@ public class PeerList {
 
   /**
    * Set while the peers of the last run are still to be restored; the list is not persisted then,
-   * see {@link Saver#savePeers(PeerList)}.
+   * see {@code Saver.savePeers}.
    */
   private volatile boolean restorePending;
 

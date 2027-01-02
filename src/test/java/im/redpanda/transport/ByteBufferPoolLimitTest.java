@@ -3,6 +3,7 @@ package im.redpanda.transport;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -62,6 +63,24 @@ class ByteBufferPoolLimitTest {
       assertThat(held).hasSize(250).doesNotContainNull();
     } finally {
       held.forEach(ByteBufferPool::returnObject);
+    }
+  }
+
+  /** The pool is one for the process; each of its nodes brings its own room. */
+  @Test
+  void theLimitPerClassCountsForEachNode() throws Exception {
+    Field field = ByteBufferPool.class.getDeclaredField("pool");
+    field.setAccessible(true);
+    Object before = field.get(null);
+    field.set(null, null);
+    try {
+      ByteBufferPool.init(3);
+      ByteBuffer buffer = ByteBufferPool.borrowObject(1);
+      assertThat(ByteBufferPool.getPool().getMaxTotalPerKey()).isIn(900, 1200);
+      ByteBufferPool.returnObject(buffer);
+      ByteBufferPool.getPool().close();
+    } finally {
+      field.set(null, before);
     }
   }
 }

@@ -21,7 +21,7 @@ public class SaveJobs extends Job {
     serverContext.getNodeStore().saveToDisk();
     // after saveToDisk(): its recovery may have installed a successor, which shares the graph
     serverContext.getNodeStore().saveGraph();
-    Saver.savePeers(serverContext.getPeerList());
+    Saver.savePeers(serverContext);
     // a crypto policy whose write failed
     if (serverContext.getNodePolicy() != null) {
       serverContext.getNodePolicy().retryPending();
