@@ -494,7 +494,7 @@ public class ConnectionHandler extends Thread {
       serverSocketChannel.configureBlocking(false);
 
       if (forcedPort != null) {
-        port = Integer.parseInt(forcedPort);
+        port = Integer.parseInt(forcedPort) + serverContext.getNumber();
         bindToSpecificPortWithBlocking(port, serverSocketChannel);
       } else {
         port = bindToNextAvailablePort(Settings.getStartPort(), serverSocketChannel);
@@ -553,11 +553,19 @@ public class ConnectionHandler extends Thread {
   void bindToSpecificPortWithBlocking(int port, ServerSocketChannel serverSocketChannel) {
     logger.info("bin to specific port %s ...".formatted(port));
     boolean bound = false;
+    long since = System.nanoTime();
     while (!bound) {
       try {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
+        // the first node waits as long as it takes, a further one counts as not started; only tests
+        // set the property
+        long wait = Long.getLong("redpanda.furtherPortWaitMillis", 15_000L) * 1_000_000;
+        if (serverContext.getNumber() > 0
+            && (Server.isShuttingDown() || System.nanoTime() - since >= wait)) {
+          throw new IllegalStateException("port " + port + " stays taken", e);
+        }
         logger.info(
             "could not bind to port {}, retrying: {}: {}",
             port,

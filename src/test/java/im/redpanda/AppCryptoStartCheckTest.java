@@ -362,20 +362,19 @@ class AppCryptoStartCheckTest {
             call ->
                 call.getTarget().getOwner().isEquivalentTo(App.class)
                     && call.getName().equals("cryptoStartCheck"));
-    int nodeState =
-        theOneLine(
-            main.getConstructorCallsFromSelf(),
-            call -> call.getTarget().getOwner().isEquivalentTo(ServerContext.class));
-    int startServer =
+    // builds the state of every node
+    int startNodes =
         theOneLine(
             main.getMethodCallsFromSelf(),
             call ->
                 call.getTarget().getOwner().isEquivalentTo(App.class)
-                    && call.getName().equals("startServer"));
+                    && call.getName().equals("startNodes"));
+    assertThat(main.getConstructorCallsFromSelf())
+        .noneMatch(call -> call.getTarget().getOwner().isEquivalentTo(ServerContext.class));
 
     assertThat(sentryInit).isLessThan(sentryAllowed);
     assertThat(sentryAllowed).isLessThan(check);
-    assertThat(check).isLessThan(nodeState).isLessThan(startServer);
+    assertThat(check).isLessThan(startNodes);
   }
 
   /**

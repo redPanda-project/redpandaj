@@ -33,6 +33,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -106,10 +107,70 @@ public class App {
       logger.warn("Warning, no git revision found...");
     }
 
-    ServerContext serverContext = new ServerContext();
-    startServer(serverContext);
+    ServerContext first = startNodes(Settings.NODES);
 
-    new ListenConsole(serverContext).start();
+    new ListenConsole(first).start();
+  }
+
+  /**
+   * Starts {@code count} nodes in this process, the first one before the others. If a further node
+   * cannot be started, the process ends with exit code 1 and saves those which run.
+   *
+   * @return the first node
+   */
+  static ServerContext startNodes(int count) {
+    if (count > 1) {
+      reportSeveralNodes(count);
+      String configured = System.getenv("PORT");
+      int from = configured == null ? Settings.getStartPort() : Integer.parseInt(configured);
+      if (!portsFit(from, count)) {
+        logger.error("{} nodes do not fit into the ports from {} on, not starting", count, from);
+        System.exit(1);
+      }
+    }
+    // the one pool of the process, before the first node uses it
+    ByteBufferPool.init(count);
+
+    ServerContext first = new ServerContext();
+    startServer(first);
+    startFurther(first, count, App::startServer);
+    return first;
+  }
+
+  /** Starts the further nodes one after the other, none any more once a shutdown has begun. */
+  static void startFurther(ServerContext first, int count, Consumer<ServerContext> start) {
+    Thread starting = Thread.currentThread();
+    Thread.UncaughtExceptionHandler before = starting.getUncaughtExceptionHandler();
+    for (int i = 2; i <= count && !Server.isShuttingDown(); i++) {
+      // nothing here goes on after a failed start: it leaves the thread, whose handler then ends
+      // the process, and that saves the nodes which run
+      starting.setUncaughtExceptionHandler(exitOnFailedStart(i, count));
+      start.accept(new ServerContext(first));
+    }
+    starting.setUncaughtExceptionHandler(before);
+  }
+
+  private static Thread.UncaughtExceptionHandler exitOnFailedStart(int node, int count) {
+    return (thread, e) -> {
+      // a start which the end of the process cuts short is no error, and the process ends anyway
+      if (Server.isShuttingDown()) {
+        return;
+      }
+      logger.error("could not start node {} of {}, stopping the process", node, count, e);
+      System.exit(1);
+    };
+  }
+
+  /** Whether {@code count} nodes, on {@code from} and the ports after it, all have a real port. */
+  static boolean portsFit(int from, int count) {
+    return from >= 1 && from <= 65536 - count;
+  }
+
+  static void reportSeveralNodes(int count) {
+    logger.warn(
+        "{} nodes in one process: for labs and tests only, keep these nodes out of the public"
+            + " network",
+        count);
   }
 
   /**
@@ -173,6 +234,10 @@ public class App {
     ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, true);
     serverContext.setConnectionHandler(connectionHandler);
     connectionHandler.listen(Settings.PROTOCOL_24, Settings.HIDDEN);
+    // one node alone goes on without a socket; a further one counts as not started
+    if (serverContext.getNumber() > 0 && serverContext.getPort() < 0) {
+      throw new IllegalStateException("could not open the listening socket");
+    }
     serverContext.setProtocol24(Settings.PROTOCOL_24);
     // before any thread starts, so that an unusable test root stops the node as a whole
     PolicyStartup.start(serverContext);
@@ -197,8 +262,6 @@ public class App {
     // until Server.startUpRoutines has restored them, a shutdown must not write the peers file
     serverContext.getPeerList().setRestorePending(true);
     registerShutdownHook(serverContext);
-
-    ByteBufferPool.init();
 
     Server server = new Server(serverContext, connectionHandler);
     server.start();

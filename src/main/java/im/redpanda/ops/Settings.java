@@ -167,6 +167,64 @@ public class Settings {
     return false;
   }
 
+  static final int MAX_NODES = 64;
+
+  /**
+   * More than one node only without hiding and with known nodes of one's own: several nodes at one
+   * address do not belong into the public network. Otherwise the number is reported and counts as
+   * 1.
+   */
+  static int nodesToStart(int nodes, boolean hidden, String[] knownNodes) {
+    if (nodes == 1) {
+      return 1;
+    }
+    String reason = null;
+    if (hidden) {
+      reason = "a hidden node runs alone";
+    } else if (Arrays.stream(knownNodes).anyMatch(Settings::isDefaultKnownNode)) {
+      reason =
+          "several nodes need known nodes of their own, -Dredpanda.knownNodes / REDPANDA_KNOWN_NODES, without the public default ones";
+    }
+    if (reason == null) {
+      return nodes;
+    }
+    System.err.println(
+        "ignoring node count "
+            + nodes
+            + " (-Dredpanda.nodes / REDPANDA_NODES, "
+            + reason
+            + "), using 1");
+    return 1;
+  }
+
+  /** By address, as another port there is the public network as well. */
+  private static boolean isDefaultKnownNode(String entry) {
+    return Arrays.stream(DEFAULT_KNOWN_NODES)
+        .anyMatch(node -> entry.startsWith(node.substring(0, node.indexOf(':') + 1)));
+  }
+
+  /** A blank value counts as "not configured"; anything but 1 to 64 is reported and counts as 1. */
+  static int parseNodes(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return 1;
+    }
+    try {
+      int parsed = Integer.parseInt(configured.trim());
+      if (parsed >= 1 && parsed <= MAX_NODES) {
+        return parsed;
+      }
+    } catch (NumberFormatException e) {
+      // reported below, together with a number out of range
+    }
+    System.err.println(
+        "ignoring invalid node count '"
+            + configured
+            + "' (-Dredpanda.nodes / REDPANDA_NODES, expected 1 to "
+            + MAX_NODES
+            + "), using 1");
+    return 1;
+  }
+
   /**
    * Path of a test root file for the crypto policy (T219), or null. Only looked at with {@link
    * #PROTOCOL_24} on and a build without an embedded root.
@@ -209,6 +267,10 @@ public class Settings {
   public static final String SAVE_DIR = "data";
 
   public static void init(ServerContext serverContext) {
+    // the process has one jar: its first node decides for all
+    if (serverContext.getGroup().first() != serverContext) {
+      return;
+    }
     File file = new File("redpanda.jar");
     if (!file.exists()) {
       System.out.println("No jar to update found, disable auto update");
@@ -281,6 +343,18 @@ public class Settings {
   public static String[] knownNodes =
       parseKnownNodes(
           System.getProperty("redpanda.knownNodes", System.getenv("REDPANDA_KNOWN_NODES")));
+
+  /**
+   * How many nodes this process runs, for labs and tests only; see {@code docs/configuration.md}.
+   *
+   * <p>Set via the system property {@code redpanda.nodes} or the environment variable {@code
+   * REDPANDA_NODES}, with the same precedence as {@link #knownNodes}, which has to be read before.
+   */
+  public static final int NODES =
+      nodesToStart(
+          parseNodes(System.getProperty("redpanda.nodes", System.getenv("REDPANDA_NODES"))),
+          PROTOCOL_24 && HIDDEN,
+          knownNodes);
 
   static final String NO_KNOWN_NODES = "none";
 
