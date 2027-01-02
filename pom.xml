@@ -17,7 +17,7 @@
         <maven.compiler.source>21</maven.compiler.source>
         <maven.compiler.target>21</maven.compiler.target>
 
-        <bcprov.version>1.85</bcprov.version>
+        <bcprov.version>1.87</bcprov.version>
         <!-- Deliberately overrides mapdb 3.1.0's own range [1.9.22,1.9.999) (TD070). -->
         <kotlin.version>2.4.10</kotlin.version>
         <!-- One version for every org.apache.logging.log4j artifact, bumps stay atomic (TD069). -->
