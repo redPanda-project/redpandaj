@@ -178,6 +178,7 @@ class HandshakeReceiveGoldenTest {
         seam.close();
         handler.removePeerInHandshake(side);
         key.cancel();
+        handler.close();
         far.close();
         channel.close();
         selector.close();
