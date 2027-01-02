@@ -208,7 +208,8 @@ class StaticStateGuardTest {
         "im.redpanda.updater.Updater#decoded");
     share(
         shared,
-        "one download, upload and installation at a time, as there is one jar and one apk",
+        "one installation at a time, as there is one jar and one apk, and on protocol 23 one"
+            + " download and one upload, as each holds the whole file in memory",
         "im.redpanda.updater.UpdateTransfer#updateDownloadLock",
         "im.redpanda.updater.UpdateTransfer#updateInstallLock",
         "im.redpanda.updater.UpdateTransfer#updateUploadLock",

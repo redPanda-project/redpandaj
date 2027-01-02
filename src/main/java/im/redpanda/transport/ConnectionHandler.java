@@ -559,9 +559,11 @@ public class ConnectionHandler extends Thread {
         serverSocketChannel.socket().bind(new InetSocketAddress(port));
         bound = true;
       } catch (Exception e) {
-        // the first node waits as long as it takes, a further one counts as not started
+        // the first node waits as long as it takes, a further one counts as not started; only tests
+        // set the property
         long wait = Long.getLong("redpanda.furtherPortWaitMillis", 15_000L) * 1_000_000;
-        if (serverContext.getNumber() > 0 && System.nanoTime() - since >= wait) {
+        if (serverContext.getNumber() > 0
+            && (Server.isShuttingDown() || System.nanoTime() - since >= wait)) {
           throw new IllegalStateException("port " + port + " stays taken", e);
         }
         logger.info(
