@@ -7,6 +7,7 @@ import im.redpanda.identity.NodeId;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for TD014 (review-dag-Retest finding on redpandaj#271): {@link
@@ -27,6 +28,8 @@ import org.junit.jupiter.api.Test;
  * handleFirstEncryptedCommand}) leaves it in after consuming the command byte.
  */
 class ConnectionHandlerCopyRemainingReadBytesTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     ByteBufferPool.init();
@@ -55,7 +58,7 @@ class ConnectionHandlerCopyRemainingReadBytesTest {
   @Test
   void nullReadBufferAllocatesAndFillsFromPool() throws Exception {
     ConnectionHandler connectionHandler =
-        new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+        handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     Peer peer = new Peer("127.0.0.1", 0, new NodeId());
     assertThat(peer.readBuffer).as("precondition: no buffer claimed yet").isNull();
 
@@ -88,7 +91,7 @@ class ConnectionHandlerCopyRemainingReadBytesTest {
   @Test
   void nonNullReadBufferAppendsPreservingExistingContent() throws Exception {
     ConnectionHandler connectionHandler =
-        new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+        handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     Peer peer = new Peer("127.0.0.1", 0, new NodeId());
 
     ByteBuffer existing = ByteBufferPool.borrowObject(16);

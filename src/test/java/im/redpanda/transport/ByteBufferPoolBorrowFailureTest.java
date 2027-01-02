@@ -18,6 +18,7 @@ import org.apache.commons.pool2.impl.GenericKeyedObjectPool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * TD186: {@link ByteBufferPool#borrowObject(Integer)} returns {@code null} when the pool cannot
@@ -39,6 +40,8 @@ import org.junit.jupiter.api.Test;
  * runs the tests of one fork sequentially, so no other test observes the capped pool.
  */
 class ByteBufferPoolBorrowFailureTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     ByteBufferPool.init();
@@ -169,7 +172,7 @@ class ByteBufferPoolBorrowFailureTest {
   void copyRemainingReadBytesToPeerBuffer_whenTheBorrowFails_disconnectsInsteadOfNpe()
       throws Exception {
     ConnectionHandler connectionHandler =
-        new ConnectionHandler(ServerContext.buildDefaultServerContext(), false);
+        handlers.add(new ConnectionHandler(ServerContext.buildDefaultServerContext(), false));
     Peer peer = new Peer("127.0.0.1", 0, new NodeId());
     peer.setConnected(true);
     assertThat(peer.readBuffer).as("precondition: no buffer claimed yet").isNull();

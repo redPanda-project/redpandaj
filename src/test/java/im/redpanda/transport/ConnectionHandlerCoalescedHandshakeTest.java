@@ -20,6 +20,7 @@ import java.util.Arrays;
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * REDPANDAJ-2DS unit-level regression: {@code ConnectionHandler.handlePeerInHandshake} must not
@@ -31,6 +32,8 @@ import org.junit.jupiter.api.Test;
  */
 class ConnectionHandlerCoalescedHandshakeTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   static {
     java.security.Security.addProvider(new org.bouncycastle.jce.provider.BouncyCastleProvider());
   }
@@ -39,7 +42,7 @@ class ConnectionHandlerCoalescedHandshakeTest {
   void coalescedActivateEncryptionAndFirstFrameArePromotedInOneEvent() throws Exception {
     ByteBufferPool.init();
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    ConnectionHandler connectionHandler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler connectionHandler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (ServerSocketChannel serverSocketChannel = ServerSocketChannel.open();
         Selector selector = Selector.open()) {

@@ -40,9 +40,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** The queues, tasks and timer of a protocol-24 link. */
 class LinksV24QueueTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private final LinkTestNodes nodes = new LinkTestNodes();
 
@@ -447,14 +450,16 @@ class LinksV24QueueTest {
   void aLinkClosedBeforeItsAdmissionKeepsNoSlot() throws IOException {
     Node a = nodes.node();
     ConnectionHandler closing =
-        new ConnectionHandler(
-            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
-          @Override
-          boolean admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
-            ((LinkV24) link).close("stopped meanwhile");
-            return super.admitHalfOpen(source, link, budgetFull);
-          }
-        };
+        handlers.add(
+            new ConnectionHandler(
+                a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+              @Override
+              boolean admitHalfOpen(
+                  InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+                ((LinkV24) link).close("stopped meanwhile");
+                return super.admitHalfOpen(source, link, budgetFull);
+              }
+            });
     LinksV24 links = linksOf(a, closing);
 
     try (Accepted accepted = new Accepted()) {
@@ -474,15 +479,17 @@ class LinksV24QueueTest {
     Node a = nodes.node();
     AtomicReference<LinksV24> links = new AtomicReference<>();
     ConnectionHandler stopping =
-        new ConnectionHandler(
-            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
-          @Override
-          boolean admitHalfOpen(InetAddress source, HalfOpenConnection link, boolean budgetFull) {
-            boolean gaveWay = super.admitHalfOpen(source, link, budgetFull);
-            links.get().stop();
-            return gaveWay;
-          }
-        };
+        handlers.add(
+            new ConnectionHandler(
+                a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+              @Override
+              boolean admitHalfOpen(
+                  InetAddress source, HalfOpenConnection link, boolean budgetFull) {
+                boolean gaveWay = super.admitHalfOpen(source, link, budgetFull);
+                links.get().stop();
+                return gaveWay;
+              }
+            });
     links.set(linksOf(a, stopping));
 
     try (Accepted accepted = new Accepted()) {
@@ -499,16 +506,17 @@ class LinksV24QueueTest {
     Node a = nodes.node();
     AtomicBoolean fail = new AtomicBoolean();
     ConnectionHandler failing =
-        new ConnectionHandler(
-            a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
-          @Override
-          void releaseHalfOpen(HalfOpenConnection link) {
-            super.releaseHalfOpen(link);
-            if (fail.compareAndSet(true, false)) {
-              throw new AssertionError("injected");
-            }
-          }
-        };
+        handlers.add(
+            new ConnectionHandler(
+                a.context, false, new SourceRateLimiter(10, 10, 16, System::nanoTime)) {
+              @Override
+              void releaseHalfOpen(HalfOpenConnection link) {
+                super.releaseHalfOpen(link);
+                if (fail.compareAndSet(true, false)) {
+                  throw new AssertionError("injected");
+                }
+              }
+            });
     AtomicLong offset = new AtomicLong();
     LinksV24 links = linksOf(a, failing, () -> System.nanoTime() + offset.get());
     Thread serving = new Thread(failing::serveSelector);

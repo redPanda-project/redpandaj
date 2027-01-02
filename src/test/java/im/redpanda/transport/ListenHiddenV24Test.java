@@ -11,12 +11,15 @@ import java.nio.channels.ServerSocketChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** A hidden node opens no listening socket; with protocol 24 off there is no hidden node. */
 class ListenHiddenV24Test {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   private final ServerContext context = ServerContext.buildDefaultServerContext();
-  private final ConnectionHandler handler = new ConnectionHandler(context, false);
+  private final ConnectionHandler handler = handlers.add(new ConnectionHandler(context, false));
   private final int startPort = Settings.STD_PORT;
 
   /** Takes the start port, so that a node which does bind ends up on another one. */
