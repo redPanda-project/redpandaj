@@ -44,12 +44,6 @@ public final class NodeGraphFile {
 
   private static final String FILE_PREFIX = "/nodeGraph";
 
-  /**
-   * Serializes writes of the graph file. Static rather than per store: a store that replaced a
-   * broken one shares its predecessor's graph, and either may be asked to save it.
-   */
-  private static final Object WRITE_LOCK = new Object();
-
   private NodeGraphFile() {}
 
   public static File file(int port) {
@@ -119,8 +113,11 @@ public final class NodeGraphFile {
    * Writes {@code graph} atomically. The in-memory encoding runs under {@code readLock} — the read
    * lock of the owning {@code NodeStore}, whose maintenance mutates the graph under the write lock
    * (REDPANDAJ-2DW) — while the file I/O and the fsync run outside it, so that a slow disk cannot
-   * stall graph maintenance. Lock order: {@link #WRITE_LOCK} → read lock; nothing may call this
-   * while holding the write lock.
+   * stall graph maintenance. Lock order: {@code ServerContext.graphFileLock} → read lock; nothing
+   * may call this while holding the write lock.
+   *
+   * <p>The caller serializes the writes of one node on {@code ServerContext.graphFileLock}: two at
+   * once would share the temporary file. A write that hangs holds up no other node.
    *
    * <p>A successful write also completes a pending migration: {@code settings} no longer has to
    * carry the embedded pre-T136 graph.
@@ -134,17 +131,15 @@ public final class NodeGraphFile {
       DefaultDirectedWeightedGraph<Node, NodeEdge> graph,
       Lock readLock,
       LocalSettings settings) {
-    synchronized (WRITE_LOCK) {
-      try {
-        byte[] encoded = encode(graph, readLock);
-        Files.createDirectories(Path.of(Settings.SAVE_DIR));
-        StateFormat.writeAtomically(file(port), tmpFile(port), encoded);
-      } catch (IOException | RuntimeException e) {
-        // RuntimeException as well: the encoder throws unchecked (a vertex that is not a Node, a
-        // ConcurrentModificationException, ...). The previous file stays as it was.
-        logger.warn("error saving the node graph to {}", file(port), e);
-        return false;
-      }
+    try {
+      byte[] encoded = encode(graph, readLock);
+      Files.createDirectories(Path.of(Settings.SAVE_DIR));
+      StateFormat.writeAtomically(file(port), tmpFile(port), encoded);
+    } catch (IOException | RuntimeException e) {
+      // RuntimeException as well: the encoder throws unchecked (a vertex that is not a Node, a
+      // ConcurrentModificationException, ...). The previous file stays as it was.
+      logger.warn("error saving the node graph to {}", file(port), e);
+      return false;
     }
     if (settings != null) {
       settings.dropLegacyNodeGraph();

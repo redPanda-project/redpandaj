@@ -21,19 +21,21 @@ import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.PeerList;
+import im.redpanda.transport.Saver;
 import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import lombok.AccessLevel;
 import lombok.Getter;
-import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Getter
 @Setter
-@NoArgsConstructor
 public class ServerContext {
+
+  /** The nodes of this process, this one among them. */
+  private final NodeGroup group;
 
   private int port;
   private LocalSettings localSettings;
@@ -104,6 +106,12 @@ public class ServerContext {
 
   /** The keys this node has searched recently. */
   private final SearchBlacklist searchBlacklist = new SearchBlacklist();
+
+  /** Serializes the writes of this node's peers file. */
+  private final Object peersFileLock = new Object();
+
+  /** Serializes the writes of this node's graph file, also when its store or graph is replaced. */
+  private final Object graphFileLock = new Object();
 
   private PeerList peerList = new PeerList();
   private NodeStore nodeStore;
@@ -202,6 +210,35 @@ public class ServerContext {
               suiteRegistry, () -> System.currentTimeMillis() / 1000, nodePolicy.view());
     }
     return bundleVerifier;
+  }
+
+  /** A node alone in its process, or the first one of several. */
+  public ServerContext() {
+    group = new NodeGroup(this);
+  }
+
+  /** A further node in the process of {@code first}. */
+  public ServerContext(ServerContext first) {
+    group = first.group;
+  }
+
+  /**
+   * The settings which hold what is recorded about the jar and the apk of this process: those of
+   * its first node.
+   */
+  public LocalSettings getUpdateSettings() {
+    return group.first().getLocalSettings();
+  }
+
+  /** Saves {@link #getUpdateSettings()} under the port of the node they belong to. */
+  public void saveUpdateSettings() {
+    ServerContext first = group.first();
+    first.getLocalSettings().save(first.getPort());
+  }
+
+  /** The name of this node's peers file; the port tells further nodes of a process apart. */
+  public String getPeersFileName() {
+    return this == group.first() ? Saver.PEERS_FILE : "peers" + port + ".json";
   }
 
   public static ServerContext buildDefaultServerContext() {

@@ -21,7 +21,8 @@ import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Persistence of the dialable peer list ({@code data/peers.json}).
+ * Persistence of the dialable peer list ({@code data/peers.json}; each further node of a process
+ * has a file of its own, see {@link ServerContext#getPeersFileName()}).
  *
  * <p>T117: explicit JSON instead of a Java object stream. The old format pinned the fully qualified
  * names of {@code PeerSaveable}, {@code NodeId} and {@code KademliaId} into the file, which is what
@@ -43,11 +44,14 @@ public class Saver {
 
   public static final String SAVE_DIR = "data";
 
+  /** Name of the peers file of the first node of a process. */
+  public static final String PEERS_FILE = "peers.json";
+
   /**
    * System property overriding the directory of the peers file (default {@link #SAVE_DIR}, relative
    * to the working directory); used by tests so that Surefire forks sharing the working directory
-   * don't collide on {@code data/peers.json}. Read once per {@link #savePeers(List)} and {@link
-   * #loadPeers()}, so a test can set it per test; a blank value means the default.
+   * don't collide on {@code data/peers.json}. Read once per save and per load, so a test can set it
+   * per test; a blank value means the default.
    */
   public static final String PEERS_DIR_PROPERTY = "redpanda.peers.dir";
 
@@ -59,14 +63,6 @@ public class Saver {
 
   /** Version 1 has protocol 23 entries only and is still read. */
   private static final int OLDEST_VERSION = 1;
-
-  /**
-   * Guards the write to {@code peers.json}. The recurring {@code SaveJobs} and {@code
-   * Server.shutdown} can both be in {@link #savePeers(List)} at the same time, and they would race
-   * on the shared temporary file and its rename. Mirrors the {@code synchronized} on {@code
-   * LocalSettings.save(int)}.
-   */
-  private static final Object SAVE_LOCK = new Object();
 
   /**
    * Snapshots the peer list under its read lock and persists the snapshot.
@@ -81,28 +77,35 @@ public class Saver {
    * <p>While the peers of the last run are still to be restored ({@link
    * PeerList#isRestorePending()}) the file is left as it is.
    */
-  public static void savePeers(PeerList peerList) {
+  public static void savePeers(ServerContext serverContext) {
+    PeerList peerList = serverContext.getPeerList();
     if (peerList.isRestorePending()) {
       log.info("peers not restored yet, keeping the peers file");
       return;
     }
     List<Peer> peers = new ArrayList<>(peerList.snapshot());
     peers.addAll(peerList.carriedV24());
-    savePeers(peers);
+    savePeers(peers, serverContext.getPeersFileName(), serverContext.getPeersFileLock());
   }
 
   /**
    * Persists the given peers. Callers holding a {@link PeerList} must use {@link
-   * #savePeers(PeerList)} instead — this overload assumes the list is not mutated concurrently.
+   * #savePeers(ServerContext)} instead — this overload assumes the list is not mutated
+   * concurrently.
    *
    * <p>Written via a temporary file plus fsync and an atomic rename, for the same reason as {@code
    * LocalSettings.save()}: writing in place truncates the file first, so a failure half way through
    * leaves a corrupt file behind. That is less severe here (an unreadable peers file only costs the
    * known peers, {@link #loadPeers()} falls back to an empty list) but the pattern is three lines,
-   * so there is no reason to keep the truncating write. The write is serialized on {@link
-   * #SAVE_LOCK} so that two savers cannot race on the shared temporary file.
+   * so there is no reason to keep the truncating write. The writes of one node are serialized
+   * ({@link ServerContext#getPeersFileLock()}): the recurring {@code SaveJobs} and {@code
+   * Server.shutdown} would race on the temporary file.
    */
-  public static void savePeers(List<Peer> peers) {
+  static void savePeers(List<Peer> peers) {
+    savePeers(peers, PEERS_FILE, new Object());
+  }
+
+  private static void savePeers(List<Peer> peers, String fileName, Object fileLock) {
     JsonArray peersJson = new JsonArray();
 
     for (Peer peer : peers) {
@@ -136,11 +139,11 @@ public class Saver {
     File mkdirs = new File(saveDir);
     mkdirs.mkdir();
 
-    synchronized (SAVE_LOCK) {
+    synchronized (fileLock) {
       try {
         StateFormat.writeAtomically(
-            peersFile(saveDir),
-            tmpPeersFile(saveDir),
+            new File(saveDir + "/" + fileName),
+            new File(saveDir + "/" + fileName + ".tmp"),
             new Gson().toJson(document).getBytes(StandardCharsets.UTF_8));
       } catch (IOException | RuntimeException ex) {
         log.error("Could not save peers", ex);
@@ -171,7 +174,7 @@ public class Saver {
     PeerList peerList = serverContext.getPeerList();
     int restored = 0;
     List<Peer> addressesV24 = new ArrayList<>();
-    for (Peer peer : loadPeers()) {
+    for (Peer peer : loadPeers(serverContext.getPeersFileName())) {
       if (peer.savedFingerprintV24 != null) {
         addressesV24.add(peer);
       } else {
@@ -203,8 +206,12 @@ public class Saver {
    * see the class javadoc).
    */
   static List<Peer> loadPeers() {
+    return loadPeers(PEERS_FILE);
+  }
+
+  private static List<Peer> loadPeers(String fileName) {
     String saveDir = saveDir();
-    File file = peersFile(saveDir);
+    File file = new File(saveDir + "/" + fileName);
 
     if (!file.exists()) {
       File legacy = legacyPeersFile(saveDir);
@@ -315,11 +322,11 @@ public class Saver {
   }
 
   static File peersFile(String saveDir) {
-    return new File(saveDir + "/peers.json");
+    return new File(saveDir + "/" + PEERS_FILE);
   }
 
   static File tmpPeersFile(String saveDir) {
-    return new File(saveDir + "/peers.json.tmp");
+    return new File(saveDir + "/" + PEERS_FILE + ".tmp");
   }
 
   /** The pre-T117 Java-serialized peer list. Never read, never deleted — only reported. */

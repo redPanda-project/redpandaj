@@ -3,6 +3,7 @@ package im.redpanda.updater;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import im.redpanda.core.Command;
+import im.redpanda.core.LocalSettings;
 import im.redpanda.core.ServerContext;
 import im.redpanda.core.UpdateRecord;
 import im.redpanda.core.UpdateStartup;
@@ -197,6 +198,55 @@ class UpdateExchangeV24Test {
     pass(Duration.ofSeconds(1));
 
     assertThat(line.requests).isEqualTo(1);
+  }
+
+  /** Another node of the process installed a newer file while this one was downloading. */
+  @Test
+  void aNewerFileFromAnotherNodeIsNoFailureAndEndsTheOffersItCovers() {
+    byte[] file = new byte[10];
+    UpdateRecord old = UpdateV24Fixture.record(Artifact.APK, UpdateV24Fixture.TS, file);
+    UpdateRecord newer = UpdateV24Fixture.record(Artifact.APK, UpdateV24Fixture.TS + 1, file);
+    context.setLocalSettings(new LocalSettings());
+    Line downloading = new Line(1);
+    exchange.attached(downloading);
+    exchange.offered(downloading, UpdateV24Fixture.offer(Artifact.APK, old));
+    Line other = new Line(2);
+    exchange.attached(other);
+    exchange.offered(other, UpdateV24Fixture.offer(Artifact.APK, newer));
+    context.getUpdateSettings().setUpdateAndroidV2(newer);
+
+    deliver(downloading, Artifact.APK, old, file);
+    exchange.offered(other, offer);
+
+    // neither a pause nor a turn spent on the offer that is covered
+    assertThat(other.requests).isEqualTo(1);
+  }
+
+  /** A record from the future is no installation: the offer stays and the node waits. */
+  @Test
+  void aFailedInstallationIsNotHiddenByARecordFromTheFuture() throws IOException {
+    byte[] file = new byte[10];
+    UpdateRecord record = UpdateV24Fixture.record(Artifact.APK, UpdateV24Fixture.TS, file);
+    long future = System.currentTimeMillis() + 2 * UpdateTransfer.MAX_FUTURE_SKEW_MS;
+    context.setLocalSettings(new LocalSettings());
+    context
+        .getUpdateSettings()
+        .setUpdateAndroidV2(UpdateV24Fixture.record(Artifact.APK, future, file));
+    Path blocked = UpdateTransfer.updateApkTmpPath(UpdateTransfer.updateApkPath());
+    Files.createDirectory(blocked);
+    Line line = new Line(1);
+    exchange.attached(line);
+    exchange.offered(line, UpdateV24Fixture.offer(Artifact.APK, record));
+    assertThat(line.requests).isEqualTo(1);
+
+    deliver(line, Artifact.APK, record, file);
+
+    assertThat(fixture.apk).doesNotExist();
+    assertAskedAfter(line, 5);
+
+    Files.delete(blocked);
+    deliver(line, Artifact.APK, record, file);
+    assertThat(fixture.apk).hasBinaryContent(file);
   }
 
   @Test

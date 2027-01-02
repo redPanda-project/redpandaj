@@ -79,7 +79,7 @@ class LinksV24RestartTest {
     Peer dialled = a.dial(b);
     a.awaitDialed(dialled);
     await(() -> dialled.linkV24 != null && dialled.linkV24.isEstablished());
-    Saver.savePeers(a.context.getPeerList());
+    Saver.savePeers(a.context);
 
     Node restarted = nodes.node();
     assertThat(Saver.restorePeers(restarted.context)).isEqualTo(1);
@@ -89,7 +89,7 @@ class LinksV24RestartTest {
     assertThat(peer.wasLinkedV24Recently(restarted.links.nanoTime())).isFalse();
     assertThat(restarted.links.addresses().shareable("127.0.0.1", 10)).isEmpty();
     // and it stays in the file while it is not reached again
-    Saver.savePeers(restarted.context.getPeerList());
+    Saver.savePeers(restarted.context);
     assertThat(saved()).containsExactly("127.0.0.1 " + b.port + " " + b.speaker.fingerprint());
 
     new OutboundHandler(restarted.context).runOnce();
@@ -138,7 +138,7 @@ class LinksV24RestartTest {
     assertThat(restarted.links.isAliveTo(gone)).isFalse();
     assertThat(peer.nodeAtAddressV24(restarted.links.nanoTime()))
         .isEqualTo(other.speaker.fingerprint());
-    Saver.savePeers(restarted.context.getPeerList());
+    Saver.savePeers(restarted.context);
     assertThat(saved())
         .containsExactly("127.0.0.1 " + other.port + " " + other.speaker.fingerprint());
   }
@@ -201,7 +201,7 @@ class LinksV24RestartTest {
     ServerContext context = context(false);
 
     assertThat(Saver.restorePeers(context)).isEqualTo(1);
-    Saver.savePeers(context.getPeerList());
+    Saver.savePeers(context);
 
     assertThat(Files.readString(file)).contains("\"version\":2");
     assertThat(Saver.loadPeers()).extracting(peer -> peer.port).containsExactly(1006);
@@ -214,7 +214,7 @@ class LinksV24RestartTest {
 
     assertThat(Saver.restorePeers(context)).isZero();
     assertThat(context.getPeerList().size()).isZero();
-    Saver.savePeers(context.getPeerList());
+    Saver.savePeers(context);
 
     assertThat(saved()).containsExactly("10.0.0.5 1005 " + fingerprint(5));
   }

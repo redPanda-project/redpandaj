@@ -318,6 +318,7 @@ public final class UpdateExchangeV24 {
 
   /** Whether an offer of another connection waits for the download. Holds the lock of this. */
   private boolean othersWait(Peer current, long now) {
+    forgetRecorded();
     return connections.entrySet().stream()
         .anyMatch(
             entry ->
@@ -416,6 +417,7 @@ public final class UpdateExchangeV24 {
    * stays kept. Holds the lock of this.
    */
   private Download pollOffer(long now) {
+    forgetRecorded();
     Peer from = null;
     Artifact artifact = null;
     Offer next = null;
@@ -668,8 +670,8 @@ public final class UpdateExchangeV24 {
           serverContext.getUpdateVerifier().digest(data), complete.offered.getDigest())) {
         delete(complete.file);
         updates.install(complete.artifact, complete.offered, data);
-        UpdateRecord stored = updates.record(complete.artifact);
-        installed = stored != null && stored.getTimestamp() == complete.offered.getTimestamp();
+        // a newer one may be there already, installed through another node of the process
+        installed = recorded(complete.artifact) >= complete.offered.getTimestamp();
         failed = !installed;
       } else {
         failed = false;
@@ -699,6 +701,25 @@ public final class UpdateExchangeV24 {
       }
       peers.forEach(peer -> uploads.offer(Artifact.APK, peer));
     }
+  }
+
+  /**
+   * Drops the offers the record of the process has caught up with, which another of its nodes may
+   * have moved. Touches no file. Holds the lock of this.
+   */
+  private void forgetRecorded() {
+    for (Artifact artifact : Artifact.values()) {
+      forgetOffers(artifact, recorded(artifact));
+    }
+  }
+
+  /** The timestamp the process has recorded, 0 for none; one from the future counts as none. */
+  private long recorded(Artifact artifact) {
+    UpdateRecord recorded = updates.record(artifact);
+    return recorded == null
+            || recorded.getTimestamp() > System.currentTimeMillis() + MAX_FUTURE_SKEW_MS
+        ? 0
+        : recorded.getTimestamp();
   }
 
   /** The offers that are not newer than what is installed now. */

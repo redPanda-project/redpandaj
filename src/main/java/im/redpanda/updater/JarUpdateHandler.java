@@ -53,7 +53,7 @@ public class JarUpdateHandler {
       updateV2.answerTimestampRequest(Artifact.NODE_JAR, peer);
       return 1;
     }
-    long timestamp = serverContext.getLocalSettings().getUpdateTimestamp();
+    long timestamp = serverContext.getUpdateSettings().getUpdateTimestamp();
     if (!peer.enqueueTimestamp(Command.UPDATE_ANSWER_TIMESTAMP, timestamp)) {
       // The peer disconnected between sending the request and us answering it, or its write buffer
       // is full. Nothing to repair here, but the drop used to be entirely silent, which
@@ -82,14 +82,14 @@ public class JarUpdateHandler {
       return 1 + 8;
     }
     long floor = updateFloor();
-    if (othersTimestamp < serverContext.getLocalSettings().getUpdateTimestamp()) {
+    if (othersTimestamp < serverContext.getUpdateSettings().getUpdateTimestamp()) {
       // debug: during a rollout this fires for every timestamp exchange with every node that has
       // not been updated yet, i.e. for half the network for as long as the rollout takes.
       logger.debug(
           "peer {} has an outdated redPandaj version: {} < ours {}",
           peer.getNodeId(),
           othersTimestamp,
-          serverContext.getLocalSettings().getUpdateTimestamp());
+          serverContext.getUpdateSettings().getUpdateTimestamp());
     }
     if (othersTimestamp > floor && Settings.isLoadUpdates()) {
       UpdateTransfer.updateTaskPool.execute(
@@ -137,7 +137,7 @@ public class JarUpdateHandler {
    */
   private long updateFloor() {
     return Math.max(
-        Math.max(serverContext.getLocalSettings().getUpdateTimestamp(), installedJarTimestamp()),
+        Math.max(serverContext.getUpdateSettings().getUpdateTimestamp(), installedJarTimestamp()),
         Updater.MIN_UPDATE_TIMESTAMP_MS);
   }
 
@@ -147,10 +147,10 @@ public class JarUpdateHandler {
 
   /** Command 11: a peer asks for our signed jar; upload it off the reader thread. */
   public int handleRequestContent(Peer peer) {
-    if (serverContext.getLocalSettings().getUpdateTimestamp() == -1) {
+    if (serverContext.getUpdateSettings().getUpdateTimestamp() == -1) {
       return 1;
     }
-    if (serverContext.getLocalSettings().getUpdateSignature() == null) {
+    if (serverContext.getUpdateSettings().getUpdateSignature() == null) {
       logger.debug("no official signature for our jar, not uploading it to {}", peer.getNodeId());
       return 1;
     }
@@ -190,9 +190,9 @@ public class JarUpdateHandler {
       byte[] data = Files.readAllBytes(path);
       if (serverContext.getUpdateVerifier() != null
           && !UpdateTransfer.verifiesOldSignature(
-              serverContext.getLocalSettings().getUpdateTimestamp(),
+              serverContext.getUpdateSettings().getUpdateTimestamp(),
               data,
-              serverContext.getLocalSettings().getUpdateSignature())) {
+              serverContext.getUpdateSettings().getUpdateSignature())) {
         logger.debug("the signature of command 12 is not of the jar at {}", path);
         return false;
       }
@@ -201,12 +201,12 @@ public class JarUpdateHandler {
               1
                   + 8
                   + 4
-                  + serverContext.getLocalSettings().getUpdateSignature().length
+                  + serverContext.getUpdateSettings().getUpdateSignature().length
                   + data.length);
       a.put(Command.UPDATE_ANSWER_CONTENT);
-      a.putLong(serverContext.getLocalSettings().getUpdateTimestamp());
+      a.putLong(serverContext.getUpdateSettings().getUpdateTimestamp());
       a.putInt(data.length);
-      a.put(serverContext.getLocalSettings().getUpdateSignature());
+      a.put(serverContext.getUpdateSettings().getUpdateSignature());
       a.put(data);
       a.flip();
       if (!appendToWriteBuffer(peer, connection, a)) {
@@ -217,7 +217,7 @@ public class JarUpdateHandler {
       // "installed" line is what a deploy watch follows.
       logger.info(
           "sent our jar ({}, {} bytes) to {}",
-          serverContext.getLocalSettings().getUpdateTimestamp(),
+          serverContext.getUpdateSettings().getUpdateTimestamp(),
           data.length,
           peer.getNodeId());
       return true;
@@ -301,9 +301,24 @@ public class JarUpdateHandler {
    * Writes a verified jar update to disk, installs it and triggers the restart. Runs on {@link
    * UpdateTransfer#updateTaskPool}, off the ConnectionReaderThread (REDPANDAJ-2DQ) — keep the
    * write, move, settings save and restart trigger together and in this order so the process never
-   * restarts (or persists a timestamp/signature) before the jar is actually in place.
+   * restarts (or persists a timestamp/signature) before the jar is actually in place. One install
+   * at a time in the process, with the floor checked again: another connection or node may have
+   * installed this or a newer jar meanwhile.
    */
   void installJarUpdate(long othersTimestamp, byte[] signatureBytes, byte[] data) {
+    UpdateTransfer.updateInstallLock.lock();
+    try {
+      if (othersTimestamp <= updateFloor()) {
+        logger.debug("jar update {} is no longer newer than us", othersTimestamp);
+        return;
+      }
+      writeJarUpdate(othersTimestamp, signatureBytes, data);
+    } finally {
+      UpdateTransfer.updateInstallLock.unlock();
+    }
+  }
+
+  private void writeJarUpdate(long othersTimestamp, byte[] signatureBytes, byte[] data) {
     UpdateTransfer.installThreadHookForTests.accept(Thread.currentThread());
     // Resolve the install path exactly once and derive the tmp path from it, so both stay
     // consistent even if the overriding system property changes while the install is running.
@@ -322,9 +337,9 @@ public class JarUpdateHandler {
       UpdateTransfer.publishStagedFile(tmpPath, installPath);
 
       // Update local settings
-      serverContext.getLocalSettings().setUpdateTimestamp(othersTimestamp);
-      serverContext.getLocalSettings().setUpdateSignature(signatureBytes);
-      serverContext.getLocalSettings().save(serverContext.getPort());
+      serverContext.getUpdateSettings().setUpdateTimestamp(othersTimestamp);
+      serverContext.getUpdateSettings().setUpdateSignature(signatureBytes);
+      serverContext.saveUpdateSettings();
 
       logger.info(
           "jar update verified and installed to '{}', new timestamp {}; stopping the server to"
@@ -332,7 +347,7 @@ public class JarUpdateHandler {
           installPath,
           othersTimestamp);
 
-      UpdateTransfer.restartSoon();
+      UpdateTransfer.restartSoon(serverContext);
 
     } catch (IOException e) {
       Log.sentry(e);

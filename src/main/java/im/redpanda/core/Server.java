@@ -9,9 +9,11 @@ import im.redpanda.transport.ConnectionReaderThread;
 import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.RequestPeerListJob;
 import im.redpanda.transport.Saver;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,12 +64,52 @@ public class Server {
     }
   }
 
-  /** One run over the persisting steps. */
+  /** One run over the persisting steps of the nodes. */
   private static final class Attempt {
     final CountDownLatch done = new CountDownLatch(1);
-    volatile String step = "starting";
+    final List<NodeRun> runs;
     volatile boolean succeeded;
     volatile Throwable failure;
+
+    Attempt(List<ServerContext> nodes) {
+      runs = nodes.stream().map(NodeRun::new).toList();
+    }
+
+    boolean covers(List<ServerContext> nodes) {
+      return runs.stream().map(run -> run.node).toList().containsAll(nodes);
+    }
+
+    /** The steps of several nodes fail on threads of their own. */
+    synchronized void fail(Throwable e) {
+      if (failure == null) {
+        failure = e;
+      } else if (failure != e) {
+        failure.addSuppressed(e);
+      }
+    }
+
+    /** How the log names a step: with several nodes, by the port of its node as well. */
+    String label(NodeRun run, String step) {
+      return runs.size() == 1 ? step : step + " of the node on port " + run.node.getPort();
+    }
+
+    /** The steps the unfinished nodes are at, or, if all are through, the last ones. */
+    String openSteps() {
+      List<NodeRun> open = runs.stream().filter(run -> !run.finished).toList();
+      return (open.isEmpty() ? runs : open)
+          .stream().map(run -> label(run, run.step)).collect(Collectors.joining(", "));
+    }
+  }
+
+  /** The steps of one node within an attempt. */
+  private static final class NodeRun {
+    final ServerContext node;
+    volatile String step = "starting";
+    volatile boolean finished;
+
+    NodeRun(ServerContext node) {
+      this.node = node;
+    }
   }
 
   private ConnectionHandler connectionHandler;
@@ -104,19 +146,21 @@ public class Server {
   }
 
   /**
-   * Persists the node's state (settings, peers, node graph, node cache) and closes the mailbox
-   * store and the {@code NodeStore}. Every production path calls it twice: {@code ProcessRestart}
-   * and the console call it and then {@code System.exit(0)}, which runs the JVM hook of {@code
-   * App}.
+   * Persists the state (settings, peers, node graph, node cache) of every started node of the
+   * process and closes their mailbox stores and {@code NodeStore}s, several nodes at the same time.
+   * A node which starts meanwhile is saved by another run. A group none of whose nodes counts as
+   * started (tools, tests) has the given one saved. Every production path calls it twice: {@code
+   * ProcessRestart} and the console call it and then {@code System.exit(0)}, which runs the JVM
+   * hook of {@code App}.
    *
    * <ul>
    *   <li>The work runs once; a call after it completed returns at once.
    *   <li>A call while it is in flight waits for it, or the JVM would halt under the writing
    *       thread.
-   *   <li>A run in which a step threw does not count: the other steps still run, the caller which
-   *       started it gets the exception, and a waiting or later caller tries again.
+   *   <li>A run in which a step threw does not count: the other steps and nodes still run, the
+   *       caller which started it gets the exception, and a waiting or later caller tries again.
    *   <li>All calls share one budget of 8 s from the first one. When it is used up, a warning names
-   *       the unfinished step and the call returns.
+   *       the unfinished steps and the call returns.
    *   <li>Interrupting the caller does not cut the work short; the flag stays set.
    * </ul>
    *
@@ -126,7 +170,7 @@ public class Server {
     ShutdownState state = beginShutdown();
     boolean completed;
     synchronized (SHUTDOWN_LOCK) {
-      completed = state.attempt != null && state.attempt.succeeded;
+      completed = completed(state.attempt, serverContext);
     }
     if (completed) {
       log.info("shutdown already completed, skipping this call");
@@ -150,30 +194,32 @@ public class Server {
         boolean mine = false;
         synchronized (SHUTDOWN_LOCK) {
           attempt = state.attempt;
-          boolean failed = attempt != null && attempt.done.getCount() == 0 && !attempt.succeeded;
-          if (attempt == null || (failed && state.nanosLeft() > 0)) {
-            attempt = new Attempt();
+          // one which failed, or which was taken before a further node had started
+          boolean again =
+              attempt != null && attempt.done.getCount() == 0 && !completed(attempt, serverContext);
+          if (attempt == null || (again && state.nanosLeft() > 0)) {
+            attempt = new Attempt(nodesToSave(serverContext));
             state.attempt = attempt;
             mine = true;
           }
         }
         if (mine) {
-          run(serverContext, state, attempt);
+          run(state, attempt);
         }
 
         interrupted |= awaitInFlight(attempt.done, state);
 
-        if (attempt.succeeded) {
+        if (completed(attempt, serverContext)) {
           return;
         }
         if (attempt.done.getCount() > 0 || state.nanosLeft() <= 0) {
           reportExpiry(state);
           return;
         }
-        if (mine) {
+        if (mine && !attempt.succeeded) {
           rethrow(attempt.failure);
         }
-        // the attempt this caller waited for failed: try again
+        // the attempt failed or did not have every node: try again
       }
     } finally {
       if (interrupted) {
@@ -216,41 +262,97 @@ public class Server {
     return state;
   }
 
+  /** Whether {@code attempt} has saved every node which has started by now. */
+  private static boolean completed(Attempt attempt, ServerContext serverContext) {
+    return attempt != null && attempt.succeeded && attempt.covers(nodesToSave(serverContext));
+  }
+
+  private static List<ServerContext> nodesToSave(ServerContext serverContext) {
+    List<ServerContext> started = serverContext.getGroup().startedNodes();
+    return started.isEmpty() ? List.of(serverContext) : started;
+  }
+
   /**
    * Runs the persisting steps on a thread of their own, so that the caller can stop waiting. If
    * that cannot be started, they run on the caller's thread.
    */
-  private static void run(ServerContext serverContext, ShutdownState state, Attempt attempt) {
-    Runnable work = () -> persist(serverContext, state, attempt);
+  private static void run(ShutdownState state, Attempt attempt) {
+    startOrRun("shutdown-persist", () -> persist(state, attempt));
+  }
+
+  private static void startOrRun(String name, Runnable work) {
     try {
-      persistThreadStarter.accept(
-          Thread.ofPlatform().name("shutdown-persist").daemon().unstarted(work));
+      persistThreadStarter.accept(Thread.ofPlatform().name(name).daemon().unstarted(work));
     } catch (RuntimeException | Error e) {
       log.warn("could not start the shutdown thread, saving on the calling thread", e);
       work.run();
     }
   }
 
-  /** The small state files go first, the node cache, which takes the longest, last. */
-  private static void persist(ServerContext serverContext, ShutdownState state, Attempt attempt) {
+  private static void persist(ShutdownState state, Attempt attempt) {
     try {
-      runSteps(serverContext, state, attempt);
-      attempt.succeeded = attempt.failure == null;
+      if (attempt.runs.size() == 1) {
+        runNode(state, attempt, attempt.runs.get(0));
+      } else {
+        runAtOnce(state, attempt);
+      }
+      attempt.succeeded =
+          attempt.failure == null && attempt.runs.stream().allMatch(run -> run.finished);
     } finally {
       attempt.done.countDown();
     }
   }
 
-  private static void runSteps(ServerContext serverContext, ShutdownState state, Attempt attempt) {
+  /** Each node on a thread of its own, so that a slow one does not use up the others' time. */
+  private static void runAtOnce(ShutdownState state, Attempt attempt) {
+    CountDownLatch all = new CountDownLatch(attempt.runs.size());
+    for (NodeRun run : attempt.runs) {
+      startOrRun(
+          "shutdown-persist-" + run.node.getPort(),
+          () -> {
+            try {
+              runNode(state, attempt, run);
+            } finally {
+              all.countDown();
+            }
+          });
+    }
+    boolean interrupted = false;
+    while (all.getCount() > 0) {
+      try {
+        all.await();
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /** What a node throws outside its steps fails the attempt as well. */
+  private static void runNode(ShutdownState state, Attempt attempt, NodeRun run) {
+    try {
+      runSteps(state, attempt, run);
+    } catch (Throwable e) {
+      attempt.fail(e);
+      log.warn("shutdown step '{}' failed", attempt.label(run, run.step), e);
+    }
+  }
+
+  /** The small state files go first, the node cache, which takes the longest, last. */
+  private static void runSteps(ShutdownState state, Attempt attempt, NodeRun run) {
+    ServerContext serverContext = run.node;
     runStep(
         attempt,
+        run,
         "local settings",
         () -> serverContext.getLocalSettings().save(serverContext.getPort()));
-    runStep(attempt, "peers", () -> Saver.savePeers(serverContext.getPeerList()));
-    runStep(attempt, "node graph", () -> serverContext.getNodeStore().saveGraph());
+    runStep(attempt, run, "peers", () -> Saver.savePeers(serverContext));
+    runStep(attempt, run, "node graph", () -> serverContext.getNodeStore().saveGraph());
     BundleCacheKeeper bundleCache = serverContext.getBundleCache();
     if (bundleCache != null) {
-      runStep(attempt, "key bundle cache", bundleCache::saveIfChanged);
+      runStep(attempt, run, "key bundle cache", bundleCache::saveIfChanged);
     }
     OutboundStore outboundStore = serverContext.getOutboundStore();
     if (outboundStore != null) {
@@ -258,26 +360,25 @@ public class Server {
       long share = TimeUnit.MILLISECONDS.toNanos(state.budgetMillis) / 2;
       runStep(
           attempt,
+          run,
           "mailbox store",
           () -> outboundStore.closeBy(System.nanoTime() + Math.min(share, state.nanosLeft())));
     }
     runStep(
         attempt,
+        run,
         "node cache",
         () -> serverContext.getNodeStore().saveAndClose(state.deadlineNanos));
+    run.finished = true;
   }
 
-  private static void runStep(Attempt attempt, String name, Runnable step) {
-    attempt.step = name;
+  private static void runStep(Attempt attempt, NodeRun run, String name, Runnable step) {
+    run.step = name;
     try {
       step.run();
     } catch (Throwable e) {
-      if (attempt.failure == null) {
-        attempt.failure = e;
-      } else {
-        attempt.failure.addSuppressed(e);
-      }
-      log.warn("shutdown step '{}' failed", name, e);
+      attempt.fail(e);
+      log.warn("shutdown step '{}' failed", attempt.label(run, name), e);
     }
   }
 
@@ -308,7 +409,7 @@ public class Server {
         return;
       }
       state.expiryReported = true;
-      step = state.attempt == null ? "not started" : state.attempt.step;
+      step = state.attempt == null ? "not started" : state.attempt.openSteps();
     }
     log.warn(
         "shutdown not finished within {} ms, giving up on step '{}'", state.budgetMillis, step);

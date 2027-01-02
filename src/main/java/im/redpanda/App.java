@@ -207,7 +207,10 @@ public class App {
 
     Server.startUpRoutines(serverContext);
 
-    Log.init(serverContext);
+    // one job per process counts the Sentry limit down
+    if (serverContext.getGroup().first() == serverContext) {
+      Log.init(serverContext);
+    }
 
     startPermanentJobsWithServerContext(serverContext);
   }
@@ -220,8 +223,14 @@ public class App {
             + serverContext.getPort());
   }
 
-  /** The JVM shutdown hook and the watchdog which ends the process if the shutdown hangs. */
+  /**
+   * Counts the node as started, so that a shutdown saves it. With the first node of the process:
+   * the JVM shutdown hook and the watchdog which ends the process if the shutdown hangs.
+   */
   static void registerShutdownHook(ServerContext serverContext) {
+    if (!serverContext.getGroup().started(serverContext)) {
+      return;
+    }
     Server.setOnShutdownBegin(
         () -> armShutdownWatchdog(shutdownHaltMillis, () -> Runtime.getRuntime().halt(0)));
     Runtime.getRuntime().addShutdownHook(new Thread(() -> runShutdownHook(serverContext)));

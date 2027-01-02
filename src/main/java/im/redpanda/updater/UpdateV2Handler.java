@@ -58,7 +58,7 @@ public class UpdateV2Handler {
     execute(
         "update-v2-answer-timestamp",
         () -> {
-          LocalSettings settings = serverContext.getLocalSettings();
+          LocalSettings settings = serverContext.getUpdateSettings();
           long timestamp = -1;
           try {
             if (oldSignatureBelongs(artifact)) {
@@ -80,7 +80,7 @@ public class UpdateV2Handler {
   }
 
   private boolean oldSignatureBelongs(Artifact artifact) {
-    LocalSettings settings = serverContext.getLocalSettings();
+    LocalSettings settings = serverContext.getUpdateSettings();
     boolean jar = artifact == Artifact.NODE_JAR;
     long timestamp = jar ? settings.getUpdateTimestamp() : settings.getUpdateAndroidTimestamp();
     byte[] signature = jar ? settings.getUpdateSignature() : settings.getUpdateAndroidSignature();
@@ -422,20 +422,20 @@ public class UpdateV2Handler {
         Log.sentry(e);
         return;
       }
-      LocalSettings settings = serverContext.getLocalSettings();
+      LocalSettings settings = serverContext.getUpdateSettings();
       if (jar) {
         settings.setUpdateV2(record);
       } else {
         settings.setUpdateAndroidV2(record);
       }
-      settings.save(serverContext.getPort());
+      serverContext.saveUpdateSettings();
       logger.info(
           "{} update verified and installed to '{}', new timestamp {}",
           artifact,
           target,
           record.getTimestamp());
       if (jar) {
-        UpdateTransfer.restartSoon();
+        UpdateTransfer.restartSoon(serverContext);
       }
     } finally {
       UpdateTransfer.updateInstallLock.unlock();
@@ -450,7 +450,7 @@ public class UpdateV2Handler {
    * of such a time is taken.
    */
   long floor(Artifact artifact) {
-    LocalSettings settings = serverContext.getLocalSettings();
+    LocalSettings settings = serverContext.getUpdateSettings();
     boolean jar = artifact == Artifact.NODE_JAR;
     UpdateRecord record = record(artifact);
     long newestCredible = System.currentTimeMillis() + MAX_FUTURE_SKEW_MS;
@@ -464,7 +464,7 @@ public class UpdateV2Handler {
   }
 
   UpdateRecord record(Artifact artifact) {
-    LocalSettings settings = serverContext.getLocalSettings();
+    LocalSettings settings = serverContext.getUpdateSettings();
     return artifact == Artifact.NODE_JAR ? settings.getUpdateV2() : settings.getUpdateAndroidV2();
   }
 

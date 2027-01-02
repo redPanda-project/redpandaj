@@ -22,7 +22,8 @@ public class ByteBufferPool {
 
   /**
    * Per size class, when memory is low. Incoming (200) and dialled (50) connections add up, and
-   * each may hold the buffer of a half received command; the rest is reserve.
+   * each may hold the buffer of a half received command; the rest is reserve. This and the other
+   * limit per size class count for each node of the process.
    */
   static final int MIN_BUFFERS_PER_CLASS = 300;
 
@@ -78,7 +79,16 @@ public class ByteBufferPool {
     return byteBufferToStacktrace.containsKey(byteBuffer);
   }
 
+  /** {@link #init(int)} for a process with one node. */
   public static void init() {
+    init(1);
+  }
+
+  /**
+   * Builds the one pool of the process, with the limits of {@code nodes} nodes. Only the first call
+   * counts.
+   */
+  public static void init(int nodes) {
     if (pool != null) {
       return;
     }
@@ -91,9 +101,9 @@ public class ByteBufferPool {
             ByteBuffer allocate = ByteBuffer.allocate(size);
 
             if (Runtime.getRuntime().freeMemory() < 1024 * 1024 * 200) {
-              pool.setMaxTotalPerKey(MIN_BUFFERS_PER_CLASS);
+              pool.setMaxTotalPerKey(MIN_BUFFERS_PER_CLASS * nodes);
             } else {
-              pool.setMaxTotalPerKey(400);
+              pool.setMaxTotalPerKey(400 * nodes);
             }
             // TD021: this runs on every buffer allocation, so it must stay below the
             // effective log level (slf4j binds to logback here, whose default root level
