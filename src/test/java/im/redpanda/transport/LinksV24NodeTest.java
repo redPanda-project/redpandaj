@@ -549,13 +549,13 @@ class LinksV24NodeTest {
    * Takes selector keys until none of the inbound budget is left. Cancelled keys, which the next
    * select drops, are not counted.
    */
-  private void fillTheBudget() throws IOException {
-    while (ConnectionHandler.selector.keys().stream().filter(SelectionKey::isValid).count()
+  private void fillTheBudget(Node node) throws IOException {
+    while (node.handler.selector.keys().stream().filter(SelectionKey::isValid).count()
         < Settings.MAX_INBOUND_CONNECTIONS_V24) {
       SocketChannel idle = SocketChannel.open();
       open.add(idle);
       idle.configureBlocking(false);
-      idle.register(ConnectionHandler.selector, 0);
+      idle.register(node.handler.selector, 0);
     }
   }
 
@@ -567,11 +567,11 @@ class LinksV24NodeTest {
     LinkV24 nodeLink = a.awaitLink();
     RawClient first = lightClient(a);
     RawClient second = lightClient(a);
-    fillTheBudget();
+    fillTheBudget(a);
 
     RawClient third = lightClient(a);
     assertThat(first.closedByNode()).isTrue();
-    fillTheBudget();
+    fillTheBudget(a);
     RawClient fourth = lightClient(a);
     assertThat(second.closedByNode()).isTrue();
     assertThat(nodeLink.isEstablished()).isTrue();
@@ -580,7 +580,7 @@ class LinksV24NodeTest {
     third.close();
     fourth.close();
     await(() -> a.established().size() == 1);
-    fillTheBudget();
+    fillTheBudget(a);
     lightClient(a);
     await(() -> nodeLink.state() == LinkV24.State.CLOSED);
   }

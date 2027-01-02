@@ -16,23 +16,24 @@ import org.junit.jupiter.api.Test;
 /** An error while dialling one peer must not stop the dialling of the others. */
 class OutboundHandlerFailureGuardTest {
 
+  private ConnectionHandler dialling;
+
   @AfterEach
   void closeTheDialledChannels() throws IOException {
-    for (PeerInHandshake handshake : new ArrayList<>(ConnectionHandler.peerInHandshakes)) {
+    for (PeerInHandshake handshake : new ArrayList<>(dialling.peerInHandshakes)) {
       handshake.getSocketChannel().close();
     }
-    ConnectionHandler.peerInHandshakes.clear();
   }
 
-  private static ServerContext context() {
+  private ServerContext context() {
     ServerContext ctx = ServerContext.buildDefaultServerContext();
-    ctx.setConnectionHandler(new ConnectionHandler(ctx, false));
-    ConnectionHandler.peerInHandshakes.clear();
+    dialling = new ConnectionHandler(ctx, false);
+    ctx.setConnectionHandler(dialling);
     return ctx;
   }
 
-  private static boolean wasDialled(Peer peer) {
-    List<PeerInHandshake> handshakes = new ArrayList<>(ConnectionHandler.peerInHandshakes);
+  private boolean wasDialled(Peer peer) {
+    List<PeerInHandshake> handshakes = new ArrayList<>(dialling.peerInHandshakes);
     return handshakes.stream().anyMatch(handshake -> handshake.getPeer() == peer);
   }
 

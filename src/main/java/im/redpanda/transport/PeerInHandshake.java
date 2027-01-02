@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Connection state during the TCP handshake (protocol v23, MS03): 64-byte NodeId public key
@@ -38,6 +39,10 @@ public class PeerInHandshake implements HalfOpenConnection {
   Peer peer;
   SocketChannel socketChannel;
   SelectionKey key;
+
+  /** The lock of the selector {@link #key} belongs to. */
+  private ReentrantLock selectorLock;
+
   boolean lightClient = false;
   int protocolVersion;
 
@@ -138,26 +143,25 @@ public class PeerInHandshake implements HalfOpenConnection {
    *     closed and the peer disconnected, so the caller must not treat the connection as
    *     established (see {@code OutboundHandler.connectTo}, whose backoff pacing depends on it).
    */
-  public boolean addConnection(boolean alreadyConnected) {
+  public boolean addConnection(ConnectionHandler handler, boolean alreadyConnected) {
     boolean registered = false;
     try {
       socketChannel.configureBlocking(false);
 
-      ConnectionHandler.selectorLock.lock();
+      handler.selectorLock.lock();
       try {
-        ConnectionHandler.selector.wakeup();
+        handler.selector.wakeup();
 
         if (alreadyConnected) {
-          this.key = socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_READ, this);
+          this.key = socketChannel.register(handler.selector, SelectionKey.OP_READ, this);
         } else {
-          this.key =
-              socketChannel.register(ConnectionHandler.selector, SelectionKey.OP_CONNECT, this);
+          this.key = socketChannel.register(handler.selector, SelectionKey.OP_CONNECT, this);
         }
       } finally {
-        ConnectionHandler.selectorLock.unlock();
+        handler.selectorLock.unlock();
       }
 
-      ConnectionHandler.selector.wakeup();
+      handler.selector.wakeup();
       registered = true;
     } catch (IOException ex) {
       ex.printStackTrace();
@@ -247,6 +251,14 @@ public class PeerInHandshake implements HalfOpenConnection {
 
   public void setPeer(Peer peer) {
     this.peer = peer;
+  }
+
+  ReentrantLock getSelectorLock() {
+    return selectorLock;
+  }
+
+  void setSelectorLock(ReentrantLock selectorLock) {
+    this.selectorLock = selectorLock;
   }
 
   public void setKey(SelectionKey key) {

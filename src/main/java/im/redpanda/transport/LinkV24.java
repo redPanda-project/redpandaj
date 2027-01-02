@@ -1,6 +1,5 @@
 package im.redpanda.transport;
 
-import im.redpanda.core.Server;
 import im.redpanda.crypto.identity.Fingerprint;
 import im.redpanda.crypto.identity.IdentitySpeaker;
 import im.redpanda.ops.SourceRateLimiter;
@@ -269,7 +268,7 @@ final class LinkV24 implements HalfOpenConnection {
    * event if {@code connectPending}.
    */
   void register(boolean connectPending) throws IOException {
-    SelectionKey registered = channel.register(ConnectionHandler.selector, 0, this);
+    SelectionKey registered = channel.register(links.connectionHandler().selector, 0, this);
     key = registered;
     if (state.get() == State.CLOSED) {
       registered.cancel();
@@ -282,7 +281,7 @@ final class LinkV24 implements HalfOpenConnection {
     } else {
       registered.interestOps(SelectionKey.OP_READ);
     }
-    ConnectionHandler.selector.wakeup();
+    links.connectionHandler().selector.wakeup();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -327,7 +326,7 @@ final class LinkV24 implements HalfOpenConnection {
     if (read == 0) {
       return;
     }
-    Server.addInBytes(read);
+    links.serverContext().addInBytes(read);
     // here and not in the task: a wait for a worker is not silence of the other side
     lastReadNanos = links.nanoTime();
     selected.interestOpsAnd(~SelectionKey.OP_READ);
@@ -343,7 +342,7 @@ final class LinkV24 implements HalfOpenConnection {
         ByteBuffer next = writeQueue.peek();
         int written = channel.write(next);
         queuedBytes -= written;
-        Server.addOutBytes(written);
+        links.serverContext().addOutBytes(written);
         // set for light clients only, see backedUp()
         if (written > 0 && stalled.get()) {
           lastDrainNanos = links.nanoTime();
@@ -874,7 +873,7 @@ final class LinkV24 implements HalfOpenConnection {
       // a frame of send() was judged when it was queued
       boolean full = unsealed == 0 && queuedBytes > links.writeQueueLimit();
       if (writeQueue.isEmpty()) {
-        Server.addOutBytes(channel.write(buffer));
+        links.serverContext().addOutBytes(channel.write(buffer));
       }
       if (buffer.hasRemaining()) {
         if (full) {
@@ -1056,7 +1055,7 @@ final class LinkV24 implements HalfOpenConnection {
       links.removed(this);
     }
     // a cancelled key is deregistered, and its socket released, by the next select
-    ConnectionHandler.selector.wakeup();
+    links.connectionHandler().selector.wakeup();
   }
 
   /**

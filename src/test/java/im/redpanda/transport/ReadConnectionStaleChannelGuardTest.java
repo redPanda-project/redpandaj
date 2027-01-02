@@ -16,6 +16,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.channels.spi.SelectorProvider;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -39,6 +40,8 @@ import org.junit.jupiter.api.Test;
  * regardless of the swap.
  */
 class ReadConnectionStaleChannelGuardTest {
+
+  private final ReentrantLock selectorLock = new ReentrantLock();
 
   static {
     ByteBufferPool.init();
@@ -66,7 +69,7 @@ class ReadConnectionStaleChannelGuardTest {
   void staleReadFailureAfterConcurrentSwapDoesNotDisconnectFreshConnection() throws Exception {
     Peer peer = newConnectedPeer();
     CancelTrackingSelectionKey key = new CancelTrackingSelectionKey();
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, selectorLock);
 
     SocketChannel freshConnection = SocketChannel.open();
     try {
@@ -102,7 +105,7 @@ class ReadConnectionStaleChannelGuardTest {
   void staleReadFailureWithoutSwapDisconnectsTheSingleConnection() throws Exception {
     Peer peer = newConnectedPeer();
     CancelTrackingSelectionKey key = new CancelTrackingSelectionKey();
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, selectorLock);
 
     SwapThenFailSocketChannel channel = new SwapThenFailSocketChannel(peer, null);
     peer.setSocketChannel(channel);
@@ -128,7 +131,7 @@ class ReadConnectionStaleChannelGuardTest {
   void nonIoThrowableFailureBuildsDebugStringAndDisconnectsSingleConnection() throws Exception {
     Peer peer = newConnectedPeer();
     CancelTrackingSelectionKey key = new CancelTrackingSelectionKey();
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, selectorLock);
 
     SwapThenFailSocketChannel channel = new SwapThenFailSocketChannel(peer, null, true);
     peer.setSocketChannel(channel);

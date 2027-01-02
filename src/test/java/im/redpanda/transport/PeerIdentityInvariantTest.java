@@ -188,7 +188,7 @@ class PeerIdentityInvariantTest {
       Peer peer = new Peer("10.0.0.8", 59558, NodeId.generateWithSimpleKey());
       peer.setConnected(true);
       peer.setSocketChannel(channel);
-      peer.setSelectionKey(key);
+      peer.setSelectionKey(key, connectionHandler.selectorLock);
 
       key.cancel();
 
@@ -219,7 +219,7 @@ class PeerIdentityInvariantTest {
       Peer peer = new Peer("10.0.0.9", 59558, NodeId.generateWithSimpleKey());
       peer.setConnected(true);
       peer.setSocketChannel(channel);
-      peer.setSelectionKey(key);
+      peer.setSelectionKey(key, connectionHandler.selectorLock);
 
       connectionHandler.finishedReadingPeer(peer);
 

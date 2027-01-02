@@ -15,9 +15,11 @@ import im.redpanda.ops.JobRegistry;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
+import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.PeerList;
 import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -133,6 +135,41 @@ public class ServerContext {
   }
 
   private ConnectionHandler connectionHandler;
+
+  /** Dials the connections of this node; {@link Server} sets the one it starts. */
+  private OutboundHandler outboundHandler;
+
+  public synchronized OutboundHandler getOutboundHandler() {
+    if (outboundHandler == null) {
+      outboundHandler = new OutboundHandler(this);
+    }
+    return outboundHandler;
+  }
+
+  /** Whether a connection from outside has reached this node; the console shows it. */
+  private volatile boolean natOpen;
+
+  @Getter(AccessLevel.NONE)
+  private final AtomicInteger inBytes = new AtomicInteger();
+
+  @Getter(AccessLevel.NONE)
+  private final AtomicInteger outBytes = new AtomicInteger();
+
+  public int getInBytes() {
+    return inBytes.get();
+  }
+
+  public void addInBytes(int bytes) {
+    inBytes.addAndGet(bytes);
+  }
+
+  public int getOutBytes() {
+    return outBytes.get();
+  }
+
+  public void addOutBytes(int bytes) {
+    outBytes.addAndGet(bytes);
+  }
 
   private OutboundService outboundService;
   private OutboundStore outboundStore;

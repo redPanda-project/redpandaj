@@ -167,7 +167,7 @@ class HandshakeReceiveGoldenTest {
     }
 
     boolean inHandshake() {
-      return ConnectionHandler.peerInHandshakes.contains(side);
+      return handler.peerInHandshakes.contains(side);
     }
 
     @Override

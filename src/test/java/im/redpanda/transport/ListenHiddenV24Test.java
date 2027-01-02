@@ -32,13 +32,13 @@ class ListenHiddenV24Test {
   void tearDown() throws IOException {
     Settings.STD_PORT = startPort;
     taken.close();
-    for (SelectionKey key : ConnectionHandler.selector.keys()) {
+    for (SelectionKey key : handler.selector.keys()) {
       if (key.channel() instanceof ServerSocketChannel channel
           && channel.socket().getLocalPort() == context.getPort()) {
         channel.close();
       }
     }
-    ConnectionHandler.selector.selectNow();
+    handler.selector.selectNow();
   }
 
   @Test

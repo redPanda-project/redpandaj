@@ -121,7 +121,7 @@ class ConnectionHandlerReconnectLoopTest {
         SocketChannel dialled = SocketChannel.open()) {
       duplicate.setConnected(true);
       duplicate.setSocketChannel(duplicatesOwnSocket);
-      duplicate.setSelectionKey(new NoopSelectionKey());
+      duplicate.setSelectionKey(new NoopSelectionKey(), connectionHandler.selectorLock);
 
       PeerInHandshake peerInHandshake = new PeerInHandshake("10.0.0.2", duplicate, dialled);
       peerInHandshake.setLightClient(true);
@@ -196,7 +196,7 @@ class ConnectionHandlerReconnectLoopTest {
         SocketChannel dialled = SocketChannel.open()) {
       registered.setConnected(true);
       registered.setSocketChannel(liveSocket);
-      registered.setSelectionKey(new NoopSelectionKey());
+      registered.setSelectionKey(new NoopSelectionKey(), connectionHandler.selectorLock);
 
       PeerInHandshake peerInHandshake = new PeerInHandshake("10.0.0.2", registered, dialled);
       peerInHandshake.setLightClient(true);

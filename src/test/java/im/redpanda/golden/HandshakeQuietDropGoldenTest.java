@@ -226,7 +226,7 @@ class HandshakeQuietDropGoldenTest {
           + " key-valid="
           + key.isValid()
           + " in-handshake="
-          + ConnectionHandler.peerInHandshakes.contains(side)
+          + handler.peerInHandshakes.contains(side)
           + " encryption-active="
           + side.isEncryptionActive()
           + " session-keys="

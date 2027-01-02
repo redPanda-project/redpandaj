@@ -38,7 +38,7 @@ class ConnectionHandlerWriteBufferGoneTest {
 
     SelectionKey key = new StubSelectionKey();
     key.attach(peer);
-    peer.setSelectionKey(key);
+    peer.setSelectionKey(key, connectionHandler.selectorLock);
 
     boolean handled = connectionHandler.handleKeyWriteable(key);
 

@@ -31,17 +31,9 @@ class ConnectionHandlerTest {
 
   @AfterEach
   void tearDown() throws Exception {
-    // Clean up any channels we registered with the shared selector so other tests are unaffected.
-    for (SelectionKey key : ConnectionHandler.selector.keys()) {
-      if (key.channel() instanceof ServerSocketChannel) {
-        key.cancel();
-      }
-    }
     for (ServerSocketChannel channel : channelsToClose) {
       channel.close();
     }
-
-    ConnectionHandler.peerInHandshakes.clear();
   }
 
   @Test
@@ -76,14 +68,14 @@ class ConnectionHandlerTest {
     try (SocketChannel socketChannel = SocketChannel.open()) {
       PeerInHandshake peer = new PeerInHandshake("127.0.0.1", socketChannel);
 
-      int before = ConnectionHandler.peerInHandshakes.size();
+      int before = handler.peerInHandshakes.size();
       handler.addPeerInHandshake(peer);
-      assertTrue(ConnectionHandler.peerInHandshakes.contains(peer));
-      assertEquals(before + 1, ConnectionHandler.peerInHandshakes.size());
+      assertTrue(handler.peerInHandshakes.contains(peer));
+      assertEquals(before + 1, handler.peerInHandshakes.size());
 
       handler.removePeerInHandshake(peer);
-      assertFalse(ConnectionHandler.peerInHandshakes.contains(peer));
-      assertEquals(before, ConnectionHandler.peerInHandshakes.size());
+      assertFalse(handler.peerInHandshakes.contains(peer));
+      assertEquals(before, handler.peerInHandshakes.size());
     }
   }
 
@@ -99,7 +91,7 @@ class ConnectionHandlerTest {
       channelsToClose.add(channel);
 
       boolean found = false;
-      for (SelectionKey key : ConnectionHandler.selector.keys()) {
+      for (SelectionKey key : handler.selector.keys()) {
         if (key.channel() == channel) {
           found = true;
           assertNotEquals(0, key.interestOps() & SelectionKey.OP_ACCEPT);

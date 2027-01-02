@@ -29,10 +29,10 @@ class ListeningSocketV24Test {
   @AfterEach
   void tearDown() throws Exception {
     Server.setShuttingDown(true);
-    ConnectionHandler.selector.wakeup();
+    handler.selector.wakeup();
     handler.join(10_000);
     Server.setShuttingDown(false);
-    for (SelectionKey key : ConnectionHandler.selector.keys()) {
+    for (SelectionKey key : handler.selector.keys()) {
       if (key.channel() instanceof ServerSocketChannel) {
         key.channel().close();
       }

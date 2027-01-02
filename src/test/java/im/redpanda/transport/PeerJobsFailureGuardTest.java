@@ -6,21 +6,14 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import im.redpanda.core.ServerContext;
 import im.redpanda.identity.NodeId;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /** An error in the maintenance of one peer must not stop the maintenance of the others. */
 class PeerJobsFailureGuardTest {
 
-  @AfterEach
-  void tearDown() {
-    ConnectionHandler.peerInHandshakes.clear();
-  }
-
   private static ServerContext context() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
     serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
-    ConnectionHandler.peerInHandshakes.clear();
     return serverContext;
   }
 

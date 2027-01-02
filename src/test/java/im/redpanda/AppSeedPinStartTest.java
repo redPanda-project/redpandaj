@@ -39,7 +39,7 @@ class AppSeedPinStartTest {
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("cannot read the seed pin");
       } finally {
-        closeSockets(isolated);
+        closeSockets(isolated, serverContext);
       }
     } finally {
       System.clearProperty("redpanda.protocol24");
@@ -48,10 +48,15 @@ class AppSeedPinStartTest {
   }
 
   /** The listening socket the start has opened. */
-  private static void closeSockets(IsolatedNodeClasses isolated) throws Exception {
+  private static void closeSockets(IsolatedNodeClasses isolated, Object context) throws Exception {
+    Object handler =
+        isolated
+            .loadClass(ServerContext.class.getName())
+            .getMethod("getConnectionHandler")
+            .invoke(context);
     var field = isolated.loadClass(ConnectionHandler.class.getName()).getDeclaredField("selector");
     field.setAccessible(true);
-    Selector selector = (Selector) field.get(null);
+    Selector selector = (Selector) field.get(handler);
     for (SelectionKey key : selector.keys()) {
       key.channel().close();
     }

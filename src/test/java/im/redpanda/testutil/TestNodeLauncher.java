@@ -28,7 +28,6 @@ import im.redpanda.routing.graph.NodeStoreMaintainJob;
 import im.redpanda.transport.ByteBufferPool;
 import im.redpanda.transport.ConnectionHandler;
 import im.redpanda.transport.LinkStatusProbe;
-import im.redpanda.transport.OutboundHandler;
 import im.redpanda.transport.PeerJobs;
 import im.redpanda.transport.RequestPeerListJob;
 import java.io.BufferedReader;
@@ -168,10 +167,7 @@ public final class TestNodeLauncher {
   private static void startRuntimeThreads(ServerContext serverContext) {
     Settings.init(serverContext);
 
-    if (Server.getOutboundHandler() == null) {
-      Server.setOutboundHandler(new OutboundHandler(serverContext));
-    }
-    Server.getOutboundHandler().start();
+    serverContext.getOutboundHandler().start();
     boolean graph = !serverContext.isProtocol24();
     if (graph) {
       new PeerPerformanceTestSchedulerJob(serverContext).start();
@@ -264,13 +260,13 @@ public final class TestNodeLauncher {
     }
     try {
       Server.setShuttingDown(true);
-      ConnectionHandler.selector.wakeup();
+      connectionHandler.selector.wakeup();
       Server.shutdown(serverContext);
       // T150: the node cache expiry pool is per NodeStore now and dies with the store.
       shutdownJobScheduler();
       shutdownConnectionReaderPool();
       joinQuietly(connectionHandler, TimeUnit.SECONDS.toMillis(5));
-      joinQuietly(Server.getOutboundHandler(), TimeUnit.SECONDS.toMillis(5));
+      joinQuietly(serverContext.getOutboundHandler(), TimeUnit.SECONDS.toMillis(5));
     } catch (Throwable t) {
       t.printStackTrace();
     }
