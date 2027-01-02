@@ -7,6 +7,7 @@ import im.redpanda.identity.NodeId;
 import im.redpanda.testutil.ConcurrencyTestSupport;
 import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression test for TD029 (REDPANDAJ-2EJ), seen on a public seed node 76 s after the deploy of
@@ -26,9 +27,11 @@ import org.junit.jupiter.api.Test;
  */
 class PeerJobsWriteBufferReapTest {
 
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
   private ServerContext context() {
     ServerContext serverContext = ServerContext.buildDefaultServerContext();
-    serverContext.setConnectionHandler(new ConnectionHandler(serverContext, false));
+    serverContext.setConnectionHandler(handlers.add(new ConnectionHandler(serverContext, false)));
     return serverContext;
   }
 

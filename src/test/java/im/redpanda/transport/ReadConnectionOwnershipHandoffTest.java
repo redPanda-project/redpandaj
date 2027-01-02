@@ -18,6 +18,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * Regression tests for the T50 / REDPANDAJ-2EF readBuffer ownership handoff in {@link
@@ -40,6 +41,8 @@ import org.junit.jupiter.api.Test;
  * disconnect-while-claimed, stale-connection drop) deterministically.
  */
 class ReadConnectionOwnershipHandoffTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   static {
     ByteBufferPool.init();
@@ -416,7 +419,7 @@ class ReadConnectionOwnershipHandoffTest {
   private void runReaderLoopOnce(Peer peer) {
     String threadName = Thread.currentThread().getName();
     ServerContext context = new ServerContext();
-    ConnectionHandler handler = new ConnectionHandler(context, false);
+    ConnectionHandler handler = handlers.add(new ConnectionHandler(context, false));
     context.setConnectionHandler(handler);
     handler.peersToReadAndParse.add(peer);
     boolean wasShuttingDown = Server.isShuttingDown();

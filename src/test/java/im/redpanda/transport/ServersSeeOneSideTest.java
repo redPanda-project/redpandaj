@@ -135,6 +135,7 @@ class ServersSeeOneSideTest {
     await(
         () ->
             node(9).context.getKadStoreManager().get(meeting.getId(), meeting.signerId()) != null);
+    awaitQuiet(); // further nodes have their copies
     sender.search(a, way(4, 8), meeting, way(9, 0));
     sender.search(b, way(7, 5), meeting, way(4, 2));
     awaitItems(a, 4, b, 4);

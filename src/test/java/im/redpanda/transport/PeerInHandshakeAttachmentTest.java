@@ -14,11 +14,15 @@ import java.nio.channels.spi.SelectorProvider;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /** The selector thread must never see a key of a handshake without its attachment. */
 class PeerInHandshakeAttachmentTest {
 
-  private final ConnectionHandler handler = new ConnectionHandler(new ServerContext(), false);
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
+
+  private final ConnectionHandler handler =
+      handlers.add(new ConnectionHandler(new ServerContext(), false));
 
   @Test
   void addConnection_registersTheChannelWithTheHandshakeAsAttachment() throws Exception {

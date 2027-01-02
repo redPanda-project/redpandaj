@@ -17,8 +17,11 @@ import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 class ConnectionHandlerTest {
+
+  @RegisterExtension final ClosedHandlers handlers = new ClosedHandlers();
 
   private ServerContext serverContext;
   private Set<ServerSocketChannel> channelsToClose;
@@ -45,7 +48,7 @@ class ConnectionHandlerTest {
       try (ServerSocketChannel channel = ServerSocketChannel.open()) {
         channel.configureBlocking(false);
 
-        ConnectionHandler handler = new ConnectionHandler(serverContext, false);
+        ConnectionHandler handler = handlers.add(new ConnectionHandler(serverContext, false));
 
         Method method =
             ConnectionHandler.class.getDeclaredMethod(
@@ -63,7 +66,7 @@ class ConnectionHandlerTest {
 
   @Test
   void addAndRemovePeerInHandshakeUpdatesCollection() throws Exception {
-    ConnectionHandler handler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler handler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (SocketChannel socketChannel = SocketChannel.open()) {
       PeerInHandshake peer = new PeerInHandshake("127.0.0.1", socketChannel);
@@ -81,7 +84,7 @@ class ConnectionHandlerTest {
 
   @Test
   void addServerSocketChannelRegistersForAccept() throws Exception {
-    ConnectionHandler handler = new ConnectionHandler(serverContext, false);
+    ConnectionHandler handler = handlers.add(new ConnectionHandler(serverContext, false));
 
     try (ServerSocketChannel channel = ServerSocketChannel.open()) {
       channel.configureBlocking(false);

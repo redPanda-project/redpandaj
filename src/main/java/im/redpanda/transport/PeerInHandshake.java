@@ -150,6 +150,9 @@ public class PeerInHandshake implements HalfOpenConnection {
 
       handler.selectorLock.lock();
       try {
+        if (handler.isClosed()) {
+          return false; // the node has ended; the finally below releases the channel
+        }
         handler.selector.wakeup();
 
         if (alreadyConnected) {

@@ -398,6 +398,7 @@ final class LinkTestNodes implements AutoCloseable {
         node.handler.peerInHandshakes.clear();
       }
       stopSelectorThreads();
+      nodes.forEach(node -> node.handler.close());
       assertThat(restarts).as("restarts asked for by a selector thread").hasValue(0);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
