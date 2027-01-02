@@ -17,6 +17,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
@@ -82,6 +83,15 @@ class HandshakeWireGoldenTest {
   private static void assertNothingMore(SocketChannel channel) throws Exception {
     Thread.sleep(100);
     assertThat(channel.read(ByteBuffer.allocate(1))).as("no further bytes").isZero();
+  }
+
+  private ConnectionHandler handler;
+
+  @AfterEach
+  void closeHandler() {
+    if (handler != null) {
+      handler.close();
+    }
   }
 
   @Test
@@ -154,7 +164,7 @@ class HandshakeWireGoldenTest {
         assertThat(bobEphemeral)
             .isEqualTo(Reference.x25519Public(GoldenRandom.streamBytes(SEED, 32, 32)));
 
-        ConnectionHandler handler = new ConnectionHandler(alice, false);
+        handler = new ConnectionHandler(alice, false);
         SelectionKey key = aliceChannel.register(selector, SelectionKey.OP_READ, aliceSide);
         aliceSide.setKey(key);
         bobChannel.write(
