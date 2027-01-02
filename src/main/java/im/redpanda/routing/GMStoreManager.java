@@ -22,16 +22,19 @@ public class GMStoreManager {
     }
   }
 
-  /** Removes expired entries here and in the node's {@code seenPackets}. */
-  public void cleanUp(SeenPackets seenPackets) {
-    cleanUp(seenPackets, System.currentTimeMillis());
+  /**
+   * Removes expired entries here and in the node's {@code seenPackets}. The log line counts the
+   * latter on protocol 23 only; a node with protocol 24 logs zeros there.
+   */
+  public void cleanUp(SeenPackets seenPackets, boolean protocol24) {
+    cleanUp(seenPackets, protocol24, System.currentTimeMillis());
   }
 
   /**
    * Removes all entries older than {@link #REMOVE_AFTER_MILLISECONDS} at {@code currentTimeMillis}.
    * Package-private so tests can advance the clock without waiting.
    */
-  void cleanUp(SeenPackets seenPackets, long currentTimeMillis) {
+  void cleanUp(SeenPackets seenPackets, boolean protocol24, long currentTimeMillis) {
     lock.lock();
     try {
 
@@ -40,7 +43,10 @@ public class GMStoreManager {
 
       Log.put(
           "remaining entries in GMStoreManager after cleanup: %d v2: %d v2 layers: %d"
-              .formatted(entries.size(), seenPackets.packetCount(), seenPackets.layerCount()),
+              .formatted(
+                  entries.size(),
+                  protocol24 ? 0 : seenPackets.packetCount(),
+                  protocol24 ? 0 : seenPackets.layerCount()),
           0);
     } finally {
       lock.unlock();

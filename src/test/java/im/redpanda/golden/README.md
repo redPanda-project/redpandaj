@@ -42,13 +42,12 @@ below unchanged. A red golden test means a changed byte (or a changed API below,
   to Sentry by one of those other ways stays green here; guarding that needs a rule outside this
   package (for example an ArchUnit rule that allows `io.sentry.*` only in `ops.Log`).
 
-## JVM-wide state
+## State of a node
 
-`GarlicMessageGoldenTest` and `FlaschenpostGoldenTest` go through the node's static dedup stores
-(`GMStoreManager`: seen garlic messages, seen flaschenpost-v2 packet ids) and the static
-`ReverseGarlic.reflectionRateLimiter` (60 emissions, +1/s). Their results therefore depend on the
-other classes of a reused Surefire fork, and a second run of the same class in one JVM fails
-(every packet is a duplicate by then). Surefire runs each class once per fork, which is fine.
+`GarlicMessageGoldenTest` and `FlaschenpostGoldenTest` go through the dedup memories of a node (seen
+garlic messages, seen flaschenpost-v2 packet ids) and its rate limit for reverse garlic (60
+emissions, +1/s). All of them belong to the `ServerContext`: a packet handled a second time by the
+same node is a duplicate, and another node in the same JVM is not affected.
 
 ## Frozen API
 

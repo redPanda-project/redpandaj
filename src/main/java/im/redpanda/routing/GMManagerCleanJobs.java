@@ -16,6 +16,8 @@ public class GMManagerCleanJobs extends Job {
 
   @Override
   public void work() {
-    serverContext.getGmStoreManager().cleanUp(serverContext.getSeenPackets());
+    serverContext
+        .getGmStoreManager()
+        .cleanUp(serverContext.getSeenPackets(), serverContext.isProtocol24());
   }
 }

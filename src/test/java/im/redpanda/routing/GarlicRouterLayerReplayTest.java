@@ -137,7 +137,7 @@ class GarlicRouterLayerReplayTest {
     assertThat(relay.getSeenPackets().layerCount()).isPositive();
 
     long now = System.currentTimeMillis();
-    relay.getGmStoreManager().cleanUp(relay.getSeenPackets(), now);
+    relay.getGmStoreManager().cleanUp(relay.getSeenPackets(), false, now);
     assertThat(relay.getSeenPackets().layerCount())
         .as("entries inside the window stay")
         .isPositive();
@@ -150,7 +150,9 @@ class GarlicRouterLayerReplayTest {
     relay
         .getGmStoreManager()
         .cleanUp(
-            relay.getSeenPackets(), afterLastPacket + GMStoreManager.REMOVE_AFTER_MILLISECONDS + 1);
+            relay.getSeenPackets(),
+            false,
+            afterLastPacket + GMStoreManager.REMOVE_AFTER_MILLISECONDS + 1);
     assertThat(relay.getSeenPackets().layerCount()).isZero();
   }
 
