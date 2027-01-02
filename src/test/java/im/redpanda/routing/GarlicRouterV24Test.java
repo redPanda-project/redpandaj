@@ -51,7 +51,6 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -73,7 +72,6 @@ class GarlicRouterV24Test {
   private OutboundMailboxStore mailbox;
   private OhId ohId;
   private OhId ackOhId;
-  private RecordStoreRateLimiter previousLookupLimiter;
 
   @BeforeAll
   static void createIdentity() throws Exception {
@@ -95,13 +93,6 @@ class GarlicRouterV24Test {
     node.getPeerList().add(toOther);
     ohId = registerOh();
     ackOhId = registerOh();
-  }
-
-  @AfterEach
-  void tearDown() {
-    if (previousLookupLimiter != null) {
-      GarlicRouter.swapRecordLookupRateLimiterForTest(previousLookupLimiter);
-    }
   }
 
   @Test
@@ -373,8 +364,8 @@ class GarlicRouterV24Test {
 
   @Test
   void aLookupWithAnUnusablePathTakesNoToken() throws Exception {
-    previousLookupLimiter =
-        GarlicRouter.swapRecordLookupRateLimiterForTest(
+    node.getRoutingState()
+        .setRecordLookupRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
     byte[] secret = new byte[32];
     RANDOM.nextBytes(secret);

@@ -10,8 +10,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * The Flaschenpost v2 packets and layers a node has seen, each for {@link
  * GMStoreManager#REMOVE_AFTER_MILLISECONDS}.
  *
- * <p>Protocol 24 has one per node, held by its {@code ServerContext}; protocol 23 uses the one of
- * {@link GMStoreManager}.
+ * <p>Each node has its own, held by its {@code ServerContext}.
  */
 public final class SeenPackets {
 

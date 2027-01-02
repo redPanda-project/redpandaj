@@ -16,7 +16,6 @@ public class GMManagerCleanJobs extends Job {
 
   @Override
   public void work() {
-    GMStoreManager.cleanUp();
-    serverContext.getSeenPackets().cleanUp(System.currentTimeMillis());
+    serverContext.getGmStoreManager().cleanUp(serverContext.getSeenPackets());
   }
 }

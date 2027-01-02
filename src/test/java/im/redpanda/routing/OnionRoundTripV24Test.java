@@ -57,9 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.Lock;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -86,8 +84,6 @@ class OnionRoundTripV24Test {
   private static final List<KeyPair> FAKE_KEYS = new ArrayList<>();
 
   private Net net;
-  private RecordStoreRateLimiter previousLookups;
-  private RecordStoreRateLimiter previousReflections;
 
   static List<SuiteId> suites() {
     return List.of(TestPolicies.O_C1, TestPolicies.O_C2, FAKE);
@@ -106,22 +102,6 @@ class OnionRoundTripV24Test {
       IDENTITIES.add(identity);
       FAKE_KEYS.add(fake);
     }
-  }
-
-  @BeforeEach
-  void setUp() {
-    previousLookups =
-        GarlicRouter.swapRecordLookupRateLimiterForTest(
-            new RecordStoreRateLimiter(100, 60_000L, System.currentTimeMillis()));
-    previousReflections =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
-            new RecordStoreRateLimiter(100, 60_000L, System.currentTimeMillis()));
-  }
-
-  @AfterEach
-  void tearDown() {
-    GarlicRouter.swapRecordLookupRateLimiterForTest(previousLookups);
-    ReverseGarlic.swapReflectionRateLimiterForTest(previousReflections);
   }
 
   @ParameterizedTest

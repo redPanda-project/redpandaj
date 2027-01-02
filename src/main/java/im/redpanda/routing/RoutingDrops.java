@@ -9,7 +9,8 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * What a node with protocol 24 drops for want of a way or of room on it, counted since start. The
- * counts are in the console status and, with the next drop after the interval, in one log line.
+ * counts are kept per node in its {@link RoutingState}; they are in the console status and, with
+ * the next drop after the interval, in one log line.
  */
 @Slf4j
 public enum RoutingDrops {
@@ -22,10 +23,7 @@ public enum RoutingDrops {
 
   private static final long LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(10);
 
-  private static final AtomicLong nextLogNanos = new AtomicLong(System.nanoTime());
-
   private final String label;
-  private final AtomicLong count = new AtomicLong();
 
   RoutingDrops(String label) {
     this.label = label;
@@ -36,21 +34,23 @@ public enum RoutingDrops {
     if (!serverContext.isProtocol24()) {
       return;
     }
-    count.incrementAndGet();
+    RoutingState state = serverContext.getRoutingState();
+    state.getDrops().incrementAndGet(ordinal());
+    AtomicLong nextLogNanos = state.getNextDropLogNanos();
     long now = System.nanoTime();
     long next = nextLogNanos.get();
     if (now - next >= 0 && nextLogNanos.compareAndSet(next, now + LOG_INTERVAL_NANOS)) {
-      log.info("dropped since start: {}", summary());
+      log.info("dropped since start: {}", summary(serverContext));
     }
   }
 
-  public long count() {
-    return count.get();
+  public long count(ServerContext serverContext) {
+    return serverContext.getRoutingState().getDrops().get(ordinal());
   }
 
-  public static String summary() {
+  public static String summary(ServerContext serverContext) {
     return Stream.of(values())
-        .map(drop -> drop.label + " " + drop.count())
+        .map(drop -> drop.label + " " + drop.count(serverContext))
         .collect(Collectors.joining(", "));
   }
 }

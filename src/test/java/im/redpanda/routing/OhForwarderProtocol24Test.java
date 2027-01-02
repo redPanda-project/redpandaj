@@ -84,9 +84,9 @@ class OhForwarderProtocol24Test {
           }
         };
     serverContext.getPeerList().add(closed);
-    long deposits = RoutingDrops.FORWARD_NOT_QUEUED.count();
-    long onions = RoutingDrops.ONION_NOT_QUEUED.count();
-    long hosts = RoutingDrops.FORWARD_HOST_UNKNOWN.count();
+    long deposits = RoutingDrops.FORWARD_NOT_QUEUED.count(serverContext);
+    long onions = RoutingDrops.ONION_NOT_QUEUED.count(serverContext);
+    long hosts = RoutingDrops.FORWARD_HOST_UNKNOWN.count(serverContext);
     OhForwarder.PendingDeposit deposit =
         new OhForwarder.PendingDeposit(
             OhId.fromBytes(new KademliaId().getBytes()), new byte[1], 0, null, null, null);
@@ -95,9 +95,9 @@ class OhForwarderProtocol24Test {
     GarlicRouter.routeToNextHop(serverContext, target, new byte[2048], 0);
     OhForwarder.onResolveFailed(serverContext, deposit, true);
 
-    assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count()).isEqualTo(deposits + 1);
-    assertThat(RoutingDrops.ONION_NOT_QUEUED.count()).isEqualTo(onions + 1);
-    assertThat(RoutingDrops.FORWARD_HOST_UNKNOWN.count()).isEqualTo(hosts + 1);
+    assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count(serverContext)).isEqualTo(deposits + 1);
+    assertThat(RoutingDrops.ONION_NOT_QUEUED.count(serverContext)).isEqualTo(onions + 1);
+    assertThat(RoutingDrops.FORWARD_HOST_UNKNOWN.count(serverContext)).isEqualTo(hosts + 1);
   }
 
   private KademliaId loadIdentity() {

@@ -13,7 +13,6 @@ import im.redpanda.outbound.v1.RoutingAck;
 import im.redpanda.outbound.v1.Status;
 import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMAck;
-import im.redpanda.routing.GMStoreManager;
 import im.redpanda.routing.GMType;
 import im.redpanda.routing.GarlicMessage;
 import im.redpanda.routing.OhForwarder;
@@ -392,7 +391,7 @@ class MailboxDepositPolicyTest {
     assertThat(mailboxStore.fetchMessages(shadowingOh, 10, 0))
         .as("a garlic node destination is never looked up as an oh_id")
         .isEmpty();
-    assertThat(GMStoreManager.put(new GarlicMessage(node, gmBytes)))
+    assertThat(node.getGmStoreManager().put(new GarlicMessage(node, gmBytes)))
         .as("the frame went through GMParser.parse (dedup store already has it)")
         .isTrue();
     assertThat(PeerTestSupport.writeBuffer(sender).position())
