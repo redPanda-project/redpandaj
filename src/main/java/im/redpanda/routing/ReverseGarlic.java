@@ -14,7 +14,6 @@ import im.redpanda.mailbox.RoutingAckSender;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.List;
-import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -32,41 +31,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class ReverseGarlic {
 
-  /**
-   * Global rate limiter for hop-carrying reverse-garlic emission (L1, bug hunt 2026-07-26).
-   *
-   * <p>The return-path hop descriptors are chosen entirely by the sender and never validated
-   * against the relays' real keys, so a deposit with a crafted return path makes this node emit an
-   * onion packet at an address of the attacker's choosing — bounded reflection. Amplification is
-   * already low (at most {@link ReturnPath#MAX_HOPS} hops, one ack-sized packet per deposit,
-   * fire-and-forget), but nothing capped the *rate* of attacker-driven emission. A single global
-   * bucket bounds it, following the same pattern as the record-store and record-lookup limiters in
-   * {@link GarlicRouter}: an unattributable garlic-wrapped path gets a global cap, not a per-source
-   * one.
-   *
-   * <p>Only the hop-carrying path is limited. With {@code hop_count = 0} this node is the final
-   * station itself — a local mailbox deposit or a normal MS02b forward toward the ack OH host, no
-   * sender-chosen destination and therefore no reflection — so the common direct-deposit R-ACK is
-   * never dropped by this.
-   */
-  private static volatile RecordStoreRateLimiter reflectionRateLimiter =
-      new RecordStoreRateLimiter(
-          RecordStoreRateLimiter.DEFAULT_CAPACITY,
-          RecordStoreRateLimiter.DEFAULT_REFILL_INTERVAL_MS,
-          System.currentTimeMillis());
-
   private ReverseGarlic() {}
-
-  /**
-   * Test-only hook: swaps the reflection rate limiter for a small, deterministic bucket so tests
-   * can exercise exhaustion without wall-clock timing. Returns the previous instance so the caller
-   * can restore it.
-   */
-  static RecordStoreRateLimiter swapReflectionRateLimiterForTest(RecordStoreRateLimiter limiter) {
-    RecordStoreRateLimiter previous = reflectionRateLimiter;
-    reflectionRateLimiter = Objects.requireNonNull(limiter);
-    return previous;
-  }
 
   /**
    * Sends {@code payload} back along {@code returnPath}. The payload is deposited into the ack OH
@@ -80,7 +45,7 @@ public final class ReverseGarlic {
       deliverLocally(serverContext, returnPath.ackOhId(), returnPath.ackSessionTag(), payload);
       return;
     }
-    if (!tryAcquireReflection()) {
+    if (!tryAcquireReflection(serverContext)) {
       return;
     }
     byte[] packet;
@@ -107,8 +72,12 @@ public final class ReverseGarlic {
   }
 
   /** Takes a token of the reflection rate limit, for a payload that goes out to a hop. */
-  static boolean tryAcquireReflection() {
-    boolean admitted = reflectionRateLimiter.tryAcquire(System.currentTimeMillis());
+  static boolean tryAcquireReflection(ServerContext serverContext) {
+    boolean admitted =
+        serverContext
+            .getRoutingState()
+            .getReflectionRateLimiter()
+            .tryAcquire(System.currentTimeMillis());
     if (!admitted) {
       log.debug("reverse-garlic emission rate limit reached, dropping payload");
     }

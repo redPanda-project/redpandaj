@@ -63,8 +63,6 @@ class ReverseGarlicDegenerateHopTest {
   private LoggerContext context;
   private CapturingAppender appender;
   private boolean sentryAllowedBefore;
-  private RecordStoreRateLimiter previousLimiter;
-
   private ServerContext relay;
   private ServerContext firstHop;
   private Peer relayToFirstHop;
@@ -128,8 +126,9 @@ class ReverseGarlicDegenerateHopTest {
     relay.getPeerList().add(relayToFirstHop);
 
     // a roomy bucket: the drop under test must not be the reflection rate limit
-    previousLimiter =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
+    relay
+        .getRoutingState()
+        .setReflectionRateLimiter(
             new RecordStoreRateLimiter(1_000, 60_000L, System.currentTimeMillis()));
 
     sentryAllowedBefore = Log.sentryAllowed;
@@ -155,7 +154,6 @@ class ReverseGarlicDegenerateHopTest {
     context.updateLoggers();
     appender.stop();
     Log.sentryAllowed = sentryAllowedBefore;
-    ReverseGarlic.swapReflectionRateLimiterForTest(previousLimiter);
   }
 
   /** Control: the same path with sound keys is built and sent to the first hop. */

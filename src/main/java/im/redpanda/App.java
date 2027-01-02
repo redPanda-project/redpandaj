@@ -292,7 +292,7 @@ public class App {
     new SaveJobs(serverContext).start();
     new GMManagerCleanJobs(serverContext).start();
     new KadRefreshJob(serverContext).start();
-    // evicts expired entries from KademliaSearchJob's static search blacklist, which is fed
+    // evicts expired entries from this node's search blacklist, which is fed
     // from inbound (peer-controlled) search requests and would otherwise grow unboundedly
     new KademliaSearchJobHousekeeper(serverContext).start();
     startGraphJobs(serverContext);

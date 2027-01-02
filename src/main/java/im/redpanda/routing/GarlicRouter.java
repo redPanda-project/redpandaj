@@ -29,7 +29,6 @@ import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
@@ -83,53 +82,10 @@ public final class GarlicRouter {
 
   private static final int SIGNER_ID_LENGTH = 32;
 
-  /**
-   * Global rate limiter for inbound channel-rendezvous record stores (T43). Stores arrive
-   * garlic-wrapped with no attributable source, so a single global cap bounds the DHT-write
-   * amplification a flood can trigger on this node.
-   */
-  private static final RecordStoreRateLimiter RECORD_STORE_RATE_LIMITER =
-      new RecordStoreRateLimiter(
-          RecordStoreRateLimiter.DEFAULT_CAPACITY,
-          RecordStoreRateLimiter.DEFAULT_REFILL_INTERVAL_MS,
-          System.currentTimeMillis());
-
   /** Minimum interval between two size-mismatch WARN lines (see {@link #logDroppedRecordStore}). */
   static final long SIZE_MISMATCH_WARN_INTERVAL_MS = 1000L * 60 * 10;
 
-  /**
-   * Timestamp of the last size-mismatch WARN. {@link Long#MIN_VALUE} = never warned yet (kept as an
-   * explicit sentinel so the interval subtraction in {@link #tryAcquireSizeMismatchWarn} cannot
-   * overflow).
-   */
-  private static final AtomicLong lastSizeMismatchWarnMs = new AtomicLong(Long.MIN_VALUE);
-
-  /**
-   * Own bucket for inbound channel-rendezvous record lookups (T46). A lookup triggers a Kademlia
-   * search plus a reverse-garlic answer, so an unbounded flood of lookups is its own DHT-query
-   * amplification vector, independent of the store path above — hence a separate bucket rather than
-   * sharing tokens with {@link #RECORD_STORE_RATE_LIMITER}.
-   */
-  private static volatile RecordStoreRateLimiter recordLookupRateLimiter =
-      new RecordStoreRateLimiter(
-          RecordStoreRateLimiter.DEFAULT_CAPACITY,
-          RecordStoreRateLimiter.DEFAULT_REFILL_INTERVAL_MS,
-          System.currentTimeMillis());
-
   private GarlicRouter() {}
-
-  /**
-   * Test-only hook (T46): swaps the record-lookup rate limiter for a small, deterministic bucket so
-   * tests can exercise exhaustion without depending on wall-clock timing or draining the
-   * production-sized bucket shared with other tests. Returns the previous instance so the caller
-   * can restore it. {@code volatile} on the field guarantees the swap is visible to connection
-   * threads without extra synchronization.
-   */
-  static RecordStoreRateLimiter swapRecordLookupRateLimiterForTest(RecordStoreRateLimiter limiter) {
-    RecordStoreRateLimiter previous = recordLookupRateLimiter;
-    recordLookupRateLimiter = Objects.requireNonNull(limiter);
-    return previous;
-  }
 
   /** Entry point for a received FLASCHENPOST_V2 payload (the raw 2048-byte packet). */
   public static void handle(ServerContext serverContext, byte[] packet) {
@@ -150,7 +106,7 @@ public final class GarlicRouter {
       log.debug("dropping malformed flaschenpost v2 packet");
       return;
     }
-    if (GMStoreManager.putV2(fp.getPacketId())) {
+    if (serverContext.getSeenPackets().putPacket(fp.getPacketId())) {
       log.debug("dropping duplicate flaschenpost v2 packet {}", fp.getPacketId());
       return;
     }
@@ -167,7 +123,7 @@ public final class GarlicRouter {
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
       return;
     }
-    if (GMStoreManager.putV2Layer(fp.layerReplayKey())) {
+    if (serverContext.getSeenPackets().putLayer(fp.layerReplayKey())) {
       log.debug("dropping already processed flaschenpost v2 layer (packet {})", fp.getPacketId());
       return;
     }
@@ -196,7 +152,8 @@ public final class GarlicRouter {
       log.debug("dropping flaschenpost v2 packet of a suite the policy does not accept");
       return;
     }
-    if (GMStoreManager.putV2(onion.getPacketId())) {
+    SeenPackets seen = serverContext.getSeenPackets();
+    if (seen.putPacket(onion.getPacketId())) {
       log.debug("dropping duplicate flaschenpost v2 packet {}", onion.getPacketId());
       return;
     }
@@ -211,7 +168,7 @@ public final class GarlicRouter {
       log.debug("flaschenpost v2 layer authentication failed, dropping packet");
       return;
     }
-    if (GMStoreManager.putV2Layer(onion.layerReplayKey())) {
+    if (seen.putLayer(onion.layerReplayKey())) {
       log.debug(
           "dropping already processed flaschenpost v2 layer (packet {})", onion.getPacketId());
       return;
@@ -243,6 +200,7 @@ public final class GarlicRouter {
 
   /** Runs the command of an opened layer; {@code forward} is the CMD_FORWARD of its protocol. */
   private static void runCommand(ServerContext serverContext, byte[] plaintext, Runnable forward) {
+    serverContext.getOpenedLayers().accept(plaintext);
     byte cmd = plaintext[0]; // minCiphertextLength guarantees at least one plaintext byte
     switch (cmd) {
       case FlaschenpostV2.CMD_FORWARD -> forward.run();
@@ -474,7 +432,7 @@ public final class GarlicRouter {
     }
 
     long now = System.currentTimeMillis();
-    if (!RECORD_STORE_RATE_LIMITER.tryAcquire(now)) {
+    if (!serverContext.getRoutingState().getRecordStoreRateLimiter().tryAcquire(now)) {
       log.debug("channel record store rate limit hit, dropping");
       return;
     }
@@ -493,7 +451,10 @@ public final class GarlicRouter {
     ChannelDht.RecordValidation validation = ChannelDht.validateRecord(record, now);
     if (validation != ChannelDht.RecordValidation.VALID) {
       logDroppedRecordStore(
-          validation, record.getContent() == null ? -1 : record.getContent().length, now);
+          serverContext,
+          validation,
+          record.getContent() == null ? -1 : record.getContent().length,
+          now);
       return;
     }
     storeAndReplicate(serverContext, record);
@@ -505,14 +466,15 @@ public final class GarlicRouter {
     ChannelDht.RecordValidation validation =
         ChannelDht.checkBeforeSignature(storeMsg.getRecord(), now);
     if (validation != ChannelDht.RecordValidation.VALID) {
-      logDroppedRecordStore(validation, storeMsg.getRecord().getContent().size(), now);
+      logDroppedRecordStore(
+          serverContext, validation, storeMsg.getRecord().getContent().size(), now);
       return;
     }
     SuiteRegistry registry = serverContext.getSuiteRegistry();
     Optional<DhtRecordV24> record =
         registry == null ? Optional.empty() : DhtRecordV24.read(registry, storeMsg.getRecord());
     if (record.isEmpty()) {
-      logDroppedRecordStore(ChannelDht.RecordValidation.BAD_SIGNATURE, 0, now);
+      logDroppedRecordStore(serverContext, ChannelDht.RecordValidation.BAD_SIGNATURE, 0, now);
       return;
     }
     storeAndReplicate(serverContext, record.get());
@@ -541,12 +503,15 @@ public final class GarlicRouter {
    * senders and stay at DEBUG to avoid a remote-triggerable log flood.
    */
   private static void logDroppedRecordStore(
-      ChannelDht.RecordValidation validation, int actualSize, long nowMs) {
+      ServerContext serverContext,
+      ChannelDht.RecordValidation validation,
+      int actualSize,
+      long nowMs) {
     switch (validation) {
       case WRONG_KIND ->
           log.debug("flaschenpost v2 record store record is not a channel record, dropping");
       case WRONG_SIZE -> {
-        if (tryAcquireSizeMismatchWarn(nowMs)) {
+        if (tryAcquireSizeMismatchWarn(serverContext, nowMs)) {
           log.warn(
               "flaschenpost v2 record store dropped: record size {} != expected {} — client and"
                   + " node disagree on ChannelDht.RECORD_SIZE_BYTES (protocol version skew, check"
@@ -580,7 +545,8 @@ public final class GarlicRouter {
    * one winner per {@link #SIZE_MISMATCH_WARN_INTERVAL_MS}, race-free via CAS). Package-private for
    * tests.
    */
-  static boolean tryAcquireSizeMismatchWarn(long nowMs) {
+  static boolean tryAcquireSizeMismatchWarn(ServerContext serverContext, long nowMs) {
+    AtomicLong lastSizeMismatchWarnMs = serverContext.getRoutingState().getLastSizeMismatchWarnMs();
     while (true) {
       long last = lastSizeMismatchWarnMs.get();
       if (last != Long.MIN_VALUE && nowMs - last < SIZE_MISMATCH_WARN_INTERVAL_MS) {
@@ -601,8 +567,9 @@ public final class GarlicRouter {
    *
    * <p>Rate-limited (T46): each lookup triggers a Kademlia search and a reverse-garlic answer, the
    * same DHT-query amplification the store path guards against, so it is gated on its own bucket
-   * ({@link #recordLookupRateLimiter}) — consumed only after the structural checks below pass, so
-   * malformed lookups that never start a search can't drain the bucket for valid clients.
+   * ({@link RoutingState#getRecordLookupRateLimiter()}) — consumed only after the structural checks
+   * below pass, so malformed lookups that never start a search can't drain the bucket for valid
+   * clients.
    */
   private static void handleRecordLookup(ServerContext serverContext, byte[] plaintext) {
     if (plaintext.length < 1 + KademliaId.ID_LENGTH_BYTES + ReturnPath.FIXED_LEN) {
@@ -629,7 +596,10 @@ public final class GarlicRouter {
     if (!ReverseGarlic.isUsable(serverContext, returnPath)) {
       return; // nobody could be answered; no token taken
     }
-    if (!recordLookupRateLimiter.tryAcquire(System.currentTimeMillis())) {
+    if (!serverContext
+        .getRoutingState()
+        .getRecordLookupRateLimiter()
+        .tryAcquire(System.currentTimeMillis())) {
       log.debug("channel record lookup rate limit hit, dropping");
       return;
     }

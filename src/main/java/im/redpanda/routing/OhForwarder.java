@@ -51,9 +51,6 @@ public final class OhForwarder {
    */
   static final int MAX_PENDING_RETRIES = 64;
 
-  /** Number of currently parked deposits. Package-private for tests. */
-  static final AtomicInteger pendingRetries = new AtomicInteger();
-
   /**
    * Everything needed to re-attempt a deposit after a failed host resolution. {@code returnPath}
    * keeps the raw wire bytes (forwarded verbatim), {@code ackPath} the parsed copy that decides
@@ -211,6 +208,7 @@ public final class OhForwarder {
    * — the caller then drops immediately (pre-retry behavior).
    */
   private static boolean parkForRetry(ServerContext serverContext, PendingDeposit deposit) {
+    AtomicInteger pendingRetries = serverContext.getRoutingState().getPendingRetries();
     if (pendingRetries.incrementAndGet() > MAX_PENDING_RETRIES) {
       pendingRetries.decrementAndGet();
       log.debug("pending-deposit buffer full, dropping without retry");
@@ -335,7 +333,7 @@ public final class OhForwarder {
     @Override
     public void work() {
       try {
-        pendingRetries.decrementAndGet();
+        serverContext.getRoutingState().getPendingRetries().decrementAndGet();
         retryDeposit(serverContext, deposit);
       } finally {
         done();

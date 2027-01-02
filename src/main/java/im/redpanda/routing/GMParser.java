@@ -170,7 +170,7 @@ public class GMParser {
 
       garlicMessage.setNestingDepth(nestingDepth);
 
-      boolean alreadyPresent = GMStoreManager.put(garlicMessage);
+      boolean alreadyPresent = serverContext.getGmStoreManager().put(garlicMessage);
 
       if (alreadyPresent) {
         return null;

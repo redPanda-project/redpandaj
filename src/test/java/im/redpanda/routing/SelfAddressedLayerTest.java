@@ -30,7 +30,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.List;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -52,8 +51,6 @@ class SelfAddressedLayerTest {
   private OhId ohId;
   private OhId ackOhId;
   private byte[] ackSessionTag;
-  private RecordStoreRateLimiter previousLookupLimiter;
-  private RecordStoreRateLimiter previousReflectionLimiter;
 
   @BeforeEach
   void setUp() {
@@ -68,16 +65,6 @@ class SelfAddressedLayerTest {
     ohId = registerOh();
     ackOhId = registerOh();
     ackSessionTag = randomBytes(FlaschenpostV2.SESSION_TAG_LEN);
-  }
-
-  @AfterEach
-  void tearDown() {
-    if (previousLookupLimiter != null) {
-      GarlicRouter.swapRecordLookupRateLimiterForTest(previousLookupLimiter);
-    }
-    if (previousReflectionLimiter != null) {
-      ReverseGarlic.swapReflectionRateLimiterForTest(previousReflectionLimiter);
-    }
   }
 
   @Test
@@ -160,8 +147,8 @@ class SelfAddressedLayerTest {
   @Test
   void theReflectionLimitAppliesToAnOwnFirstReturnHop() throws Exception {
     KademliaId key = storeRecord();
-    previousReflectionLimiter =
-        ReverseGarlic.swapReflectionRateLimiterForTest(
+    node.getRoutingState()
+        .setReflectionRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
 
     for (int i = 0; i < 2; i++) {
@@ -241,8 +228,8 @@ class SelfAddressedLayerTest {
   @Test
   void theRecordLookupLimitAppliesToASelfForwardedLayer() throws Exception {
     KademliaId key = storeRecord();
-    previousLookupLimiter =
-        GarlicRouter.swapRecordLookupRateLimiterForTest(
+    node.getRoutingState()
+        .setRecordLookupRateLimiter(
             new RecordStoreRateLimiter(1, 60_000L, System.currentTimeMillis()));
 
     for (int i = 0; i < 2; i++) {

@@ -19,7 +19,6 @@ import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.outbound.v1.MailItem;
 import im.redpanda.proto.FlaschenpostPut;
 import im.redpanda.routing.GMAck;
-import im.redpanda.routing.GMStoreManager;
 import im.redpanda.routing.GarlicMessage;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -302,7 +301,7 @@ class InboundCommandProcessorFlaschenpostPutTest {
     List<MailItem> items = mailboxStore.fetchMessages(ohId, 10, 0);
     assertEquals(0, items.size());
     // the frame reached GMParser.parse: its dedup store already holds it
-    assertTrue(GMStoreManager.put(new GarlicMessage(ctx, gmBytes)));
+    assertTrue(ctx.getGmStoreManager().put(new GarlicMessage(ctx, gmBytes)));
   }
 
   /**

@@ -6,38 +6,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.lang.ArchRule;
+import im.redpanda.core.ServerContext;
 import im.redpanda.identity.KademliaId;
 import java.util.HashMap;
 import java.util.Map;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class KademliaSearchJobHousekeeperTest {
 
-  private final Map<KademliaId, Long> blacklistBackup = new HashMap<>();
-
-  @BeforeEach
-  void backupBlacklist() {
-    KademliaSearchJob.getKademliaIdSearchBlacklistLock().lock();
-    try {
-      blacklistBackup.putAll(KademliaSearchJob.getKademliaIdSearchBlacklist());
-      KademliaSearchJob.getKademliaIdSearchBlacklist().clear();
-    } finally {
-      KademliaSearchJob.getKademliaIdSearchBlacklistLock().unlock();
-    }
-  }
-
-  @AfterEach
-  void restoreBlacklist() {
-    KademliaSearchJob.getKademliaIdSearchBlacklistLock().lock();
-    try {
-      KademliaSearchJob.getKademliaIdSearchBlacklist().clear();
-      KademliaSearchJob.getKademliaIdSearchBlacklist().putAll(blacklistBackup);
-    } finally {
-      KademliaSearchJob.getKademliaIdSearchBlacklistLock().unlock();
-    }
-  }
+  private final ServerContext serverContext = new ServerContext();
+  private final SearchBlacklist searchBlacklist = serverContext.getSearchBlacklist();
 
   @Test
   void work_evictsExpiredEntriesAndKeepsLiveOnes() {
@@ -45,17 +23,16 @@ class KademliaSearchJobHousekeeperTest {
     KademliaId live = new KademliaId();
 
     long now = System.currentTimeMillis();
-    KademliaSearchJob.getKademliaIdSearchBlacklistLock().lock();
+    searchBlacklist.getLock().lock();
     try {
-      KademliaSearchJob.getKademliaIdSearchBlacklist().put(expired, now - 1000L);
+      searchBlacklist.getEntries().put(expired, now - 1000L);
       // same lifetime the production code hands out
-      KademliaSearchJob.getKademliaIdSearchBlacklist()
-          .put(live, now + KademliaSearchJob.BLACKLIST_KEY_FOR);
+      searchBlacklist.getEntries().put(live, now + KademliaSearchJob.BLACKLIST_KEY_FOR);
     } finally {
-      KademliaSearchJob.getKademliaIdSearchBlacklistLock().unlock();
+      searchBlacklist.getLock().unlock();
     }
 
-    new KademliaSearchJobHousekeeper(null).work();
+    new KademliaSearchJobHousekeeper(serverContext).work();
 
     Map<KademliaId, Long> blacklist = snapshotBlacklist();
     assertThat(blacklist).doesNotContainKey(expired);
@@ -63,12 +40,12 @@ class KademliaSearchJobHousekeeperTest {
   }
 
   /** The blacklist is a plain HashMap guarded by its own lock — never read it unsynchronized. */
-  private static Map<KademliaId, Long> snapshotBlacklist() {
-    KademliaSearchJob.getKademliaIdSearchBlacklistLock().lock();
+  private Map<KademliaId, Long> snapshotBlacklist() {
+    searchBlacklist.getLock().lock();
     try {
-      return new HashMap<>(KademliaSearchJob.getKademliaIdSearchBlacklist());
+      return new HashMap<>(searchBlacklist.getEntries());
     } finally {
-      KademliaSearchJob.getKademliaIdSearchBlacklistLock().unlock();
+      searchBlacklist.getLock().unlock();
     }
   }
 

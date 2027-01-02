@@ -338,7 +338,7 @@ class GarlicNestedContentBoundsTest {
     assertThat(((GarlicMessage) found).getGMContent())
         .as("the layer beyond the limit is not returned as nested content")
         .noneMatch(GarlicMessage.class::isInstance);
-    assertThat(GMStoreManager.put(new GarlicMessage(us, foreignBytes)))
+    assertThat(us.getGmStoreManager().put(new GarlicMessage(us, foreignBytes)))
         .as("the layer beyond the limit was not put into the dedup store")
         .isFalse();
     assertDroppedQuietly(TOO_DEEP_LINE);
@@ -373,7 +373,7 @@ class GarlicNestedContentBoundsTest {
     assertThat(found).isInstanceOf(GarlicMessage.class);
     assertThat(((GarlicMessage) found).isTargetedToUs()).isFalse();
     assertThat(((GarlicMessage) found).getDestination()).isEqualTo(foreign.getDestination());
-    assertThat(GMStoreManager.put(new GarlicMessage(us, foreignBytes)))
+    assertThat(us.getGmStoreManager().put(new GarlicMessage(us, foreignBytes)))
         .as("the forwarded layer is in the dedup store")
         .isTrue();
     assertThat(events)

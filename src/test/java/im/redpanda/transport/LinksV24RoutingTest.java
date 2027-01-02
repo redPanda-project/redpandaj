@@ -420,7 +420,7 @@ class LinksV24RoutingTest {
       assertThat(acks.register()).isEqualTo(Status.OK);
       assertThat(acks.subscribe()).isEqualTo(Status.OK);
       ReturnPathV24 returnPath = returnPathTo(acks);
-      long dropped = RoutingDrops.FORWARD_HOP_LIMIT.count();
+      long dropped = hopLimitDrops(a, b, c);
 
       sender.send(
           CommandV24.FLASCHENPOST_PUT,
@@ -433,12 +433,20 @@ class LinksV24RoutingTest {
 
       acks.notification();
       // the deposit ran to its hop limit, and no further
-      assertThat(RoutingDrops.FORWARD_HOP_LIMIT.count()).isEqualTo(dropped + 1);
+      assertThat(hopLimitDrops(a, b, c)).isEqualTo(dropped + 1);
       FetchResponse answers = acks.fetch(10, 0);
       assertThat(answers.getItemsCount()).isOne();
       assertThat(RoutingAck.parseFrom(answers.getItems(0).getPayload()).getStatus())
           .isEqualTo(RoutingAckSender.STATUS_HANDLE_EXPIRED);
     }
+  }
+
+  private static long hopLimitDrops(Node... nodes) {
+    long drops = 0;
+    for (Node node : nodes) {
+      drops += RoutingDrops.FORWARD_HOP_LIMIT.count(node.context);
+    }
+    return drops;
   }
 
   /** Faster than the line to the other node takes them: what has no room is dropped and told. */
@@ -465,7 +473,7 @@ class LinksV24RoutingTest {
         awaitAnnouncement(a, receiver.ohId());
         awaitAnnouncement(b, acks.ohId());
         ReturnPathV24 returnPath = returnPathTo(acks);
-        long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count();
+        long dropped = RoutingDrops.FORWARD_NOT_QUEUED.count(a.context);
         int deposits = 12;
 
         for (int i = 0; i < deposits; i++) {
@@ -502,7 +510,7 @@ class LinksV24RoutingTest {
         assertThat(stored).isPositive();
         assertThat(expired).isPositive();
         assertThat(stored + expired).isEqualTo(deposits);
-        assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count() - dropped).isEqualTo(expired);
+        assertThat(RoutingDrops.FORWARD_NOT_QUEUED.count(a.context) - dropped).isEqualTo(expired);
         int fetched = 0;
         long cursor = 0;
         FetchResponse page;

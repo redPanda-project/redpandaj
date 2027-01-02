@@ -127,7 +127,7 @@ public class ListenConsole extends Thread {
                   + " kb.");
 
           if (serverContext.isProtocol24()) {
-            System.out.println("Dropped: " + RoutingDrops.summary());
+            System.out.println("Dropped: " + RoutingDrops.summary(serverContext));
           }
 
           // System.out.println("Services last run: ConnectionHandler: " +
@@ -157,11 +157,11 @@ public class ListenConsole extends Thread {
           GraphAdjacentMatrixPrinter.printGraph(serverContext.getNodeStore().getNodeGraph());
           System.out.println(
               "Test success rate: "
-                  + PeerPerformanceTestGarlicMessageJob.getSuccessRate()
+                  + PeerPerformanceTestGarlicMessageJob.getSuccessRate(serverContext)
                   + " success: "
-                  + PeerPerformanceTestGarlicMessageJob.getCountSuccess()
+                  + PeerPerformanceTestGarlicMessageJob.getCountSuccess(serverContext)
                   + " failed: "
-                  + PeerPerformanceTestGarlicMessageJob.getCountFailed());
+                  + PeerPerformanceTestGarlicMessageJob.getCountFailed(serverContext));
         }
 
       } else if (readLine.equals("ll")) {

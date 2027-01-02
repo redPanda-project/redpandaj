@@ -27,9 +27,6 @@ import org.junit.jupiter.api.Test;
  * layer (ephemeral public key + nonce), in addition to the {@code packet_id} dedup. The same layer
  * body re-wrapped with a new {@code packet_id} and new padding is dropped; fresh encryptions are
  * processed; layers that do not authenticate leave no entry behind.
- *
- * <p>{@link GMStoreManager} is static state shared by all tests of a fork, so every test builds
- * fresh layers (fresh ephemeral keys and nonces, random packet ids) and only compares size deltas.
  */
 class GarlicRouterLayerReplayTest {
 
@@ -111,9 +108,9 @@ class GarlicRouterLayerReplayTest {
   void unauthenticatedLayer_leavesNoLayerEntry() throws Exception {
     // layer encrypted for another node but addressed to the relay: decryption fails
     byte[] foreign = deliverBody(new byte[8], next);
-    int before = GMStoreManager.layerEntryCount();
+    int before = relay.getSeenPackets().layerCount();
     handle(FlaschenpostV2.buildPacket(SUITE, RANDOM.nextInt(), relay.getOwnNodeId(), foreign));
-    assertThat(GMStoreManager.layerEntryCount())
+    assertThat(relay.getSeenPackets().layerCount())
         .as("a layer that does not authenticate must not be recorded")
         .isEqualTo(before);
   }
@@ -124,9 +121,9 @@ class GarlicRouterLayerReplayTest {
     byte[] tampered = genuine.clone();
     tampered[tampered.length - 1] ^= 0x01; // last tag byte: same ephemeral key and nonce
 
-    int before = GMStoreManager.layerEntryCount();
+    int before = relay.getSeenPackets().layerCount();
     handle(packet(relay, tampered));
-    assertThat(GMStoreManager.layerEntryCount()).isEqualTo(before);
+    assertThat(relay.getSeenPackets().layerCount()).isEqualTo(before);
     assertThat(relayMailbox.fetchMessages(ohId, 10, 0)).isEmpty();
 
     handle(packet(relay, genuine));
@@ -137,18 +134,24 @@ class GarlicRouterLayerReplayTest {
   void layerEntries_expireWithTheDedupWindow() throws Exception {
     byte[] body = deliverBody(new byte[4], relay);
     handle(packet(relay, body));
-    assertThat(GMStoreManager.layerEntryCount()).isPositive();
+    assertThat(relay.getSeenPackets().layerCount()).isPositive();
 
     long now = System.currentTimeMillis();
-    GMStoreManager.cleanUp(now);
-    assertThat(GMStoreManager.layerEntryCount()).as("entries inside the window stay").isPositive();
+    relay.getGmStoreManager().cleanUp(relay.getSeenPackets(), now);
+    assertThat(relay.getSeenPackets().layerCount())
+        .as("entries inside the window stay")
+        .isPositive();
     handle(packet(relay, body));
     assertThat(relayMailbox.fetchMessages(ohId, 10, 0)).hasSize(1);
 
-    // a duplicate refreshes its entry (like putV2), so expire relative to the last handled packet
+    // a duplicate refreshes its entry (like putPacket), so expire relative to the last handled
+    // packet
     long afterLastPacket = System.currentTimeMillis();
-    GMStoreManager.cleanUp(afterLastPacket + GMStoreManager.REMOVE_AFTER_MILLISECONDS + 1);
-    assertThat(GMStoreManager.layerEntryCount()).isZero();
+    relay
+        .getGmStoreManager()
+        .cleanUp(
+            relay.getSeenPackets(), afterLastPacket + GMStoreManager.REMOVE_AFTER_MILLISECONDS + 1);
+    assertThat(relay.getSeenPackets().layerCount()).isZero();
   }
 
   // --- fixtures ---

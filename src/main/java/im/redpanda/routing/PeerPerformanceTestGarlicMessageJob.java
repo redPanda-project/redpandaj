@@ -44,9 +44,6 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
   public static final String ANSI_RED = "\u001B[31m";
   public static final String ANSI_GREEN = "\u001B[32m";
 
-  private static final AtomicInteger countSuccess = new AtomicInteger();
-  private static final AtomicInteger countFailed = new AtomicInteger();
-
   ArrayList<Node> nodes;
   boolean success = false;
   private Peer flaschenPostInsertPeer;
@@ -152,7 +149,7 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
       garlicSequenceLength = nodeGraph.vertexSet().size();
     }
 
-    if (getSuccessRate() < 0.8) {
+    if (getSuccessRate(serverContext) < 0.8) {
       garlicSequenceLength = 1;
     }
 
@@ -392,9 +389,9 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
         includeReversedPath ? " REVERSED" : "");
 
     if (success) {
-      countSuccess.incrementAndGet();
+      serverContext.getRoutingState().getCountSuccess().incrementAndGet();
     } else {
-      countFailed.incrementAndGet();
+      serverContext.getRoutingState().getCountFailed().incrementAndGet();
     }
   }
 
@@ -403,22 +400,26 @@ public class PeerPerformanceTestGarlicMessageJob extends Job {
     done();
   }
 
-  public static int getCountSuccess() {
-    return countSuccess.get();
+  public static int getCountSuccess(ServerContext serverContext) {
+    return serverContext.getRoutingState().getCountSuccess().get();
   }
 
-  public static int getCountFailed() {
-    return countFailed.get();
+  public static int getCountFailed(ServerContext serverContext) {
+    return serverContext.getRoutingState().getCountFailed().get();
   }
 
-  public static double getSuccessRate() {
-    if (countSuccess.get() + countFailed.get() == 0) {
+  public static double getSuccessRate(ServerContext serverContext) {
+    int success = getCountSuccess(serverContext);
+    int failed = getCountFailed(serverContext);
+    if (success + failed == 0) {
       return 0;
     }
-    return (double) countSuccess.get() / (double) (countSuccess.get() + countFailed.get());
+    return (double) success / (double) (success + failed);
   }
 
-  public static void decayRates() {
+  public static void decayRates(ServerContext serverContext) {
+    AtomicInteger countSuccess = serverContext.getRoutingState().getCountSuccess();
+    AtomicInteger countFailed = serverContext.getRoutingState().getCountFailed();
     int newCountSuccess = countSuccess.decrementAndGet();
     if (newCountSuccess < 0) {
       countSuccess.set(0);

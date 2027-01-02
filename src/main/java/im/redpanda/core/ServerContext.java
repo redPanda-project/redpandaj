@@ -6,12 +6,16 @@ import im.redpanda.crypto.policy.UpdateVerifier;
 import im.redpanda.crypto.suite.SuiteRegistry;
 import im.redpanda.dht.KadStoreManager;
 import im.redpanda.dht.RecordLookupCoalescer;
+import im.redpanda.dht.SearchBlacklist;
 import im.redpanda.identity.KademliaId;
 import im.redpanda.identity.NodeId;
 import im.redpanda.mailbox.OhResolveCoalescer;
 import im.redpanda.mailbox.OutboundService;
 import im.redpanda.mailbox.OutboundStore;
 import im.redpanda.ops.JobRegistry;
+import im.redpanda.routing.GMStoreManager;
+import im.redpanda.routing.RoutingState;
+import im.redpanda.routing.SeenPackets;
 import im.redpanda.routing.graph.Node;
 import im.redpanda.routing.graph.NodeStore;
 import im.redpanda.transport.ConnectionHandler;
@@ -20,6 +24,7 @@ import im.redpanda.transport.PeerList;
 import im.redpanda.transport.SeedPins;
 import im.redpanda.updater.UpdateV2State;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -84,6 +89,21 @@ public class ServerContext {
 
   /** T162/N5: merges this node's channel-record lookups that wait for the same search. */
   private final RecordLookupCoalescer recordLookupCoalescer = new RecordLookupCoalescer();
+
+  /** The onion packets and layers this node has seen. */
+  private final SeenPackets seenPackets = new SeenPackets();
+
+  /** Sees the plaintext of every onion layer this node opens; for tests, nothing otherwise. */
+  private volatile Consumer<byte[]> openedLayers = layer -> {};
+
+  /** The garlic messages this node has seen. */
+  private final GMStoreManager gmStoreManager = new GMStoreManager();
+
+  /** The rate limits and counters of this node's routing. */
+  private final RoutingState routingState = new RoutingState();
+
+  /** The keys this node has searched recently. */
+  private final SearchBlacklist searchBlacklist = new SearchBlacklist();
 
   private PeerList peerList = new PeerList();
   private NodeStore nodeStore;
